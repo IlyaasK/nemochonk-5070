@@ -131,8 +131,7 @@ extern "C" __global__ void bf16_gemv_f32_kernel(const uint16_t* w, const uint16_
 }
 
 // ---------------------------------------------------------------------------
-// INT8 GEMM. A 64 x 64 CTA covers four of the launcher's 32 x 32 tiles.
-// Eight warps each compute 32 tokens x 16 outputs, accumulating in FP32.
+// INT8 GEMM. Eight warps per CTA with FP32 accumulation.
 // ---------------------------------------------------------------------------
 
 // For a two's complement byte b, the desired integer is (b & 127) - (b & 128).
@@ -176,57 +175,66 @@ __device__ __forceinline__ void copy_async(void* dst, const void* src) {
                  :: "r"(addr), "l"(src) : "memory");
 }
 
-__device__ __forceinline__ void stage_tile(DenseTile& tile, const uint16_t* x, const int8_t* w,
-                                           int M, int N, int K, int m0, int n0, int k0) {
+// Hoist row clamping and address calculations out of the main loop.
+struct TileSource {
+    const int8_t* w;
+    const uint16_t* x0;
+    const uint16_t* x1;
+};
+
+template<bool Aligned>
+__device__ __forceinline__ void stage_tile(DenseTile& tile, TileSource src, int K, int k0) {
     int tid = threadIdx.x;
-    if ((((uintptr_t)w | (uintptr_t)x | K) & 15) == 0 && k0 + 64 <= K) {
-        // Duplicate a valid row at M/N edges. Only valid outputs are stored.
-        int n = tid / 4, wk = (tid & 3) * 16;
-        copy_async(&tile.w[n][w_col(n, wk)],
-                   w + (size_t)min(n0 + n, N - 1) * K + k0 + wk);
-        int xk = (tid & 7) * 8;
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int m = tid / 8 + i * 32;
-            copy_async(&tile.x[m][x_col(m, xk)],
-                       x + (size_t)min(m0 + m, M - 1) * K + k0 + xk);
-        }
+    int n = tid / 4, wk = (tid & 3) * 16;
+    int m = tid / 8, xk = (tid & 7) * 8;
+    if constexpr (Aligned) {
+        copy_async(&tile.w[n][w_col(n, wk)], src.w + k0 + wk);
+        copy_async(&tile.x[m][x_col(m, xk)], src.x0 + k0 + xk);
+        copy_async(&tile.x[m + 32][x_col(m, xk)], src.x1 + k0 + xk);
     } else {
-        // Unaligned views and the last partial K tile. Adjacent threads
-        // copy adjacent elements, zero-padding the reduction dimension.
-        int k = tid & 63;
+        // Match the async mapping, zero-padding the final K tile.
         #pragma unroll 1
-        for (int r = tid / 64; r < 64; r += 4) {
-            tile.w[r][w_col(r, k)] = n0 + r < N && k0 + k < K
-                ? w[(size_t)(n0 + r) * K + k0 + k] : 0;
-            tile.x[r][x_col(r, k)] = m0 + r < M && k0 + k < K
-                ? x[(size_t)(m0 + r) * K + k0 + k] : 0;
+        for (int k = wk; k < wk + 16; ++k)
+            tile.w[n][w_col(n, k)] = k0 + k < K ? src.w[k0 + k] : 0;
+        #pragma unroll 1
+        for (int k = xk; k < xk + 8; ++k) {
+            tile.x[m][x_col(m, k)] = k0 + k < K ? src.x0[k0 + k] : 0;
+            tile.x[m + 32][x_col(m, k)] = k0 + k < K ? src.x1[k0 + k] : 0;
         }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template <class Out>
-__device__ __forceinline__ void int8_gemm_impl(const int8_t* __restrict__ w,
+template <class Out, bool Aligned>
+__device__ __forceinline__ void int8_gemm_impl(DenseTile* tiles,
+                                               const int8_t* __restrict__ w,
                                                const float* __restrict__ scales,
                                                const uint16_t* __restrict__ x,
                                                Out* __restrict__ out,
                                                int M, int N, int K) {
-    int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
-    if (m0 >= M || n0 >= N) return;
-    __shared__ DenseTile tiles[2];
+    // Adjacent M tiles share W in L2. Also accept legacy 32x32 grids.
+    int index = blockIdx.y * gridDim.x + blockIdx.x;
+    int mt = (M + 63) / 64;
+    if (index >= mt * ((N + 63) / 64)) return;
+    int m0 = index % mt * 64, n0 = index / mt * 64;
     int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
     int wm = (warp / 4) * 32, wn = (warp % 4) * 16;
     int group = lane / 4, pair = lane & 3;
     float acc[4][4] = {};
-    if (K > 0) stage_tile(tiles[0], x, w, M, N, K, m0, n0, 0);
+    int tx = threadIdx.x / 8, tw = threadIdx.x / 4;
+    TileSource src = {
+        w + (size_t)min(n0 + tw, N - 1) * K,
+        x + (size_t)min(m0 + tx, M - 1) * K,
+        x + (size_t)min(m0 + tx + 32, M - 1) * K
+    };
+    if (K > 0) stage_tile<Aligned>(tiles[0], src, K, 0);
+    #pragma unroll (Aligned ? 2 : 1)
     for (int k0 = 0; k0 < K; k0 += 64) {
         int stage = (k0 / 64) & 1;
         asm volatile("cp.async.wait_group 0;" ::: "memory");
-        // Also protects the previous iteration's reads before buffer reuse.
         __syncthreads();
         if (k0 + 64 < K)
-            stage_tile(tiles[stage ^ 1], x, w, M, N, K, m0, n0, k0 + 64);
+            stage_tile<Aligned>(tiles[stage ^ 1], src, K, k0 + 64);
 
         // Use W as the m16 operand and X as n8. Each ldmatrix covers 16
         // outputs x 32 bytes. Within each row lane t takes bytes 4t..4t+3,
@@ -272,16 +280,30 @@ __device__ __forceinline__ void int8_gemm_impl(const int8_t* __restrict__ w,
     }
 }
 
-extern "C" __global__ void int8_gemm_bf16_kernel(const int8_t* w, const float* scales,
-                                                 const uint16_t* x, uint16_t* out,
-                                                 int M, int N, int K) {
-    int8_gemm_impl(w, scales, x, out, M, N, K);
+template <class Out>
+__device__ __forceinline__ void int8_gemm_dispatch(const int8_t* w, const float* scales,
+                                                   const uint16_t* x, Out* out,
+                                                   int M, int N, int K) {
+    __shared__ DenseTile tiles[2];
+    bool aligned = (((uintptr_t)w | (uintptr_t)x) & 15) == 0;
+    if (aligned && K == 3072)
+        int8_gemm_impl<Out, true>(tiles, w, scales, x, out, M, N, 3072);
+    else if (aligned && (K & 63) == 0)
+        int8_gemm_impl<Out, true>(tiles, w, scales, x, out, M, N, K);
+    else
+        int8_gemm_impl<Out, false>(tiles, w, scales, x, out, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+int8_gemm_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                      uint16_t* out, int M, int N, int K) {
+    int8_gemm_dispatch(w, scales, x, out, M, N, K);
 }
 
 extern "C" __global__ void int8_gemm_f32_kernel(const int8_t* w, const float* scales,
                                                 const uint16_t* x, float* out,
                                                 int M, int N, int K) {
-    int8_gemm_impl(w, scales, x, out, M, N, K);
+    int8_gemm_dispatch(w, scales, x, out, M, N, K);
 }
 
 // ---------------------------------------------------------------------------

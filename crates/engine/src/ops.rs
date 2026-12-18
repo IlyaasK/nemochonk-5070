@@ -235,7 +235,7 @@ impl Gpu {
             &self.m_norm,
             "wide_residual_read_norm_f32_kernel",
             (rows as u32, 1, 1),
-            (256, 1, 1),
+            (384, 1, 1),
             &self.compute,
             &mut a,
         )
@@ -266,8 +266,8 @@ impl Gpu {
         self.go(
             &self.m_norm,
             "wide_residual_write_f32_kernel",
-            (rows as u32, 1, 1),
-            (256, 1, 1),
+            (rows as u32, 6, 1),
+            (64, 1, 1),
             &self.compute,
             &mut a,
         )

@@ -297,17 +297,6 @@ pub struct Engine {
 // restored on every API entry via Gpu::make_current().
 unsafe impl Send for Engine {}
 
-fn distribution(total: usize, n: usize) -> Vec<usize> {
-    let mut v = vec![0usize; n];
-    if n == 0 {
-        return v;
-    }
-    for i in 0..total {
-        v[i % n] += 1;
-    }
-    v
-}
-
 fn prewarm_store(
     gpu: &Gpu,
     store: &mut ExpertStore,

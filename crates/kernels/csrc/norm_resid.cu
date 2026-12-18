@@ -64,47 +64,153 @@ extern "C" __global__ void layer_norm_bf16_kernel(const uint16_t* __restrict__ x
     }
 }
 
-// wide_residual_read_norm:
-// streams [rows, 3, dim] BF16; read_logit [3] BF16; alpha_i = bf16(sigmoid(r_i));
-// mix = sum_i alpha_i * streams[i] in F32; o = bf16(mix) BEFORE RMSNorm;
-// out = bf16(o * inv_rms * norm_w). One warp per row.
-extern "C" __global__ void wide_residual_read_norm_kernel(
-    const uint16_t* __restrict__ streams,
-    const uint16_t* __restrict__ read_logit,
-    const uint16_t* __restrict__ norm_w,
-    uint16_t* __restrict__ out,
+// One thread holds eight consecutive elements of a 3072-wide row.
+// FP32 streams use full-precision gates. BF16 streams round the gates
+// as well as the mix. Both paths normalize the rounded mix in FP32.
+__device__ __forceinline__ float stream_value(float v) { return v; }
+__device__ __forceinline__ float stream_value(uint16_t v) { return bf16_to_f32_dev(v); }
+
+__device__ __forceinline__ void load_vec(const uint16_t* src, float* v) {
+    uint4 bits = *reinterpret_cast<const uint4*>(src);
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(&bits);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = bf16_to_f32_dev(h[j]);
+}
+
+__device__ __forceinline__ void load_vec(const float* src, float* v) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float4 x = reinterpret_cast<const float4*>(src)[i];
+        v[4 * i] = x.x;
+        v[4 * i + 1] = x.y;
+        v[4 * i + 2] = x.z;
+        v[4 * i + 3] = x.w;
+    }
+}
+
+__device__ __forceinline__ uint32_t bf16_pair(float x, float y) {
+    uint32_t bits;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(bits) : "f"(y), "f"(x));
+    return bits;
+}
+
+__device__ __forceinline__ void store_vec(uint16_t* dst, const float* v) {
+    *reinterpret_cast<uint4*>(dst) = make_uint4(
+        bf16_pair(v[0], v[1]), bf16_pair(v[2], v[3]),
+        bf16_pair(v[4], v[5]), bf16_pair(v[6], v[7]));
+}
+
+__device__ __forceinline__ void store_vec(float* dst, const float* v) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        reinterpret_cast<float4*>(dst)[i] =
+            make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+}
+
+__device__ __forceinline__ float mix_streams(const float* gates, float a, float b, float c) {
+    float x = gates[0] * a + gates[1] * b + gates[2] * c;
+    uint16_t bits;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(x));
+    return bf16_to_f32_dev(bits);
+}
+
+template<int Outputs, typename S>
+__device__ __forceinline__ void wide_read(
+    const S* streams, const uint16_t* logit0, const uint16_t* norm0, uint16_t* out0,
+    const uint16_t* logit1, const uint16_t* norm1, uint16_t* out1,
     int rows, int dim, float eps) {
-    int row = blockIdx.x;
+    int row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
-    int lane = threadIdx.x & 31;
-
-    float alpha[3];
-    for (int i = 0; i < 3; ++i) {
-        float sig = sigmoid_dev(bf16_to_f32_dev(read_logit[i]));
-        alpha[i] = bf16_to_f32_dev(f32_to_bf16_bits_dev(sig));
+    size_t off = (size_t)row * dim;
+    const S* src = streams + 3 * off;
+    const uint16_t* norm[2] = {norm0, norm1};
+    uint16_t* dst[2] = {out0 + off, out1 ? out1 + off : nullptr};
+    float gate[Outputs][3];
+    #pragma unroll
+    for (int p = 0; p < Outputs; ++p) {
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            float g = sigmoid_dev(bf16_to_f32_dev((p ? logit1 : logit0)[i]));
+            gate[p][i] = sizeof(S) == 2 ? round_bf16_dev(g) : g;
+        }
     }
-    const uint16_t* base = streams + (size_t)row * 3 * dim;
-
-    float ss = 0.0f;
-    for (int j = lane; j < dim; j += 32) {
-        float mix = alpha[0] * bf16_to_f32_dev(base[j])
-                  + alpha[1] * bf16_to_f32_dev(base[dim + j])
-                  + alpha[2] * bf16_to_f32_dev(base[2 * dim + j]);
-        float o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
-        ss += o * o;
+    bool vector = dim == blockDim.x * 8 &&
+        !(((uintptr_t)src | (uintptr_t)norm0 | (uintptr_t)norm1 |
+           (uintptr_t)out0 | (uintptr_t)out1) & 15);
+    float ss[Outputs] = {}, mix[Outputs][8], weights[Outputs][8];
+    if (vector) {
+        float a[8], b[8], c[8];
+        load_vec(src + tid * 8, a);
+        load_vec(src + tid * 8 + dim, b);
+        load_vec(src + tid * 8 + 2 * dim, c);
+        #pragma unroll
+        for (int p = 0; p < Outputs; ++p) load_vec(norm[p] + tid * 8, weights[p]);
+        #pragma unroll
+        for (int p = 0; p < Outputs; ++p) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float o = mix_streams(gate[p], a[i], b[i], c[i]);
+                mix[p][i] = o;
+                ss[p] = fmaf(o, o, ss[p]);
+            }
+        }
+    } else {
+        // For arbitrary widths the output doubles as temporary BF16 storage.
+        for (int j = tid; j < dim; j += blockDim.x) {
+            float a = stream_value(src[j]), b = stream_value(src[dim + j]);
+            float c = stream_value(src[2 * dim + j]);
+            #pragma unroll
+            for (int p = 0; p < Outputs; ++p) {
+                float o = mix_streams(gate[p], a, b, c);
+                dst[p][j] = __float_as_uint(o) >> 16;
+                ss[p] = fmaf(o, o, ss[p]);
+            }
+        }
     }
-    ss = warp_sum_xor(ss);
-    float inv = 1.0f / sqrtf(ss / (float)dim + eps);
 
-    uint16_t* orow = out + (size_t)row * dim;
-    for (int j = lane; j < dim; j += 32) {
-        float mix = alpha[0] * bf16_to_f32_dev(base[j])
-                  + alpha[1] * bf16_to_f32_dev(base[dim + j])
-                  + alpha[2] * bf16_to_f32_dev(base[2 * dim + j]);
-        float o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
-        float wv = bf16_to_f32_dev(norm_w[j]);
-        orow[j] = f32_to_bf16_bits_dev((o * inv) * wv);
+    __shared__ float partial[Outputs][32];
+    int lane = tid & 31;
+    #pragma unroll
+    for (int p = 0; p < Outputs; ++p) {
+        float sum = warp_sum(ss[p]);
+        if (!lane) partial[p][tid >> 5] = sum;
     }
+    __syncthreads();
+    #pragma unroll
+    for (int p = 0; p < Outputs; ++p) {
+        float s = lane < blockDim.x / 32 ? partial[p][lane] : 0.f;
+        float inv = rms_inv_dev(warp_sum_xor(s), eps, dim);
+        if (vector) {
+            float* w = weights[p];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) w[i] *= mix[p][i] * inv;
+            store_vec(dst[p] + tid * 8, w);
+        } else {
+            for (int j = tid; j < dim; j += blockDim.x) {
+                float o = bf16_to_f32_dev(dst[p][j]);
+                dst[p][j] = f32_to_bf16_bits_dev((o * inv) * bf16_to_f32_dev(norm[p][j]));
+            }
+        }
+    }
+}
+
+extern "C" __global__ void wide_residual_read_norm_kernel(
+    const uint16_t* streams, const uint16_t* logits, const uint16_t* norm, uint16_t* out,
+    int rows, int dim, float eps) {
+    wide_read<1>(streams, logits, norm, out, nullptr, nullptr, nullptr, rows, dim, eps);
+}
+
+extern "C" __global__ void wide_residual_read_norm_f32_kernel(
+    const float* streams, const uint16_t* logits, const uint16_t* norm, uint16_t* out,
+    int rows, int dim, float eps) {
+    wide_read<1>(streams, logits, norm, out, nullptr, nullptr, nullptr, rows, dim, eps);
+}
+
+extern "C" __global__ void wide_residual_dual_read_norm_kernel(
+    const uint16_t* streams, const uint16_t* attn_logit, const uint16_t* attn_norm,
+    const uint16_t* sc_logit, const uint16_t* sc_norm, uint16_t* attn, uint16_t* sc,
+    int rows, int dim, float eps) {
+    wide_read<2>(streams, attn_logit, attn_norm, attn, sc_logit, sc_norm, sc, rows, dim, eps);
 }
 
 // F32 activation -> BF16 output RMSNorm (used for routed_expert_norm over F32 z_out [768]).
@@ -130,139 +236,72 @@ extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__
     }
 }
 
-// Siphon-5090 exact FP32-stream wide residual read:
-// alpha_i = sigmoid(read_logit_i) F32 (not rounded); mix = sum alpha_i*S_i F32;
-// o = bf16(mix); RMSNorm over o with norm_w, eps=1e-5.
-// Multi-warp block (256 threads) per row; BF16 o cached in shared memory.
-extern "C" __global__ void wide_residual_read_norm_f32_kernel(
-    const float* __restrict__ streams,
-    const uint16_t* __restrict__ read_logit,
-    const uint16_t* __restrict__ norm_w,
-    uint16_t* __restrict__ out,
-    int rows, int dim, float eps) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    int tid = threadIdx.x;
-    int lane = tid & 31;
-    int warp = tid >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
-    __shared__ float s_alpha[3];
-    __shared__ float s_part[32];
-    __shared__ float s_inv;
-    __shared__ float s_o[3072];
-    if (tid == 0) {
-        for (int i = 0; i < 3; ++i) {
-            s_alpha[i] = sigmoid_dev(bf16_to_f32_dev(read_logit[i]));
-        }
-    }
-    __syncthreads();
-    float a0 = s_alpha[0], a1 = s_alpha[1], a2 = s_alpha[2];
-    const float* base = streams + (size_t)row * 3 * dim;
-    float ss = 0.0f;
-    for (int j = tid; j < dim; j += blockDim.x) {
-        float mix = a0 * base[j] + a1 * base[dim + j] + a2 * base[2 * dim + j];
-        float o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
-        if (dim <= 3072) s_o[j] = o;
-        ss += o * o;
-    }
-    ss = warp_sum_xor(ss);
-    if (lane == 0) s_part[warp] = ss;
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < nwarps) ? s_part[lane] : 0.0f;
-        v = warp_sum_xor(v);
-        if (lane == 0) s_inv = 1.0f / sqrtf(v / (float)dim + eps);
-    }
-    __syncthreads();
-    float inv = s_inv;
-    uint16_t* orow = out + (size_t)row * dim;
-    for (int j = tid; j < dim; j += blockDim.x) {
-        float o;
-        if (dim <= 3072) {
-            o = s_o[j];
-        } else {
-            float mix = a0 * base[j] + a1 * base[dim + j] + a2 * base[2 * dim + j];
-            o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
-        }
-        orow[j] = f32_to_bf16_bits_dev((o * inv) * bf16_to_f32_dev(norm_w[j]));
-    }
-}
-
-// Siphon-5090 exact FP32-stream wide residual write:
-// wf_i=2*sigmoid(write_logit_i); rf_i=1-max_forget*sigmoid(-retention_logit_i);
-// upd = bf16(delta) + optional bf16(extra); S_i = fma(upd, wf_i, S_i * rf_i) in F32.
-extern "C" __global__ void wide_residual_write_f32_kernel(
-    const float* __restrict__ streams_in,
-    const uint16_t* __restrict__ write_logit,
-    const uint16_t* __restrict__ retention_logit,
-    const uint16_t* __restrict__ delta,
-    const uint16_t* __restrict__ extra,
-    float* __restrict__ streams_out,
+// The engine may update streams in place. Each thread owns disjoint
+// columns of all three streams, including on the scalar tail path.
+template<class S>
+__device__ __forceinline__ void wide_write(
+    const S* streams_in, const uint16_t* write_logit, const uint16_t* retention_logit,
+    const uint16_t* delta, const uint16_t* extra, S* streams_out,
     int rows, int dim, float max_forget) {
-    int row = blockIdx.x;
+    int row = blockIdx.x, tid = blockIdx.y * blockDim.x + threadIdx.x;
+    int step = blockDim.x * gridDim.y;
     if (row >= rows) return;
-    int tid = threadIdx.x;
-    __shared__ float s_beta[3];
-    __shared__ float s_rho[3];
-    if (tid == 0) {
-        for (int i = 0; i < 3; ++i) {
-            s_beta[i] = 2.0f * sigmoid_dev(bf16_to_f32_dev(write_logit[i]));
-            s_rho[i] = 1.0f - max_forget * sigmoid_dev(-bf16_to_f32_dev(retention_logit[i]));
-        }
-    }
-    __syncthreads();
-    float beta0 = s_beta[0], beta1 = s_beta[1], beta2 = s_beta[2];
-    float rho0 = s_rho[0], rho1 = s_rho[1], rho2 = s_rho[2];
-    const float* sin = streams_in + (size_t)row * 3 * dim;
-    float* sout = streams_out + (size_t)row * 3 * dim;
-    const uint16_t* drow = delta + (size_t)row * dim;
-    const uint16_t* erow = extra ? (extra + (size_t)row * dim) : nullptr;
-    for (int j = tid; j < dim; j += blockDim.x) {
-        float upd = bf16_to_f32_dev(drow[j]);
-        if (erow) upd += bf16_to_f32_dev(erow[j]);
-        sout[j] = fmaf(upd, beta0, sin[j] * rho0);
-        sout[dim + j] = fmaf(upd, beta1, sin[dim + j] * rho1);
-        sout[2 * dim + j] = fmaf(upd, beta2, sin[2 * dim + j] * rho2);
-    }
-}
-
-// wide_residual_write:
-// wide_residual_write:
-// beta_i = 2*sigmoid(write_logit_i), rho_i = 1 - max_forget*sigmoid(-retention_logit_i)
-// update = bf16(delta) + (extra ? bf16(extra) : 0) in F32
-// out_stream[i] = bf16(beta_i * update + rho_i * in_stream[i]).
-// streams layout [rows, 3, dim].
-extern "C" __global__ void wide_residual_write_kernel(
-    const uint16_t* __restrict__ streams_in,
-    const uint16_t* __restrict__ write_logit,
-    const uint16_t* __restrict__ retention_logit,
-    const uint16_t* __restrict__ delta,
-    const uint16_t* __restrict__ extra,
-    uint16_t* __restrict__ streams_out,
-    int rows, int dim, float max_forget) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    int lane = threadIdx.x & 31;
-
     float beta[3], rho[3];
+    #pragma unroll
     for (int i = 0; i < 3; ++i) {
-        beta[i] = 2.0f * sigmoid_dev(bf16_to_f32_dev(write_logit[i]));
-        rho[i] = 1.0f - max_forget * sigmoid_dev(-bf16_to_f32_dev(retention_logit[i]));
+        beta[i] = 2.f * sigmoid_dev(bf16_to_f32_dev(write_logit[i]));
+        rho[i] = 1.f - max_forget * sigmoid_dev(-bf16_to_f32_dev(retention_logit[i]));
     }
-    const uint16_t* sin = streams_in + (size_t)row * 3 * dim;
-    uint16_t* sout = streams_out + (size_t)row * 3 * dim;
-    const uint16_t* drow = delta + (size_t)row * dim;
-    const uint16_t* erow = extra ? (extra + (size_t)row * dim) : nullptr;
-
-    for (int j = lane; j < dim; j += 32) {
-        float upd = bf16_to_f32_dev(drow[j]);
-        if (erow) upd += bf16_to_f32_dev(erow[j]);
-        for (int i = 0; i < 3; ++i) {
-            float s = bf16_to_f32_dev(sin[i * dim + j]);
-            float y = beta[i] * upd + rho[i] * s;
-            sout[i * dim + j] = f32_to_bf16_bits_dev(y);
+    size_t off = (size_t)row * dim;
+    const S* src = streams_in + off * 3;
+    S* dst = streams_out + off * 3;
+    delta += off;
+    if (extra) extra += off;
+    if (!(dim & 7) && !(((uintptr_t)src | (uintptr_t)dst | (uintptr_t)delta | (uintptr_t)extra) & 15)) {
+        for (int j = tid * 8; j < dim; j += step * 8) {
+            float upd[8], add[8];
+            load_vec(delta + j, upd);
+            if (extra) {
+                load_vec(extra + j, add);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) upd[i] += add[i];
+            }
+            #pragma unroll
+            for (int p = 0; p < 3; ++p) {
+                float v[8];
+                load_vec(src + p * dim + j, v);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) v[i] = fmaf(upd[i], beta[p], rho[p] * v[i]);
+                store_vec(dst + p * dim + j, v);
+            }
+        }
+    } else {
+        for (int j = tid; j < dim; j += step) {
+            float upd = bf16_to_f32_dev(delta[j]);
+            if (extra) upd += bf16_to_f32_dev(extra[j]);
+            #pragma unroll
+            for (int p = 0; p < 3; ++p) {
+                int i = p * dim + j;
+                float y = fmaf(upd, beta[p], rho[p] * stream_value(src[i]));
+                if constexpr (sizeof(S) == 2) dst[i] = f32_to_bf16_bits_dev(y);
+                else dst[i] = y;
+            }
         }
     }
+}
+
+extern "C" __global__ void wide_residual_write_f32_kernel(
+    const float* src, const uint16_t* write_logit, const uint16_t* retention_logit,
+    const uint16_t* delta, const uint16_t* extra, float* dst,
+    int rows, int dim, float max_forget) {
+    wide_write(src, write_logit, retention_logit, delta, extra, dst, rows, dim, max_forget);
+}
+
+extern "C" __global__ void wide_residual_write_kernel(
+    const uint16_t* src, const uint16_t* write_logit, const uint16_t* retention_logit,
+    const uint16_t* delta, const uint16_t* extra, uint16_t* dst,
+    int rows, int dim, float max_forget) {
+    wide_write(src, write_logit, retention_logit, delta, extra, dst, rows, dim, max_forget);
 }
 
 // clamped_relu2_inplace on BF16 array (grid-stride).

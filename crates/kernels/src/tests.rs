@@ -1784,3 +1784,189 @@ fn cuda_sm120a_smoke_test() {
     assert_eq!(report.omma_scale_b, 96.0);
     eprintln!("CUDA smoke: {report:?}");
 }
+
+pub(super) fn lock_test_gpu() -> std::sync::MutexGuard<'static, ()> {
+    GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn grouped_half_scales(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect()
+}
+
+#[test]
+fn grouped_w1_absvq4d256_matches_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    let rec = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let bytes = &rec.bytes[..rec.w1_weight_len];
+    let scales = grouped_half_scales(&rec.bytes[rec.w1_weight_len..rec.w2_weight_off()]);
+    let z = rand_bf16_vec(4161, 41 * 768, 0.4);
+    let rotated = ref_fwht_vec(&z, 41, 768);
+    let ids: Vec<i32> = (0..129).map(|i| (i * 11 + 3) % 41).collect();
+    let mut expected = Vec::new();
+    for &id in &ids[..41] {
+        let start = id as usize * 768;
+        expected.extend(ref_w1_absvq4d(&z[start..start + 768], &rec.bytes));
+    }
+    let expected = expected.repeat(4);
+    for t in [1, 4, 16, 37, 129] {
+        let got = k
+            .moe_w1_absvq4d256_grouped(&rotated, &ids[..t], bytes, &scales)
+            .unwrap();
+        assert!(got.iter().all(|x| x.is_finite()));
+        check_close_f32(
+            &format!("grouped_w1_absvq4d256_T{t}"),
+            &got,
+            &expected[..t * 4096],
+            0.1,
+        );
+    }
+    assert!(k
+        .moe_w1_absvq4d256_grouped(&rotated, &[-1], bytes, &scales)
+        .is_err());
+}
+
+#[test]
+fn grouped_w1_mxfp4_matches_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    let rec = load_expert_record(&ckpt, "layers.23.experts", 3);
+    let bytes = &rec.bytes[..rec.w1_weight_len];
+    let scales = &rec.bytes[rec.w1_weight_len..rec.w2_weight_off()];
+    let z = rand_bf16_vec(4171, 41 * 768, 0.4);
+    let ids: Vec<i32> = (0..129).map(|i| (i * 11 + 3) % 41).collect();
+    let mut expected = Vec::new();
+    for &id in &ids[..41] {
+        let start = id as usize * 768;
+        expected.extend(ref_w1_mxfp4(
+            &bf16_to_f32_vec(&z[start..start + 768]),
+            &rec.bytes,
+        ));
+    }
+    let expected = expected.repeat(4);
+    for t in [1, 4, 16, 37, 129] {
+        let got = k
+            .moe_w1_mxfp4_grouped(&z, &ids[..t], bytes, scales)
+            .unwrap();
+        assert!(got.iter().all(|x| x.is_finite()));
+        check_close_f32(
+            &format!("grouped_w1_mxfp4_T{t}"),
+            &got,
+            &expected[..t * 4096],
+            0.15,
+        );
+    }
+    assert!(k.moe_w1_mxfp4_grouped(&z, &[41], bytes, scales).is_err());
+}
+
+#[test]
+fn grouped_w2_absvq8d16_scatter_matches_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    let rec = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let bytes = &rec.bytes[rec.w2_weight_off()..rec.w2_scale_off()];
+    let scales = grouped_half_scales(&rec.bytes[rec.w2_scale_off()..]);
+    let h = rand_f32_vec(4191, 129 * 4096, 0.4);
+    // Repeated destinations, nonzero initial values, negative weights and untouched rows.
+    let ids: Vec<i32> = (0..129).map(|i| (i * 7 + 2) % 19).collect();
+    let weights = rand_f32_vec(4192, 129, 0.8);
+    let initial = rand_f32_vec(4193, 23 * 768, 0.2);
+    let mut expected = initial.clone();
+    let mut from = 0;
+    for t in [1, 4, 16, 37, 129] {
+        for i in from..t {
+            let row = ref_w2_absvq8d16(&h[i * 4096..(i + 1) * 4096], &rec, weights[i]);
+            let start = ids[i] as usize * 768;
+            for (dst, val) in expected[start..start + 768].iter_mut().zip(row) {
+                *dst += val;
+            }
+        }
+        from = t;
+        let mut got = initial.clone();
+        k.moe_w2_absvq8d16_grouped_accum(
+            &h[..t * 4096],
+            &ids[..t],
+            &weights[..t],
+            bytes,
+            &scales,
+            &mut got,
+        )
+        .unwrap();
+        assert!(got.iter().all(|x| x.is_finite()));
+        assert_eq!(&got[19 * 768..], &initial[19 * 768..]);
+        check_close_f32(&format!("grouped_w2_absvq8d16_T{t}"), &got, &expected, 1e-4);
+    }
+}
+
+#[test]
+fn batched_indexer_matches_single_row_bits() {
+    let (_guard, k) = with_gpu();
+    let n = 71;
+    let mut cache = vec![0u8; n * 132];
+    let mut rng = Rng::new(4132);
+    for row in cache.chunks_exact_mut(132) {
+        for byte in &mut row[..128] {
+            *byte = f32_to_fp8_e4m3(rng.f32() * 100.0);
+        }
+        row[128..].copy_from_slice(&(0.01 + rng.f32() * 0.003).to_le_bytes());
+    }
+    let queries = rand_bf16_vec(4133, 32 * 512, 1.0);
+    let weights = rand_bf16_vec(4134, 32 * 4, 1.0);
+    for (rows, pos0, stride) in [(1, 0, n), (4, 2, n + 3), (16, 31, n), (32, n - 32, n + 8)] {
+        let scores = k
+            .dsa_indexer_scores_fp8_batched(
+                &queries[..rows * 512],
+                &weights[..rows * 4],
+                &cache,
+                pos0,
+                stride,
+            )
+            .unwrap();
+        assert_eq!(scores.len(), rows * stride);
+        for (i, row) in scores.chunks_exact(stride).enumerate() {
+            let pos = pos0 + i;
+            let single = k
+                .dsa_indexer_scores_fp8(
+                    &queries[i * 512..(i + 1) * 512],
+                    &weights[i * 4..(i + 1) * 4],
+                    &cache[..(pos + 1) * 132],
+                    pos + 1,
+                    pos,
+                )
+                .unwrap();
+            assert!(row.iter().all(|x| x.is_finite()));
+            for j in 0..=pos {
+                assert_eq!(row[j].to_bits(), single[j].to_bits(), "row={i} key={j}");
+            }
+            assert_eq!(row[pos], f32::MAX);
+            assert!(row[pos + 1..].iter().all(|&x| x == -f32::MAX));
+        }
+    }
+}
+
+#[test]
+fn wide_dual_read_matches_both_cpu_mixes_and_separate_reads() {
+    let (_guard, k) = with_gpu();
+    for (rows, dim) in [(1, 3072), (4, 3072), (3, 257)] {
+        let streams = rand_bf16_vec(4201, rows * 3 * dim, 0.7);
+        let al = rand_bf16_vec(4202, 3, 1.0);
+        let an = rand_bf16_vec(4203, dim, 0.9);
+        let sl = rand_bf16_vec(4204, 3, 1.0);
+        let sn = rand_bf16_vec(4205, dim, 0.9);
+        let (attn, sc) = k
+            .wide_residual_dual_read_norm(&streams, &al, &an, &sl, &sn, rows, dim, 1e-5)
+            .unwrap();
+        for (name, got, logits, norm) in [("attn", attn, &al, &an), ("sc", sc, &sl, &sn)] {
+            let expected = ref_wide_residual_read(&streams, logits, norm, rows, dim, 1e-5);
+            assert!(got.iter().all(|&x| bf16_to_f32(x).is_finite()));
+            check_close_u16(&format!("wide_dual_{name}"), &got, &expected, 0.04);
+            let single = k
+                .wide_residual_read_norm(&streams, logits, norm, rows, dim, 1e-5)
+                .unwrap();
+            assert_eq!(got, single);
+        }
+    }
+}

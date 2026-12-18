@@ -215,9 +215,20 @@ impl Kernels {
             RawModule::Dsa => &self.m_dsa,
             RawModule::Sample => &self.m_sample,
         };
-        // Keep the original DSA launch ABI for callers. Both the typed and
-        // raw paths schedule all passes on this instance's stream.
+        // Keep the original launch ABI for callers. The wide kernels
+        // assign eight values per thread at the model width of 3072.
         let (grid, block) = match (module, name, args) {
+            (
+                RawModule::Norm,
+                "wide_residual_write_f32_kernel" | "wide_residual_write_kernel",
+                _,
+            ) => ((grid.0, 6, 1), (64, 1, 1)),
+            (
+                RawModule::Norm,
+                "wide_residual_read_norm_f32_kernel" | "wide_residual_read_norm_kernel"
+                | "wide_residual_dual_read_norm_kernel",
+                _,
+            ) => (grid, (384, 1, 1)),
             (RawModule::Dsa, "dsa_indexer_scores_fp8_kernel", [_, _, _, RawArg::I32(n), ..]) => {
                 ((ceil_div(*n as usize, 32), grid.1, 1), (256, 1, 1))
             }
@@ -393,7 +404,7 @@ impl Kernels {
             &self.m_norm,
             "wide_residual_read_norm_f32_kernel",
             (rows as u32, 1, 1),
-            (256, 1, 1),
+            (384, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;
@@ -445,8 +456,8 @@ impl Kernels {
         self.run(
             &self.m_norm,
             "wide_residual_write_f32_kernel",
-            (rows as u32, 1, 1),
-            (256, 1, 1),
+            (rows as u32, 6, 1),
+            (64, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;
@@ -510,11 +521,61 @@ impl Kernels {
             &self.m_norm,
             "wide_residual_read_norm_kernel",
             (rows as u32, 1, 1),
-            (32, 1, 1),
+            (384, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;
         self.read(&out, rows * dim)
+    }
+
+    /// Mix the three BF16 streams once and normalize attention and
+    /// shortcut outputs independently. Each result is [rows,dim].
+    pub fn wide_residual_dual_read_norm(
+        &self,
+        streams: &[u16],
+        attn_logit: &[u16],
+        attn_norm: &[u16],
+        sc_logit: &[u16],
+        sc_norm: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<(Vec<u16>, Vec<u16>)> {
+        if rows == 0
+            || dim == 0
+            || rows > i32::MAX as usize
+            || dim > i32::MAX as usize / 3
+            || streams.len() != rows * 3 * dim
+            || attn_logit.len() != 3
+            || sc_logit.len() != 3
+            || attn_norm.len() != dim
+            || sc_norm.len() != dim
+        {
+            return Err("wide_residual_dual_read_norm: bad shape".into());
+        }
+        let src = self.upload(streams)?;
+        let al = self.upload(attn_logit)?;
+        let an = self.upload(attn_norm)?;
+        let sl = self.upload(sc_logit)?;
+        let sn = self.upload(sc_norm)?;
+        let attn = DeviceBuf::alloc(rows * dim * 2)?;
+        let sc = DeviceBuf::alloc(rows * dim * 2)?;
+        let mut args = KernelArgs::new();
+        for buf in [&src, &al, &an, &sl, &sn, &attn, &sc] {
+            args.push_ptr(buf.ptr());
+        }
+        args.push_i32(rows as i32);
+        args.push_i32(dim as i32);
+        args.push_f32(eps);
+        self.run(
+            &self.m_norm,
+            "wide_residual_dual_read_norm_kernel",
+            (rows as u32, 1, 1),
+            (384, 1, 1),
+            &mut args,
+        )?;
+        self.sync_stream()?;
+        Ok((self.read(&attn, rows * dim)?, self.read(&sc, rows * dim)?))
     }
 
     pub fn wide_residual_write(
@@ -562,8 +623,8 @@ impl Kernels {
         self.run(
             &self.m_norm,
             "wide_residual_write_kernel",
-            (rows as u32, 1, 1),
-            (32, 1, 1),
+            (rows as u32, 6, 1),
+            (64, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;
@@ -852,6 +913,137 @@ impl Kernels {
         )?;
         self.stream.synchronize()?;
         self.read(&out, rows * dim)
+    }
+
+    // Grouped W1 gathers the input by token ID. Its output is compact
+    // [T,4096] in routing order, ready for grouped W2.
+    fn check_group(ids: &[i32], token_count: usize) -> KResult<()> {
+        if ids.is_empty()
+            || ids.len() > i32::MAX as usize - 31
+            || ids.iter().any(|&id| id < 0 || id as usize >= token_count)
+        {
+            return Err("invalid expert group or token ID".into());
+        }
+        Ok(())
+    }
+
+    /// Apply one AbsVQ expert to selected rows of rotated FP32 input [tokens,768].
+    /// Scales are FP16 bit patterns, three per output channel.
+    pub fn moe_w1_absvq4d256_grouped(
+        &self,
+        z_rot_all: &[f32],
+        tok_ids: &[i32],
+        w1_bytes: &[u8],
+        w1_scales: &[u16],
+    ) -> KResult<Vec<f32>> {
+        if z_rot_all.len() % 768 != 0 || w1_bytes.len() != 4096 * 288 || w1_scales.len() != 4096 * 3
+        {
+            return Err("moe_w1_absvq4d256_grouped: bad shape".into());
+        }
+        Self::check_group(tok_ids, z_rot_all.len() / 768)?;
+        self.grouped_w1(
+            "moe_w1_absvq4d256_grouped_kernel",
+            &self.upload(z_rot_all)?,
+            tok_ids,
+            w1_bytes,
+            &self.upload(w1_scales)?,
+            Some(&self.cb4d),
+        )
+    }
+
+    /// Apply one MXFP4 expert to unrotated BF16 rows. Scales are UE8M0.
+    pub fn moe_w1_mxfp4_grouped(
+        &self,
+        z_bf16_all: &[u16],
+        tok_ids: &[i32],
+        w1_bytes: &[u8],
+        w1_scales: &[u8],
+    ) -> KResult<Vec<f32>> {
+        if z_bf16_all.len() % 768 != 0
+            || w1_bytes.len() != 4096 * 384
+            || w1_scales.len() != 4096 * 24
+        {
+            return Err("moe_w1_mxfp4_grouped: bad shape".into());
+        }
+        Self::check_group(tok_ids, z_bf16_all.len() / 768)?;
+        self.grouped_w1(
+            "moe_w1_mxfp4_grouped_kernel",
+            &self.upload(z_bf16_all)?,
+            tok_ids,
+            w1_bytes,
+            &self.upload(w1_scales)?,
+            None,
+        )
+    }
+
+    fn grouped_w1(
+        &self,
+        name: &str,
+        z: &DeviceBuf,
+        tok_ids: &[i32],
+        bytes: &[u8],
+        scales: &DeviceBuf,
+        codebook: Option<&DeviceBuf>,
+    ) -> KResult<Vec<f32>> {
+        let ids = self.upload(tok_ids)?;
+        let w = self.upload(bytes)?;
+        let out = DeviceBuf::alloc(tok_ids.len() * 4096 * 4)?;
+        let mut args = KernelArgs::new();
+        args.push_ptr(z.ptr());
+        args.push_ptr(ids.ptr());
+        args.push_ptr(w.ptr());
+        args.push_ptr(scales.ptr());
+        if let Some(cb) = codebook {
+            args.push_ptr(cb.ptr());
+        }
+        args.push_ptr(out.ptr());
+        args.push_i32(tok_ids.len() as i32);
+        self.run(&self.m_moe, name, (16, 1, 1), (512, 1, 1), &mut args)?;
+        self.sync_stream()?;
+        self.read(&out, tok_ids.len() * 4096)
+    }
+
+    /// Scatter-add weighted outputs of one expert into [tokens,768].
+    /// Both h_rot_all [T,4096] and weights [T] follow tok_ids order.
+    pub fn moe_w2_absvq8d16_grouped_accum(
+        &self,
+        h_rot_all: &[f32],
+        tok_ids: &[i32],
+        weights: &[f32],
+        w2_bytes: &[u8],
+        w2_scales: &[u16],
+        z_out_all: &mut [f32],
+    ) -> KResult<()> {
+        Self::check_group(tok_ids, z_out_all.len() / 768)?;
+        if h_rot_all.len() != tok_ids.len() * 4096
+            || weights.len() != tok_ids.len()
+            || w2_bytes.len() != 768 * 768
+            || w2_scales.len() != 768 * 16
+            || z_out_all.len() % 768 != 0
+        {
+            return Err("moe_w2_absvq8d16_grouped_accum: bad shape".into());
+        }
+        let h = self.upload(h_rot_all)?;
+        let ids = self.upload(tok_ids)?;
+        let weights = self.upload(weights)?;
+        let w = self.upload(w2_bytes)?;
+        let scales = self.upload(w2_scales)?;
+        let z = self.upload(z_out_all)?;
+        let mut args = KernelArgs::new();
+        for buf in [&h, &ids, &weights, &w, &scales, &self.cb8d16, &z] {
+            args.push_ptr(buf.ptr());
+        }
+        args.push_i32(tok_ids.len() as i32);
+        self.run(
+            &self.m_moe,
+            "moe_w2_absvq8d16_grouped_accum_kernel",
+            (96, 1, 1),
+            (256, 1, 1),
+            &mut args,
+        )?;
+        self.sync_stream()?;
+        z_out_all.copy_from_slice(&self.read::<f32>(&z, z_out_all.len())?);
+        Ok(())
     }
 
     pub fn moe_w1_absvq4d256(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
@@ -1500,6 +1692,53 @@ impl Kernels {
         self.read(&out, n_keys)
     }
 
+    /// Score 1..=32 consecutive queries starting at pos0. Each row has
+    /// four 128-wide BF16 heads and four BF16 head weights. The result
+    /// includes the self score (+MAX) and masks future keys and padding (-MAX).
+    pub fn dsa_indexer_scores_fp8_batched(
+        &self,
+        q_idx: &[u16],
+        w_h: &[u16],
+        k_cache: &[u8],
+        pos0: usize,
+        stride: usize,
+    ) -> KResult<Vec<f32>> {
+        let rows = q_idx.len() / 512;
+        let n_keys = k_cache.len() / 132;
+        if !(1..=32).contains(&rows)
+            || q_idx.len() != rows * 512
+            || w_h.len() != rows * 4
+            || k_cache.len() != n_keys * 132
+            || stride < n_keys
+            || stride > i32::MAX as usize
+            || pos0.checked_add(rows).is_none_or(|end| end > n_keys)
+        {
+            return Err("dsa_indexer_scores_fp8_batched: bad shape or position".into());
+        }
+        let q = self.upload(q_idx)?;
+        let w = self.upload(w_h)?;
+        let keys = self.upload(k_cache)?;
+        let out = DeviceBuf::alloc(rows * stride * 4)?;
+        self.raw_launch(
+            RawModule::Dsa,
+            "dsa_indexer_scores_fp8_batched_kernel",
+            &[
+                RawArg::Ptr(q.ptr()),
+                RawArg::Ptr(w.ptr()),
+                RawArg::Ptr(keys.ptr()),
+                RawArg::I32(n_keys as i32),
+                RawArg::I32(pos0 as i32),
+                RawArg::I32(rows as i32),
+                RawArg::I32(stride as i32),
+                RawArg::Ptr(out.ptr()),
+            ],
+            (ceil_div(stride, 32), 1, 1),
+            (256, 1, 1),
+        )?;
+        self.sync_stream()?;
+        self.read(&out, rows * stride)
+    }
+
     pub fn dsa_indexer_topk2048(&self, scores: &[f32], topk: usize) -> KResult<Vec<i32>> {
         if scores.len() <= topk {
             return Ok(Vec::new());
@@ -1682,6 +1921,10 @@ fn read_u32_vec(src: &[u8]) -> Vec<u32> {
 }
 
 pub fn run_smoke() -> std::result::Result<SmokeReport, Box<dyn std::error::Error>> {
+    // Global stream capture must not overlap allocations or frees in the
+    // other GPU tests. This smoke path creates its own context.
+    #[cfg(test)]
+    let _guard = tests::lock_test_gpu();
     cuda::init()?;
     let driver_version = cuda::driver_version()?;
     let count = Device::count()?;

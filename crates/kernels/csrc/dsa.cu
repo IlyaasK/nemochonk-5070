@@ -1,5 +1,6 @@
 // DSA: NVFP4 KV cache append, FP8 indexer K append, indexer scores, top-2048, MQA attention.
 #include "common.cuh"
+#include <float.h>
 
 __device__ __forceinline__ float warp_sum_all(float v) {
     #pragma unroll
@@ -141,6 +142,32 @@ __device__ __forceinline__ float reduce_pair(float a, float b, int bit) {
     return (upper ? b : a) + __shfl_xor_sync(0xffffffffu, upper ? a : b, bit);
 }
 
+__device__ __forceinline__ float indexer_dot(
+    const uint16_t* q_idx, const uint16_t* w_h, const float2 (&k0)[4], const float2 (&k1)[4]) {
+    int lane = threadIdx.x & 31;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        uint2 q = reinterpret_cast<const uint2*>(q_idx)[h * 32 + lane];
+        float2 q0 = unpack_bf16(q.x);
+        float2 q1 = unpack_bf16(q.y);
+        float dot[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dot[i] = q0.x * k0[i].x;
+            dot[i] = fmaf(q0.y, k0[i].y, dot[i]);
+            dot[i] = fmaf(q1.x, k1[i].x, dot[i]);
+            dot[i] = fmaf(q1.y, k1[i].y, dot[i]);
+        }
+        float sum = reduce_pair(reduce_pair(dot[0], dot[2], 16),
+                                reduce_pair(dot[1], dot[3], 16), 8);
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+        acc = fmaf(bf16_to_f32_dev(w_h[h]), fmaxf(sum, 0.0f), acc);
+    }
+    return acc * 0.044194173824159216f;
+}
+
 extern "C" __global__ void dsa_indexer_scores_fp8_kernel(
     const uint16_t* __restrict__ q_idx,     // [4, 128] BF16
     const uint16_t* __restrict__ w_h,       // [4] BF16
@@ -169,30 +196,47 @@ extern "C" __global__ void dsa_indexer_scores_fp8_kernel(
         k0[i] = unpack_fp8(packed);
         k1[i] = unpack_fp8(packed >> 16);
     }
-    float acc = 0.0f;
-    #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        uint2 q = reinterpret_cast<const uint2*>(q_idx)[h * 32 + lane];
-        float2 q0 = unpack_bf16(q.x);
-        float2 q1 = unpack_bf16(q.y);
-        float dot[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            dot[i] = q0.x * k0[i].x;
-            dot[i] = fmaf(q0.y, k0[i].y, dot[i]);
-            dot[i] = fmaf(q1.x, k1[i].x, dot[i]);
-            dot[i] = fmaf(q1.y, k1[i].y, dot[i]);
-        }
-        float sum = reduce_pair(reduce_pair(dot[0], dot[2], 16),
-                                reduce_pair(dot[1], dot[3], 16), 8);
-        #pragma unroll
-        for (int d = 4; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
-        acc = fmaf(bf16_to_f32_dev(w_h[h]), fmaxf(sum, 0.0f), acc);
-    }
+    float score = indexer_dot(q_idx, w_h, k0, k1);
     if ((lane & 7) == 0 && j < n_keys) {
         float scale = j < q_pos ? *reinterpret_cast<const float*>(k_cache + j * 132 + 128) : 0;
         scores[j] = j == q_pos ? 3.402823466e+38f : j > q_pos ? -INFINITY
-                                : acc * 0.044194173824159216f * scale;
+                                : score * scale;
+    }
+}
+
+// Eight warps cover 32 keys. Each warp retains four decoded keys and
+// their scales across all query rows. The score stride can include padding.
+extern "C" __global__ void dsa_indexer_scores_fp8_batched_kernel(
+    const uint16_t* __restrict__ q_idx, const uint16_t* __restrict__ w_h,
+    const uint8_t* __restrict__ k_cache, int n_keys, int pos0, int queries,
+    int stride, float* __restrict__ scores) {
+    int lane = threadIdx.x & 31;
+    int first = blockIdx.x * 32 + (threadIdx.x >> 5) * 4;
+    if (first >= stride) return;
+    int j = first + (lane >> 3);
+    int end = min(n_keys, pos0 + queries - 1);
+    float2 k0[4], k1[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t packed = 0;
+        if (first + i < end) {
+            const uint8_t* row = k_cache + (size_t)(first + i) * 132;
+            packed = reinterpret_cast<const uint32_t*>(row)[lane];
+        }
+        k0[i] = unpack_fp8(packed);
+        k1[i] = unpack_fp8(packed >> 16);
+    }
+    bool writer = (lane & 7) == 0 && j < stride;
+    float scale = writer && j < end
+        ? *reinterpret_cast<const float*>(k_cache + (size_t)j * 132 + 128) : 0.f;
+    #pragma unroll 1
+    for (int t = 0; t < queries; ++t) {
+        int pos = pos0 + t;
+        float score = 0.f;
+        if (first < pos)
+            score = indexer_dot(q_idx + t * 512, w_h + t * 4, k0, k1) * scale;
+        if (writer)
+            scores[(size_t)t * stride + j] = j < pos ? score : (j == pos ? FLT_MAX : -FLT_MAX);
     }
 }
 
