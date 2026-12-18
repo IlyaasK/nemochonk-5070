@@ -132,6 +132,17 @@ pub enum RawModule {
     Sample,
 }
 
+/// Device-side routing for a single expert format. Group offsets address the
+/// token, slot and weight arrays, not the record pointer array. Active slots
+/// must be unique. W1 and W2 share the same F32 [num_slots,4096] allocation.
+pub struct MoeBatch<'a> {
+    pub rec_ptrs: &'a DeviceBuf,
+    pub group_offs: &'a DeviceBuf,
+    pub group_lens: &'a DeviceBuf,
+    pub slot_ids: &'a DeviceBuf,
+    pub num_groups: usize,
+}
+
 // One split per SM across the rows. Match PartialStride in dsa.cu.
 const DSA_SPLITS: u32 = 48;
 const DSA_PARTIAL_BYTES: usize = DSA_SPLITS as usize * 16 * (256 + 4) * size_of::<f32>();
@@ -912,6 +923,135 @@ impl Kernels {
         )?;
         self.stream.synchronize()?;
         self.read(&out, rows * dim)
+    }
+
+    /// Enqueue W1 on pre-rotated BF16 tokens, without a host round trip.
+    pub fn moe_w1_absvq4d256_batched(
+        &self,
+        z_rot: &DeviceBuf,
+        tok_ids: &DeviceBuf,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: &DeviceBuf,
+    ) -> KResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_kernel",
+            z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots,
+        )
+    }
+
+    /// Use the F32 output of fwht_256_vec directly.
+    pub fn moe_w1_absvq4d256_batched_f32(
+        &self,
+        z_rot: &DeviceBuf,
+        tok_ids: &DeviceBuf,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: &DeviceBuf,
+    ) -> KResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_f32_kernel",
+            z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots,
+        )
+    }
+
+    /// Enqueue MXFP4 W1 on unrotated BF16 tokens.
+    pub fn moe_w1_mxfp4_batched(
+        &self,
+        z: &DeviceBuf,
+        tok_ids: &DeviceBuf,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: &DeviceBuf,
+    ) -> KResult<()> {
+        self.batched_w1(
+            "moe_w1_mxfp4_batched_kernel",
+            z,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots,
+        )
+    }
+
+    fn batched_w1(
+        &self,
+        name: &str,
+        z: &DeviceBuf,
+        tok_ids: &DeviceBuf,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: &DeviceBuf,
+    ) -> KResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::new();
+        for buf in [
+            z,
+            tok_ids,
+            batch.slot_ids,
+            batch.rec_ptrs,
+            batch.group_offs,
+            batch.group_lens,
+        ] {
+            a.push_ptr(buf.ptr());
+        }
+        a.push_u64(scale_off);
+        a.push_i32(batch.num_groups as i32);
+        a.push_ptr(h_slots.ptr());
+        self.run(
+            &self.m_moe,
+            name,
+            (16, batch.num_groups as u32, 1),
+            (512, 1, 1),
+            &mut a,
+        )
+    }
+
+    /// Enqueue W2. Only slots in the batch are overwritten; all others survive.
+    pub fn moe_w2_absvq8d16_batched_slots(
+        &self,
+        h_slots: &DeviceBuf,
+        weights: &DeviceBuf,
+        batch: &MoeBatch,
+        weight_off: u64,
+        scale_off: u64,
+        z_slots: &DeviceBuf,
+    ) -> KResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::new();
+        for buf in [
+            h_slots,
+            batch.slot_ids,
+            weights,
+            batch.rec_ptrs,
+            batch.group_offs,
+            batch.group_lens,
+        ] {
+            a.push_ptr(buf.ptr());
+        }
+        a.push_u64(weight_off);
+        a.push_u64(scale_off);
+        a.push_i32(batch.num_groups as i32);
+        a.push_ptr(z_slots.ptr());
+        self.run(
+            &self.m_moe,
+            "moe_w2_absvq8d16_batched_slots_kernel",
+            (6, batch.num_groups as u32, 1),
+            (256, 1, 1),
+            &mut a,
+        )
     }
 
     // Grouped W1 gathers the input by token ID. Its output is compact

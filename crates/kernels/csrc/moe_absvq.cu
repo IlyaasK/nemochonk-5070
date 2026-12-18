@@ -187,11 +187,8 @@ __device__ __forceinline__ void load_eight(const float* p, float4& a, float4& b)
 
 // For an eight-bit sign field, multiplying by a shifted constant puts
 // bits 2*Pair and 2*Pair+1 at the BF16 sign positions. No dynamic shifts.
-template<int Pair, int D = 8>
+template<int Pair>
 __device__ __forceinline__ uint32_t apply_pair_signs(uint32_t v, uint32_t signs) {
-    // W1 4D fetches signs separately. Keep its original instruction sequence.
-    if constexpr (D == 4)
-        return v ^ (((signs >> (2 * Pair)) * 0x40008000u) & 0x80008000u);
     return v ^ ((signs * (0x40008000u >> (2 * Pair))) & 0x80008000u);
 }
 
@@ -205,12 +202,14 @@ __device__ __forceinline__ void w1_absvq_chunk_block(const float* __restrict__ z
     __shared__ __align__(16) uint2 table[256][D / 4];
     __shared__ float dots[256];
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    __shared__ float scale[3][256];
+    // Load three contiguous stripes rather than three strided half loads.
+    __shared__ uint16_t scale[256 * 3];
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(record + 4096 * 3 * STRIDE);
     float4 z[3][2];
     #pragma unroll
     for (int c = 0; c < 3; ++c) {
         load_eight(z_rot + c * 256 + lane * 8, z[c][0], z[c][1]);
-        scale[c][tid] = half_scale(record + 4096 * 3 * STRIDE + (chunk * 256 + tid) * 6 + 2 * c);
+        scale[c * 256 + tid] = scales[chunk * 768 + c * 256 + tid];
     }
     #pragma unroll
     for (int j = 0; j < D / 4; ++j) {
@@ -220,7 +219,7 @@ __device__ __forceinline__ void w1_absvq_chunk_block(const float* __restrict__ z
     }
     __syncthreads();
 
-    #pragma unroll 8
+    #pragma unroll
     for (int i = 0; i < 32; ++i) {
         int local = warp * 32 + i;
         int row = chunk * 256 + local;
@@ -232,12 +231,12 @@ __device__ __forceinline__ void w1_absvq_chunk_block(const float* __restrict__ z
             unsigned signs = D == 4 ? __ldg(p + 64 + lane) : code >> 8;
             unsigned first = code & 255, second = D == 4 ? code >> 8 : first;
             uint2 a = table[first][0], b = table[second][D / 4 - 1];
-            float4 lo = unpack_four(apply_pair_signs<0, D>(a.x, signs),
-                                    apply_pair_signs<1, D>(a.y, signs));
-            float4 hi = unpack_four(apply_pair_signs<2, D>(b.x, signs),
-                                    apply_pair_signs<3, D>(b.y, signs));
+            float4 lo = unpack_four(apply_pair_signs<0>(a.x, signs), apply_pair_signs<1>(a.y, signs));
+            float4 hi = unpack_four(apply_pair_signs<2>(b.x, signs), apply_pair_signs<3>(b.y, signs));
             float dot = dot4(lo, z[c][0]) + dot4(hi, z[c][1]);
-            acc = fmaf(dot, scale[c][local], acc);
+            float sc;
+            asm("cvt.f32.f16 %0, %1;" : "=f"(sc) : "h"(scale[local * 3 + c]));
+            acc = fmaf(dot, sc, acc);
         }
         float y = warp_sum(acc);
         if (lane == 0) dots[local] = y;
@@ -284,19 +283,25 @@ __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict_
                                                      int chunk) {
     __shared__ float dots[256];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    // All 24 UE8M0 bytes per output row, in three coalesced passes.
+    __shared__ uint2 sm_scales[256 * 3];
+    const uint2* src = reinterpret_cast<const uint2*>(record + 4096 * 384) + chunk * 768;
     float z[3][8];
     #pragma unroll
     for (int c = 0; c < 3; ++c) {
+        int i = c * 256 + threadIdx.x;
+        sm_scales[i] = src[i];
         const uint16_t* p = z_bf16 + c * 256 + lane * 8;
         #pragma unroll
         for (int j = 0; j < 8; ++j) z[c][j] = bf16_to_f32_dev(p[j]);
     }
+    __syncthreads();
 
     #pragma unroll 8
     for (int i = 0; i < 32; ++i) {
         int local = warp * 32 + i;
         int row = chunk * 256 + local;
-        const uint8_t* scales = record + 4096 * 384 + row * 24;
+        const uint8_t* scales = reinterpret_cast<const uint8_t*>(sm_scales) + local * 24;
         float acc = 0;
         #pragma unroll
         for (int c = 0; c < 3; ++c) {
@@ -379,12 +384,12 @@ __device__ __forceinline__ void init_w2_table(const uint8_t* cb8d16, uint4 (&tab
     __syncthreads();
 }
 
-__device__ __forceinline__ float w2_dot8(const uint4 (&table)[16],
+__device__ __forceinline__ float w2_dot8(const uint2 (&table)[2][16],
                                         unsigned idx, unsigned signs,
                                         float4 x0, float4 x1) {
-    uint4 v = table[idx];
-    float4 lo = unpack_four(apply_pair_signs<0>(v.x, signs), apply_pair_signs<1>(v.y, signs));
-    float4 hi = unpack_four(apply_pair_signs<2>(v.z, signs), apply_pair_signs<3>(v.w, signs));
+    uint2 a = table[0][idx], b = table[1][idx];
+    float4 lo = unpack_four(apply_pair_signs<0>(a.x, signs), apply_pair_signs<1>(a.y, signs));
+    float4 hi = unpack_four(apply_pair_signs<2>(b.x, signs), apply_pair_signs<3>(b.y, signs));
     float dot = dot4(lo, x0);
     dot = fmaf(hi.x, x1.x, dot);
     dot = fmaf(hi.y, x1.y, dot);
@@ -402,11 +407,18 @@ __device__ __forceinline__ void w2_block(
     int lane = tid & 31, warp = tid >> 5;
     int c = tid / 16, pair = tid % 16;
     int first_row = blockIdx.x * 8;
-    __shared__ uint4 table[16];
-    init_w2_table(cb8d16, table);
+    // 16 uint2 entries span exactly 32 banks. Repeated indices broadcast.
+    __shared__ uint2 table[2][16];
+    if (tid < 32) {
+        const uint8_t* p = cb8d16 + tid * 4;
+        table[tid % 2][tid / 2] = make_uint2(packed_pair(p[0] / 64.f, p[1] / 64.f),
+                                             packed_pair(p[2] / 64.f, p[3] / 64.f));
+    }
+    __syncthreads();
 
+    // Overlap independent record and activation loads for the next experts.
     float sums[8] = {};
-    #pragma unroll 1
+    #pragma unroll 5
     for (int e = 0; e < E; ++e) {
         if constexpr (MULTI) {
             record = (const uint8_t*)(uintptr_t)record_addrs[e];
@@ -456,7 +468,7 @@ extern "C" __global__ void moe_w2_absvq8d16_accum_kernel(
                     w2_weight_off, w2_scale_off, cb8d16, z_out, true);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4) moe_w2_absvq8d16_accum_multi_kernel(
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_accum_multi_kernel(
     const uint64_t* __restrict__ h_addrs,
     const uint64_t* __restrict__ record_addrs,
     const float* __restrict__ weights,
@@ -629,6 +641,437 @@ __device__ __forceinline__ void grouped_mma(float (&v)[4], uint32_t a0, uint32_t
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Fixed model centroids (ABSVQ4D_U8_K256 and ABSVQ8D_U8_K16 from model/codebooks).
+// Use coalesced global loads rather than serializing divergent constant reads.
+static __device__ const uint8_t batched_cb4d[1024] = {
+     12,  15,  40,  76,  21,  96, 111,  65,  36,  59,  82, 193,  20,  65,  29, 168,
+     32, 111,  71,  61,  17,  65,  14,  90, 167,  93,  95,  47, 148,  76,  43,  18,
+     20,  14,  91,  91,  49,  26, 180,  78, 119,  35,  39,  41,  96,  20,  23, 130,
+    108,  67,  31, 143,  41,  35,   9,  28,  19, 126,  56,  96,  45,  12,  71,  76,
+     15,  79,  45,  12, 126, 168,  24,  28, 112,  41,  17,  13,  60,  35,  13,   9,
+     16,  76, 143,  23,  17,  18, 143,  44,  14,  53,  96,  88,  95,  20, 161,  31,
+     92,  50,  16, 100,  37,  59,  34,  13,  76,  13,  53,  73,  28,  11,  84,  42,
+     18,  78,  84,  53,  65, 110,  61,  89, 116, 116,  19,  20,  52, 144,  20,  61,
+     27, 183,  93,  35,  16, 134,  17,  62,  45,  52,  40,  40,  17, 171,  19,  29,
+     10,  13,  64,  34,  14,  16,  58, 101,  44,  17,  53, 113,  68, 101,  19,  43,
+     10,  30,  41,  39,  13,  49,  41,  64,  54,  72,  15,  36,  18,  78,  80, 119,
+     14,  36,   9,  11,  21, 123,  38, 151, 109,  14,  63,  54,  30,  63,  12,  37,
+     24, 175,  38,  96,  80,  88,  98,  55,  51,  64,  61,  73,  60,  44,  12,  84,
+    101,  10,  19,  52, 157,  33, 139,  48,  10, 103,  60,  20,  55,  20,  81,  41,
+    109,  50,  65,  17,  16, 112,  45,  49,  43,  38,  97,  66,  14,  44,  18, 123,
+     22,  36, 188,  25,  44, 105,  30,  69,  78,  69,  71,  18,  24,  67, 138, 107,
+    119,  18,  48,  90,  90, 120,  84, 153,  96,  36, 126, 143, 114,  45,  13,  61,
+     13,  63,  13,  12,  11,  19,  73,  66,  13,  53,  46,  13,  71,  98,  92,  14,
+     58,  14,  15, 110,  76,  41,  79,  77,  21, 143,  98,  74,  88,  33,  32,  66,
+     13,   9,  32,  32,  63,  81,  23, 165,  87,  33,  40,  20,  44,  18, 115,  22,
+     95,  61,  35,  15,  68, 123, 114,  96, 104,  40,  85,  43,  14,  51,  46, 100,
+     91,  37,  13,  41,  83,  80,  20,  79,  56,  95,  13,  12,  16,  23, 111, 122,
+     94,  17,  72,  13,  38,  70,  34,  66,  75,  12,  33,  12,  81,  15,  35,  99,
+     61,  31, 139,  17,  54, 129,  21, 119, 140,  16,  22,  60,  47,  59,  71,  45,
+     68,  47,  46,  96,  10,  13,  15,  49,  81,  14,  66,  39,  77,  16, 100,  20,
+    101,  22, 115,  85,  49,  54,  22, 121,  60,  14,  50,  28,  32,  14,  63,  11,
+     79,  67, 142,  98,  83, 160,  46,  89,  33,  11,  52,  32,  25,  13,  30,  10,
+     18, 145,  60,  24,  19,  54, 108,  12,  10,  10,  48,  12, 122, 126,  77,  21,
+    106,  82,  16,  48,  66, 140,  82,  32,  34,  31,  12, 106,  78,  47, 111,  53,
+     14,  59,  32,  38, 128,  67,  15,  19, 161,  77,  75, 112,  56,  17, 131,  59,
+     18,  21, 137,  87,  26,  20,  28, 178,  62,  12,  62,  10,  43,  60, 136,  53,
+     12, 125,  19,  19,  27, 101, 169,  63,  73,  14,  12,  36,  18,  14,  18, 132,
+     76,  44,  62,  42,  12,  35,  84,  38,  21, 110,  16,  98,  11,  83,  23,  37,
+      9,  32,  30,  14,  13,  16,   9,  29, 100,  52,  50,  67, 162, 115,  29,  49,
+     58,  18,  16,  55, 125,  78,  87,  23,  47,  71,  99,  33,  50,  14,  51,  54,
+    153,  32,  93,  16,  43,  61,  69,  13,  45,  10,  26,  32,  87,  81,  62,  83,
+     80,  51,  12,  15,  13,  38,  14,  84,  36,  13,   8,  46,  18,  81,  23, 126,
+     14,  53, 114,  49, 110,  52,  67, 102,  34,  34,  56,  79,  63,  91,  57,  48,
+     18,  36,  81,  11,  36,  14,  10,  78,  15,  50,  60,  40,  47,  76,  10,  63,
+    151,  27,  26, 129,  11,  12,  12,  71,  40, 134,  22,  15, 110,  17, 110,  23,
+     34, 107,  38,  14,  13,  17, 113,  17,  65,  67,  75, 133, 113,  65, 127,  23,
+     43,  79,  48, 103,  35,  37,  26,  10,  54,  74,  95,  87,  57,  84, 130,  18,
+     78,  67,  38,  41,  41,  43,  12,  57,  36,  40,  30,  82,  35,  14,  10,  13,
+     71, 138,  15,  20,  10,  10,  15,  10,  75,  16,  12,  75,  29, 132, 139,  22,
+     15,  52,  71,  70,  87, 131,  49,  29,  14,  92,  15,  68,  95, 179, 104,  45,
+     56,  20, 114, 100,  78,  12,  38,  43,  58,  75,  44,  14, 101,  24,  42, 182,
+     33,  33,  62,  48,  29,  14,  30,  59,  19,  15, 107,  58,  13,  65,  75,  17,
+    101,  90,  52,  17, 159,  62,  20,  54,  11,  95,  14,  14,  39,  46,  78, 106,
+     37,  82,  43,  34, 103, 118, 135,  32, 119, 124,  74,  84, 114,  83,  57,  53,
+     64,  40,  73,  13, 118,  71, 114,  82, 191,  39,  42,  20,  10,  32,  57,  12,
+     77,  55, 103,  15,  50,  12,  35,  81,  13,  37,  14,  56,  59,  40,  40,  60,
+     94, 119,  25,  64,  15,  78,  57,  48,  64,  46,  44,  11, 183,  28,  28,  76,
+     82,  17,  76, 110,  23, 118, 116, 130,  85,  82,  13,  16,  43, 117,  67,  17,
+     31,  84,  14,  14,  32, 103,  12,  41, 142,  51,  62,  61,  40,  17,  91, 143,
+     41,  43,  95,  29,  13,  63,  13,  60,  21, 120,  98,  25, 133,  71,  26,  92,
+     69, 104,  46,  17,  74,  58,  15,  56, 139,  19,  90, 125, 127, 118,  20, 115,
+     91,  16,  13,  13,  57, 187,  39,  25,  49,  81,  15,  95,  11,  46,  10,  32,
+     15,  11,  52,  54, 105,  13,  43,  17, 122,  14,  14,  19,  55,  32,  33,  29,
+     38,  89,  73,  21,  60,  11,  11,  13,  55,  22,  13, 151,  15,  26,  57, 137,
+    112,  17,  13,  88,  23,  23, 149,  13,  14,  84,  51,  83,  75,  11,  93,  63,
+     79,  91,  25, 117,  15,  13,  21, 101,  46,  12,  37,   9, 142,  18,  86,  64,
+    137,  18,  58,  19,  47,  61,  11,  12,  29,  34,  28,  37,  13,  11,  83,  14,
+     63,  28,  50, 143,  37,  36,  54,  16, 153,  22,  19,  23,  73,  67, 178,  29,
+     31,  31, 154, 150,  65,  44,  14,  37,  45,  15,  89,  12,  16,  89,  99,  14,
+};
+static __device__ const uint8_t batched_cb8d[128] = {
+    108,  42,  40, 102,  42,  44,  47,  44,  95,  38,  33,  28,  37,  38,  34,  34,
+     45,  46, 124,  43,  45,  44,  45,  31,  38,  58,  59, 137,  42,  37,  59,  53,
+     41,  46,  46, 106,  80, 103,  43,  49,  47, 113,  44,  42,  48,  47,  45, 101,
+     43, 123,  44,  45,  45,  45,  45,  29,  44,  45,  45,  41, 124,  44,  46,  44,
+     46,  33,  30,  44,  46,  43,  45, 122, 139,  58,  64,  36,  56,  56,  54,  56,
+     43,  45,  45,  37,  40, 123,  45,  43,  32,  33,  34,  84,  38,  36,  30,  34,
+     56,  52,  53,  51,  56,  61, 141,  52,  43,  40, 105,  47,  43,  48,  45, 104,
+     36,  36,  37,  37,  36,  33,  99,  37,  26,  35,  37,  24,  36,  36,  27,  37,
+};
+
+// A quad owns two rows and 64 K columns per lane. Both MMA operands use
+// the same K permutation: one vector of eight per lane, two MMAs per vector.
+// A warp of producers reads 32 contiguous vectors. XOR the quad and token
+// into the bank index so consumers can read four vectors 64 columns apart.
+__device__ __forceinline__ int stage_col(int token, int vec) {
+    return vec ^ (vec >> 3) ^ ((token & 1) << 2);
+}
+
+__device__ __forceinline__ uint32_t round_pair(float a, float b) {
+    uint32_t v;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(v) : "f"(b), "f"(a));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t mx_pair(unsigned bits, uint32_t scale) {
+    uint32_t pair;
+    asm("{ .reg .b8 a,b; mov.b16 {a,b}, %1; cvt.rn.bf16x2.e2m1x2 %0, a; }"
+        : "=r"(pair) : "h"((uint16_t)bits));
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(scale));
+    return pair;
+}
+
+// Keep the FP16 row scales outside the MMA: the unsigned centroid itself
+// is exact in BF16, whereas its product with a row scale generally is not.
+enum class Projection { VQ4, MX, VQ8 };
+
+template<Projection P>
+struct WeightPanel {
+    uint4 frag[8][2];
+    float sc[2];
+
+    __device__ __forceinline__ void decode(const uint8_t* bytes, const uint8_t* scales,
+                                             const uint2* table, int row, int c) {
+        constexpr bool Down = P == Projection::VQ8, MX = P == Projection::MX;
+        constexpr int Chunks = Down ? 16 : 3, Stride = Down ? 48 : MX ? 128 : 96;
+        int pair = threadIdx.x % 4;
+        uint4 codes[2];
+        uint2 signs[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int index = (row + r * 8) * Chunks + c;
+            const uint8_t* w = bytes + index * Stride;
+            if constexpr (MX) {
+                signs[r].x = reinterpret_cast<const uint16_t*>(scales + index * 8)[pair];
+            } else {
+                sc[r] = half_scale(scales + index * 2);
+                signs[r] = reinterpret_cast<const uint2*>(w + (Down ? 16 : 64))[pair];
+                if constexpr (Down) codes[r].x = reinterpret_cast<const uint32_t*>(w)[pair];
+                else codes[r] = reinterpret_cast<const uint4*>(w)[pair];
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            auto& a = frag[k];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                if constexpr (MX) {
+                    int index = (row + r * 8) * Chunks + c;
+                    unsigned bits = reinterpret_cast<const uint32_t*>(bytes + index * Stride)[pair * 8 + k];
+                    unsigned s = ((signs[r].x >> (8 * (k / 4))) & 255) * 0x00800080u;
+                    a[r] = make_uint4(mx_pair(bits, s), mx_pair(bits >> 8, s),
+                                      mx_pair(bits >> 16, s), mx_pair(bits >> 24, s));
+                } else {
+                    unsigned s = ((k < 4 ? signs[r].x : signs[r].y) >> (8 * (k % 4))) & 255;
+                    uint2 lo, hi;
+                    if constexpr (Down) {
+                        int idx = (codes[r].x >> (k * 4)) & 15;
+                        lo = table[idx];
+                        hi = table[16 + idx];
+                    } else {
+                        unsigned code = reinterpret_cast<const uint32_t*>(&codes[r])[k / 2] >> (16 * (k % 2));
+                        lo = table[code & 255];
+                        hi = table[(code >> 8) & 255];
+                    }
+                    a[r] = make_uint4(apply_pair_signs<0>(lo.x, s), apply_pair_signs<1>(lo.y, s),
+                                      apply_pair_signs<2>(hi.x, s), apply_pair_signs<3>(hi.y, s));
+                }
+            }
+        }
+    }
+
+    template<int Tiles, int Parts>
+    __device__ __forceinline__ void apply(uint4 (*stage)[32], float (&acc)[Tiles][4]) const {
+        constexpr bool MX = P == Projection::MX;
+        constexpr int Tokens = Tiles * 8;
+        int q = threadIdx.x % 32 / 4, pair = threadIdx.x % 4;
+        float partial[Tiles][4] = {};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const auto& a = frag[k];
+            #pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                #pragma unroll
+                for (int part = 0; part < Parts; ++part) {
+                    uint4 b = stage[part * Tokens + i * 8 + q][stage_col(q, pair * 8 + k)];
+                    auto& sum = MX ? acc[i] : partial[i];
+                    grouped_mma(sum, a[0].x, a[1].x, a[0].y, a[1].y, b.x, b.y);
+                    grouped_mma(sum, a[0].z, a[1].z, a[0].w, a[1].w, b.z, b.w);
+                }
+            }
+        }
+        if constexpr (!MX) {
+            #pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = fmaf(partial[i][j], sc[j / 2], acc[i][j]);
+            }
+        }
+    }
+};
+
+template<int Chunks, int Tiles, class Input>
+__device__ __forceinline__ void stage_inputs(const Input* x, const int32_t* ids,
+    int base, int count, int c, uint4 (*stage)[32]) {
+    constexpr int Rows = Chunks == 3 ? 256 : 128;
+    constexpr int Parts = Chunks == 3 && sizeof(Input) == 4 ? 2 : 1;
+    constexpr int Tokens = Tiles * 8;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    #pragma unroll
+    for (int t = warp; t < Tokens; t += Rows / 16) {
+        if (base + t < count) {
+            int id = ids[base + t];
+            const Input* p = x + (size_t)id * Chunks * 256 + c * 256 + lane * 8;
+            int col = stage_col(t, lane);
+            if constexpr (sizeof(Input) == 2) {
+                stage[t][col] = *reinterpret_cast<const uint4*>(p);
+            } else {
+                // Round F32 slots once on the way into W2's shared tile.
+                // For W1, retain the residual too: the activation rounds
+                // twice and amplifies errors near a BF16 boundary.
+                float4 a, b;
+                load_eight(p, a, b);
+                uint4 hi = make_uint4(round_pair(a.x, a.y), round_pair(a.z, a.w),
+                                      round_pair(b.x, b.y), round_pair(b.z, b.w));
+                stage[t][col] = hi;
+                if constexpr (Parts == 2) {
+                    float4 u = unpack_four(hi.x, hi.y), v = unpack_four(hi.z, hi.w);
+                    stage[Tokens + t][col] = make_uint4(
+                        round_pair(a.x - u.x, a.y - u.y), round_pair(a.z - u.z, a.w - u.w),
+                        round_pair(b.x - v.x, b.y - v.y), round_pair(b.z - v.z, b.w - v.w));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int part = 0; part < Parts; ++part)
+                stage[part * Tokens + t][stage_col(t, lane)] = {};
+        }
+    }
+    __syncthreads();
+}
+
+template<bool Down, int Tiles>
+__device__ __forceinline__ void finish_panel(float (&acc)[Tiles][4], uint4 (*stage)[32],
+    const int32_t* slots, const float* weights, int base, int count, float* out) {
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int first = blockIdx.x * (Down ? 128 : 256), row = warp * 16 + lane / 4, pair = lane % 4;
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
+        int t = base + i * 8;
+        if (t >= count) break;
+        if constexpr (Down) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int ix = t + 2 * pair + j;
+                if (ix < count) {
+                    float* dst = out + (size_t)slots[ix] * 768 + first + row;
+                    dst[0] = weights[ix] * acc[i][j];
+                    dst[8] = weights[ix] * acc[i][j + 2];
+                }
+            }
+        } else {
+            // Reuse the K stage to transpose fragments for H_256.
+            auto dots = reinterpret_cast<float (*)[264]>(stage);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                dots[2 * pair + j % 2][row + 8 * (j / 2)] = moe_activate(acc[i][j]);
+            __syncthreads();
+            if (warp < 8 && t + warp < count) {
+                float v[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = dots[warp][lane * 8 + j];
+                warp_fwht_256(v, lane);
+                float* dst = out + (size_t)slots[t + warp] * 4096 + first + lane * 8;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[j] = v[j];
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Small lists need just one token panel. For longer W2 lists, keep up to
+// 256 tokens' partial sums in registers while rotating the activation stage.
+template<Projection P, class Input, int Tiles, int Batches = 1>
+__device__ __forceinline__ void expert_tile(
+    const Input* x, const int32_t* ids, const int32_t* slots, const float* weights,
+    const uint8_t* bytes, const uint8_t* scales, const uint2* table,
+    uint4 (*stage)[32], int count, float* out) {
+    constexpr bool Down = P == Projection::VQ8;
+    constexpr int Chunks = Down ? 16 : 3, Parts = !Down && sizeof(Input) == 4 ? 2 : 1;
+    int row = blockIdx.x * (Down ? 128 : 256) + threadIdx.x / 32 * 16 + threadIdx.x % 32 / 4;
+    float acc[Batches][Tiles][4] = {};
+    #pragma unroll 1
+    for (int c = 0; c < Chunks; ++c) {
+        WeightPanel<P> panel;
+        if constexpr (Batches > 1) panel.decode(bytes, scales, table, row, c);
+        #pragma unroll
+        for (int b = 0; b < Batches; ++b) {
+            int base = b * Tiles * 8;
+            if (base >= count) break;
+            stage_inputs<Chunks, Tiles>(x, ids, base, count, c, stage);
+            if constexpr (Batches == 1) panel.decode(bytes, scales, table, row, c);
+            panel.template apply<Tiles, Parts>(stage, acc[b]);
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < Batches; ++b) {
+        int base = b * Tiles * 8;
+        if (base >= count) break;
+        finish_panel<Down>(acc[b], stage, slots, weights, base, count, out);
+    }
+}
+
+// A 256-row W1 CTA cannot also keep 256 tokens of FP32 sums in registers.
+// Reuse each uniquely owned output slot for the first two K reductions;
+// the same thread reads its own partials before the final CTA-wide H_256.
+template<Projection P, class Input, int Tiles>
+__device__ __forceinline__ void stream_w1(
+    const Input* x, const int32_t* ids, const int32_t* slots,
+    const uint8_t* bytes, const uint8_t* scales, const uint2* table,
+    uint4 (*stage)[32], int count, float* out) {
+    int row = blockIdx.x * 256 + threadIdx.x / 32 * 16 + threadIdx.x % 32 / 4;
+    int pair = threadIdx.x % 4;
+    #pragma unroll 1
+    for (int c = 0; c < 3; ++c) {
+        WeightPanel<P> panel;
+        panel.decode(bytes, scales, table, row, c);
+        for (int base = 0; base < count; base += Tiles * 8) {
+            stage_inputs<3, Tiles>(x, ids, base, count, c, stage);
+            float acc[Tiles][4] = {};
+            if (c) {
+                #pragma unroll
+                for (int i = 0; i < Tiles; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        int ix = base + i * 8 + 2 * pair + j;
+                        if (ix < count) {
+                            const float* src = out + (size_t)slots[ix] * 4096 + row;
+                            acc[i][j] = src[0];
+                            acc[i][j + 2] = src[8];
+                        }
+                    }
+                }
+            }
+            panel.template apply<Tiles, sizeof(Input) == 4 ? 2 : 1>(stage, acc);
+            __syncthreads();
+            if (c == 2) {
+                finish_panel<false>(acc, stage, slots, nullptr, base, count, out);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < Tiles; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        int ix = base + i * 8 + 2 * pair + j;
+                        if (ix < count) {
+                            float* dst = out + (size_t)slots[ix] * 4096 + row;
+                            dst[0] = acc[i][j];
+                            dst[8] = acc[i][j + 2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<Projection P, class Input>
+__device__ __forceinline__ void expert_batch(
+    const Input* x, const int32_t* ids, const int32_t* slots, const float* weights,
+    const uint64_t* records, const int32_t* offsets, const int32_t* lengths,
+    uint64_t weight_off, uint64_t scale_off, int groups, float* out) {
+    int g = blockIdx.y;
+    if (g >= groups || lengths[g] == 0) return;
+    int off = offsets[g], count = lengths[g];
+    const uint8_t* record = reinterpret_cast<const uint8_t*>(records[g]);
+    __shared__ uint2 table[P == Projection::VQ4 ? 256 : 32];
+    __shared__ uint4 stage[P == Projection::VQ4 && sizeof(Input) == 4 ? 64 : 32][32];
+    int tid = threadIdx.x;
+    if constexpr (P != Projection::MX) {
+        if (tid < (P == Projection::VQ4 ? 256 : 32)) {
+            const uint8_t* cb = (P == Projection::VQ4 ? batched_cb4d : batched_cb8d) + tid * 4;
+            int idx = P == Projection::VQ8 ? tid / 2 + (tid % 2) * 16 : tid;
+            table[idx] = make_uint2(packed_pair(cb[0] / 64.f, cb[1] / 64.f),
+                                    packed_pair(cb[2] / 64.f, cb[3] / 64.f));
+        }
+    }
+    __syncthreads();
+    const float* w = weights ? weights + off : nullptr;
+    if (count <= 8)
+        expert_tile<P, Input, 1>(x, ids + off, slots + off, w, record + weight_off,
+                                 record + scale_off, table, stage, count, out);
+    else if (count <= 16)
+        expert_tile<P, Input, 2>(x, ids + off, slots + off, w, record + weight_off,
+                                 record + scale_off, table, stage, count, out);
+    else if (count <= 32)
+        expert_tile<P, Input, 4>(x, ids + off, slots + off, w, record + weight_off,
+                                 record + scale_off, table, stage, count, out);
+    else if constexpr (P == Projection::VQ8) {
+        for (int t = 0; t < count; t += 256)
+            expert_tile<P, Input, 4, 8>(x, ids + off + t, slots + off + t, w + t,
+                record + weight_off, record + scale_off, table, stage, min(256, count - t), out);
+    } else {
+        stream_w1<P, Input, 2>(x, ids + off, slots + off, record + weight_off,
+                                   record + scale_off, table, stage, count, out);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_kernel(
+    const uint16_t* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
+    expert_batch<Projection::VQ4>(z_rot_all, tok_ids, slot_ids, nullptr, rec_ptrs,
+        group_offs, group_lens, 0, w1_scale_off, num_groups, h_slots_out);
+}
+
+// Direct path for ScratchLayout::moe_z_rot, which is F32, not BF16.
+extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_f32_kernel(
+    const float* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
+    expert_batch<Projection::VQ4>(z_rot_all, tok_ids, slot_ids, nullptr, rec_ptrs,
+        group_offs, group_lens, 0, w1_scale_off, num_groups, h_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_mxfp4_batched_kernel(
+    const uint16_t* z_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
+    expert_batch<Projection::MX>(z_all, tok_ids, slot_ids, nullptr, rec_ptrs,
+        group_offs, group_lens, 0, w1_scale_off, num_groups, h_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256) moe_w2_absvq8d16_batched_slots_kernel(
+    const float* h_slots, const int32_t* slot_ids, const float* weights,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups, float* z_slots_out) {
+    expert_batch<Projection::VQ8>(h_slots, slot_ids, slot_ids, weights, rec_ptrs,
+        group_offs, group_lens, w2_weight_off, w2_scale_off, num_groups, z_slots_out);
 }
 
 // Each warp computes 16 output rows. MXFP4 uses BF16 inputs directly.

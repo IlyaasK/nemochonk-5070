@@ -1910,6 +1910,190 @@ fn grouped_half_scales(bytes: &[u8]) -> Vec<u16> {
 }
 
 #[test]
+fn moe_batched_expert_waves_match_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    const LENGTHS: [i32; 8] = [0, 1, 3, 5, 16, 31, 64, 128];
+    const TOKENS: usize = 7;
+    let z = rand_bf16_vec(5171, TOKENS * 768, 0.4);
+    let rotated = ref_fwht_vec(&z, TOKENS, 768);
+    // Give the BF16 ABI an exactly representable rotation so that it is
+    // checked against the original CPU dequantizer, not rounded GPU results.
+    let discrete: Vec<_> = z
+        .iter()
+        .map(|&x| f32_to_bf16_bits((bf16_to_f32(x) * 4.0).round() * 0.25))
+        .collect();
+    let rot16: Vec<_> = ref_fwht_vec(&discrete, TOKENS, 768)
+        .into_iter()
+        .map(f32_to_bf16_bits)
+        .collect();
+    let zd = k.upload(&z).unwrap();
+    let rd = k.upload(&rotated).unwrap();
+    let bd = k.upload(&rot16).unwrap();
+
+    type Launch = fn(&Kernels, &DeviceBuf, &DeviceBuf, &MoeBatch, u64, &DeviceBuf) -> KResult<()>;
+    for (name, layer, tokens, input, launch) in [
+        (
+            "AbsVQ4",
+            5,
+            &discrete,
+            &bd,
+            Kernels::moe_w1_absvq4d256_batched as Launch,
+        ),
+        (
+            "AbsVQ4-F32",
+            5,
+            &z,
+            &rd,
+            Kernels::moe_w1_absvq4d256_batched_f32,
+        ),
+        ("MXFP4", 23, &z, &zd, Kernels::moe_w1_mxfp4_batched),
+    ] {
+        let records =
+            [3, 7].map(|e| load_expert_record(&ckpt, &format!("layers.{layer}.experts"), e));
+        let devices = records.each_ref().map(|r| k.upload_u8(&r.bytes).unwrap());
+        let layout = &records[0];
+        // Cache by (expert, token), not by slot. Each group can gather the
+        // same token more than once, with different weights and destinations.
+        let reference = records.each_ref().map(|r| {
+            tokens
+                .chunks_exact(768)
+                .map(|row| {
+                    let h = if layer == 23 {
+                        ref_w1_mxfp4(&bf16_to_f32_vec(row), &r.bytes)
+                    } else {
+                        ref_w1_absvq4d(row, &r.bytes)
+                    };
+                    let y = ref_w2_absvq8d16(&h, r, 1.0);
+                    (h, y)
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut max_h = 0f32;
+        let mut max_y = 0f32;
+        let cases = LENGTHS
+            .into_iter()
+            .chain([256])
+            .map(|t| vec![t])
+            .chain([LENGTHS.repeat(2), LENGTHS.repeat(8)]);
+        for lens in cases {
+            let groups = lens.len();
+            let n = lens.iter().sum::<i32>() as usize;
+            let mut off = 0;
+            let offs: Vec<_> = lens
+                .iter()
+                .map(|&len| {
+                    let start = off;
+                    off += len;
+                    start
+                })
+                .collect();
+            let addrs: Vec<_> = (0..groups).map(|g| devices[g % 2].ptr()).collect();
+            let ids: Vec<_> = (0..n).map(|i| ((i * 3 + 1) % TOKENS) as i32).collect();
+            let slots: Vec<_> = (0..n).map(|i| (n - i) as i32).collect();
+            let weights = rand_f32_vec(5172, n, 0.8);
+            let batch = MoeBatch {
+                rec_ptrs: &k.upload(&addrs).unwrap(),
+                group_lens: &k.upload(&lens).unwrap(),
+                group_offs: &k.upload(&offs).unwrap(),
+                slot_ids: &k.upload(&slots).unwrap(),
+                num_groups: groups,
+            };
+            let td = k.upload(&ids).unwrap();
+            let wd = k.upload(&weights).unwrap();
+            let hd = k.upload(&vec![-11f32; (n + 2) * 4096]).unwrap();
+            let yd = k.upload(&vec![-12f32; (n + 2) * 768]).unwrap();
+            launch(&k, input, &td, &batch, layout.w1_weight_len as u64, &hd).unwrap();
+            k.moe_w2_absvq8d16_batched_slots(
+                &hd,
+                &wd,
+                &batch,
+                layout.w2_weight_off() as u64,
+                layout.w2_scale_off() as u64,
+                &yd,
+            )
+            .unwrap();
+            k.sync_stream().unwrap();
+            let h = k.read::<f32>(&hd, (n + 2) * 4096).unwrap();
+            let y = k.read::<f32>(&yd, (n + 2) * 768).unwrap();
+            assert!(h.iter().chain(&y).all(|x| x.is_finite()));
+            for slot in [0, n + 1] {
+                assert!(h[slot * 4096..][..4096].iter().all(|&x| x == -11.0));
+                assert!(y[slot * 768..][..768].iter().all(|&x| x == -12.0));
+            }
+            for g in 0..groups {
+                for t in 0..lens[g] {
+                    let i = (offs[g] + t) as usize;
+                    let slot = slots[i] as usize;
+                    let (h_ref, y_ref) = &reference[g % 2][ids[i] as usize];
+                    max_h = max_h.max(max_abs_err_f32(&h[slot * 4096..][..4096], h_ref));
+                    for (got, expected) in y[slot * 768..].iter().zip(y_ref) {
+                        max_y = max_y.max((got - weights[i] * expected).abs());
+                    }
+                }
+            }
+            assert!(
+                max_h < 2e-3 && max_y < 2e-3,
+                "{name} G={groups} n={n}: h={max_h:e} y={max_y:e}"
+            );
+        }
+        println!("KERNEL batched {name} W1={max_h:e} weighted W2={max_y:e}");
+    }
+}
+
+#[test]
+fn moe_w2_absvq8d16_batched_slots_matches_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    let rec = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let device = k.upload_u8(&rec.bytes).unwrap();
+    let h = rand_f32_vec(5191, 65 * 4096, 0.4);
+    let weights = rand_f32_vec(5192, 65, 0.8);
+    let slots: Vec<i32> = (0..65).map(|i| (i * 11 + 5) % 65).collect();
+    let mut expected = vec![0.0; 65 * 768];
+    for (&id, &weight) in slots.iter().zip(&weights) {
+        let s = id as usize;
+        let row = ref_w2_absvq8d16(&h[s * 4096..][..4096], &rec, weight);
+        expected[s * 768..][..768].copy_from_slice(&row);
+    }
+    let hd = k.upload(&h).unwrap();
+    let wd = k.upload(&weights).unwrap();
+    let out = k.alloc_device(65 * 768 * 4).unwrap();
+    let mut previous = None;
+    // Changing residency can move routes to another wave or change the
+    // size of a group. Neither may change the bits in any destination.
+    for (offs, lens) in [(vec![0], vec![65]), (vec![33, 0, 17], vec![32, 17, 16])] {
+        let batch = MoeBatch {
+            rec_ptrs: &k.upload(&vec![device.ptr(); lens.len()]).unwrap(),
+            group_lens: &k.upload(&lens).unwrap(),
+            group_offs: &k.upload(&offs).unwrap(),
+            slot_ids: &k.upload(&slots).unwrap(),
+            num_groups: lens.len(),
+        };
+        k.moe_w2_absvq8d16_batched_slots(
+            &hd,
+            &wd,
+            &batch,
+            rec.w2_weight_off() as u64,
+            rec.w2_scale_off() as u64,
+            &out,
+        )
+        .unwrap();
+        k.sync_stream().unwrap();
+        let got = k.read::<f32>(&out, expected.len()).unwrap();
+        assert!(got.iter().all(|v| v.is_finite()));
+        let err = max_abs_err_f32(&got, &expected);
+        println!("KERNEL batched W2 independent F32 slots max_abs_err={err:e}");
+        assert!(err < 2e-3);
+        let bits: Vec<_> = got.into_iter().map(f32::to_bits).collect();
+        if let Some(before) = previous {
+            assert_eq!(bits, before);
+        }
+        previous = Some(bits);
+    }
+}
+
+#[test]
 fn grouped_w1_absvq4d256_matches_cpu() {
     let (_guard, k) = with_gpu();
     let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();

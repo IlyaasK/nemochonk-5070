@@ -61,6 +61,16 @@ impl Args {
     }
 }
 
+/// One same-format wave. Offsets index the flattened routing arrays, and
+/// every active slot must be unique across all groups in the wave.
+pub struct MoeBatch {
+    pub rec_ptrs: u64,
+    pub group_offs: u64,
+    pub group_lens: u64,
+    pub slot_ids: u64,
+    pub num_groups: usize,
+}
+
 pub struct Gpu {
     m_norm: Module,
     m_dense: Module,
@@ -649,6 +659,126 @@ impl Gpu {
             &self.m_moe,
             "moe_w2_absvq8d16_accum_multi_kernel",
             (96, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// BF16 pre-rotated input. Use the F32 variant for moe_z_rot.
+    pub fn w1_batched_absvq4d(
+        &self,
+        z_rot_bf16: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_kernel",
+            z_rot_bf16,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots,
+        )
+    }
+
+    pub fn w1_batched_absvq4d_f32(
+        &self,
+        z_rot: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_f32_kernel",
+            z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots,
+        )
+    }
+
+    pub fn w1_batched_mxfp4(
+        &self,
+        z_bf16: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            "moe_w1_mxfp4_batched_kernel",
+            z_bf16,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots,
+        )
+    }
+
+    fn batched_w1(
+        &self,
+        name: &str,
+        z: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots: u64,
+    ) -> EResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(z)
+            .p(tok_ids)
+            .p(batch.slot_ids)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(h_slots);
+        self.go(
+            &self.m_moe,
+            name,
+            (16, batch.num_groups as u32, 1),
+            (512, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn w2_batched_absvq8d16_slots(
+        &self,
+        h_slots: u64,
+        weights: u64,
+        batch: &MoeBatch,
+        weight_off: u64,
+        scale_off: u64,
+        z_slots: u64,
+    ) -> EResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(h_slots)
+            .p(batch.slot_ids)
+            .p(weights)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(weight_off)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(z_slots);
+        self.go(
+            &self.m_moe,
+            "moe_w2_absvq8d16_batched_slots_kernel",
+            (6, batch.num_groups as u32, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,
