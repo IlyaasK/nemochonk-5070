@@ -1,0 +1,13 @@
+[package]
+name = "nemochonk-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Forward engine, KV cache, MTP drafting"
+
+[dependencies]
+nemochonk-cuda = { path = "../cuda" }
+nemochonk-model = { path = "../model" }
+nemochonk-store = { path = "../store" }
+nemochonk-tokenizer = { path = "../tokenizer" }

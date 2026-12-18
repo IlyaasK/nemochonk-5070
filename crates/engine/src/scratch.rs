@@ -1,0 +1,249 @@
+//! Static pre-allocated GPU activation scratch arena (zero per-token allocations).
+
+use crate::ops::{EResult, Gpu};
+use nemochonk_cuda as cuda;
+
+pub const DIM: usize = 3072;
+pub const HIDDEN: usize = 4096;
+pub const LATENT: usize = 768;
+pub const TOPK: usize = 10;
+pub const VOCAB: usize = 262144;
+pub const LOGIT_ROWS: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScratchLayout {
+    pub streams: u64,          // [M,3,3072] f32
+    pub embed: u64,            // [M,3072] bf16
+    pub x_attn: u64,           // [M,3072] bf16
+    pub x_sc: u64,             // [M,3072] bf16
+    pub x_ffn: u64,            // [M,3072] bf16
+    pub x_aux: u64,            // [M,3072] bf16
+    pub trunk_out: u64,        // [M,3072] bf16
+    pub h_final: u64,          // [M,3072] bf16 (target_h)
+    pub gdp_q: u64,            // [M,3072] bf16
+    pub gdp_k: u64,            // [M,9216] bf16
+    pub gdp_v: u64,            // [M,4608] bf16
+    pub gdp_q_conv: u64,       // [M,3072] bf16
+    pub gdp_k_conv: u64,       // [M,9216] bf16
+    pub gdp_v_conv: u64,       // [M,4608] bf16
+    pub gdp_gate: u64,         // [M,1536] bf16
+    pub gdp_decay: u64,        // [M,24] f32
+    pub gdp_beta: u64,         // [M,72] f32
+    pub gdp_z: u64,            // [M,1536] bf16
+    pub dsa_q: u64,            // [M,4096] bf16
+    pub dsa_k: u64,            // [M,256] bf16
+    pub dsa_v: u64,            // [M,256] bf16
+    pub dsa_attn: u64,         // [M,4096] bf16
+    pub dsa_qidx: u64,         // [M,512] bf16
+    pub dsa_idx_wk: u64,       // [M,128] bf16
+    pub dsa_idx_wp: u64,       // [M,4] bf16
+    pub dsa_kw: u64,           // [M,132] bf16
+    pub dsa_scores: u64,       // [ctx] f32
+    pub dsa_topk: u64,         // [2048] i32
+    pub dense_h: u64,          // [M,12288] bf16
+    pub moe_z: u64,            // [M,768] bf16
+    pub moe_z_rot: u64,        // [M,768] f32
+    pub moe_z_out: u64,        // [M,768] f32
+    pub moe_z_norm: u64,       // [M,768] bf16
+    pub moe_routed_out: u64,   // [M,3072] bf16
+    pub moe_shared_h: u64,     // [M,4096] bf16
+    pub moe_shared_out: u64,   // [M,3072] bf16
+    pub moe_ids: u64,          // [M,10] i32
+    pub moe_weights: u64,      // [M,10] f32
+    pub moe_weights_dev: u64,  // [M,10] f32
+    pub moe_record_addrs: u64, // [M,10] u64
+    pub moe_h_addrs: u64,      // [M,10] u64
+    pub moe_h_rot: u64,        // [M,10,4096] f32
+    pub moe_counters: u64,     // [28,512] u32
+    pub mtp_concat: u64,       // [M,6144] bf16
+    pub mtp_h0: u64,           // [M,3072] bf16
+    pub mtp_h1: u64,           // [M,3072] bf16
+    pub mtp_h2: u64,           // [M,3072] bf16
+    pub mtp_h_out: u64,        // [M,3072] bf16
+    pub mtp_h_in: u64,         // [3072] bf16
+    pub look_x: u64,           // [M,3072] bf16 (prefetch-ahead lookahead)
+    pub look_ids: u64,         // [M,10] i32
+    pub look_weights: u64,     // [M,10] f32
+    pub logits: u64,           // [LOGIT_ROWS, 262144] f32
+    pub probs: u64,            // [262144] f32
+    pub sample_id: u64,        // u32
+    pub sample_max: u64,       // f32
+    pub total: usize,
+}
+
+struct B {
+    off: u64,
+}
+
+impl B {
+    fn a(&mut self, size: usize) -> u64 {
+        self.off = (self.off + 255) & !255;
+        let at = self.off;
+        self.off += size as u64;
+        at
+    }
+}
+
+impl ScratchLayout {
+    pub fn new(m_cap: usize, ctx: usize) -> ScratchLayout {
+        let m = m_cap;
+        let mut b = B { off: 0 };
+        let streams = b.a(m * 3 * DIM * 4);
+        let embed = b.a(m * DIM * 2);
+        let x_attn = b.a(m * DIM * 2);
+        let x_sc = b.a(m * DIM * 2);
+        let x_ffn = b.a(m * DIM * 2);
+        let x_aux = b.a(m * DIM * 2);
+        let trunk_out = b.a(m * DIM * 2);
+        let h_final = b.a(m * DIM * 2);
+        let gdp_q = b.a(m * 3072 * 2);
+        let gdp_k = b.a(m * 9216 * 2);
+        let gdp_v = b.a(m * 4608 * 2);
+        let gdp_q_conv = b.a(m * 3072 * 2);
+        let gdp_k_conv = b.a(m * 9216 * 2);
+        let gdp_v_conv = b.a(m * 4608 * 2);
+        let gdp_gate = b.a(m * 1536 * 2);
+        let gdp_decay = b.a(m * 24 * 4);
+        let gdp_beta = b.a(m * 72 * 4);
+        let gdp_z = b.a(m * 1536 * 2);
+        let dsa_q = b.a(m * 4096 * 2);
+        let dsa_k = b.a(m * 256 * 2);
+        let dsa_v = b.a(m * 256 * 2);
+        let dsa_attn = b.a(m * 4096 * 2);
+        let dsa_qidx = b.a(m * 512 * 2);
+        let dsa_idx_wk = b.a(m * 128 * 2);
+        let dsa_idx_wp = b.a(m * 4 * 2);
+        let dsa_kw = b.a(m * 132 * 2);
+        let dsa_scores = b.a(ctx * 4);
+        let dsa_topk = b.a(2048 * 4);
+        let dense_h = b.a(m * 12288 * 2);
+        let moe_z = b.a(m * LATENT * 2);
+        let moe_z_rot = b.a(m * LATENT * 4);
+        let moe_z_out = b.a(m * LATENT * 4);
+        let moe_z_norm = b.a(m * LATENT * 2);
+        let moe_routed_out = b.a(m * DIM * 2);
+        let moe_shared_h = b.a(m * HIDDEN * 2);
+        let moe_shared_out = b.a(m * DIM * 2);
+        let moe_ids = b.a(m * TOPK * 4);
+        let moe_weights = b.a(m * TOPK * 4);
+        let moe_weights_dev = b.a(m * TOPK * 4);
+        let moe_record_addrs = b.a(m * TOPK * 8);
+        let moe_h_addrs = b.a(m * TOPK * 8);
+        let moe_h_rot = b.a(m * TOPK * HIDDEN * 4);
+        let moe_counters = b.a(28 * 512 * 4);
+        let mtp_concat = b.a(m * 6144 * 2);
+        let mtp_h0 = b.a(m * DIM * 2);
+        let mtp_h1 = b.a(m * DIM * 2);
+        let mtp_h2 = b.a(m * DIM * 2);
+        let mtp_h_out = b.a(m * DIM * 2);
+        let mtp_h_in = b.a(DIM * 2);
+        let look_x = b.a(m * DIM * 2);
+        let look_ids = b.a(m * TOPK * 4);
+        let look_weights = b.a(m * TOPK * 4);
+        let logits = b.a(LOGIT_ROWS * VOCAB * 4);
+        let probs = b.a(VOCAB * 4);
+        let sample_id = b.a(256);
+        let sample_max = b.a(256);
+        let total = ((b.off + 255) & !255) as usize;
+        ScratchLayout {
+            streams,
+            embed,
+            x_attn,
+            x_sc,
+            x_ffn,
+            x_aux,
+            trunk_out,
+            h_final,
+            gdp_q,
+            gdp_k,
+            gdp_v,
+            gdp_q_conv,
+            gdp_k_conv,
+            gdp_v_conv,
+            gdp_gate,
+            gdp_decay,
+            gdp_beta,
+            gdp_z,
+            dsa_q,
+            dsa_k,
+            dsa_v,
+            dsa_attn,
+            dsa_qidx,
+            dsa_idx_wk,
+            dsa_idx_wp,
+            dsa_kw,
+            dsa_scores,
+            dsa_topk,
+            dense_h,
+            moe_z,
+            moe_z_rot,
+            moe_z_out,
+            moe_z_norm,
+            moe_routed_out,
+            moe_shared_h,
+            moe_shared_out,
+            moe_ids,
+            moe_weights,
+            moe_weights_dev,
+            moe_record_addrs,
+            moe_h_addrs,
+            moe_h_rot,
+            moe_counters,
+            mtp_concat,
+            mtp_h0,
+            mtp_h1,
+            mtp_h2,
+            mtp_h_out,
+            mtp_h_in,
+            look_x,
+            look_ids,
+            look_weights,
+            logits,
+            probs,
+            sample_id,
+            sample_max,
+            total,
+        }
+    }
+}
+
+pub struct Scratch {
+    buf: cuda::DeviceBuf,
+    pub layout: ScratchLayout,
+    pub m_cap: usize,
+    pub ctx: usize,
+}
+
+impl Scratch {
+    pub fn alloc(m_cap: usize, ctx: usize) -> EResult<Scratch> {
+        let layout = ScratchLayout::new(m_cap, ctx);
+        let buf = cuda::DeviceBuf::alloc(layout.total)?;
+        Ok(Scratch {
+            buf,
+            layout,
+            m_cap,
+            ctx,
+        })
+    }
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.buf.ptr() as u64
+    }
+    #[inline]
+    pub fn p(&self, off: u64) -> u64 {
+        self.base() + off
+    }
+    pub fn raw(&self) -> &cuda::DeviceBuf {
+        &self.buf
+    }
+    pub fn counters(&self) -> u64 {
+        self.p(self.layout.moe_counters)
+    }
+}
+
+pub fn scratch_bytes(m_cap: usize, ctx: usize) -> usize {
+    ScratchLayout::new(m_cap, ctx).total
+}
+
+#[allow(dead_code)]
+pub fn ctx_used(_gpu: &Gpu) {}

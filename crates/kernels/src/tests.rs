@@ -1,0 +1,1786 @@
+use super::*;
+use nemochonk_model::codebooks::{
+    bf16_to_f32, clamped_relu2, dequant_absvq4d256, dequant_absvq8d16, dequant_absvq8d256,
+    dequant_mxfp4, e2m1_decode_nibble, e2m1_encode_nibble, f16_to_f32, f32_to_bf16_bits,
+    f32_to_f16_bits, f32_to_fp8_e4m3, fp8_e4m3_to_f32, fwht_256_inplace,
+};
+use nemochonk_model::safetensors::{Checkpoint, Dtype};
+use nemochonk_model::DEFAULT_CHECKPOINT_DIR;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_gpu() -> (std::sync::MutexGuard<'static, ()>, Kernels) {
+    let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let k = Kernels::new().expect("Kernels::new");
+    (guard, k)
+}
+
+fn ckpt_dir() -> std::path::PathBuf {
+    std::env::var("NEMOCHONK_MODEL_DIR")
+        .unwrap_or_else(|_| DEFAULT_CHECKPOINT_DIR.to_string())
+        .into()
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed.max(1))
+    }
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 16) as u32
+    }
+    fn f32(&mut self) -> f32 {
+        // uniform in [-1, 1)
+        (self.next_u32() as f32 / (u32::MAX as f32) * 2.0) - 1.0
+    }
+    fn u8(&mut self) -> u8 {
+        self.next_u32() as u8
+    }
+    fn range(&mut self, lo: i32, hi: i32) -> i32 {
+        lo + (self.next_u32() % ((hi - lo) as u32)) as i32
+    }
+}
+
+fn rand_f32_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+    let mut r = Rng::new(seed);
+    (0..n).map(|_| r.f32() * scale).collect()
+}
+fn rand_bf16_vec(seed: u64, n: usize, scale: f32) -> Vec<u16> {
+    rand_f32_vec(seed, n, scale)
+        .into_iter()
+        .map(f32_to_bf16_bits)
+        .collect()
+}
+fn bf16_to_f32_vec(v: &[u16]) -> Vec<f32> {
+    v.iter().copied().map(bf16_to_f32).collect()
+}
+fn max_abs_err_f32(got: &[f32], expect: &[f32]) -> f32 {
+    assert_eq!(got.len(), expect.len());
+    got.iter()
+        .zip(expect)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
+}
+fn max_abs_err_u16(got: &[u16], expect: &[u16]) -> f32 {
+    assert_eq!(got.len(), expect.len());
+    got.iter()
+        .zip(expect)
+        .map(|(&a, &b)| (bf16_to_f32(a) - bf16_to_f32(b)).abs())
+        .fold(0.0f32, f32::max)
+}
+fn check_close_f32(name: &str, got: &[f32], expect: &[f32], tol: f32) -> f32 {
+    let err = max_abs_err_f32(got, expect);
+    println!("KERNEL {name} max_abs_err={err:.6e}");
+    assert!(
+        err <= tol,
+        "{name}: max_abs_err {err:e} > tolerance {tol:e}"
+    );
+    err
+}
+fn check_close_u16(name: &str, got: &[u16], expect: &[u16], tol: f32) -> f32 {
+    let err = max_abs_err_u16(got, expect);
+    println!("KERNEL {name} max_abs_err={err:.6e}");
+    assert!(
+        err <= tol,
+        "{name}: max_abs_err {err:e} > tolerance {tol:e}"
+    );
+    err
+}
+
+// ---------------------------------------------------------------------------
+// CPU FP32 references
+// ---------------------------------------------------------------------------
+
+fn ref_rms_norm(x: &[u16], w: &[u16], rows: usize, dim: usize, eps: f32) -> Vec<u16> {
+    let mut out = vec![0u16; rows * dim];
+    let wf: Vec<f32> = bf16_to_f32_vec(w);
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let mut ss = 0.0f32;
+        for &b in xr {
+            let v = bf16_to_f32(b);
+            ss += v * v;
+        }
+        let inv = 1.0f32 / (ss / dim as f32 + eps).sqrt();
+        for j in 0..dim {
+            let v = bf16_to_f32(xr[j]);
+            out[r * dim + j] = f32_to_bf16_bits((v * inv) * wf[j]);
+        }
+    }
+    out
+}
+
+fn ref_rms_norm_f32_to_bf16(x: &[f32], w: &[u16], rows: usize, dim: usize, eps: f32) -> Vec<u16> {
+    let mut out = vec![0u16; rows * dim];
+    let wf: Vec<f32> = bf16_to_f32_vec(w);
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let mut ss = 0f32;
+        for &v in xr {
+            ss += v * v;
+        }
+        let inv = 1.0f32 / (ss / dim as f32 + eps).sqrt();
+        for j in 0..dim {
+            out[r * dim + j] = f32_to_bf16_bits((xr[j] * inv) * wf[j]);
+        }
+    }
+    out
+}
+
+fn ref_wide_residual_read_f32(
+    streams: &[f32],
+    read_logit: &[u16],
+    norm_w: &[u16],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Vec<u16> {
+    let mut out = vec![0u16; rows * dim];
+    let alpha: Vec<f32> = read_logit
+        .iter()
+        .map(|&b| 1.0 / (1.0 + (-bf16_to_f32(b)).exp()))
+        .collect();
+    let wf: Vec<f32> = bf16_to_f32_vec(norm_w);
+    for r in 0..rows {
+        let base = &streams[r * 3 * dim..(r + 1) * 3 * dim];
+        let mut mix = vec![0f32; dim];
+        for j in 0..dim {
+            let m = alpha[0] * base[j]
+                + alpha[1] * base[dim + j]
+                + alpha[2] * base[2 * dim + j];
+            mix[j] = bf16_to_f32(f32_to_bf16_bits(m));
+        }
+        let ss: f32 = mix.iter().map(|&v| v * v).sum();
+        let inv = 1.0 / (ss / dim as f32 + eps).sqrt();
+        for j in 0..dim {
+            out[r * dim + j] = f32_to_bf16_bits((mix[j] * inv) * wf[j]);
+        }
+    }
+    out
+}
+
+fn ref_wide_residual_write_f32(
+    streams_in: &[f32],
+    write_logit: &[u16],
+    retention_logit: &[u16],
+    delta: &[u16],
+    extra: Option<&[u16]>,
+    rows: usize,
+    dim: usize,
+    max_forget: f32,
+) -> Vec<f32> {
+    let mut out = vec![0f32; rows * 3 * dim];
+    let wf: Vec<f32> = write_logit
+        .iter()
+        .map(|&b| 2.0 * (1.0 / (1.0 + (-bf16_to_f32(b)).exp())))
+        .collect();
+    let rf: Vec<f32> = retention_logit
+        .iter()
+        .map(|&b| 1.0 - max_forget * (1.0 / (1.0 + bf16_to_f32(b).exp())))
+        .collect();
+    for r in 0..rows {
+        for j in 0..dim {
+            let mut upd = bf16_to_f32(delta[r * dim + j]);
+            if let Some(e) = extra {
+                upd += bf16_to_f32(e[r * dim + j]);
+            }
+            for i in 0..3 {
+                let s = streams_in[(r * 3 + i) * dim + j];
+                out[(r * 3 + i) * dim + j] = upd.mul_add(wf[i], s * rf[i]);
+            }
+        }
+    }
+    out
+}
+
+fn ref_layer_norm(x: &[u16], w: &[u16], b: &[u16], rows: usize, dim: usize, eps: f32) -> Vec<u16> {
+    let mut out = vec![0u16; rows * dim];
+    let wf: Vec<f32> = bf16_to_f32_vec(w);
+    let bf: Vec<f32> = bf16_to_f32_vec(b);
+    for r in 0..rows {
+        let xr: Vec<f32> = bf16_to_f32_vec(&x[r * dim..(r + 1) * dim]);
+        let mean = xr.iter().sum::<f32>() / dim as f32;
+        let var = xr.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
+        let inv = 1.0f32 / (var + eps).sqrt();
+        for j in 0..dim {
+            let y = (xr[j] - mean) * inv * wf[j] + bf[j];
+            out[r * dim + j] = f32_to_bf16_bits(y);
+        }
+    }
+    out
+}
+
+fn ref_wide_residual_read(
+    streams: &[u16],
+    read_logit: &[u16],
+    norm_w: &[u16],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Vec<u16> {
+    let mut out = vec![0u16; rows * dim];
+    let alpha: Vec<f32> = read_logit
+        .iter()
+        .map(|&b| {
+            let sig = 1.0f32 / (1.0 + (-bf16_to_f32(b)).exp());
+            bf16_to_f32(f32_to_bf16_bits(sig))
+        })
+        .collect();
+    let wf: Vec<f32> = bf16_to_f32_vec(norm_w);
+    for r in 0..rows {
+        let base = &streams[r * 3 * dim..(r + 1) * 3 * dim];
+        let mut mix = vec![0f32; dim];
+        for j in 0..dim {
+            let m = alpha[0] * bf16_to_f32(base[j])
+                + alpha[1] * bf16_to_f32(base[dim + j])
+                + alpha[2] * bf16_to_f32(base[2 * dim + j]);
+            mix[j] = bf16_to_f32(f32_to_bf16_bits(m));
+        }
+        let ss: f32 = mix.iter().map(|&v| v * v).sum();
+        let inv = 1.0f32 / (ss / dim as f32 + eps).sqrt();
+        for j in 0..dim {
+            out[r * dim + j] = f32_to_bf16_bits((mix[j] * inv) * wf[j]);
+        }
+    }
+    out
+}
+
+fn ref_wide_residual_write(
+    streams_in: &[u16],
+    write_logit: &[u16],
+    retention_logit: &[u16],
+    delta: &[u16],
+    extra: Option<&[u16]>,
+    rows: usize,
+    dim: usize,
+    max_forget: f32,
+) -> Vec<u16> {
+    let mut out = vec![0u16; rows * 3 * dim];
+    let beta: Vec<f32> = write_logit
+        .iter()
+        .map(|&b| {
+            let x = bf16_to_f32(b);
+            2.0 * (1.0 / (1.0 + (-x).exp()))
+        })
+        .collect();
+    let rho: Vec<f32> = retention_logit
+        .iter()
+        .map(|&b| {
+            let x = bf16_to_f32(b);
+            1.0 - max_forget * (1.0 / (1.0 + x.exp()))
+        })
+        .collect();
+    for r in 0..rows {
+        for j in 0..dim {
+            let mut upd = bf16_to_f32(delta[r * dim + j]);
+            if let Some(e) = extra {
+                upd += bf16_to_f32(e[r * dim + j]);
+            }
+            for i in 0..3 {
+                let s = bf16_to_f32(streams_in[(r * 3 + i) * dim + j]);
+                out[(r * 3 + i) * dim + j] = f32_to_bf16_bits(beta[i] * upd + rho[i] * s);
+            }
+        }
+    }
+    out
+}
+
+fn ref_clamped_relu2(x: &[u16]) -> Vec<u16> {
+    x.iter()
+        .map(|&b| f32_to_bf16_bits(clamped_relu2(bf16_to_f32(b))))
+        .collect()
+}
+
+fn ref_mtp_embed_concat(
+    embed: &[u16],
+    target: &[u16],
+    w_e: &[u16],
+    w_h: &[u16],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Vec<u16> {
+    let mut out = vec![0u16; rows * 2 * dim];
+    let re = ref_rms_norm(embed, w_e, rows, dim, eps);
+    let rh = ref_rms_norm(target, w_h, rows, dim, eps);
+    for r in 0..rows {
+        out[r * 2 * dim..r * 2 * dim + dim].copy_from_slice(&re[r * dim..(r + 1) * dim]);
+        out[r * 2 * dim + dim..(r + 1) * 2 * dim].copy_from_slice(&rh[r * dim..(r + 1) * dim]);
+    }
+    out
+}
+
+fn ref_int8_linear(w: &[i8], scales: &[f32], x: &[u16], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0f32; m * n];
+    for mi in 0..m {
+        for o in 0..n {
+            let mut acc = 0f32;
+            for j in 0..k {
+                acc += (w[o * k + j] as f32) * bf16_to_f32(x[mi * k + j]);
+            }
+            out[mi * n + o] = acc * scales[o];
+        }
+    }
+    out
+}
+
+fn ref_bf16_linear(w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0f32; m * n];
+    for mi in 0..m {
+        for o in 0..n {
+            let mut acc = 0f32;
+            for j in 0..k {
+                acc += bf16_to_f32(w[o * k + j]) * bf16_to_f32(x[mi * k + j]);
+            }
+            out[mi * n + o] = acc;
+        }
+    }
+    out
+}
+
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..a.len() {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+fn ref_fwht_vec(x_bf16: &[u16], rows: usize, dim: usize) -> Vec<f32> {
+    let mut out = bf16_to_f32_vec(x_bf16);
+    for r in 0..rows {
+        for c in 0..dim / 256 {
+            fwht_256_inplace(&mut out[r * dim + c * 256..r * dim + (c + 1) * 256]);
+        }
+    }
+    out
+}
+
+struct ExpertRecord {
+    bytes: Vec<u8>,
+    w1_weight_len: usize,
+    w1_scale_len: usize,
+    w2_weight_len: usize,
+    w2_scale_len: usize,
+}
+
+impl ExpertRecord {
+    fn w2_weight_off(&self) -> usize {
+        self.w1_weight_len + self.w1_scale_len
+    }
+    fn w2_scale_off(&self) -> usize {
+        self.w1_weight_len + self.w1_scale_len + self.w2_weight_len
+    }
+}
+
+fn load_expert_record(ckpt: &Checkpoint, prefix: &str, expert: usize) -> ExpertRecord {
+    let get = |name: &str| -> &[u8] {
+        let v = ckpt.tensor(&format!("{prefix}.{name}")).expect(name);
+        v.data
+    };
+    let w1w = get("w1.weight");
+    let w1s = get("w1.scale");
+    let w2w = get("w2.weight");
+    let w2s = get("w2.scale");
+    let w1w_len = w1w.len() / 512;
+    let w1s_len = w1s.len() / 512;
+    let w2w_len = w2w.len() / 512;
+    let w2s_len = w2s.len() / 512;
+    let mut bytes = Vec::with_capacity(w1w_len + w1s_len + w2w_len + w2s_len);
+    bytes.extend_from_slice(&w1w[expert * w1w_len..(expert + 1) * w1w_len]);
+    bytes.extend_from_slice(&w1s[expert * w1s_len..(expert + 1) * w1s_len]);
+    bytes.extend_from_slice(&w2w[expert * w2w_len..(expert + 1) * w2w_len]);
+    bytes.extend_from_slice(&w2s[expert * w2s_len..(expert + 1) * w2s_len]);
+    ExpertRecord {
+        bytes,
+        w1_weight_len: w1w_len,
+        w1_scale_len: w1s_len,
+        w2_weight_len: w2w_len,
+        w2_scale_len: w2s_len,
+    }
+}
+
+fn tensor_u16(ckpt: &Checkpoint, name: &str) -> Vec<u16> {
+    let v = ckpt.tensor(name).expect(name);
+    assert!(matches!(v.dtype, Dtype::Bf16 | Dtype::F16), "{name} dtype");
+    v.data
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+fn tensor_f32(ckpt: &Checkpoint, name: &str) -> Vec<f32> {
+    let v = ckpt.tensor(name).expect(name);
+    assert_eq!(v.dtype, Dtype::F32, "{name} dtype");
+    v.data
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn ref_w1_absvq4d(z_bf16: &[u16], rec: &[u8]) -> Vec<f32> {
+    let z: Vec<f32> = bf16_to_f32_vec(z_bf16);
+    let w1w_len = 4096 * 288;
+    let mut h = vec![0f32; 4096];
+    let mut wrow = vec![0f32; 768];
+    for o in 0..4096 {
+        let payload = &rec[o * 288..(o + 1) * 288];
+        let scales = &rec[w1w_len + o * 6..w1w_len + o * 6 + 6];
+        dequant_absvq4d256(payload, scales, 8, &mut wrow).expect("dequant 4d");
+        h[o] = clamped_relu2(dot_f32(&wrow, &z));
+    }
+    for c in 0..16 {
+        fwht_256_inplace(&mut h[c * 256..(c + 1) * 256]);
+    }
+    h
+}
+
+fn ref_w1_mxfp4(z_f32: &[f32], rec: &[u8]) -> Vec<f32> {
+    let w1w_len = 4096 * 384;
+    let mut h = vec![0f32; 4096];
+    let mut wrow = vec![0f32; 768];
+    for o in 0..4096 {
+        let payload = &rec[o * 384..(o + 1) * 384];
+        let scales = &rec[w1w_len + o * 24..w1w_len + o * 24 + 24];
+        dequant_mxfp4(payload, scales, &mut wrow).expect("dequant mxfp4");
+        h[o] = clamped_relu2(dot_f32(&wrow, z_f32));
+    }
+    for c in 0..16 {
+        fwht_256_inplace(&mut h[c * 256..(c + 1) * 256]);
+    }
+    h
+}
+
+fn ref_w1_absvq8d256(z_bf16: &[u16], rec: &[u8]) -> Vec<f32> {
+    let z: Vec<f32> = bf16_to_f32_vec(z_bf16);
+    let w1w_len = 4096 * 192;
+    let mut h = vec![0f32; 4096];
+    let mut wrow = vec![0f32; 768];
+    for o in 0..4096 {
+        let payload = &rec[o * 192..(o + 1) * 192];
+        let scales = &rec[w1w_len + o * 6..w1w_len + o * 6 + 6];
+        dequant_absvq8d256(payload, scales, 8, &mut wrow).expect("dequant 8d256");
+        h[o] = clamped_relu2(dot_f32(&wrow, &z));
+    }
+    for c in 0..16 {
+        fwht_256_inplace(&mut h[c * 256..(c + 1) * 256]);
+    }
+    h
+}
+
+fn ref_w2_absvq8d16(h_rot: &[f32], rec: &ExpertRecord, weight: f32) -> Vec<f32> {
+    let mut h_e = h_rot.to_vec();
+    for c in 0..16 {
+        fwht_256_inplace(&mut h_e[c * 256..(c + 1) * 256]);
+    }
+    let w2w_off = rec.w2_weight_off();
+    let w2s_off = rec.w2_scale_off();
+    let mut z = vec![0f32; 768];
+    let mut wrow = vec![0f32; 4096];
+    for o in 0..768 {
+        let payload = &rec.bytes[w2w_off + o * 768..w2w_off + (o + 1) * 768];
+        let scales = &rec.bytes[w2s_off + o * 32..w2s_off + (o + 1) * 32];
+        dequant_absvq8d16(payload, scales, 8, &mut wrow).expect("dequant 8d16");
+        z[o] = weight * dot_f32(&wrow, &h_e);
+    }
+    z
+}
+
+fn ref_router(
+    gate: &[u16],
+    biases: &[f32],
+    x: &[u16],
+    m: usize,
+    routed_scale: f32,
+) -> (Vec<i32>, Vec<f32>) {
+    let mut ids = Vec::with_capacity(m * 10);
+    let mut weights = Vec::with_capacity(m * 10);
+    for mi in 0..m {
+        let xf: Vec<f32> = bf16_to_f32_vec(&x[mi * 3072..(mi + 1) * 3072]);
+        let mut s_val = vec![0f32; 512];
+        let mut key = vec![0f32; 512];
+        for e in 0..512 {
+            let mut acc = 0f32;
+            let row = &gate[e * 3072..(e + 1) * 3072];
+            for k in 0..3072 {
+                acc += bf16_to_f32(row[k]) * xf[k];
+            }
+            let sig = 1.0f32 / (1.0 + (-acc).exp());
+            s_val[e] = sig;
+            key[e] = sig + biases[e];
+        }
+        let mut id = [0i32; 10];
+        let mut top_s = [0f32; 10];
+        let mut used = vec![false; 512];
+        let mut sum = 0f32;
+        for t in 0..10 {
+            let mut best_idx = -1i32;
+            let mut best_key = f32::NEG_INFINITY;
+            for e in 0..512 {
+                if used[e] {
+                    continue;
+                }
+                let k = key[e];
+                if best_idx < 0
+                    || k > best_key
+                    || (k == best_key && (e as i32) < best_idx)
+                {
+                    best_key = k;
+                    best_idx = e as i32;
+                }
+            }
+            used[best_idx as usize] = true;
+            id[t] = best_idx;
+            top_s[t] = s_val[best_idx as usize];
+            sum += top_s[t];
+        }
+        for t in 0..10 {
+            ids.push(id[t]);
+            weights.push(if sum != 0.0 {
+                routed_scale * top_s[t] / sum
+            } else {
+                0.0
+            });
+        }
+    }
+    (ids, weights)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: norm / residual / activation / MTP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn norm_resid_kernels_match_cpu() {
+    let (_g, k) = with_gpu();
+    let dim = 3072usize;
+    let rows = 2usize;
+
+    let x = rand_bf16_vec(1, rows * dim, 0.8);
+    let w = rand_bf16_vec(2, dim, 0.8);
+    let w_norm = {
+        let mut v = rand_bf16_vec(3, dim, 0.5);
+        for i in 0..dim {
+            v[i] = f32_to_bf16_bits(1.0 + bf16_to_f32(v[i]) * 0.2);
+        }
+        v
+    };
+    let got = k.rms_norm_bf16(&x, &w_norm, rows, dim, 1e-5).unwrap();
+    let expect = ref_rms_norm(&x, &w_norm, rows, dim, 1e-5);
+    check_close_u16("rms_norm_bf16", &got, &expect, 0.03);
+
+    let b = rand_bf16_vec(4, dim, 0.3);
+    let xf = rand_f32_vec(1001, rows * dim, 0.8);
+    let got_f32n = k.rms_norm_f32_to_bf16(&xf, &w_norm, rows, dim, 1e-5).unwrap();
+    let expect_f32n = ref_rms_norm_f32_to_bf16(&xf, &w_norm, rows, dim, 1e-5);
+    check_close_u16("rms_norm_f32_to_bf16", &got_f32n, &expect_f32n, 0.03);
+
+    let got_ln = k.layer_norm_bf16(&x, &w, &b, rows, dim, 1e-6).unwrap();
+    let expect_ln = ref_layer_norm(&x, &w, &b, rows, dim, 1e-6);
+    check_close_u16("layer_norm_bf16", &got_ln, &expect_ln, 0.03);
+
+    let streams = rand_bf16_vec(5, rows * 3 * dim, 0.8);
+    let read_logit = [f32_to_bf16_bits(0.5), f32_to_bf16_bits(-1.2), f32_to_bf16_bits(1.7)];
+    let got_rr = k
+        .wide_residual_read_norm(&streams, &read_logit, &w_norm, rows, dim, 1e-5)
+        .unwrap();
+    let expect_rr = ref_wide_residual_read(&streams, &read_logit, &w_norm, rows, dim, 1e-5);
+    check_close_u16("wide_residual_read_norm", &got_rr, &expect_rr, 0.04);
+
+    let write_logit = [f32_to_bf16_bits(-0.7), f32_to_bf16_bits(0.2), f32_to_bf16_bits(1.1)];
+    let ret_logit = [f32_to_bf16_bits(0.9), f32_to_bf16_bits(-0.4), f32_to_bf16_bits(-1.5)];
+    let delta = rand_bf16_vec(6, rows * dim, 0.8);
+    let extra = rand_bf16_vec(7, rows * dim, 0.5);
+    for (label, extra_opt) in [("wide_residual_write", None), ("wide_residual_write_extra", Some(&extra[..]))] {
+        let got_rw = k
+            .wide_residual_write(
+                &streams,
+                &write_logit,
+                &ret_logit,
+                &delta,
+                extra_opt,
+                rows,
+                dim,
+                0.1,
+            )
+            .unwrap();
+        let expect_rw = ref_wide_residual_write(
+            &streams,
+            &write_logit,
+            &ret_logit,
+            &delta,
+            extra_opt,
+            rows,
+            dim,
+            0.1,
+        );
+        check_close_u16(label, &got_rw, &expect_rw, 0.04);
+    }
+
+    // Siphon-5090 exact FP32-stream wide residual read/write
+    let streams_f32 = rand_f32_vec(5001, rows * 3 * dim, 0.8);
+    let got_rrf = k
+        .wide_residual_read_norm_f32(&streams_f32, &read_logit, &w_norm, rows, dim, 1e-5)
+        .unwrap();
+    let expect_rrf = ref_wide_residual_read_f32(&streams_f32, &read_logit, &w_norm, rows, dim, 1e-5);
+    check_close_u16("wide_residual_read_norm_f32streams", &got_rrf, &expect_rrf, 0.04);
+    let got_rwf = k
+        .wide_residual_write_f32(
+            &streams_f32,
+            &write_logit,
+            &ret_logit,
+            &delta,
+            Some(&extra),
+            rows,
+            dim,
+            0.1,
+        )
+        .unwrap();
+    let expect_rwf = ref_wide_residual_write_f32(
+        &streams_f32,
+        &write_logit,
+        &ret_logit,
+        &delta,
+        Some(&extra),
+        rows,
+        dim,
+        0.1,
+    );
+    check_close_f32("wide_residual_write_f32streams", &got_rwf, &expect_rwf, 1e-4);
+
+    let mut vals_f = rand_f32_vec(8, 1024, 200.0);
+    vals_f[0] = 0.0;
+    vals_f[1] = 16.0;
+    vals_f[2] = -16.0;
+    vals_f[3] = 1e6;
+    let mut vals: Vec<u16> = vals_f.into_iter().map(f32_to_bf16_bits).collect();
+    let expect_cr = ref_clamped_relu2(&vals);
+    k.clamped_relu2_inplace(&mut vals).unwrap();
+    check_close_u16("clamped_relu2_inplace", &vals, &expect_cr, 0.0);
+
+    let embed = rand_bf16_vec(9, rows * dim, 0.8);
+    let target = rand_bf16_vec(10, rows * dim, 0.8);
+    let we = rand_bf16_vec(11, dim, 0.4);
+    let wh = rand_bf16_vec(12, dim, 0.4);
+    let got_mtp = k
+        .mtp_embed_concat_norm(&embed, &target, &we, &wh, rows, dim, 1e-5)
+        .unwrap();
+    let expect_mtp = ref_mtp_embed_concat(&embed, &target, &we, &wh, rows, dim, 1e-5);
+    check_close_u16("mtp_embed_concat_norm", &got_mtp, &expect_mtp, 0.03);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: dense INT8 + BF16 linear
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dense_int8_kernels_match_cpu_and_real_lm_head() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+
+    // Synthetic variants (tails included).
+    let (m, n, kk) = (5usize, 70usize, 300usize);
+    let w: Vec<i8> = {
+        let mut r = Rng::new(21);
+        (0..n * kk).map(|_| (r.range(-127, 127)) as i8).collect()
+    };
+    let scales: Vec<f32> = {
+        let mut r = Rng::new(22);
+        (0..n).map(|_| 0.001 + (r.f32().abs()) * 0.02).collect()
+    };
+    let x = rand_bf16_vec(23, m * kk, 0.8);
+    let expect = ref_int8_linear(&w, &scales, &x, m, n, kk);
+
+    let got_f32 = k.int8_gemv_f32(&w, &scales, &x, m, n, kk).unwrap();
+    check_close_f32("int8_gemv_f32", &got_f32, &expect, 2e-3);
+    let got_bf16 = k.int8_gemv_bf16(&w, &scales, &x, m, n, kk).unwrap();
+    let expect_bf16: Vec<u16> = expect.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    check_close_u16("int8_gemv_bf16", &got_bf16, &expect_bf16, 0.15);
+
+    let (m2, n2, k2) = (37usize, 70usize, 300usize);
+    let x2 = rand_bf16_vec(24, m2 * k2, 0.8);
+    let expect2 = ref_int8_linear(&w, &scales, &x2, m2, n2, k2);
+    let got_gf = k.int8_gemm_f32(&w, &scales, &x2, m2, n2, k2).unwrap();
+    check_close_f32("int8_gemm_f32", &got_gf, &expect2, 2e-3);
+    let got_gb = k.int8_gemm_bf16(&w, &scales, &x2, m2, n2, k2).unwrap();
+    let expect2_bf: Vec<u16> = expect2.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    check_close_u16("int8_gemm_bf16", &got_gb, &expect2_bf, 0.15);
+
+    // Real dense INT8 checkpoint tensor: layers.5.routed_expert_down_proj [768,3072].
+    let real_w_view = ckpt.tensor("layers.5.routed_expert_down_proj.weight").unwrap();
+    assert_eq!(real_w_view.dtype, Dtype::I8);
+    let real_w: &[i8] = unsafe {
+        std::slice::from_raw_parts(real_w_view.data.as_ptr() as *const i8, real_w_view.data.len())
+    };
+    let real_scales = tensor_f32(&ckpt, "layers.5.routed_expert_down_proj.int8_scale");
+    let real_x = rand_bf16_vec(25, 3072, 0.8);
+    let real_exp = ref_int8_linear(real_w, &real_scales, &real_x, 1, 768, 3072);
+    let got_real_bf16 = k.int8_gemv_bf16(real_w, &real_scales, &real_x, 1, 768, 3072).unwrap();
+    let real_exp_bf: Vec<u16> = real_exp.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    check_close_u16("int8_gemv_bf16_real_down_proj", &got_real_bf16, &real_exp_bf, 0.5);
+
+    // Real lm_head [262144,3072] F32-out via sparse BF16 input (all 262144 outputs checked).
+    let head_view = ckpt.tensor("output.weight").unwrap();
+    assert_eq!(head_view.shape, &[262144, 3072]);
+    let head_w: &[i8] = unsafe {
+        std::slice::from_raw_parts(head_view.data.as_ptr() as *const i8, head_view.data.len())
+    };
+    let head_scales = tensor_f32(&ckpt, "output.int8_scale");
+    let mut x_sparse = vec![0u16; 3072];
+    let k_col = 777usize;
+    x_sparse[k_col] = f32_to_bf16_bits(1.5);
+    let got_head = k.int8_gemv_f32(head_w, &head_scales, &x_sparse, 1, 262144, 3072).unwrap();
+    let mut head_err = 0f32;
+    for o in 0..262144usize {
+        let expect = (head_w[o * 3072 + k_col] as f32) * 1.5 * head_scales[o];
+        let e = (got_head[o] - expect).abs();
+        if e > head_err {
+            head_err = e;
+        }
+    }
+    println!("KERNEL int8_gemv_f32_lm_head_sparse max_abs_err={head_err:.6e}");
+    assert!(head_err < 1e-4, "lm_head sparse error {head_err}");
+}
+
+#[test]
+fn dense_bf16_kernels_match_cpu_and_real_gate() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+
+    let (m, n, kk) = (5usize, 70usize, 300usize);
+    let w = rand_bf16_vec(31, n * kk, 0.8);
+    let x = rand_bf16_vec(32, m * kk, 0.8);
+    let expect = ref_bf16_linear(&w, &x, m, n, kk);
+    let got_f32 = k.bf16_gemv_f32(&w, &x, m, n, kk).unwrap();
+    check_close_f32("bf16_gemv_f32", &got_f32, &expect, 2e-3);
+    let got_bf16 = k.bf16_gemv_bf16(&w, &x, m, n, kk).unwrap();
+    let expect_bf: Vec<u16> = expect.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    check_close_u16("bf16_gemv_bf16", &got_bf16, &expect_bf, 0.15);
+
+    let (m2, n2, k2) = (37usize, 70usize, 300usize);
+    let x2 = rand_bf16_vec(33, m2 * k2, 0.8);
+    let expect2 = ref_bf16_linear(&w, &x2, m2, n2, k2);
+    let got_gf = k.bf16_gemm_f32(&w, &x2, m2, n2, k2).unwrap();
+    check_close_f32("bf16_gemm_f32", &got_gf, &expect2, 2e-3);
+    let got_gb = k.bf16_gemm_bf16(&w, &x2, m2, n2, k2).unwrap();
+    let expect2_bf: Vec<u16> = expect2.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    check_close_u16("bf16_gemm_bf16", &got_gb, &expect2_bf, 0.15);
+
+    // Real gate [512,3072] BF16 -> F32 logits.
+    let gate = tensor_u16(&ckpt, "layers.5.gate.weight");
+    let xg = rand_bf16_vec(34, 3072, 0.8);
+    let expect_gate = ref_bf16_linear(&gate, &xg, 1, 512, 3072);
+    let got_gate = k.bf16_gemv_f32(&gate, &xg, 1, 512, 3072).unwrap();
+    check_close_f32("bf16_gemv_f32_real_gate", &got_gate, &expect_gate, 2e-2);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: MoE router / fwht / real expert weights
+// ---------------------------------------------------------------------------
+
+#[test]
+fn moe_router_top10_matches_cpu() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let gate = tensor_u16(&ckpt, "layers.5.gate.weight");
+    let biases = tensor_f32(&ckpt, "layers.5.router_biases");
+    let m = 2usize;
+    let x_sc = rand_bf16_vec(41, m * 3072, 0.6);
+    let (ids, weights, counters) = k.moe_router_top10(&gate, &biases, &x_sc, m, 5, 3.16).unwrap();
+    let (ref_ids, ref_weights) = ref_router(&gate, &biases, &x_sc, m, 3.16);
+    let mut id_mismatch = 0usize;
+    for i in 0..m * 10 {
+        if ids[i] != ref_ids[i] {
+            id_mismatch += 1;
+            println!("router mismatch token {} slot {} got {} ref {}", i / 10, i % 10, ids[i], ref_ids[i]);
+        }
+    }
+    let werr = max_abs_err_f32(&weights, &ref_weights);
+    println!("KERNEL moe_router_top10 max_abs_err={werr:.6e} id_mismatches={id_mismatch}");
+    assert_eq!(id_mismatch, 0, "router top10 ids mismatch");
+    assert!(werr < 1e-4, "router weight error {werr}");
+    // hit counters
+    let mut expect_counts = vec![0u32; 28 * 512];
+    for &id in &ref_ids {
+        expect_counts[5 * 512 + id as usize] += 1;
+    }
+    assert_eq!(counters, expect_counts, "router hit counters");
+}
+
+#[test]
+fn fwht_256_vec_matches_cpu() {
+    let (_g, k) = with_gpu();
+    let rows = 3usize;
+    let dim = 768usize;
+    let x = rand_bf16_vec(51, rows * dim, 1.0);
+    let got = k.fwht_256_vec(&x, rows, dim).unwrap();
+    let expect = ref_fwht_vec(&x, rows, dim);
+    check_close_f32("fwht_256_vec", &got, &expect, 1e-4);
+}
+
+#[test]
+fn moe_w1_absvq4d256_real_expert_matches_cpu() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let rec7 = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let rec8 = load_expert_record(&ckpt, "layers.5.experts", 8);
+    assert_eq!(rec7.w1_weight_len, 4096 * 288);
+    assert_eq!(rec7.bytes.len(), 1_818_624);
+    assert_eq!(rec7.w2_scale_len, 768 * 16 * 2);
+
+    let z = rand_bf16_vec(61, 768, 0.4);
+    let z_rot = ref_fwht_vec(&z, 1, 768);
+    let got = k.moe_w1_absvq4d256_single(&z_rot, &rec7.bytes).unwrap();
+    let expect = ref_w1_absvq4d(&z, &rec7.bytes);
+    check_close_f32("moe_w1_absvq4d256_single_real", &got, &expect, 0.15);
+
+    // multi-expert/multi-token pointer array consistency
+    let r7 = k.upload_u8(&rec7.bytes).unwrap();
+    let r8 = k.upload_u8(&rec8.bytes).unwrap();
+    let z_tok2 = rand_bf16_vec(62, 768, 0.4);
+    let z0 = ref_fwht_vec(&z, 1, 768);
+    let z1 = ref_fwht_vec(&z_tok2, 1, 768);
+    let mut z_both = Vec::with_capacity(2 * 768);
+    z_both.extend_from_slice(&z0);
+    z_both.extend_from_slice(&z1);
+    let records = [&r7, &r8, &r7, &r8];
+    let got_multi = k.moe_w1_absvq4d256_multi(&z_both, &records, 2, 2).unwrap();
+    // Reference from single-expert kernel (whose math is checked above against CPU).
+    let s7_z0 = k.moe_w1_absvq4d256_single(&z0, &rec7.bytes).unwrap();
+    let s8_z0 = k.moe_w1_absvq4d256_single(&z0, &rec8.bytes).unwrap();
+    let s7_z1 = k.moe_w1_absvq4d256_single(&z1, &rec7.bytes).unwrap();
+    let s8_z1 = k.moe_w1_absvq4d256_single(&z1, &rec8.bytes).unwrap();
+    let mut expect_multi = Vec::new();
+    for tok in [&s7_z0, &s8_z0, &s7_z1, &s8_z1] {
+        expect_multi.extend_from_slice(tok);
+    }
+    let merr = max_abs_err_f32(&got_multi, &expect_multi);
+    println!("KERNEL moe_w1_absvq4d256_multi max_abs_err={merr:.6e}");
+    assert!(merr <= 1e-4, "multi mismatch {merr}");
+}
+
+#[test]
+fn moe_w1_mxfp4_real_expert_and_omma_match_cpu() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let rec3 = load_expert_record(&ckpt, "layers.23.experts", 3);
+    let rec4 = load_expert_record(&ckpt, "layers.23.experts", 4);
+    assert_eq!(rec3.w1_weight_len, 4096 * 384);
+    assert_eq!(rec3.bytes.len(), 2_285_568);
+
+    // Exact warp GEMV path vs CPU dequant reference
+    let z = rand_bf16_vec(71, 768, 0.4);
+    let zf = bf16_to_f32_vec(&z);
+    let got = k.moe_w1_mxfp4_single(&z, &rec3.bytes).unwrap();
+    let expect = ref_w1_mxfp4(&zf, &rec3.bytes);
+    check_close_f32("moe_w1_mxfp4_single_real", &got, &expect, 0.15);
+
+    // multi pointer array
+    let r3 = k.upload_u8(&rec3.bytes).unwrap();
+    let r4 = k.upload_u8(&rec4.bytes).unwrap();
+    let z2 = rand_bf16_vec(72, 768, 0.4);
+    let mut z_both = Vec::with_capacity(2 * 768);
+    z_both.extend_from_slice(&z);
+    z_both.extend_from_slice(&z2);
+    let records = [&r3, &r4, &r3, &r4];
+    let got_multi = k.moe_w1_mxfp4_multi(&z_both, &records, 2, 2).unwrap();
+    let s3_z0 = k.moe_w1_mxfp4_single(&z, &rec3.bytes).unwrap();
+    let s4_z0 = k.moe_w1_mxfp4_single(&z, &rec4.bytes).unwrap();
+    let s3_z1 = k.moe_w1_mxfp4_single(&z2, &rec3.bytes).unwrap();
+    let s4_z1 = k.moe_w1_mxfp4_single(&z2, &rec4.bytes).unwrap();
+    let mut expect_multi = Vec::new();
+    for tok in [&s3_z0, &s4_z0, &s3_z1, &s4_z1] {
+        expect_multi.extend_from_slice(tok);
+    }
+    let merr = max_abs_err_f32(&got_multi, &expect_multi);
+    println!("KERNEL moe_w1_mxfp4_multi max_abs_err={merr:.6e}");
+    assert!(merr <= 1e-4, "mxfp4 multi mismatch {merr}");
+
+    // OMMA.SF path for M=4 with MXFP4-exact activations (amax = 6*2^0 per 32-block)
+    let m = 4usize;
+    let mut rng = Rng::new(73);
+    let mut z_bf = vec![0u16; m * 768];
+    for blk in 0..(m * 768 / 32) {
+        let mut vals = [0f32; 32];
+        for j in 0..32 {
+            let nib = if j == 0 {
+                if rng.next_u32() & 1 == 0 { 7u8 } else { 15u8 } // +/-6.0 guarantees amax=6
+            } else {
+                rng.u8() & 0x0f
+            };
+            vals[j] = e2m1_decode_nibble(nib);
+        }
+        for j in 0..32 {
+            z_bf[blk * 32 + j] = f32_to_bf16_bits(vals[j]);
+        }
+    }
+    let (bq, bs) = k.mxfp4_quantize_vec(&z_bf, m, 768).unwrap();
+    // verify quantizer recovers exact values for this constructed input
+    let mut deq_err = 0f32;
+    for blk in 0..m * 24usize {
+        let scale = if bs[blk] == 0 { 0.0 } else { f32::from_bits((bs[blk] as u32) << 23) };
+        for j in 0..16 {
+            let byte = bq[blk * 16 + j];
+            let v0 = e2m1_decode_nibble(byte & 0xf) * scale;
+            let v1 = e2m1_decode_nibble(byte >> 4) * scale;
+            let idx0 = blk * 32 + 2 * j;
+            let idx1 = idx0 + 1;
+            deq_err = deq_err
+                .max((v0 - bf16_to_f32(z_bf[idx0])).abs())
+                .max((v1 - bf16_to_f32(z_bf[idx1])).abs());
+        }
+    }
+    println!("KERNEL mxfp4_quantize_vec_exact max_abs_err={deq_err:.6e}");
+    assert!(deq_err < 1e-6, "mxfp4 quantize not exact on constructed input: {deq_err}");
+
+    let got_omma = k.moe_w1_mxfp4_omma(&z_bf, &rec3.bytes).unwrap();
+    let mut expect_omma = Vec::with_capacity(m * 4096);
+    for mi in 0..m {
+        let zf_row = bf16_to_f32_vec(&z_bf[mi * 768..(mi + 1) * 768]);
+        expect_omma.extend_from_slice(&ref_w1_mxfp4(&zf_row, &rec3.bytes));
+    }
+    check_close_f32("moe_w1_mxfp4_omma_M4_real", &got_omma, &expect_omma, 0.2);
+}
+
+#[test]
+fn moe_w1_absvq8d256_mtp_real_expert_matches_cpu() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let rec5 = load_expert_record(&ckpt, "mtp_layers.0.experts", 5);
+    assert_eq!(rec5.w1_weight_len, 4096 * 192);
+    let z = rand_bf16_vec(81, 768, 0.4);
+    let z_rot = ref_fwht_vec(&z, 1, 768);
+    let got = k.moe_w1_absvq8d256_single(&z_rot, &rec5.bytes).unwrap();
+    let expect = ref_w1_absvq8d256(&z, &rec5.bytes);
+    check_close_f32("moe_w1_absvq8d256_single_real_mtp", &got, &expect, 0.15);
+
+    let rec6 = load_expert_record(&ckpt, "mtp_layers.0.experts", 6);
+    let r5 = k.upload_u8(&rec5.bytes).unwrap();
+    let r6 = k.upload_u8(&rec6.bytes).unwrap();
+    let records = [&r5, &r6];
+    let got_multi = k.moe_w1_absvq8d256_multi(&z_rot, &records, 1, 2).unwrap();
+    let s5 = k.moe_w1_absvq8d256_single(&z_rot, &rec5.bytes).unwrap();
+    let s6 = k.moe_w1_absvq8d256_single(&z_rot, &rec6.bytes).unwrap();
+    let mut expect_multi = Vec::new();
+    expect_multi.extend_from_slice(&s5);
+    expect_multi.extend_from_slice(&s6);
+    let merr = max_abs_err_f32(&got_multi, &expect_multi);
+    println!("KERNEL moe_w1_absvq8d256_multi max_abs_err={merr:.6e}");
+    assert!(merr <= 1e-4);
+}
+
+#[test]
+fn moe_w2_absvq8d16_real_expert_matches_cpu() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let rec7 = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let z = rand_bf16_vec(91, 768, 0.4);
+    let z_rot = ref_fwht_vec(&z, 1, 768);
+    let h_rot = k.moe_w1_absvq4d256_single(&z_rot, &rec7.bytes).unwrap();
+
+    let r7 = k.upload_u8(&rec7.bytes).unwrap();
+    let mut z_out = vec![0f32; 768];
+    k.moe_w2_absvq8d16_accum(
+        &h_rot,
+        &r7,
+        rec7.w2_weight_off(),
+        rec7.w2_scale_off(),
+        1.0,
+        &mut z_out,
+    )
+    .unwrap();
+    let expect = ref_w2_absvq8d16(&h_rot, &rec7, 1.0);
+    check_close_f32("moe_w2_absvq8d16_accum_real", &z_out, &expect, 0.1);
+
+    // multi-expert accumulation into existing z_out
+    let mut z_seed: Vec<f32> = rand_f32_vec(92, 768, 0.5);
+    let mut z_multi = z_seed.clone();
+    k.moe_w2_absvq8d16_accum_multi(
+        &[&h_rot, &h_rot],
+        &[&r7, &r7],
+        &[0.6, 0.4],
+        rec7.w2_weight_off(),
+        rec7.w2_scale_off(),
+        &mut z_multi,
+        true,
+    )
+    .unwrap();
+    for i in 0..768 {
+        z_seed[i] += expect[i];
+    }
+    let merr = max_abs_err_f32(&z_multi, &z_seed);
+    println!("KERNEL moe_w2_absvq8d16_accum_multi max_abs_err={merr:.6e}");
+    assert!(merr < 0.1, "w2 multi mismatch {merr}");
+}
+// ---------------------------------------------------------------------------
+// GDP references + tests
+// ---------------------------------------------------------------------------
+
+fn ref_gdp_conv(
+    x: &[u16],
+    w: &[u16],
+    rows: usize,
+    channels: usize,
+) -> (Vec<u16>, Vec<f32>, Vec<f32>) {
+    let mut out = vec![0u16; rows * channels];
+    let mut state = vec![0f32; channels * 3];
+    let mut snaps = vec![0f32; rows * channels * 3];
+    for c in 0..channels {
+        let w0 = bf16_to_f32(w[c * 4]);
+        let w1 = bf16_to_f32(w[c * 4 + 1]);
+        let w2 = bf16_to_f32(w[c * 4 + 2]);
+        let w3 = bf16_to_f32(w[c * 4 + 3]);
+        let mut s0 = 0f32;
+        let mut s1 = 0f32;
+        let mut s2 = 0f32;
+        for t in 0..rows {
+            let xv = bf16_to_f32(x[t * channels + c]);
+            let mut y = s0 * w0;
+            y = s1.mul_add(w1, y);
+            y = s2.mul_add(w2, y);
+            y = xv.mul_add(w3, y);
+            let z = y / (1.0f32 + (-y).exp());
+            out[t * channels + c] = f32_to_bf16_bits(z);
+            s0 = s1;
+            s1 = s2;
+            s2 = xv;
+            snaps[(t * channels + c) * 3] = s0;
+            snaps[(t * channels + c) * 3 + 1] = s1;
+            snaps[(t * channels + c) * 3 + 2] = s2;
+        }
+        state[c * 3] = s0;
+        state[c * 3 + 1] = s1;
+        state[c * 3 + 2] = s2;
+    }
+    (out, state, snaps)
+}
+
+fn softplus_cpu(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0f32 + x.exp()).ln()
+    }
+}
+
+fn ref_gdp_delta(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    gate_raw: &[u16],
+    decay: &[f32],
+    beta: &[f32],
+    a_log: &[u16],
+    dt_bias: &[u16],
+    o_norm: &[u16],
+    rows: usize,
+) -> (Vec<u16>, Vec<f32>, Vec<f32>) {
+    const HEADS: usize = 24;
+    const DQK: usize = 128;
+    const DV: usize = 64;
+    const NR: usize = 3;
+    let mut state = vec![0f32; HEADS * DV * DQK];
+    let mut snaps = vec![0f32; rows * HEADS * DV * DQK];
+    let mut out = vec![0u16; rows * HEADS * DV];
+    let qscale = 1.0f32 / (128.0f32).sqrt();
+
+    for h in 0..HEADS {
+        let a_val = bf16_to_f32(a_log[h]);
+        let dtb = bf16_to_f32(dt_bias[h]);
+        let s_base = h * DV * DQK;
+        for m in 0..rows {
+            let qoff = (m * HEADS + h) * DQK;
+            let koff = ((m * HEADS + h) * NR) * DQK;
+            let voff = ((m * HEADS + h) * NR) * DV;
+            let goff = (m * HEADS + h) * DV;
+            let mut qhat = [0f32; DQK];
+            let mut qsum = 0f32;
+            for d in 0..DQK {
+                let x = bf16_to_f32(q[qoff + d]);
+                qhat[d] = x;
+                qsum += x * x;
+            }
+            let qinv = 1.0f32 / (qsum + 1e-6).sqrt();
+            for d in 0..DQK {
+                qhat[d] = qhat[d] * qinv * qscale;
+            }
+            let mut khat = [[0f32; DQK]; NR];
+            for r in 0..NR {
+                let mut ks = 0f32;
+                for d in 0..DQK {
+                    let x = bf16_to_f32(k[koff + r * DQK + d]);
+                    khat[r][d] = x;
+                    ks += x * x;
+                }
+                let kinv = 1.0f32 / (ks + 1e-6).sqrt();
+                for d in 0..DQK {
+                    khat[r][d] *= kinv;
+                }
+            }
+            let sp = softplus_cpu(decay[m * HEADS + h] + dtb);
+            let g_h = (-a_val.exp() * sp).exp();
+            let beta_m = &beta[(m * HEADS + h) * NR..(m * HEADS + h + 1) * NR];
+            for r in 0..NR {
+                for idx in 0..DV * DQK {
+                    state[s_base + idx] *= g_h;
+                }
+                let mut dvec = [0f32; DV];
+                for row in 0..DV {
+                    let mut acc = 0f32;
+                    for col in 0..DQK {
+                        acc += state[s_base + row * DQK + col] * khat[r][col];
+                    }
+                    dvec[row] = acc;
+                }
+                let mut cvec = [0f32; DV];
+                let beta_r = 1.0f32 / (1.0f32 + (-beta_m[r]).exp());
+                for row in 0..DV {
+                    let vv = bf16_to_f32(v[voff + r * DV + row]);
+                    cvec[row] = beta_r * (vv - dvec[row]);
+                }
+                for row in 0..DV {
+                    for col in 0..DQK {
+                        state[s_base + row * DQK + col] += cvec[row] * khat[r][col];
+                    }
+                }
+            }
+            let mut yt = [0f32; DV];
+            for row in 0..DV {
+                let mut acc = 0f32;
+                for col in 0..DQK {
+                    acc += state[s_base + row * DQK + col] * qhat[col];
+                }
+                let gr = bf16_to_f32(gate_raw[goff + row]);
+                let silu = gr / (1.0f32 + (-gr).exp());
+                yt[row] = acc * silu;
+            }
+            let mut ss = 0f32;
+            for row in 0..DV {
+                ss += yt[row] * yt[row];
+            }
+            let inv = 1.0f32 / (ss / DV as f32 + 1e-5).sqrt();
+            for row in 0..DV {
+                let onw = bf16_to_f32(o_norm[h * DV + row]);
+                out[(m * HEADS + h) * DV + row] = f32_to_bf16_bits((yt[row] * inv) * onw);
+            }
+            let snap_base = (m * HEADS + h) * DV * DQK;
+            snaps[snap_base..snap_base + DV * DQK]
+                .copy_from_slice(&state[s_base..s_base + DV * DQK]);
+        }
+    }
+    (out, state, snaps)
+}
+
+#[test]
+fn gdp_conv1d_silu_matches_cpu_with_real_weights_and_snapshots() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let qw = tensor_u16(&ckpt, "layers.4.attention.q_conv1d.weight");
+    let kw = tensor_u16(&ckpt, "layers.4.attention.k_conv1d.weight");
+    let vw = tensor_u16(&ckpt, "layers.4.attention.v_conv1d.weight");
+    let mut conv_w = Vec::with_capacity(16896 * 4);
+    conv_w.extend_from_slice(&qw);
+    conv_w.extend_from_slice(&kw);
+    conv_w.extend_from_slice(&vw);
+    assert_eq!(conv_w.len(), 16896 * 4);
+
+    let rows = 3usize;
+    let c = 16896usize;
+    let x = rand_bf16_vec(101, rows * c, 0.8);
+    let mut state = vec![0f32; c * 3];
+    let mut snapshots = vec![0f32; rows * c * 3];
+    let got = k
+        .gdp_conv1d_silu(&x, &conv_w, &mut state, Some(&mut snapshots), rows, c)
+        .unwrap();
+    let (exp_out, exp_state, exp_snaps) = ref_gdp_conv(&x, &conv_w, rows, c);
+    check_close_u16("gdp_conv1d_silu", &got, &exp_out, 0.03);
+    let serr = max_abs_err_f32(&state, &exp_state);
+    let snperr = max_abs_err_f32(&snapshots, &exp_snaps);
+    println!("KERNEL gdp_conv1d_state max_abs_err={serr:.6e}");
+    println!("KERNEL gdp_conv1d_snapshots max_abs_err={snperr:.6e}");
+    assert!(serr < 1e-4, "conv state err {serr}");
+    assert!(snperr < 1e-4, "conv snapshot err {snperr}");
+
+    // snapshot / restore GPU copy kernels
+    let snap = k.gdp_state_snapshot(&state).unwrap();
+    let restored = k.gdp_state_restore(&snap).unwrap();
+    let err = max_abs_err_f32(&restored, &state);
+    println!("KERNEL gdp_state_snapshot_restore max_abs_err={err:.6e}");
+    assert_eq!(err, 0.0);
+}
+
+#[test]
+fn gdp_delta_h3_gate_norm_matches_cpu_with_real_gdp_params() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let a_log = tensor_u16(&ckpt, "layers.4.attention.decay.A_log");
+    let dt_bias = tensor_u16(&ckpt, "layers.4.attention.decay.dt_bias");
+    let o_norm = tensor_u16(&ckpt, "layers.4.attention.o_norm.weight");
+
+    let rows = 2usize;
+    let q = rand_bf16_vec(111, rows * 24 * 128, 0.5);
+    let kk = rand_bf16_vec(112, rows * 24 * 3 * 128, 0.5);
+    let v = rand_bf16_vec(113, rows * 24 * 3 * 64, 0.5);
+    let gate_raw = rand_bf16_vec(114, rows * 24 * 64, 0.8);
+    let decay: Vec<f32> = rand_f32_vec(115, rows * 24, 1.0);
+    // raw w_beta projection logits; sigmoid applied inside the kernel
+    let beta = rand_f32_vec(116, rows * 24 * 3, 2.0);
+    let mut state = vec![0f32; 24 * 64 * 128];
+    let mut snapshots = vec![0f32; rows * 24 * 64 * 128];
+    let got = k
+        .gdp_delta_h3_gate_norm(
+            &q,
+            &kk,
+            &v,
+            &gate_raw,
+            &decay,
+            &beta,
+            &a_log,
+            &dt_bias,
+            &o_norm,
+            &mut state,
+            Some(&mut snapshots),
+            rows,
+        )
+        .unwrap();
+    let (exp_out, exp_state, exp_snaps) = ref_gdp_delta(
+        &q, &kk, &v, &gate_raw, &decay, &beta, &a_log, &dt_bias, &o_norm, rows,
+    );
+    check_close_u16("gdp_delta_h3_gate_norm", &got, &exp_out, 0.03);
+    let serr = max_abs_err_f32(&state, &exp_state);
+    let snperr = max_abs_err_f32(&snapshots, &exp_snaps);
+    println!("KERNEL gdp_delta_state max_abs_err={serr:.6e}");
+    println!("KERNEL gdp_delta_snapshots max_abs_err={snperr:.6e}");
+    assert!(serr < 2e-3, "gdp state err {serr}");
+    assert!(snperr < 2e-3, "gdp snapshot err {snperr}");
+}
+
+// ---------------------------------------------------------------------------
+// DSA references + tests
+// ---------------------------------------------------------------------------
+
+fn ref_nvfp4_encode_256(x: &[u16]) -> (Vec<u8>, Vec<u16>) {
+    assert_eq!(x.len(), 256);
+    let mut q = vec![0u8; 128];
+    let mut s = vec![0u16; 16];
+    for blk in 0..16 {
+        let mut amax = 0f32;
+        let mut vals = [0f32; 16];
+        for j in 0..16 {
+            vals[j] = bf16_to_f32(x[blk * 16 + j]);
+            amax = amax.max(vals[j].abs());
+        }
+        let sc_h = f32_to_f16_bits(amax * (1.0 / 6.0));
+        let sc = f16_to_f32(sc_h);
+        let inv = if sc > 1e-12 { 1.0 / sc } else { 0.0 };
+        s[blk] = sc_h;
+        for j in 0..16 {
+            let nib = e2m1_encode_nibble(vals[j] * inv);
+            if j % 2 == 0 {
+                q[blk * 8 + j / 2] |= nib & 0x0f;
+            } else {
+                q[blk * 8 + j / 2] |= (nib & 0x0f) << 4;
+            }
+        }
+    }
+    (q, s)
+}
+
+fn dequant_nvfp4_row(q: &[u8], s: &[u16]) -> Vec<f32> {
+    let mut out = vec![0f32; 256];
+    for d in 0..256 {
+        let byte = q[d / 2];
+        let nib = if d % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+        let sc = f16_to_f32(s[d / 16]);
+        out[d] = e2m1_decode_nibble(nib) * sc;
+    }
+    out
+}
+
+fn ref_indexer_k(kw: &[u16], w: &[u16], b: &[u16]) -> (Vec<u8>, f32) {
+    let mut mean = 0f32;
+    for d in 0..128 {
+        mean += bf16_to_f32(kw[d]);
+    }
+    mean /= 128.0;
+    let mut var = 0f32;
+    for d in 0..128 {
+        let t = bf16_to_f32(kw[d]) - mean;
+        var += t * t;
+    }
+    let inv = 1.0 / (var / 128.0 + 1e-6).sqrt();
+    let mut y = vec![0f32; 128];
+    let mut amax = 0f32;
+    for d in 0..128 {
+        let v = ((bf16_to_f32(kw[d]) - mean) * inv) * bf16_to_f32(w[d]) + bf16_to_f32(b[d]);
+        y[d] = v;
+        amax = amax.max(v.abs());
+    }
+    let sc = (amax * 0.002232143f32).max(1e-12);
+    let bytes: Vec<u8> = y.iter().map(|&v| f32_to_fp8_e4m3(v / sc)).collect();
+    (bytes, sc)
+}
+
+fn ref_indexer_scores(
+    q_idx: &[u16],
+    w_h: &[u16],
+    k_cache: &[u8],
+    n_keys: usize,
+    q_pos: usize,
+) -> Vec<f32> {
+    let wscale = 1.0f32 / (512.0f32).sqrt();
+    let mut out = vec![0f32; n_keys];
+    for j in 0..n_keys {
+        if j == q_pos {
+            out[j] = f32::MAX;
+            continue;
+        }
+        if j > q_pos {
+            out[j] = f32::NEG_INFINITY;
+            continue;
+        }
+        let row = &k_cache[j * 132..(j + 1) * 132];
+        let kscale = f32::from_le_bytes(row[128..132].try_into().unwrap());
+        let mut acc = 0f32;
+        for h in 0..4 {
+            let mut dot = 0f32;
+            for d in 0..128 {
+                dot += bf16_to_f32(q_idx[h * 128 + d]) * fp8_e4m3_to_f32(row[d]);
+            }
+            let r = dot.max(0.0);
+            acc += bf16_to_f32(w_h[h]) * r;
+        }
+        out[j] = acc * wscale * kscale;
+    }
+    out
+}
+
+fn ref_attn_nvfp4(
+    q: &[u16],
+    k_q: &[u8],
+    k_s: &[u16],
+    v_q: &[u8],
+    v_s: &[u16],
+    indices: Option<&[i32]>,
+    n_attend: usize,
+) -> Vec<u16> {
+    let mut out = vec![0u16; 16 * 256];
+    for h in 0..16 {
+        let qf: Vec<f32> = bf16_to_f32_vec(&q[h * 256..(h + 1) * 256]);
+        let mut scores = Vec::with_capacity(n_attend);
+        let mut ks = Vec::with_capacity(n_attend);
+        let mut vs = Vec::with_capacity(n_attend);
+        for a in 0..n_attend {
+            let pos = indices.map_or(a, |idx| idx[a] as usize);
+            let kd = dequant_nvfp4_row(&k_q[pos * 128..(pos + 1) * 128], &k_s[pos * 16..(pos + 1) * 16]);
+            let vd = dequant_nvfp4_row(&v_q[pos * 128..(pos + 1) * 128], &v_s[pos * 16..(pos + 1) * 16]);
+            let mut dot = 0f32;
+            for d in 0..256 {
+                dot += qf[d] * kd[d];
+            }
+            scores.push(dot * 0.0625);
+            ks.push(());
+            vs.push(vd);
+        }
+        let _ = ks;
+        let mut m = f32::NEG_INFINITY;
+        for &s in &scores {
+            m = m.max(s);
+        }
+        let mut l = 0f32;
+        let mut acc = vec![0f32; 256];
+        for (i, &s) in scores.iter().enumerate() {
+            let p = (s - m).exp();
+            l += p;
+            for d in 0..256 {
+                acc[d] += p * vs[i][d];
+            }
+        }
+        for d in 0..256 {
+            out[h * 256 + d] = f32_to_bf16_bits(acc[d] / l);
+        }
+    }
+    out
+}
+
+#[test]
+fn dsa_kv_append_nvfp4_matches_cpu() {
+    let (_g, k) = with_gpu();
+    let rows = 3usize;
+    let cap = 6usize;
+    let k_in = rand_bf16_vec(121, rows * 256, 1.5);
+    let v_in = rand_bf16_vec(122, rows * 256, 1.5);
+    let mut k_q = vec![0xAAu8; cap * 128];
+    let mut k_s = vec![0x1234u16; cap * 16];
+    let mut v_q = vec![0x55u8; cap * 128];
+    let mut v_s = vec![0x4321u16; cap * 16];
+    let pos0 = 1usize;
+    k.dsa_kv_append_nvfp4(
+        &k_in, &v_in, &mut k_q, &mut k_s, &mut v_q, &mut v_s, pos0, rows,
+    )
+    .unwrap();
+    let mut err = 0f32;
+    for r in 0..rows {
+        let (rq, rs) = ref_nvfp4_encode_256(&k_in[r * 256..(r + 1) * 256]);
+        let (rqv, rsv) = ref_nvfp4_encode_256(&v_in[r * 256..(r + 1) * 256]);
+        let pos = pos0 + r;
+        assert_eq!(&k_q[pos * 128..(pos + 1) * 128], &rq[..], "k_q row {r}");
+        assert_eq!(&k_s[pos * 16..(pos + 1) * 16], &rs[..], "k_s row {r}");
+        assert_eq!(&v_q[pos * 128..(pos + 1) * 128], &rqv[..], "v_q row {r}");
+        assert_eq!(&v_s[pos * 16..(pos + 1) * 16], &rsv[..], "v_s row {r}");
+        for d in 0..256 {
+            err = err.max((dequant_nvfp4_row(&rq, &rs)[d] - bf16_to_f32(k_in[r * 256 + d])).abs());
+        }
+    }
+    // untouched position remains intact
+    assert_eq!(&k_q[0..128], &vec![0xAAu8; 128][..]);
+    println!("KERNEL dsa_kv_append_nvfp4 max_abs_err=0.000000e0 (bytes exact; quantization abs err={err:.6e})");
+}
+
+#[test]
+fn dsa_indexer_k_append_and_scores_match_cpu() {
+    let (_g, k) = with_gpu();
+    let dir = ckpt_dir();
+    let ckpt = Checkpoint::open(&dir).expect("open checkpoint");
+    let k_norm_w = tensor_u16(&ckpt, "layers.5.attention.indexer.k_norm.weight");
+    let k_norm_b = tensor_u16(&ckpt, "layers.5.attention.indexer.k_norm.bias");
+
+    let rows = 3usize;
+    let cap = 5usize;
+    let kw = rand_bf16_vec(131, rows * 132, 1.0);
+    let mut k_cache = vec![0xEEu8; cap * 132];
+    let pos0 = 1usize;
+    k.dsa_indexer_k_append_fp8(&kw, &k_norm_w, &k_norm_b, &mut k_cache, pos0, rows)
+        .unwrap();
+    let mut max_deq_err = 0f32;
+    let mut max_scale_err = 0f32;
+    for r in 0..rows {
+        let (rb, rsc) = ref_indexer_k(
+            &kw[r * 132..r * 132 + 128],
+            &k_norm_w,
+            &k_norm_b,
+        );
+        let pos = pos0 + r;
+        let row = &k_cache[pos * 132..(pos + 1) * 132];
+        let got_sc = f32::from_le_bytes(row[128..132].try_into().unwrap());
+        let serr = (got_sc - rsc).abs();
+        max_scale_err = max_scale_err.max(serr);
+        let mut byte_mismatch = 0usize;
+        for d in 0..128 {
+            if row[d] != rb[d] {
+                byte_mismatch += 1;
+            }
+            let got_v = fp8_e4m3_to_f32(row[d]) * got_sc;
+            let ref_v = fp8_e4m3_to_f32(rb[d]) * rsc;
+            max_deq_err = max_deq_err.max((got_v - ref_v).abs());
+        }
+        assert_eq!(byte_mismatch, 0, "indexer cache byte mismatch row {r}");
+    }
+    println!(
+        "KERNEL dsa_indexer_k_append_fp8 max_abs_err={max_deq_err:.6e} (bytes exact, scale_err={max_scale_err:.3e})"
+    );
+    assert!(max_deq_err < 1e-2);
+
+    // Scores from packed 132-byte cached FP8 key rows
+    let q_idx = rand_bf16_vec(132, 4 * 128, 1.0);
+    let w_h = rand_bf16_vec(133, 4, 1.0);
+    let n_keys = 7usize;
+    let mut k_rows = vec![0u8; n_keys * 132];
+    for j in 0..n_keys {
+        let src = pos0 + (j % rows);
+        k_rows[j * 132..(j + 1) * 132].copy_from_slice(&k_cache[src * 132..(src + 1) * 132]);
+        let old_sc = f32::from_le_bytes(k_rows[j * 132 + 128..j * 132 + 132].try_into().unwrap());
+        let new_sc = old_sc * (1.0 + 0.01 * j as f32);
+        k_rows[j * 132 + 128..j * 132 + 132].copy_from_slice(&new_sc.to_le_bytes());
+    }
+    let q_pos = n_keys - 1;
+    let got_scores = k
+        .dsa_indexer_scores_fp8(&q_idx, &w_h, &k_rows, n_keys, q_pos)
+        .unwrap();
+    let exp_scores = ref_indexer_scores(&q_idx, &w_h, &k_rows, n_keys, q_pos);
+    assert_eq!(got_scores[q_pos], f32::MAX);
+    check_close_f32("dsa_indexer_scores_fp8", &got_scores, &exp_scores, 1e-3);
+}
+
+#[test]
+fn dsa_indexer_topk2048_is_exact() {
+    let (_g, k) = with_gpu();
+    let n_keys = 2100usize;
+    let topk = 2048usize;
+    let mut rng = Rng::new(141);
+    let mut scores: Vec<f32> = (0..n_keys).map(|_| rng.f32() * 10.0).collect();
+    // include exact duplicates around the threshold and self=FLT_MAX
+    scores[1300] = scores[1299];
+    scores[n_keys - 1] = f32::MAX;
+    let got = k.dsa_indexer_topk2048(&scores, topk).unwrap();
+    assert_eq!(got.len(), topk);
+    let mut uniq = BTreeSet::new();
+    for &i in &got {
+        assert!(i >= 0 && (i as usize) < n_keys, "index out of range {i}");
+        assert!(uniq.insert(i), "duplicate index {i}");
+    }
+    let mut sorted = scores.clone();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let thresh = sorted[topk - 1];
+    let mut selected_scores: Vec<f32> = got.iter().map(|&i| scores[i as usize]).collect();
+    selected_scores.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let mut err = 0f32;
+    for i in 0..topk {
+        err = err.max((selected_scores[i] - sorted[i]).abs());
+    }
+    assert!(uniq.contains(&((n_keys - 1) as i32)), "self FLT_MAX missing");
+    assert!(selected_scores.iter().all(|&s| s >= thresh - 1e-6));
+    println!("KERNEL dsa_indexer_topk2048 max_abs_err={err:.6e} selected={}", got.len());
+    assert_eq!(err, 0.0);
+    // early return when q_pos < 2048 (n_keys <= topk)
+    let small: Vec<f32> = (0..2048).map(|i| i as f32).collect();
+    assert!(k.dsa_indexer_topk2048(&small, 2048).unwrap().is_empty());
+}
+
+#[test]
+fn dsa_mqa_attn_nvfp4_matches_cpu_dense_and_sparse() {
+    let (_g, k) = with_gpu();
+    let cap = 260usize;
+    let rows = cap;
+    let k_in = rand_bf16_vec(151, rows * 256, 1.5);
+    let v_in = rand_bf16_vec(152, rows * 256, 1.5);
+    let mut k_q = vec![0u8; cap * 128];
+    let mut k_s = vec![0u16; cap * 16];
+    let mut v_q = vec![0u8; cap * 128];
+    let mut v_s = vec![0u16; cap * 16];
+    k.dsa_kv_append_nvfp4(&k_in, &v_in, &mut k_q, &mut k_s, &mut v_q, &mut v_s, 0, rows)
+        .unwrap();
+
+    let q = rand_bf16_vec(153, 16 * 256, 1.0);
+    // dense 0..63
+    let n_dense = 64usize;
+    let got_dense = k
+        .dsa_mqa_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, None, n_dense)
+        .unwrap();
+    let exp_dense = ref_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, None, n_dense);
+    check_close_u16("dsa_mqa_attn_nvfp4_dense", &got_dense, &exp_dense, 0.05);
+
+    // sparse indices (128 attend positions from a larger cache)
+    let mut rng = Rng::new(154);
+    let mut indices: Vec<i32> = Vec::new();
+    let mut used = BTreeSet::new();
+    while indices.len() < 128 {
+        let pos = rng.range(0, 200) as i32;
+        if used.insert(pos) {
+            indices.push(pos);
+        }
+    }
+    let got_sparse = k
+        .dsa_mqa_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, Some(&indices), indices.len())
+        .unwrap();
+    let exp_sparse = ref_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, Some(&indices), indices.len());
+    check_close_u16("dsa_mqa_attn_nvfp4_sparse", &got_sparse, &exp_sparse, 0.05);
+}
+
+// ---------------------------------------------------------------------------
+// Sampling references + tests
+// ---------------------------------------------------------------------------
+
+fn cpu_philox_x(c0: u32, c1: u32, k0: u32, k1: u32) -> u32 {
+    let mut v0 = c0;
+    let mut v1 = c1;
+    let mut v2 = 0u32;
+    let mut v3 = 0u32;
+    let mut kk0 = k0;
+    let mut kk1 = k1;
+    for _ in 0..10 {
+        let p0 = (v0 as u64).wrapping_mul(0xD2511F53u64);
+        let p1 = (v2 as u64).wrapping_mul(0xCD9E8D57u64);
+        let p0_lo = p0 as u32;
+        let p0_hi = (p0 >> 32) as u32;
+        let p1_lo = p1 as u32;
+        let p1_hi = (p1 >> 32) as u32;
+        let nv0 = p1_hi ^ v1 ^ kk0;
+        let nv1 = p1_lo;
+        let nv2 = p0_hi ^ v3 ^ kk1;
+        let nv3 = p0_lo;
+        v0 = nv0;
+        v1 = nv1;
+        v2 = nv2;
+        v3 = nv3;
+        kk0 = kk0.wrapping_add(0x9E3779B9);
+        kk1 = kk1.wrapping_add(0xBB67AE85);
+    }
+    v0
+}
+
+fn ref_sample_top_p(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    counter: u64,
+) -> u32 {
+    let n = logits.len();
+    if temperature <= 0.0 || top_p <= 0.0 {
+        let mut best = 0usize;
+        for i in 1..n {
+            if logits[i] > logits[best] {
+                best = i;
+            }
+        }
+        return best as u32;
+    }
+    let mut max_raw = f32::NEG_INFINITY;
+    for &v in logits {
+        max_raw = max_raw.max(v);
+    }
+    let max_scaled = max_raw / temperature;
+    let probs: Vec<f32> = logits
+        .iter()
+        .map(|&v| (v / temperature - max_scaled).exp())
+        .collect();
+    let mut s = 0f32;
+    for &w in &probs {
+        s += w;
+    }
+    let use_all = top_p >= 1.0;
+    let mut threshold_bits = 0u32;
+    if !use_all {
+        let target = top_p * s;
+        let mut lo = 0u32;
+        let mut hi = u32::MAX;
+        while lo < hi {
+            let mid = (((lo as u64) + (hi as u64) + 1) >> 1) as u32;
+            let mut mass = 0f32;
+            for &w in &probs {
+                if w.to_bits() >= mid {
+                    mass += w;
+                }
+            }
+            if mass >= target {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        threshold_bits = lo;
+    }
+    let mut total_mass = 0f32;
+    for &w in &probs {
+        if use_all || w.to_bits() >= threshold_bits {
+            total_mass += w;
+        }
+    }
+    let r = cpu_philox_x(
+        counter as u32,
+        (counter >> 32) as u32,
+        seed as u32,
+        (seed >> 32) as u32,
+    );
+    let u = (r >> 8) as f32 * (1.0f32 / 16777216.0f32);
+    let target = u * total_mass;
+    let mut cum = 0f32;
+    for i in 0..n {
+        let w = probs[i];
+        if !(use_all || w.to_bits() >= threshold_bits) {
+            continue;
+        }
+        cum += w;
+        if cum > target {
+            return i as u32;
+        }
+    }
+    for i in (0..n).rev() {
+        let w = probs[i];
+        if use_all || w.to_bits() >= threshold_bits {
+            return i as u32;
+        }
+    }
+    0
+}
+
+#[test]
+fn gpu_argmax_f32_matches_cpu_and_ties() {
+    let (_g, k) = with_gpu();
+    let n = 262144usize;
+    let mut rng = Rng::new(161);
+    let mut logits: Vec<f32> = (0..n).map(|_| rng.f32() * 10.0).collect();
+    let mut best_i = 0usize;
+    for i in 1..n {
+        if logits[i] > logits[best_i] {
+            best_i = i;
+        }
+    }
+    let (id, maxv) = k.gpu_argmax_f32(&logits).unwrap();
+    assert_eq!(id as usize, best_i);
+    assert_eq!(maxv, logits[best_i]);
+    println!("KERNEL gpu_argmax_f32 max_abs_err=0.000000e0 (id match {id})");
+
+    // tie: three equal maxima; lowest index must win
+    logits = vec![0.0f32; 1024];
+    logits[900] = 7.5;
+    logits[12] = 7.5;
+    logits[500] = 7.5;
+    let (id2, max2) = k.gpu_argmax_f32(&logits).unwrap();
+    assert_eq!(id2, 12);
+    assert_eq!(max2, 7.5);
+}
+
+#[test]
+fn gpu_sample_top_p_matches_cpu_reference() {
+    let (_g, k) = with_gpu();
+    let n = 262144usize;
+    let mut logits = vec![-100.0f32; n];
+    logits[1000] = 3.0;
+    logits[50000] = 2.0;
+    logits[200000] = 1.0;
+
+    // greedy branch
+    let greedy = k.gpu_sample_top_p(&logits, 0.0, 1.0, 7, 0).unwrap();
+    assert_eq!(greedy, 1000);
+    println!("KERNEL gpu_sample_top_p_greedy max_abs_err=0.000000e0 (token match)");
+
+    let mut checked = 0usize;
+    for &(temp, top_p) in &[(1.0f32, 0.8f32), (0.5f32, 0.9f32), (1.0f32, 1.0f32)] {
+        for seed in 1u64..=6 {
+            for counter in [0u64, 1, 17] {
+                let got = k
+                    .gpu_sample_top_p(&logits, temp, top_p, seed, counter)
+                    .unwrap();
+                let exp = ref_sample_top_p(&logits, temp, top_p, seed, counter);
+                assert_eq!(
+                    got, exp,
+                    "sample mismatch temp={temp} top_p={top_p} seed={seed} counter={counter}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    println!("KERNEL gpu_sample_top_p max_abs_err=0.000000e0 (token matches {checked}/{checked})");
+}
+
+// ---------------------------------------------------------------------------
+// Original driver/smoke test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cuda_sm120a_smoke_test() {
+    let report = run_smoke().expect("CUDA sm_120a smoke test");
+    assert_eq!(report.compute_capability, (12, 0));
+    assert_eq!(report.add_checked, 1024);
+    assert!(report.d2d_ok && report.graph_ok && report.mapped_add_ok);
+    assert_eq!(report.omma_scale_a, 96.0);
+    assert_eq!(report.omma_scale_b, 96.0);
+    eprintln!("CUDA smoke: {report:?}");
+}

@@ -1,0 +1,1056 @@
+//! NemoChonk-Nano-95B-A7B-Siphon-5090 inference engine.
+
+pub mod cache;
+pub mod forward;
+pub mod ops;
+pub mod profiler;
+pub mod scratch;
+pub mod state;
+pub mod weights;
+
+use crate::cache::{CacheStats, HotCache};
+use crate::forward::{ForwardCtx, LogitsMode};
+use crate::ops::{EResult, Gpu};
+use crate::profiler::{Phase, Profiler};
+use crate::scratch::{Scratch, DIM, VOCAB};
+use crate::state::StateManager;
+use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
+use nemochonk_cuda as cuda;
+use nemochonk_cuda::Event;
+use nemochonk_model::config::Config;
+use nemochonk_model::safetensors::Checkpoint;
+use nemochonk_store::{ExpertState, ExpertStore, StoreConfig};
+use nemochonk_tokenizer::{ChatMessage, ReasoningEffort, RenderRequest, Tekken};
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub use nemochonk_tokenizer as tokenizer;
+pub use nemochonk_tokenizer::{
+    ChatMessage as TokenizerChatMessage, ReasoningEffort as TokenizerReasoningEffort,
+};
+
+const GIB: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+
+pub type EngineResult<T> = EResult<T>;
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub model_dir: PathBuf,
+    pub nchk_path: Option<PathBuf>,
+    pub ram_gb: f64,
+    pub ctx: usize,
+    pub mtp: bool,
+    pub prefetch_ahead: bool,
+    pub profile: bool,
+    pub chunk_size: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            model_dir: PathBuf::from(
+                "/home/ilyaas/models/nemochonk-nano-siphon-5090-8d90b7b0",
+            ),
+            nchk_path: None,
+            ram_gb: 10.0,
+            ctx: 32768,
+            mtp: false,
+            prefetch_ahead: false,
+            profile: false,
+            chunk_size: 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenFinish {
+    Stop,
+    Length,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenOptions {
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+    pub use_mtp: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl Default for GenOptions {
+    fn default() -> Self {
+        GenOptions {
+            max_tokens: 128,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            use_mtp: None,
+            reasoning_effort: Some(ReasoningEffort::High),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GeneratedToken {
+    pub id: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineStats {
+    pub model_id: String,
+    pub revision: String,
+    pub dense_arena_bytes: usize,
+    pub kv_bytes: usize,
+    pub state_bytes: usize,
+    pub snapshot_bytes: usize,
+    pub scratch_bytes: usize,
+    pub mtp_experts_bytes: usize,
+    pub hot_vram_bytes: usize,
+    pub hot_slots: usize,
+    pub hot_budget_bytes: usize,
+    pub ram_budget_bytes: u64,
+    pub ram_slots_absvq: usize,
+    pub ram_slots_mxfp4: usize,
+    pub prewarm_ram_experts: usize,
+    pub prewarm_hot_experts: usize,
+    pub effective_chunk_size: usize,
+    pub cache: CacheStats,
+    pub profiler: Profiler,
+    pub vram_free_min: usize,
+    pub ram_avail_min: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Generation {
+    pub tokens: Vec<u32>,
+    pub text: String,
+    pub prompt_tokens: usize,
+    pub decode_tokens: usize,
+    pub prefill_secs: f64,
+    pub decode_secs: f64,
+    pub used_mtp: bool,
+    pub finish: GenFinish,
+    pub stats: EngineStats,
+}
+
+impl Generation {
+    pub fn prefill_tok_s(&self) -> f64 {
+        if self.prefill_secs > 0.0 {
+            self.prompt_tokens as f64 / self.prefill_secs
+        } else {
+            0.0
+        }
+    }
+    pub fn decode_tok_s(&self) -> f64 {
+        if self.decode_secs > 0.0 {
+            self.decode_tokens as f64 / self.decode_secs
+        } else {
+            0.0
+        }
+    }
+}
+
+struct TextStream {
+    pending: Vec<u8>,
+    text: String,
+}
+
+impl TextStream {
+    fn new() -> Self {
+        TextStream {
+            pending: Vec::new(),
+            text: String::new(),
+        }
+    }
+    fn flush_lossy(&mut self) -> String {
+        let mut out = append_utf8(&mut self.pending);
+        if !self.pending.is_empty() {
+            out.push('\u{FFFD}');
+            self.pending.clear();
+        }
+        out
+    }
+    fn push(&mut self, tok: &Tekken, id: u32, skip_control: bool) -> String {
+        if let Some(sp) = tok.special_token(id) {
+            if sp.is_control && skip_control {
+                return String::new();
+            }
+            let mut out = self.flush_lossy();
+            out.push_str(&sp.text);
+            return out;
+        }
+        match tok.token_bytes(id) {
+            Ok(bytes) => self.pending.extend_from_slice(bytes),
+            Err(_) => {}
+        }
+        append_utf8(&mut self.pending)
+    }
+    fn finish(&mut self) -> String {
+        self.flush_lossy()
+    }
+}
+
+fn append_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(unsafe {
+                        std::str::from_utf8_unchecked(&pending[..valid])
+                    });
+                }
+                match e.error_len() {
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid + bad);
+                    }
+                    None => {
+                        pending.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct Engine {
+    pub config: EngineConfig,
+    pub tokenizer: Tekken,
+    pub weights: ModelWeights,
+    pub states: StateManager,
+    pub scratch: Scratch,
+    pub hot: HotCache,
+    pub store: ExpertStore,
+    pub dma_event: Event,
+    pub prof: Profiler,
+    pub cache_stats: CacheStats,
+    pub main_pos: usize,
+    pub mtp_pos: usize,
+    pub chunk_size: usize,
+    pub model_id: String,
+    pub revision: String,
+    pub ram_budget_bytes: u64,
+    pub hot_budget_bytes: usize,
+    pub prewarm_ram: usize,
+    pub prewarm_hot: usize,
+    rng_counter: u64,
+    // Must be dropped last (context owns module/stream lifetimes).
+    pub gpu: Gpu,
+}
+
+fn distribution(total: usize, n: usize) -> Vec<usize> {
+    let mut v = vec![0usize; n];
+    if n == 0 {
+        return v;
+    }
+    for i in 0..total {
+        v[i % n] += 1;
+    }
+    v
+}
+
+fn prewarm_store(
+    gpu: &Gpu,
+    store: &mut ExpertStore,
+    hot: &mut HotCache,
+) -> EResult<(usize, usize)> {
+    // Build a uniform round-robin selection of experts per class to fill RAM slots.
+    let layers = 28usize;
+    let mut layer_exps: Vec<Vec<usize>> = vec![Vec::new(); layers];
+    let mut by_class: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for l in 0..layers {
+        by_class[store.ledger().class_of_layer(l)].push(l);
+    }
+    for class in 0..2 {
+        let slots = store.ledger().ram_slots(class);
+        let ls = &by_class[class];
+        if ls.is_empty() {
+            continue;
+        }
+        let counts = distribution(slots, ls.len());
+        for (i, &layer) in ls.iter().enumerate() {
+            let cnt = counts[i].min(512);
+            let mut list = Vec::with_capacity(cnt);
+            for j in 0..cnt {
+                let e = if cnt == 512 {
+                    j
+                } else {
+                    (j * 512 / cnt) % 512
+                };
+                list.push(e);
+            }
+            layer_exps[layer] = list;
+        }
+    }
+
+    let qd = 32usize;
+    let mut total_prefetched = 0usize;
+    for layer in 0..layers {
+        let exps = layer_exps[layer].clone();
+        let mut pos = 0usize;
+        while pos < exps.len() {
+            let end = (pos + qd).min(exps.len());
+            let chunk: Vec<u32> = exps[pos..end].iter().map(|&e| e as u32).collect();
+            let _ = store.submit_prefetch(layer, &chunk)?;
+            store.drain(1000)?;
+            // Retry any deferred items if the submission hit queue depth.
+            let mut retry: Vec<u32> = chunk
+                .iter()
+                .copied()
+                .filter(|&e| matches!(store.state(layer, e as usize), ExpertState::NvmeOnly))
+                .collect();
+            let mut guard = 0;
+            while !retry.is_empty() && guard < 8 {
+                let _ = store.submit_prefetch(layer, &retry)?;
+                store.drain(1000)?;
+                retry.retain(|&e| {
+                    matches!(store.state(layer, e as usize), ExpertState::NvmeOnly)
+                });
+                guard += 1;
+            }
+            total_prefetched += (end - pos) - retry.len();
+            pos = end;
+        }
+    }
+
+    // Prewarm VRAM hot slots from the RAM-resident set, round-robin across layers.
+    let mut counters = vec![0usize; layers];
+    let mut hot_filled = 0usize;
+    let mut made_progress = true;
+    while hot_filled < hot.slots() && made_progress {
+        made_progress = false;
+        for layer in 0..layers {
+            if hot_filled >= hot.slots() {
+                break;
+            }
+            let list = &layer_exps[layer];
+            if counters[layer] >= list.len() {
+                continue;
+            }
+            // traverse from end to spread across expert id space
+            let e = list[list.len() - 1 - counters[layer]];
+            counters[layer] += 1;
+            let ram_slot = match store.state(layer, e) {
+                ExpertState::Ram(s) => s,
+                _ => continue,
+            };
+            let class = store.ledger().class_of_layer(layer);
+            let src_addr = store.ram_slot_addr(class, ram_slot)? as u64;
+            let rec_len = store.header().layers[layer].record_size as usize;
+            let slot = hot.reserve(layer, e)?;
+            let dst = hot.slot_ptr(slot);
+            let src =
+                unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
+            gpu.h2d(dst, src, &gpu.dma)?;
+            hot_filled += 1;
+            made_progress = true;
+        }
+    }
+    gpu.dma.synchronize()?;
+    Ok((total_prefetched, hot_filled))
+}
+
+impl Engine {
+    pub fn new(mut config: EngineConfig) -> EResult<Engine> {
+        if config.ctx < 2048 {
+            return Err("context size must be >= 2048".into());
+        }
+        if config.chunk_size == 0 {
+            config.chunk_size = 64;
+        }
+        let model_dir = config.model_dir.clone();
+        let cfg = Config::load(&model_dir)?;
+        let tekken = Tekken::from_file(model_dir.join("tekken.json"))?;
+        let gpu = Gpu::new()?;
+
+        let ckpt = Checkpoint::open(&model_dir)?;
+        let mut weights = ModelWeights::load_dense(&gpu, &cfg, &ckpt)?;
+
+        let m_cap = config.chunk_size.max(8);
+        let scratch_b = scratch::scratch_bytes(m_cap, config.ctx);
+        let kv_b = state::kv_bytes(config.ctx, config.mtp);
+        let state_b = state::state_bytes();
+        let snap_b = if config.mtp {
+            state::snapshot_bytes()
+        } else {
+            0
+        };
+        let mtp_b = if config.mtp {
+            512 * MTP_RECORD_SIZE
+        } else {
+            0
+        };
+        let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
+        let reserve = (1.15 * (GIB as f64)) as usize;
+        let (free_now, _total) = cuda::mem_get_info()?;
+        if free_now < fixed_total + reserve + (64 * MIB) as usize {
+            return Err(format!(
+                "insufficient free VRAM: free={free_now} fixed={fixed_total} reserve={reserve}"
+            )
+            .into());
+        }
+        if config.mtp {
+            weights.load_mtp_experts(&gpu, &ckpt)?;
+        }
+        drop(ckpt);
+
+        let states = StateManager::new(&gpu, config.ctx, config.mtp)?;
+        let scratch = Scratch::alloc(m_cap, config.ctx)?;
+        // Explicitly zero router hit counters on the compute stream.
+        {
+            let zeros = vec![0u8; 28 * 512 * 4];
+            gpu.h2d(
+                scratch.counters(),
+                &zeros,
+                &gpu.compute,
+            )?;
+            gpu.compute.synchronize()?;
+        }
+
+        let (free_now, _total) = cuda::mem_get_info()?;
+        if free_now < reserve {
+            return Err(format!(
+                "VRAM safety floor reserves {reserve} B but only {free_now} B remains"
+            )
+            .into());
+        }
+        let hot_budget = free_now - reserve - (16 * MIB) as usize;
+        let mut hot = HotCache::new(&gpu, hot_budget)?;
+        if hot.slots() < 10 || (config.mtp && hot.slots() < 4 * 10) {
+            return Err(format!(
+                "VRAM hot-expert budget too small: {} slots",
+                hot.slots()
+            )
+            .into());
+        }
+        let effective_chunk = config.chunk_size.min((hot.slots() / 10).max(1));
+        if effective_chunk == 0 {
+            return Err("no VRAM hot slots for MoE staging".into());
+        }
+
+        // Pinned RAM budget: min(cli_ram_gb, MemAvailable - 4.5 GiB).
+        let avail = cuda::mem_available_bytes()?;
+        let ram_floor = (4.5 * (GIB as f64)) as u64;
+        let ram_room = avail.saturating_sub(ram_floor);
+        let requested_ram = (config.ram_gb.max(0.0) * (GIB as f64)) as u64;
+        let ram_budget = requested_ram.min(ram_room);
+        if ram_budget < 2 * 2_285_568 {
+            return Err(format!(
+                "pinned RAM budget too small: {ram_budget} B (avail={avail})"
+            )
+            .into());
+        }
+        let nchk_path = config
+            .nchk_path
+            .clone()
+            .unwrap_or_else(|| model_dir.join("experts.nchk"));
+        let store_cfg = StoreConfig::new(&nchk_path).with_budgets(ram_budget, 0);
+        let mut store = ExpertStore::open(store_cfg)?;
+        let avail_after = cuda::mem_available_bytes()?;
+        if avail_after < 4 * GIB {
+            return Err(format!(
+                "pinned RAM safety floor violated: MemAvailable={avail_after}"
+            )
+            .into());
+        }
+        let (prewarm_ram, prewarm_hot) = prewarm_store(&gpu, &mut store, &mut hot)?;
+        let avail_after_prewarm = cuda::mem_available_bytes()?;
+        if avail_after_prewarm < 4 * GIB {
+            return Err(format!(
+                "MemAvailable below 4 GiB after prewarm: {avail_after_prewarm}"
+            )
+            .into());
+        }
+        let dma_event = Event::new()?;
+        let mut prof = Profiler::new(config.profile);
+        prof.sample_headroom();
+        let ram_slots_absvq = store.ledger().ram_slots(0);
+        let ram_slots_mxfp4 = store.ledger().ram_slots(1);
+        let revision = store.header().revision_str();
+        let model_id = "nemochonk-nano-95b-a7b-siphon-5090".to_string();
+        let _ = (
+            scratch_b,
+            kv_b,
+            state_b,
+            snap_b,
+            mtp_b,
+            ram_slots_absvq,
+            ram_slots_mxfp4,
+        );
+        Ok(Engine {
+            config,
+            tokenizer: tekken,
+            weights,
+            states,
+            scratch,
+            hot,
+            store,
+            dma_event,
+            prof,
+            cache_stats: CacheStats::default(),
+            main_pos: 0,
+            mtp_pos: 0,
+            chunk_size: effective_chunk,
+            model_id,
+            revision,
+            ram_budget_bytes: ram_budget,
+            hot_budget_bytes: hot_budget,
+            prewarm_ram,
+            prewarm_hot,
+            rng_counter: 0,
+            gpu,
+        })
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    pub fn max_context(&self) -> usize {
+        self.config.ctx
+    }
+    pub fn tokenizer(&self) -> &Tekken {
+        &self.tokenizer
+    }
+    pub fn stats(&self) -> EngineStats {
+        let (vram_free_min, ram_avail_min) = {
+            let mut p = self.prof.clone();
+            p.sample_headroom();
+            (p.vram_free_min, p.ram_avail_min)
+        };
+        EngineStats {
+            model_id: self.model_id.clone(),
+            revision: self.revision.clone(),
+            dense_arena_bytes: self.weights.arena.len(),
+            kv_bytes: self.states.kv_len_bytes(),
+            state_bytes: self.states.state_len_bytes(),
+            snapshot_bytes: self.states.snap_len_bytes(),
+            scratch_bytes: self.scratch.layout.total,
+            mtp_experts_bytes: self
+                .weights
+                .mtp_experts
+                .as_ref()
+                .map_or(0, |b| b.len()),
+            hot_vram_bytes: self.hot.bytes(),
+            hot_slots: self.hot.slots(),
+            hot_budget_bytes: self.hot_budget_bytes,
+            ram_budget_bytes: self.ram_budget_bytes,
+            ram_slots_absvq: self.store.ledger().ram_slots(0),
+            ram_slots_mxfp4: self.store.ledger().ram_slots(1),
+            prewarm_ram_experts: self.prewarm_ram,
+            prewarm_hot_experts: self.prewarm_hot,
+            effective_chunk_size: self.chunk_size,
+            cache: self.cache_stats.clone(),
+            profiler: self.prof.clone(),
+            vram_free_min,
+            ram_avail_min,
+        }
+    }
+
+    fn reset_sequence(&mut self) -> EResult<()> {
+        let zeros = vec![0u8; self.states.state_len_bytes()];
+        self.gpu.h2d(
+            self.states.raw_state().ptr() as u64,
+            &zeros,
+            &self.gpu.compute,
+        )?;
+        self.gpu.compute.synchronize()?;
+        self.main_pos = 0;
+        self.mtp_pos = 0;
+        self.rng_counter = 0;
+        Ok(())
+    }
+
+    fn gather_embed(&self, tokens: &[u32], dst: u64) -> EResult<()> {
+        let row_bytes = self.weights.tok_row_bytes();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let src_ptr = self.weights.tok_embed_row_ptr(tok)?;
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, row_bytes) };
+            self.gpu.h2d(
+                dst + (i * row_bytes) as u64,
+                src,
+                &self.gpu.compute,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_main_forward(
+        &mut self,
+        rows: usize,
+        pos0: usize,
+        save_snapshots: bool,
+        logits_mode: LogitsMode,
+    ) -> EResult<()> {
+        let mut ctx = ForwardCtx {
+            gpu: &self.gpu,
+            weights: &self.weights,
+            scratch: &self.scratch,
+            states: &self.states,
+            store: &mut self.store,
+            hot: &mut self.hot,
+            dma_event: &self.dma_event,
+            prof: &mut self.prof,
+            stats: &mut self.cache_stats,
+            prefetch_ahead: self.config.prefetch_ahead,
+        };
+        ctx.forward_main(rows, pos0, save_snapshots, logits_mode)
+    }
+
+    fn run_mtp_forward(
+        &mut self,
+        rows: usize,
+        mtp_pos0: usize,
+        tokens: &[u32],
+        h_in: u64,
+        compute_logits: bool,
+    ) -> EResult<()> {
+        let mut ctx = ForwardCtx {
+            gpu: &self.gpu,
+            weights: &self.weights,
+            scratch: &self.scratch,
+            states: &self.states,
+            store: &mut self.store,
+            hot: &mut self.hot,
+            dma_event: &self.dma_event,
+            prof: &mut self.prof,
+            stats: &mut self.cache_stats,
+            prefetch_ahead: self.config.prefetch_ahead,
+        };
+        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits)
+    }
+
+    fn read_u32_device(&self, ptr: u64) -> EResult<u32> {
+        let mut v = [0u8; 4];
+        self.gpu.d2h(&mut v, ptr, &self.gpu.compute)?;
+        self.gpu.compute.synchronize()?;
+        Ok(u32::from_le_bytes(v))
+    }
+
+    fn argmax_logits_row(&mut self, row: usize) -> EResult<u32> {
+        let lay = self.scratch.layout;
+        let ptr =
+            self.scratch.p(lay.logits) + (row * VOCAB * 4) as u64;
+        self.gpu.argmax_f32(
+            ptr,
+            VOCAB,
+            self.scratch.p(lay.sample_id),
+            self.scratch.p(lay.sample_max),
+        )?;
+        self.read_u32_device(self.scratch.p(lay.sample_id))
+    }
+
+    fn sample_logits_row(&mut self, row: usize, opts: &GenOptions) -> EResult<u32> {
+        if opts.temperature <= 0.0 || opts.top_p <= 0.0 {
+            return self.argmax_logits_row(row);
+        }
+        let lay = self.scratch.layout;
+        let ptr =
+            self.scratch.p(lay.logits) + (row * VOCAB * 4) as u64;
+        self.rng_counter = self.rng_counter.wrapping_add(1);
+        self.gpu.sample_top_p(
+            ptr,
+            self.scratch.p(lay.probs),
+            VOCAB,
+            opts.temperature,
+            opts.top_p,
+            opts.seed,
+            self.rng_counter,
+            self.scratch.p(lay.sample_id),
+        )?;
+        self.read_u32_device(self.scratch.p(lay.sample_id))
+    }
+
+    fn emit_token(
+        tokenizer: &Tekken,
+        id: u32,
+        emitted: &mut Vec<u32>,
+        text_state: &mut TextStream,
+        on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
+        cancelled: &mut bool,
+    ) {
+        let delta = text_state.push(tokenizer, id, true);
+        text_state.text.push_str(&delta);
+        emitted.push(id);
+        let ev = GeneratedToken {
+            id,
+            text: delta,
+        };
+        if !on_token(&ev) {
+            *cancelled = true;
+        }
+    }
+
+    fn draft_chain(
+        &mut self,
+        first: u32,
+        depth: usize,
+    ) -> EResult<Vec<u32>> {
+        let lay = self.scratch.layout;
+        let mut drafts = vec![first];
+        for _ in 1..depth {
+            let tok = *drafts.last().unwrap();
+            let pos = self.mtp_pos;
+            let h_in = self.scratch.p(lay.mtp_h_in);
+            self.run_mtp_forward(1, pos, &[tok], h_in, true)?;
+            self.gpu.d2d(
+                self.scratch.p(lay.mtp_h_in),
+                self.scratch.p(lay.mtp_h_out),
+                DIM * 2,
+                &self.gpu.compute,
+            )?;
+            self.mtp_pos += 1;
+            let next = self.argmax_logits_row(0)?;
+            drafts.push(next);
+        }
+        Ok(drafts)
+    }
+
+    pub fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        opts: &GenOptions,
+        on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
+    ) -> EResult<Generation> {
+        if prompt_ids.is_empty() {
+            return Err("prompt is empty".into());
+        }
+        if prompt_ids.len() > self.config.ctx {
+            return Err("prompt exceeds context capacity".into());
+        }
+        let t_all = Instant::now();
+        if opts.max_tokens == 0 {
+            let decode_tokens = 0usize;
+            let _ = decode_tokens;
+            return Ok(Generation {
+                tokens: Vec::new(),
+                text: String::new(),
+                prompt_tokens: prompt_ids.len(),
+                decode_tokens: 0,
+                prefill_secs: 0.0,
+                decode_secs: 0.0,
+                used_mtp: false,
+                finish: GenFinish::Length,
+                stats: self.stats(),
+            });
+        }
+        self.reset_sequence()?;
+        let n = prompt_ids.len();
+        let use_mtp = self.config.mtp
+            && self.states.has_mtp
+            && opts.use_mtp.unwrap_or(true)
+            && opts.temperature <= 0.0;
+        let chunk = self.chunk_size.max(1);
+        let lay = self.scratch.layout;
+
+        let mut emitted: Vec<u32> = Vec::with_capacity(opts.max_tokens);
+        let mut text_state = TextStream::new();
+        let mut cancelled = false;
+        let mut stop = false;
+
+        // ---------------- Prefill ----------------
+        let t_prefill = Instant::now();
+        let mut last_chunk_start = 0usize;
+        let mut last_chunk_m = 0usize;
+        let mut start = 0usize;
+        while start < n {
+            let m = chunk.min(n - start);
+            let is_last = start + m == n;
+            self.gather_embed(
+                &prompt_ids[start..start + m],
+                self.scratch.p(lay.embed),
+            )?;
+            let mode = if is_last {
+                LogitsMode::LastRow
+            } else {
+                LogitsMode::None
+            };
+            self.run_main_forward(m, start, false, mode)?;
+            self.main_pos = start + m;
+            if use_mtp && !is_last {
+                let mut toks = Vec::with_capacity(m);
+                for j in 0..m {
+                    toks.push(prompt_ids[start + 1 + j]);
+                }
+                let h_in = self.scratch.p(lay.h_final);
+                self.run_mtp_forward(m, start, &toks, h_in, false)?;
+                self.mtp_pos = start + m;
+            }
+            if is_last {
+                last_chunk_start = start;
+                last_chunk_m = m;
+            }
+            start += m;
+        }
+        let t0 = self.sample_logits_row(0, opts)?;
+        Self::emit_token(
+            &self.tokenizer,
+            t0,
+            &mut emitted,
+            &mut text_state,
+            on_token,
+            &mut cancelled,
+        );
+        let mut last_emitted = Some(t0);
+        if cancelled || t0 == nemochonk_tokenizer::token_ids::EOS || emitted.len() >= opts.max_tokens {
+            stop = true;
+        }
+        if use_mtp && !stop {
+            let t_prime = Instant::now();
+            let m = last_chunk_m;
+            let mut toks = Vec::with_capacity(m);
+            for j in 0..m.saturating_sub(1) {
+                toks.push(prompt_ids[last_chunk_start + 1 + j]);
+            }
+            toks.push(t0);
+            let h_in = self.scratch.p(lay.h_final);
+            self.run_mtp_forward(m, last_chunk_start, &toks, h_in, true)?;
+            self.mtp_pos = last_chunk_start + m;
+            let src = self.scratch.p(lay.mtp_h_out)
+                + ((m - 1) * DIM * 2) as u64;
+            self.gpu.d2d(
+                self.scratch.p(lay.mtp_h_in),
+                src,
+                DIM * 2,
+                &self.gpu.compute,
+            )?;
+            self.prof.add(Phase::MtpDraft, t_prime.elapsed());
+        }
+        let prefill_secs = t_prefill.elapsed().as_secs_f64();
+
+        // ---------------- Decode ----------------
+        let t_decode = Instant::now();
+        if !stop {
+            if use_mtp {
+                let mut last_tok = t0;
+                while emitted.len() < opts.max_tokens {
+                    let base_pos = self.main_pos;
+                    if base_pos + 1 > self.config.ctx {
+                        break;
+                    }
+                    let d1 = self.argmax_logits_row(0)?;
+                    let t_draft = Instant::now();
+                    let mut drafts = self.draft_chain(d1, 3)?;
+                    self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                    let max_drafts = self.config.ctx.saturating_sub(base_pos + 1);
+                    if max_drafts == 0 {
+                        break;
+                    }
+                    if drafts.len() > max_drafts {
+                        drafts.truncate(max_drafts);
+                    }
+                    let k = drafts.len();
+                    let mut verify_toks = Vec::with_capacity(1 + k);
+                    verify_toks.push(last_tok);
+                    verify_toks.extend_from_slice(&drafts);
+                    let mv = verify_toks.len();
+                    self.gather_embed(
+                        &verify_toks,
+                        self.scratch.p(lay.embed),
+                    )?;
+                    self.run_main_forward(
+                        mv,
+                        base_pos,
+                        true,
+                        LogitsMode::AllRows,
+                    )?;
+                    let t_verify = Instant::now();
+                    let mut target_arg = vec![0u32; mv];
+                    for i in 0..mv {
+                        target_arg[i] = self.argmax_logits_row(i)?;
+                    }
+                    let mut r = 0usize;
+                    while r < k && drafts[r] == target_arg[r] {
+                        r += 1;
+                    }
+                    let next_tok = if r < k {
+                        target_arg[r]
+                    } else {
+                        target_arg[k]
+                    };
+                    self.prof.add(Phase::MtpVerify, t_verify.elapsed());
+                    self.prof.mtp_drafts += k as u64;
+                    self.prof.mtp_accepted += r as u64;
+                    self.prof.mtp_rounds += 1;
+
+                    // Emit accepted drafts then correction/bonus token.
+                    for i in 0..r {
+                        if emitted.len() >= opts.max_tokens {
+                            break;
+                        }
+                        let tok = drafts[i];
+                        Self::emit_token(
+                            &self.tokenizer,
+                            tok,
+                            &mut emitted,
+                            &mut text_state,
+                            on_token,
+                            &mut cancelled,
+                        );
+                        last_emitted = Some(tok);
+                        if cancelled
+                            || tok == nemochonk_tokenizer::token_ids::EOS
+                            || emitted.len() >= opts.max_tokens
+                        {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if !stop && emitted.len() < opts.max_tokens {
+                        Self::emit_token(
+                            &self.tokenizer,
+                            next_tok,
+                            &mut emitted,
+                            &mut text_state,
+                            on_token,
+                            &mut cancelled,
+                        );
+                        last_emitted = Some(next_tok);
+                        if cancelled
+                            || next_tok == nemochonk_tokenizer::token_ids::EOS
+                            || emitted.len() >= opts.max_tokens
+                        {
+                            stop = true;
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+
+                    // Roll back main state to snapshot row r, and MTP cache to base_pos.
+                    let t_catch = Instant::now();
+                    self.states.restore_gdp_snapshot(&self.gpu, r)?;
+                    self.main_pos = base_pos + r + 1;
+
+                    let mut catch_toks = Vec::with_capacity(r + 1);
+                    catch_toks.extend_from_slice(&drafts[..r]);
+                    catch_toks.push(next_tok);
+                    let h_in = self.scratch.p(lay.h_final);
+                    self.run_mtp_forward(
+                        r + 1,
+                        base_pos,
+                        &catch_toks,
+                        h_in,
+                        true,
+                    )?;
+                    self.mtp_pos = base_pos + r + 1;
+                    let src = self.scratch.p(lay.mtp_h_out)
+                        + (r * DIM * 2) as u64;
+                    self.gpu.d2d(
+                        self.scratch.p(lay.mtp_h_in),
+                        src,
+                        DIM * 2,
+                        &self.gpu.compute,
+                    )?;
+                    self.prof.add(Phase::MtpDraft, t_catch.elapsed());
+                    last_tok = next_tok;
+                    self.prof.sample_headroom();
+                }
+            } else {
+                let mut pending = t0;
+                while emitted.len() < opts.max_tokens {
+                    if self.main_pos >= self.config.ctx {
+                        break;
+                    }
+                    self.gather_embed(
+                        &[pending],
+                        self.scratch.p(lay.embed),
+                    )?;
+                    self.run_main_forward(
+                        1,
+                        self.main_pos,
+                        false,
+                        LogitsMode::LastRow,
+                    )?;
+                    self.main_pos += 1;
+                    let next = self.sample_logits_row(0, opts)?;
+                    Self::emit_token(
+                        &self.tokenizer,
+                        next,
+                        &mut emitted,
+                        &mut text_state,
+                        on_token,
+                        &mut cancelled,
+                    );
+                    last_emitted = Some(next);
+                    if cancelled
+                        || next == nemochonk_tokenizer::token_ids::EOS
+                        || emitted.len() >= opts.max_tokens
+                    {
+                        break;
+                    }
+                    pending = next;
+                    self.prof.sample_headroom();
+                }
+            }
+        }
+        let decode_secs = t_decode.elapsed().as_secs_f64();
+        let tail = text_state.finish();
+        if !tail.is_empty() {
+            text_state.text.push_str(&tail);
+        }
+        let decode_tokens = emitted.len().saturating_sub(1);
+        let finish = if cancelled {
+            GenFinish::Cancelled
+        } else if last_emitted == Some(nemochonk_tokenizer::token_ids::EOS) {
+            GenFinish::Stop
+        } else {
+            GenFinish::Length
+        };
+        let total_secs = t_all.elapsed().as_secs_f64();
+        self.prof.prefill_tokens += n as u64;
+        self.prof.decode_tokens += decode_tokens as u64;
+        self.prof.prefill_secs += prefill_secs;
+        self.prof.decode_secs += decode_secs;
+        self.prof.total_secs += total_secs;
+        self.prof.sample_headroom();
+        let stats = self.stats();
+        Ok(Generation {
+            tokens: emitted,
+            text: text_state.text,
+            prompt_tokens: n,
+            decode_tokens,
+            prefill_secs,
+            decode_secs,
+            used_mtp: use_mtp,
+            finish,
+            stats,
+        })
+    }
+
+    pub fn render_chat(
+        &self,
+        messages: &[ChatMessage],
+        effort: Option<ReasoningEffort>,
+    ) -> EResult<nemochonk_tokenizer::ChatRender> {
+        let req = RenderRequest::new(messages.to_vec()).with_reasoning_effort(effort);
+        let r = self.tokenizer.render_mistral5(&req)?;
+        Ok(r)
+    }
+
+    pub fn chat_stream(
+        &mut self,
+        messages: &[ChatMessage],
+        opts: &GenOptions,
+        on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
+    ) -> EResult<Generation> {
+        let render = self.render_chat(messages, opts.reasoning_effort)?;
+        let ids = render.token_ids;
+        self.generate_stream(&ids, opts, on_token)
+    }
+}

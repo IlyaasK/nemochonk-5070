@@ -1,0 +1,9 @@
+[package]
+name = "nemochonk-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raw CUDA Driver API FFI (libcuda.so.1 dlopen) with desktop safety floors"
+
+[dependencies]

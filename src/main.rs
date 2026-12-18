@@ -1,0 +1,555 @@
+use nemochonk_engine::tokenizer::{ChatMessage, ReasoningEffort};
+use nemochonk_engine::{
+    Engine, EngineConfig, EngineStats, GenFinish, GenOptions, GeneratedToken, Generation,
+};
+use nemochonk_model::config::{Config, FfnKind, MixerKind};
+use nemochonk_model::pack::{
+    build_header, pack_experts, verify_experts, NCHK_HEADER_BYTES, PackOptions, VerifyMode,
+};
+use nemochonk_model::safetensors::Checkpoint;
+use nemochonk_model::DEFAULT_CHECKPOINT_DIR;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const PROMPT1: &str = "Explain in 3 concise sentences why PCIe Gen5 helps MoE offloading on a 12 GB GPU.";
+const PROMPT2: &str = "What is 17 * 29? Show brief reasoning, then give the exact number.";
+
+fn fmt_gib(bytes: u64) -> String {
+    format!("{:.3} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+fn fmt_duration(d: Duration) -> String {
+    format!("{:.3}s", d.as_secs_f64())
+}
+
+fn usage() {
+    eprintln!(
+        "nemochonk — NemoChonk-Nano-95B-A7B-Siphon-5090 (RTX 5070 / sm_120a)
+
+USAGE:
+    nemochonk verify [--model-dir DIR] [--ram-gb 10] [--ctx 32768]
+                     [--mtp] [--prefetch-ahead] [--profile] [--max-tokens 128]
+                     [--prompt TEXT] [--temp 0] [--top-p 1.0] [--seed N]
+    nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
+    nemochonk bench  [common flags] [--prompt TEXT]
+
+    nemochonk inspect [checkpoint_dir]
+    nemochonk pack [checkpoint_dir] [out_path]
+    nemochonk verify-nchk [checkpoint_dir] <experts.nchk> [--all]
+    nemochonk smoke
+
+Defaults:
+    model_dir = {DEFAULT_CHECKPOINT_DIR}
+"
+    );
+}
+
+#[derive(Debug, Clone)]
+struct Common {
+    model_dir: PathBuf,
+    nchk_path: Option<PathBuf>,
+    ram_gb: f64,
+    ctx: usize,
+    mtp: bool,
+    prefetch_ahead: bool,
+    profile: bool,
+    chunk_size: usize,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    prompt: Option<String>,
+    system: Option<String>,
+    effort: Option<String>,
+}
+
+impl Default for Common {
+    fn default() -> Self {
+        Common {
+            model_dir: PathBuf::from(DEFAULT_CHECKPOINT_DIR),
+            nchk_path: None,
+            ram_gb: 10.0,
+            ctx: 32768,
+            mtp: false,
+            prefetch_ahead: false,
+            profile: false,
+            chunk_size: 64,
+            max_tokens: 128,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            prompt: None,
+            system: None,
+            effort: None,
+        }
+    }
+}
+
+fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
+    let mut c = Common::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut take = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}").into())
+        };
+        match a {
+            "--model-dir" => c.model_dir = PathBuf::from(take(a)?),
+            "--nchk" => c.nchk_path = Some(PathBuf::from(take(a)?)),
+            "--ram-gb" => c.ram_gb = take(a)?.parse()?,
+            "--ctx" => c.ctx = take(a)?.parse()?,
+            "--chunk-size" => c.chunk_size = take(a)?.parse()?,
+            "--max-tokens" => c.max_tokens = take(a)?.parse()?,
+            "--temp" | "--temperature" => c.temperature = take(a)?.parse()?,
+            "--top-p" => c.top_p = take(a)?.parse()?,
+            "--seed" => c.seed = take(a)?.parse()?,
+            "--prompt" => c.prompt = Some(take(a)?),
+            "--system" => c.system = Some(take(a)?),
+            "--effort" => c.effort = Some(take(a)?),
+            "--mtp" => c.mtp = true,
+            "--no-mtp" => c.mtp = false,
+            "--prefetch-ahead" => c.prefetch_ahead = true,
+            "--profile" => c.profile = true,
+            _ => return Err(format!("unknown option {a:?}").into()),
+        }
+        i += 1;
+    }
+    Ok(c)
+}
+
+fn engine_config(c: &Common) -> EngineConfig {
+    EngineConfig {
+        model_dir: c.model_dir.clone(),
+        nchk_path: c.nchk_path.clone(),
+        ram_gb: c.ram_gb,
+        ctx: c.ctx,
+        mtp: c.mtp,
+        prefetch_ahead: c.prefetch_ahead,
+        profile: c.profile,
+        chunk_size: c.chunk_size,
+    }
+}
+
+fn gen_options(c: &Common) -> GenOptions {
+    let effort = match c.effort.as_deref() {
+        Some("off") | Some("none") => None,
+        Some("low") => Some(ReasoningEffort::Low),
+        Some("high") => Some(ReasoningEffort::High),
+        Some("max") => Some(ReasoningEffort::Max),
+        _ => Some(ReasoningEffort::High),
+    };
+    GenOptions {
+        max_tokens: c.max_tokens,
+        temperature: c.temperature,
+        top_p: c.top_p,
+        seed: c.seed,
+        use_mtp: None,
+        reasoning_effort: effort,
+    }
+}
+
+fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
+    println!(
+        "engine: {} (rev {}), init {:.3}s",
+        stats.model_id, stats.revision, init_secs
+    );
+    println!(
+        "budgets: dense {:.3} GiB, hot VRAM {:.3} GiB / {} slots (budget {:.3} GiB), RAM pinned {:.3} GiB (slots AbsVQ {} + MXFP4 {}), prewarm RAM {} / hot {}, chunk {}",
+        stats.dense_arena_bytes as f64 / (1u64 << 30) as f64,
+        stats.hot_vram_bytes as f64 / (1u64 << 30) as f64,
+        stats.hot_slots,
+        stats.hot_budget_bytes as f64 / (1u64 << 30) as f64,
+        stats.ram_budget_bytes as f64 / (1u64 << 30) as f64,
+        stats.ram_slots_absvq,
+        stats.ram_slots_mxfp4,
+        stats.prewarm_ram_experts,
+        stats.prewarm_hot_experts,
+        stats.effective_chunk_size
+    );
+    println!(
+        "memory: KV {:.3} GiB, state {:.3} GiB, snapshots {:.3} GiB, scratch {:.3} GiB, MTP experts {:.3} GiB",
+        stats.kv_bytes as f64 / (1u64 << 30) as f64,
+        stats.state_bytes as f64 / (1u64 << 30) as f64,
+        stats.snapshot_bytes as f64 / (1u64 << 30) as f64,
+        stats.scratch_bytes as f64 / (1u64 << 30) as f64,
+        stats.mtp_experts_bytes as f64 / (1u64 << 30) as f64,
+    );
+}
+
+fn pct(num: u64, den: u64) -> f64 {
+    if den == 0 {
+        0.0
+    } else {
+        100.0 * num as f64 / den as f64
+    }
+}
+
+fn print_run_stats(stats: &EngineStats) {
+    let c = &stats.cache;
+    let p = &stats.profiler;
+    println!(
+        "cache: requests={} VRAM hits={} ({:.1}%) RAM hits={} ({:.1}%) NVMe misses={} ({:.1}%) DMA {:.2} GB NVMe {:.2} GB",
+        c.requests,
+        c.vram_hits,
+        pct(c.vram_hits, c.requests),
+        c.ram_hits,
+        pct(c.ram_hits, c.requests),
+        c.nvme_misses,
+        pct(c.nvme_misses, c.requests),
+        c.dma_bytes as f64 / 1e9,
+        c.nvme_bytes as f64 / 1e9
+    );
+    if p.mtp_rounds > 0 || p.mtp_drafts > 0 {
+        println!(
+            "mtp: rounds={} drafted={} accepted={} accept_rate={:.1}%",
+            p.mtp_rounds,
+            p.mtp_drafts,
+            p.mtp_accepted,
+            100.0 * p.acceptance_rate()
+        );
+    }
+    if p.prefill_secs > 0.0 || p.decode_secs > 0.0 {
+        let prefill_tps = if p.prefill_secs > 0.0 {
+            p.prefill_tokens as f64 / p.prefill_secs
+        } else {
+            0.0
+        };
+        let decode_tps = if p.decode_secs > 0.0 {
+            p.decode_tokens as f64 / p.decode_secs
+        } else {
+            0.0
+        };
+        println!(
+            "aggregate: prefill {:.2} tok/s ({:.3}s, {} tok), decode {:.2} tok/s ({:.3}s, {} tok), total {:.3}s",
+            prefill_tps,
+            p.prefill_secs,
+            p.prefill_tokens,
+            decode_tps,
+            p.decode_secs,
+            p.decode_tokens,
+            p.total_secs
+        );
+    }
+    if p.enabled {
+        println!(
+            "phase_ms: dense_trunk={:.2} vram_moe={:.2} pcie_dma_wait={:.2} nvme_wait={:.2} router_norm={:.2} mtp_draft={:.2} mtp_verify={:.2}",
+            p.phase_ms(nemochonk_engine::profiler::Phase::DenseTrunk),
+            p.phase_ms(nemochonk_engine::profiler::Phase::VramMoe),
+            p.phase_ms(nemochonk_engine::profiler::Phase::PcieDmaWait),
+            p.phase_ms(nemochonk_engine::profiler::Phase::NvmeWait),
+            p.phase_ms(nemochonk_engine::profiler::Phase::RouterNorm),
+            p.phase_ms(nemochonk_engine::profiler::Phase::MtpDraft),
+            p.phase_ms(nemochonk_engine::profiler::Phase::MtpVerify),
+        );
+    }
+    println!(
+        "headroom_min: VRAM free {} ({:.3} GiB), MemAvailable {} ({:.3} GiB)",
+        stats.vram_free_min,
+        stats.vram_free_min as f64 / (1u64 << 30) as f64,
+        stats.ram_avail_min,
+        stats.ram_avail_min as f64 / (1u64 << 30) as f64
+    );
+}
+
+fn print_generation(label: &str, prompt: &str, g: &Generation) {
+    println!("--- {label} ---");
+    println!("prompt: {prompt}");
+    println!("output: {}", g.text);
+    println!(
+        "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} mtp={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3}",
+        g.prompt_tokens,
+        g.decode_tokens,
+        g.tokens.len(),
+        g.finish,
+        g.used_mtp,
+        g.prefill_tok_s(),
+        g.decode_tok_s(),
+        g.prefill_secs,
+        g.decode_secs
+    );
+}
+
+fn run_chat(engine: &mut Engine, prompt: &str, system: Option<&str>, opts: &GenOptions) -> Result<Generation, Box<dyn std::error::Error>> {
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(ChatMessage::system(s));
+    }
+    msgs.push(ChatMessage::user(prompt));
+    let mut first = true;
+    let mut cb = |ev: &GeneratedToken| -> bool {
+        if !ev.text.is_empty() {
+            print!("{}", ev.text);
+            let _ = std::io::stdout().flush();
+            first = false;
+        }
+        true
+    };
+    let g = engine.chat_stream(&msgs, opts, &mut cb)?;
+    let _ = first;
+    println!();
+    Ok(g)
+}
+
+fn cmd_engine_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let c = parse_common(args)?;
+    let t_init = Instant::now();
+    let mut engine = Engine::new(engine_config(&c))?;
+    let init_secs = t_init.elapsed().as_secs_f64();
+    print_engine_banner(&engine.stats(), init_secs);
+    let opts = gen_options(&c);
+    let prompts: Vec<String> = match &c.prompt {
+        Some(p) => vec![p.clone()],
+        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+    };
+    let mut texts = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let mut msgs = Vec::new();
+        if let Some(s) = &c.system {
+            msgs.push(ChatMessage::system(s));
+        }
+        msgs.push(ChatMessage::user(p));
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = engine.chat_stream(&msgs, &opts, &mut cb)?;
+        print_generation(&format!("prompt {}", i + 1), p, &g);
+        texts.push(g.text.clone());
+    }
+    let stats = engine.stats();
+    print_run_stats(&stats);
+    if c.prompt.is_none() && texts.len() == 2 {
+        let p1_ok = !texts[0].trim().is_empty();
+        let p2_ok = texts[1].contains("493");
+        let think_like = texts.iter().any(|t| t.contains("[THINK]") || t.contains("[/THINK]") || t.contains("493"));
+        println!(
+            "verification: prompt1_nonempty={} prompt2_contains_493={} structure_or_answer_ok={}",
+            p1_ok, p2_ok, think_like
+        );
+        if !p1_ok || !p2_ok {
+            return Err("live verification check failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let c = parse_common(args)?;
+    let mut c = c;
+    if c.temperature == 0.0 {
+        c.temperature = 0.7;
+    }
+    if c.top_p == 1.0 {
+        c.top_p = 0.9;
+    }
+    let t_init = Instant::now();
+    let mut engine = Engine::new(engine_config(&c))?;
+    let init_secs = t_init.elapsed().as_secs_f64();
+    print_engine_banner(&engine.stats(), init_secs);
+    let opts = gen_options(&c);
+    if let Some(p) = c.prompt.clone() {
+        let g = run_chat(&mut engine, &p, c.system.as_deref(), &opts)?;
+        print_run_stats(&g.stats);
+        return Ok(());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let g = run_chat(&mut engine, p, c.system.as_deref(), &opts)?;
+        print_run_stats(&g.stats);
+        if g.finish == GenFinish::Cancelled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let c = parse_common(args)?;
+    let t_init = Instant::now();
+    let mut engine = Engine::new(engine_config(&c))?;
+    let init_secs = t_init.elapsed().as_secs_f64();
+    print_engine_banner(&engine.stats(), init_secs);
+    let opts = gen_options(&c);
+    let prompts: Vec<String> = match &c.prompt {
+        Some(p) => vec![p.clone()],
+        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+    };
+    for (i, p) in prompts.iter().enumerate() {
+        let msgs = vec![ChatMessage::user(p)];
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = engine.chat_stream(&msgs, &opts, &mut cb)?;
+        print_generation(&format!("bench {}", i + 1), p, &g);
+        print_run_stats(&g.stats);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 1 utilities (inspect / pack / verify-nchk / smoke)
+// ---------------------------------------------------------------------------
+
+fn cmd_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CHECKPOINT_DIR));
+    let cfg = Config::load(&dir)?;
+    let ckpt = Checkpoint::open(&dir)?;
+    let stats = ckpt.stats();
+    let gdp = cfg.blocks.iter().filter(|b| b.mixer == MixerKind::Gdp).count();
+    let dsa = cfg.blocks.iter().filter(|b| b.mixer == MixerKind::Dsa).count();
+    let moe = cfg.blocks.iter().filter(|b| b.ffn == FfnKind::Moe).count();
+    let dense = cfg.blocks.iter().filter(|b| b.ffn == FfnKind::Dense).count();
+    let none = cfg.blocks.iter().filter(|b| b.ffn == FfnKind::None).count();
+    println!("checkpoint: {}", dir.display());
+    println!(
+        "shards: {}, tensors: {}, tensor_bytes: {} ({}) metadata.total_size: {}",
+        stats.shard_count,
+        stats.tensor_count,
+        stats.total_bytes,
+        fmt_gib(stats.total_bytes),
+        stats.metadata_total_size
+    );
+    println!(
+        "config: dim={} n_layers(pattern)={} blocks={} (GDP={} DSA={}), FFN: MoE={} dense={} none={}",
+        cfg.params.dim, cfg.params.n_layers, cfg.blocks.len(), gdp, dsa, moe, dense, none
+    );
+    for (name, count, bytes) in &stats.per_shard {
+        println!("  shard {name}: {count} tensors, {bytes} bytes ({})", fmt_gib(*bytes));
+    }
+    let mxfp4: Vec<_> = cfg.moe_blocks.iter().filter(|m| m.w1.as_str() == "mxfp4").collect();
+    println!(
+        "expert formats: 26 absvq4d256 W1, 2 mxfp4 W1 -> {:?}, 28 absvq8d16 W2",
+        mxfp4.iter().map(|m| (m.block_index, m.raw_layer)).collect::<Vec<_>>()
+    );
+    let index_bytes = std::fs::read(dir.join("model.safetensors.index.json"))?;
+    let sha = nemochonk_model::sha256::sha256(&index_bytes);
+    let (header, total) = build_header(
+        &cfg,
+        sha,
+        ckpt.metadata_total_size,
+        nemochonk_model::CHECKPOINT_REVISION,
+        None,
+    )?;
+    println!(
+        "nchk preview: {} layers, {} experts, total {} ({})",
+        header.layers.len(),
+        header.layers.len() * 512,
+        total,
+        fmt_gib(total)
+    );
+    let _ = NCHK_HEADER_BYTES;
+    Ok(())
+}
+
+fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let dir = positional
+        .first()
+        .map(|s| PathBuf::from(s.as_str()))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CHECKPOINT_DIR));
+    let out = positional
+        .get(1)
+        .map(|s| PathBuf::from(s.as_str()))
+        .unwrap_or_else(|| PathBuf::from("experts.nchk"));
+    println!("packing main routed experts from {} -> {}", dir.display(), out.display());
+    let stats = pack_experts(&dir, &out, &PackOptions::default())?;
+    let write_bps = stats.total_bytes as f64 / stats.write_elapsed.as_secs_f64().max(1e-9);
+    println!(
+        "packed {} experts across {} layers, {} bytes ({})",
+        stats.experts, stats.layers, stats.total_bytes, fmt_gib(stats.total_bytes)
+    );
+    println!(
+        "write {} ({:.2} GB/s), total {} ({:.2} GB/s)",
+        fmt_duration(stats.write_elapsed),
+        write_bps / 1e9,
+        fmt_duration(stats.total_elapsed),
+        stats.bytes_per_sec() / 1e9
+    );
+    Ok(())
+}
+
+fn cmd_verify_nchk(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let full = args.iter().any(|a| a == "--all");
+    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let (dir, nchk) = match positional.as_slice() {
+        [one] => (PathBuf::from(DEFAULT_CHECKPOINT_DIR), PathBuf::from(one.as_str())),
+        [dir, nchk, ..] => (PathBuf::from(dir.as_str()), PathBuf::from(nchk.as_str())),
+        [] => return Err("verify-nchk: missing <experts.nchk> path".into()),
+    };
+    let mode = if full { VerifyMode::Full } else { VerifyMode::Spot };
+    println!(
+        "verifying {} against {} ({})",
+        nchk.display(),
+        dir.display(),
+        if full { "all experts" } else { "spot-check" }
+    );
+    let stats = verify_experts(&dir, &nchk, mode)?;
+    println!(
+        "OK: {} layers, {} experts, {} bytes byte-for-byte identical; file {} bytes, {}",
+        stats.num_layers,
+        stats.experts_checked,
+        stats.bytes_verified,
+        stats.file_bytes,
+        fmt_duration(stats.elapsed)
+    );
+    Ok(())
+}
+
+fn cmd_smoke() -> Result<(), Box<dyn std::error::Error>> {
+    let r = nemochonk_kernels::run_smoke()?;
+    println!(
+        "device: {} (cc {}.{}), driver {}",
+        r.device_name, r.compute_capability.0, r.compute_capability.1, r.driver_version
+    );
+    println!(
+        "smoke_add: {} checked, sample {}; pinned mapped {}, registered mapped {}, d2d {}",
+        r.add_checked, r.add_sample, r.mapped_add_ok, r.registered_pinned_mapped, r.d2d_ok
+    );
+    println!(
+        "CUDA graph ok={} ({:.4} ms); OMMA.SF MXFP4 scales {:.1}, {:.1}",
+        r.graph_ok, r.graph_launch_ms, r.omma_scale_a, r.omma_scale_b
+    );
+    Ok(())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first() else {
+        usage();
+        return Err("missing subcommand".into());
+    };
+    match cmd.as_str() {
+        "verify" => cmd_engine_verify(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
+        "pack" => cmd_pack(&args[1..]),
+        "verify-nchk" => cmd_verify_nchk(&args[1..]),
+        "smoke" => cmd_smoke(),
+        "help" | "-h" | "--help" => {
+            usage();
+            Ok(())
+        }
+        other => {
+            usage();
+            Err(format!("unknown subcommand {other:?}").into())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

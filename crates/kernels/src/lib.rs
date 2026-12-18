@@ -1,0 +1,1783 @@
+//! NemoChonk-Nano sm_120a CUDA kernels, typed Rust wrappers and smoke test.
+
+use nemochonk_cuda as cuda;
+use nemochonk_cuda::{
+    CaptureMode, Context, Device, DeviceBuf, Event, Function, Module, PinnedBuf, Stream,
+};
+use nemochonk_model::codebooks::{
+    ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256,
+};
+use std::ffi::c_void;
+
+pub const SMOKE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/smoke.cubin"));
+const NORM_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/norm_resid.cubin"));
+const DENSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_int8.cubin"));
+const MOE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_absvq.cubin"));
+const GDP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp.cubin"));
+const DSA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsa.cubin"));
+const SAMPLE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample.cubin"));
+
+pub type KResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+// ---------------------------------------------------------------------------
+// Kernel argument packer (heterogeneous values in one aligned buffer)
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(8))]
+struct ArgBuf {
+    bytes: [u8; 256],
+}
+
+struct KernelArgs {
+    buf: ArgBuf,
+    offsets: [usize; 20],
+    count: usize,
+    len: usize,
+}
+
+impl KernelArgs {
+    fn new() -> Self {
+        KernelArgs {
+            buf: ArgBuf { bytes: [0u8; 256] },
+            offsets: [0usize; 20],
+            count: 0,
+            len: 0,
+        }
+    }
+
+    fn alloc(&mut self, size: usize, align: usize) -> usize {
+        let off = (self.len + align - 1) & !(align - 1);
+        assert!(off + size <= self.buf.bytes.len(), "kernel arg buffer overflow");
+        assert!(self.count < 20, "too many kernel args");
+        self.len = off + size;
+        off
+    }
+
+    fn push_u64(&mut self, v: u64) {
+        let off = self.alloc(8, 8);
+        self.buf.bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        self.offsets[self.count] = off;
+        self.count += 1;
+    }
+
+    fn push_ptr(&mut self, p: u64) {
+        self.push_u64(p);
+    }
+
+    fn push_i32(&mut self, v: i32) {
+        let off = self.alloc(4, 4);
+        self.buf.bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        self.offsets[self.count] = off;
+        self.count += 1;
+    }
+
+    fn push_u32(&mut self, v: u32) {
+        let off = self.alloc(4, 4);
+        self.buf.bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        self.offsets[self.count] = off;
+        self.count += 1;
+    }
+
+    fn push_f32(&mut self, v: f32) {
+        self.push_u32(v.to_bits());
+    }
+
+    fn launch(
+        &mut self,
+        func: &Function,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        stream: &Stream,
+    ) -> Result<(), cuda::CudaError> {
+        let mut ptrs: [*mut c_void; 20] = [std::ptr::null_mut(); 20];
+        for i in 0..self.count {
+            ptrs[i] = unsafe { self.buf.bytes.as_mut_ptr().add(self.offsets[i]) } as *mut c_void;
+        }
+        func.launch(grid, block, 0, Some(stream), &mut ptrs[..self.count])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernels: loaded modules + codebooks on a dedicated context/priority stream
+// ---------------------------------------------------------------------------
+
+pub struct Kernels {
+    m_norm: Module,
+    m_dense: Module,
+    m_moe: Module,
+    m_gdp: Module,
+    m_dsa: Module,
+    m_sample: Module,
+    pub cb4d: DeviceBuf,
+    pub cb8d16: DeviceBuf,
+    pub cb8d256: DeviceBuf,
+    stream: Stream,
+    // Must be dropped last (struct fields drop in declaration order).
+    _ctx: Context,
+}
+
+fn ceil_div(a: usize, b: usize) -> u32 {
+    ((a + b - 1) / b) as u32
+}
+
+impl Kernels {
+    pub fn new() -> KResult<Kernels> {
+        cuda::init()?;
+        let device = Device::get(0)?;
+        let ctx = Context::new(&device)?;
+        let (_least, greatest) = Stream::priority_range()?;
+        let stream = Stream::with_priority(greatest)?;
+        let m_norm = Module::load_data(NORM_CUBIN)?;
+        let m_dense = Module::load_data(DENSE_CUBIN)?;
+        let m_moe = Module::load_data(MOE_CUBIN)?;
+        let m_gdp = Module::load_data(GDP_CUBIN)?;
+        let m_dsa = Module::load_data(DSA_CUBIN)?;
+        let m_sample = Module::load_data(SAMPLE_CUBIN)?;
+
+        let cb4d = DeviceBuf::alloc(ABSVQ4D_U8_K256.len())?;
+        cb4d.copy_from_host(&ABSVQ4D_U8_K256)?;
+        let cb8d16 = DeviceBuf::alloc(ABSVQ8D_U8_K16.len())?;
+        cb8d16.copy_from_host(&ABSVQ8D_U8_K16)?;
+        let cb8d256 = DeviceBuf::alloc(ABSVQ8D_U8_K256.len())?;
+        cb8d256.copy_from_host(&ABSVQ8D_U8_K256)?;
+
+        Ok(Kernels {
+            m_norm,
+            m_dense,
+            m_moe,
+            m_gdp,
+            m_dsa,
+            m_sample,
+            cb4d,
+            cb8d16,
+            cb8d256,
+            stream,
+            _ctx: ctx,
+        })
+    }
+
+    pub fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    pub fn upload<T: Copy>(&self, data: &[T]) -> KResult<DeviceBuf> {
+        let nbytes = std::mem::size_of_val(data);
+        if nbytes == 0 {
+            return Ok(DeviceBuf::alloc(4)?);
+        }
+        let buf = DeviceBuf::alloc(nbytes)?;
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, nbytes) };
+        buf.copy_from_host(bytes)?;
+        Ok(buf)
+    }
+
+    pub fn upload_u8(&self, data: &[u8]) -> KResult<DeviceBuf> {
+        self.upload(data)
+    }
+
+    pub fn read<T: Copy + Default>(&self, buf: &DeviceBuf, count: usize) -> KResult<Vec<T>> {
+        let nbytes = count * std::mem::size_of::<T>();
+        if nbytes > buf.len() {
+            return Err(format!("read {nbytes} bytes exceeds buffer {}", buf.len()).into());
+        }
+        let mut out = vec![T::default(); count];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, nbytes)
+        };
+        buf.copy_to_host(bytes)?;
+        Ok(out)
+    }
+
+    fn run(
+        &self,
+        module: &Module,
+        name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &mut KernelArgs,
+    ) -> KResult<()> {
+        let func = module.function(name)?;
+        args.launch(&func, grid, block, &self.stream)?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // norm_resid.cu
+    // -----------------------------------------------------------------------
+
+    pub fn rms_norm_bf16(
+        &self,
+        x: &[u16],
+        w: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<Vec<u16>> {
+        if x.len() != rows * dim || w.len() != dim {
+            return Err("rms_norm_bf16: bad shape".into());
+        }
+        let xd = self.upload(x)?;
+        let wd = self.upload(w)?;
+        let out = DeviceBuf::alloc(rows * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(eps);
+        self.run(&self.m_norm, "rms_norm_bf16_kernel", (rows as u32, 1, 1), (32, 1, 1), &mut a)?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * dim)
+    }
+
+    pub fn rms_norm_f32_to_bf16(
+        &self,
+        x: &[f32],
+        w: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<Vec<u16>> {
+        if x.len() != rows * dim || w.len() != dim {
+            return Err("rms_norm_f32_to_bf16: bad shape".into());
+        }
+        let xd = self.upload(x)?;
+        let wd = self.upload(w)?;
+        let out = DeviceBuf::alloc(rows * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(eps);
+        self.run(
+            &self.m_norm,
+            "rms_norm_f32_to_bf16_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * dim)
+    }
+
+    pub fn wide_residual_read_norm_f32(
+        &self,
+        streams: &[f32],
+        read_logit: &[u16],
+        norm_w: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<Vec<u16>> {
+        if streams.len() != rows * 3 * dim || read_logit.len() != 3 || norm_w.len() != dim {
+            return Err("wide_residual_read_norm_f32: bad shape".into());
+        }
+        let sd = self.upload(streams)?;
+        let rd = self.upload(read_logit)?;
+        let wd = self.upload(norm_w)?;
+        let out = DeviceBuf::alloc(rows * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(sd.ptr());
+        a.push_ptr(rd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(eps);
+        self.run(
+            &self.m_norm,
+            "wide_residual_read_norm_f32_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * dim)
+    }
+
+    pub fn wide_residual_write_f32(
+        &self,
+        streams_in: &[f32],
+        write_logit: &[u16],
+        retention_logit: &[u16],
+        delta: &[u16],
+        extra: Option<&[u16]>,
+        rows: usize,
+        dim: usize,
+        max_forget: f32,
+    ) -> KResult<Vec<f32>> {
+        if streams_in.len() != rows * 3 * dim
+            || write_logit.len() != 3
+            || retention_logit.len() != 3
+            || delta.len() != rows * dim
+        {
+            return Err("wide_residual_write_f32: bad shape".into());
+        }
+        if let Some(e) = extra {
+            if e.len() != rows * dim {
+                return Err("wide_residual_write_f32: extra shape".into());
+            }
+        }
+        let sin = self.upload(streams_in)?;
+        let wl = self.upload(write_logit)?;
+        let rl = self.upload(retention_logit)?;
+        let dd = self.upload(delta)?;
+        let ed = match extra {
+            Some(e) => Some(self.upload(e)?),
+            None => None,
+        };
+        let out = DeviceBuf::alloc(rows * 3 * dim * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(sin.ptr());
+        a.push_ptr(wl.ptr());
+        a.push_ptr(rl.ptr());
+        a.push_ptr(dd.ptr());
+        a.push_ptr(ed.as_ref().map_or(0, |b| b.ptr()));
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(max_forget);
+        self.run(
+            &self.m_norm,
+            "wide_residual_write_f32_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * 3 * dim)
+    }
+
+    pub fn layer_norm_bf16(
+        &self,
+        x: &[u16],
+        w: &[u16],
+        b: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<Vec<u16>> {
+        if x.len() != rows * dim || w.len() != dim || b.len() != dim {
+            return Err("layer_norm_bf16: bad shape".into());
+        }
+        let xd = self.upload(x)?;
+        let wd = self.upload(w)?;
+        let bd = self.upload(b)?;
+        let out = DeviceBuf::alloc(rows * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(bd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(eps);
+        self.run(&self.m_norm, "layer_norm_bf16_kernel", (rows as u32, 1, 1), (32, 1, 1), &mut a)?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * dim)
+    }
+
+    pub fn wide_residual_read_norm(
+        &self,
+        streams: &[u16],
+        read_logit: &[u16],
+        norm_w: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<Vec<u16>> {
+        if streams.len() != rows * 3 * dim || read_logit.len() != 3 || norm_w.len() != dim {
+            return Err("wide_residual_read_norm: bad shape".into());
+        }
+        let sd = self.upload(streams)?;
+        let rd = self.upload(read_logit)?;
+        let wd = self.upload(norm_w)?;
+        let out = DeviceBuf::alloc(rows * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(sd.ptr());
+        a.push_ptr(rd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(eps);
+        self.run(
+            &self.m_norm,
+            "wide_residual_read_norm_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * dim)
+    }
+
+    pub fn wide_residual_write(
+        &self,
+        streams_in: &[u16],
+        write_logit: &[u16],
+        retention_logit: &[u16],
+        delta: &[u16],
+        extra: Option<&[u16]>,
+        rows: usize,
+        dim: usize,
+        max_forget: f32,
+    ) -> KResult<Vec<u16>> {
+        if streams_in.len() != rows * 3 * dim
+            || write_logit.len() != 3
+            || retention_logit.len() != 3
+            || delta.len() != rows * dim
+        {
+            return Err("wide_residual_write: bad shape".into());
+        }
+        if let Some(e) = extra {
+            if e.len() != rows * dim {
+                return Err("wide_residual_write: extra shape".into());
+            }
+        }
+        let sin = self.upload(streams_in)?;
+        let wl = self.upload(write_logit)?;
+        let rl = self.upload(retention_logit)?;
+        let dd = self.upload(delta)?;
+        let ed = match extra {
+            Some(e) => Some(self.upload(e)?),
+            None => None,
+        };
+        let out = DeviceBuf::alloc(rows * 3 * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(sin.ptr());
+        a.push_ptr(wl.ptr());
+        a.push_ptr(rl.ptr());
+        a.push_ptr(dd.ptr());
+        a.push_ptr(ed.as_ref().map_or(0, |b| b.ptr()));
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(max_forget);
+        self.run(
+            &self.m_norm,
+            "wide_residual_write_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * 3 * dim)
+    }
+
+    pub fn clamped_relu2_inplace(&self, x: &mut [u16]) -> KResult<()> {
+        if x.is_empty() {
+            return Ok(());
+        }
+        let xd = self.upload(x)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_i32(x.len() as i32);
+        self.run(
+            &self.m_norm,
+            "clamped_relu2_inplace_kernel",
+            (ceil_div(x.len(), 256), 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let out: Vec<u16> = self.read(&xd, x.len())?;
+        x.copy_from_slice(&out);
+        Ok(())
+    }
+
+    pub fn mtp_embed_concat_norm(
+        &self,
+        embed: &[u16],
+        target: &[u16],
+        w_e: &[u16],
+        w_h: &[u16],
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> KResult<Vec<u16>> {
+        if embed.len() != rows * dim
+            || target.len() != rows * dim
+            || w_e.len() != dim
+            || w_h.len() != dim
+        {
+            return Err("mtp_embed_concat_norm: bad shape".into());
+        }
+        let ed = self.upload(embed)?;
+        let td = self.upload(target)?;
+        let we = self.upload(w_e)?;
+        let wh = self.upload(w_h)?;
+        let out = DeviceBuf::alloc(rows * 2 * dim * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(ed.ptr());
+        a.push_ptr(td.ptr());
+        a.push_ptr(we.ptr());
+        a.push_ptr(wh.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        a.push_f32(eps);
+        self.run(
+            &self.m_norm,
+            "mtp_embed_concat_norm_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * 2 * dim)
+    }
+
+    // -----------------------------------------------------------------------
+    // dense_int8.cu
+    // -----------------------------------------------------------------------
+
+    fn int8_gemv(&self, name: &str, w: &[i8], scales: &[f32], x: &[u16],
+                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
+        if m == 0 || m > 8 {
+            return Err(format!("int8_gemv: M={m} outside supported 1..=8 (use GEMM)").into());
+        }
+        if w.len() != n * k || scales.len() != n || x.len() != m * k {
+            return Err("int8_gemv: bad shape".into());
+        }
+        let wd = self.upload(w)?;
+        let sd = self.upload(scales)?;
+        let xd = self.upload(x)?;
+        let out = DeviceBuf::alloc(m * n * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(wd.ptr());
+        a.push_ptr(sd.ptr());
+        a.push_ptr(xd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(n as i32);
+        a.push_i32(k as i32);
+        self.run(&self.m_dense, name, (ceil_div(n, 8), 1, 1), (256, 1, 1), &mut a)?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    pub fn int8_gemv_bf16(&self, w: &[i8], scales: &[f32], x: &[u16],
+                          m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
+        let out = self.int8_gemv("int8_gemv_bf16_kernel", w, scales, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    pub fn int8_gemv_f32(&self, w: &[i8], scales: &[f32], x: &[u16],
+                         m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
+        let out = self.int8_gemv("int8_gemv_f32_kernel", w, scales, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    fn int8_gemm(&self, name: &str, w: &[i8], scales: &[f32], x: &[u16],
+                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
+        if w.len() != n * k || scales.len() != n || x.len() != m * k {
+            return Err("int8_gemm: bad shape".into());
+        }
+        let wd = self.upload(w)?;
+        let sd = self.upload(scales)?;
+        let xd = self.upload(x)?;
+        let out = DeviceBuf::alloc(m * n * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(wd.ptr());
+        a.push_ptr(sd.ptr());
+        a.push_ptr(xd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(n as i32);
+        a.push_i32(k as i32);
+        self.run(
+            &self.m_dense,
+            name,
+            (ceil_div(n, 32), ceil_div(m, 32), 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    pub fn int8_gemm_bf16(&self, w: &[i8], scales: &[f32], x: &[u16],
+                          m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
+        let out = self.int8_gemm("int8_gemm_bf16_kernel", w, scales, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    pub fn int8_gemm_f32(&self, w: &[i8], scales: &[f32], x: &[u16],
+                         m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
+        let out = self.int8_gemm("int8_gemm_f32_kernel", w, scales, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    fn bf16_gemv(&self, name: &str, w: &[u16], x: &[u16],
+                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
+        if m == 0 || m > 8 {
+            return Err(format!("bf16_gemv: M={m} outside supported 1..=8 (use GEMM)").into());
+        }
+        if w.len() != n * k || x.len() != m * k {
+            return Err("bf16_gemv: bad shape".into());
+        }
+        let wd = self.upload(w)?;
+        let xd = self.upload(x)?;
+        let out = DeviceBuf::alloc(m * n * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(wd.ptr());
+        a.push_ptr(xd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(n as i32);
+        a.push_i32(k as i32);
+        self.run(&self.m_dense, name, (ceil_div(n, 8), 1, 1), (256, 1, 1), &mut a)?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    pub fn bf16_gemv_bf16(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
+        let out = self.bf16_gemv("bf16_gemv_bf16_kernel", w, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    pub fn bf16_gemv_f32(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
+        let out = self.bf16_gemv("bf16_gemv_f32_kernel", w, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    fn bf16_gemm(&self, name: &str, w: &[u16], x: &[u16],
+                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
+        if w.len() != n * k || x.len() != m * k {
+            return Err("bf16_gemm: bad shape".into());
+        }
+        let wd = self.upload(w)?;
+        let xd = self.upload(x)?;
+        let out = DeviceBuf::alloc(m * n * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(wd.ptr());
+        a.push_ptr(xd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(n as i32);
+        a.push_i32(k as i32);
+        self.run(
+            &self.m_dense,
+            name,
+            (ceil_div(n, 32), ceil_div(m, 32), 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    pub fn bf16_gemm_bf16(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
+        let out = self.bf16_gemm("bf16_gemm_bf16_kernel", w, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    pub fn bf16_gemm_f32(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
+        let out = self.bf16_gemm("bf16_gemm_f32_kernel", w, x, m, n, k)?;
+        self.read(&out, m * n)
+    }
+
+    // -----------------------------------------------------------------------
+    // moe_absvq.cu
+    // -----------------------------------------------------------------------
+
+    pub fn moe_router_top10(
+        &self,
+        gate_w: &[u16],
+        router_biases: &[f32],
+        x_sc: &[u16],
+        m: usize,
+        layer: usize,
+        routed_scale: f32,
+    ) -> KResult<(Vec<i32>, Vec<f32>, Vec<u32>)> {
+        if gate_w.len() != 512 * 3072 || router_biases.len() != 512 || x_sc.len() != m * 3072 {
+            return Err("moe_router_top10: bad shape".into());
+        }
+        let gd = self.upload(gate_w)?;
+        let bd = self.upload(router_biases)?;
+        let xd = self.upload(x_sc)?;
+        let ids = DeviceBuf::alloc(m * 10 * 4)?;
+        let weights = DeviceBuf::alloc(m * 10 * 4)?;
+        let counters = DeviceBuf::alloc(28 * 512 * 4)?;
+        let zeros = vec![0u8; 28 * 512 * 4];
+        counters.copy_from_host(&zeros)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(gd.ptr());
+        a.push_ptr(bd.ptr());
+        a.push_ptr(xd.ptr());
+        a.push_ptr(ids.ptr());
+        a.push_ptr(weights.ptr());
+        a.push_ptr(counters.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(layer as i32);
+        a.push_f32(routed_scale);
+        self.run(
+            &self.m_moe,
+            "moe_router_top10_kernel",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        Ok((
+            self.read(&ids, m * 10)?,
+            self.read(&weights, m * 10)?,
+            self.read(&counters, 28 * 512)?,
+        ))
+    }
+
+    pub fn fwht_256_vec(&self, x_bf16: &[u16], rows: usize, dim: usize) -> KResult<Vec<f32>> {
+        if dim % 256 != 0 || x_bf16.len() != rows * dim {
+            return Err("fwht_256_vec: bad shape".into());
+        }
+        let xd = self.upload(x_bf16)?;
+        let out = DeviceBuf::alloc(rows * dim * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        self.run(
+            &self.m_moe,
+            "fwht_256_vec_kernel",
+            ((rows * (dim / 256)) as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, rows * dim)
+    }
+
+    pub fn moe_w1_absvq4d256(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
+        self.moe_w1_absvq4d256_single(z_rot, record)
+    }
+
+    pub fn moe_w1_mxfp4(&self, z_bf16: &[u16], record: &[u8]) -> KResult<Vec<f32>> {
+        self.moe_w1_mxfp4_single(z_bf16, record)
+    }
+
+    pub fn moe_w1_absvq8d256(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
+        self.moe_w1_absvq8d256_single(z_rot, record)
+    }
+
+    pub fn moe_w1_absvq4d256_single(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
+        if z_rot.len() != 768 || record.len() < 4096 * 288 + 4096 * 6 {
+            return Err("moe_w1_absvq4d256_single: bad shape".into());
+        }
+        let zd = self.upload(z_rot)?;
+        let rd = self.upload(record)?;
+        let out = DeviceBuf::alloc(4096 * 4)?;
+        self.moe_w1_absvq4d256_single_dev(&zd, &rd, &out)?;
+        self.stream.synchronize()?;
+        self.read(&out, 4096)
+    }
+
+    pub fn moe_w1_absvq4d256_single_dev(
+        &self,
+        z_rot: &DeviceBuf,
+        record: &DeviceBuf,
+        out: &DeviceBuf,
+    ) -> KResult<()> {
+        let mut a = KernelArgs::new();
+        a.push_ptr(z_rot.ptr());
+        a.push_ptr(record.ptr());
+        a.push_ptr(self.cb4d.ptr());
+        a.push_ptr(out.ptr());
+        self.run(
+            &self.m_moe,
+            "moe_w1_absvq4d256_single_kernel",
+            (16, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )
+    }
+
+    pub fn moe_w1_absvq4d256_multi(
+        &self,
+        z_rot: &[f32],
+        records: &[&DeviceBuf],
+        m: usize,
+        e: usize,
+    ) -> KResult<Vec<f32>> {
+        if z_rot.len() != m * 768 || records.len() != m * e {
+            return Err("moe_w1_absvq4d256_multi: bad shape".into());
+        }
+        let zd = self.upload(z_rot)?;
+        let addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
+        let ad = self.upload(&addrs)?;
+        let out = DeviceBuf::alloc(m * e * 4096 * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(zd.ptr());
+        a.push_ptr(ad.ptr());
+        a.push_ptr(self.cb4d.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(e as i32);
+        self.run(
+            &self.m_moe,
+            "moe_w1_absvq4d256_multi_kernel",
+            (16, e as u32, m as u32),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, m * e * 4096)
+    }
+
+    pub fn moe_w1_mxfp4_single(&self, z_bf16: &[u16], record: &[u8]) -> KResult<Vec<f32>> {
+        if z_bf16.len() != 768 || record.len() < 4096 * 384 + 4096 * 24 {
+            return Err("moe_w1_mxfp4_single: bad shape".into());
+        }
+        let zd = self.upload(z_bf16)?;
+        let rd = self.upload(record)?;
+        let out = DeviceBuf::alloc(4096 * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(zd.ptr());
+        a.push_ptr(rd.ptr());
+        a.push_ptr(out.ptr());
+        self.run(
+            &self.m_moe,
+            "moe_w1_mxfp4_single_kernel",
+            (16, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, 4096)
+    }
+
+    pub fn moe_w1_mxfp4_multi(
+        &self,
+        z_bf16: &[u16],
+        records: &[&DeviceBuf],
+        m: usize,
+        e: usize,
+    ) -> KResult<Vec<f32>> {
+        if z_bf16.len() != m * 768 || records.len() != m * e {
+            return Err("moe_w1_mxfp4_multi: bad shape".into());
+        }
+        let zd = self.upload(z_bf16)?;
+        let addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
+        let ad = self.upload(&addrs)?;
+        let out = DeviceBuf::alloc(m * e * 4096 * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(zd.ptr());
+        a.push_ptr(ad.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(e as i32);
+        self.run(
+            &self.m_moe,
+            "moe_w1_mxfp4_multi_kernel",
+            (16, e as u32, m as u32),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, m * e * 4096)
+    }
+
+    pub fn moe_w1_absvq8d256_single(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
+        if z_rot.len() != 768 || record.len() < 4096 * 192 + 4096 * 6 {
+            return Err("moe_w1_absvq8d256_single: bad shape".into());
+        }
+        let zd = self.upload(z_rot)?;
+        let rd = self.upload(record)?;
+        let out = DeviceBuf::alloc(4096 * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(zd.ptr());
+        a.push_ptr(rd.ptr());
+        a.push_ptr(self.cb8d256.ptr());
+        a.push_ptr(out.ptr());
+        self.run(
+            &self.m_moe,
+            "moe_w1_absvq8d256_single_kernel",
+            (16, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, 4096)
+    }
+
+    pub fn moe_w1_absvq8d256_multi(
+        &self,
+        z_rot: &[f32],
+        records: &[&DeviceBuf],
+        m: usize,
+        e: usize,
+    ) -> KResult<Vec<f32>> {
+        if z_rot.len() != m * 768 || records.len() != m * e {
+            return Err("moe_w1_absvq8d256_multi: bad shape".into());
+        }
+        let zd = self.upload(z_rot)?;
+        let addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
+        let ad = self.upload(&addrs)?;
+        let out = DeviceBuf::alloc(m * e * 4096 * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(zd.ptr());
+        a.push_ptr(ad.ptr());
+        a.push_ptr(self.cb8d256.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        a.push_i32(e as i32);
+        self.run(
+            &self.m_moe,
+            "moe_w1_absvq8d256_multi_kernel",
+            (16, e as u32, m as u32),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, m * e * 4096)
+    }
+
+    pub fn moe_w2_absvq8d16_accum(
+        &self,
+        h_rot: &[f32],
+        record: &DeviceBuf,
+        w2_weight_off: usize,
+        w2_scale_off: usize,
+        weight: f32,
+        z_out: &mut [f32],
+    ) -> KResult<()> {
+        if h_rot.len() != 4096 || z_out.len() != 768 {
+            return Err("moe_w2_absvq8d16_accum: bad shape".into());
+        }
+        let hd = self.upload(h_rot)?;
+        let zd = self.upload(z_out)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(hd.ptr());
+        a.push_ptr(record.ptr());
+        a.push_i32(w2_weight_off as i32);
+        a.push_i32(w2_scale_off as i32);
+        a.push_f32(weight);
+        a.push_ptr(self.cb8d16.ptr());
+        a.push_ptr(zd.ptr());
+        self.run(
+            &self.m_moe,
+            "moe_w2_absvq8d16_accum_kernel",
+            (96, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let out: Vec<f32> = self.read(&zd, 768)?;
+        z_out.copy_from_slice(&out);
+        Ok(())
+    }
+
+    pub fn moe_w2_absvq8d16_accum_multi(
+        &self,
+        h_rots: &[&[f32]],
+        records: &[&DeviceBuf],
+        weights: &[f32],
+        w2_weight_off: usize,
+        w2_scale_off: usize,
+        z_out: &mut [f32],
+        add_existing: bool,
+    ) -> KResult<()> {
+        let e = h_rots.len();
+        if e == 0 || records.len() != e || weights.len() != e || z_out.len() != 768 {
+            return Err("moe_w2_absvq8d16_accum_multi: bad shape".into());
+        }
+        let mut h_bufs = Vec::with_capacity(e);
+        for h in h_rots {
+            if h.len() != 4096 {
+                return Err("moe_w2_absvq8d16_accum_multi: h len".into());
+            }
+            h_bufs.push(self.upload(*h)?);
+        }
+        let h_addrs: Vec<u64> = h_bufs.iter().map(|b| b.ptr()).collect();
+        let r_addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
+        let ha = self.upload(&h_addrs)?;
+        let ra = self.upload(&r_addrs)?;
+        let wd = self.upload(weights)?;
+        let zd = self.upload(z_out)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(ha.ptr());
+        a.push_ptr(ra.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_i32(e as i32);
+        a.push_i32(w2_weight_off as i32);
+        a.push_i32(w2_scale_off as i32);
+        a.push_ptr(self.cb8d16.ptr());
+        a.push_ptr(zd.ptr());
+        a.push_i32(if add_existing { 1 } else { 0 });
+        self.run(
+            &self.m_moe,
+            "moe_w2_absvq8d16_accum_multi_kernel",
+            (96, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let out: Vec<f32> = self.read(&zd, 768)?;
+        z_out.copy_from_slice(&out);
+        Ok(())
+    }
+
+    pub fn mxfp4_quantize_vec(
+        &self,
+        z_bf16: &[u16],
+        rows: usize,
+        dim: usize,
+    ) -> KResult<(Vec<u8>, Vec<u8>)> {
+        if dim % 32 != 0 || z_bf16.len() != rows * dim {
+            return Err("mxfp4_quantize_vec: bad shape".into());
+        }
+        let zd = self.upload(z_bf16)?;
+        let bq = DeviceBuf::alloc(rows * (dim / 2))?;
+        let bs = DeviceBuf::alloc(rows * (dim / 32))?;
+        self.mxfp4_quantize_vec_dev(&zd, &bq, &bs, rows, dim)?;
+        self.stream.synchronize()?;
+        Ok((
+            self.read(&bq, rows * (dim / 2))?,
+            self.read(&bs, rows * (dim / 32))?,
+        ))
+    }
+
+    pub fn mxfp4_quantize_vec_dev(
+        &self,
+        z: &DeviceBuf,
+        bq: &DeviceBuf,
+        bs: &DeviceBuf,
+        rows: usize,
+        dim: usize,
+    ) -> KResult<()> {
+        let mut a = KernelArgs::new();
+        a.push_ptr(z.ptr());
+        a.push_ptr(bq.ptr());
+        a.push_ptr(bs.ptr());
+        a.push_i32(rows as i32);
+        a.push_i32(dim as i32);
+        self.run(
+            &self.m_moe,
+            "mxfp4_quantize_vec_kernel",
+            ((rows * (dim / 32)) as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )
+    }
+
+    pub fn moe_w1_mxfp4_omma_dev(
+        &self,
+        record: &DeviceBuf,
+        z_bq: &DeviceBuf,
+        z_bs: &DeviceBuf,
+        out: &DeviceBuf,
+        m: usize,
+    ) -> KResult<()> {
+        let mut a = KernelArgs::new();
+        a.push_ptr(record.ptr());
+        a.push_ptr(z_bq.ptr());
+        a.push_ptr(z_bs.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m as i32);
+        self.run(
+            &self.m_moe,
+            "moe_w1_mxfp4_omma_kernel",
+            (16, ceil_div(m, 8).max(1), 1),
+            (256, 1, 1),
+            &mut a,
+        )
+    }
+
+    pub fn moe_w1_mxfp4_omma(&self, z_bf16: &[u16], record: &[u8]) -> KResult<Vec<f32>> {
+        if z_bf16.len() % 768 != 0 || record.len() < 4096 * 384 + 4096 * 24 {
+            return Err("moe_w1_mxfp4_omma: bad shape".into());
+        }
+        let m = z_bf16.len() / 768;
+        let rd = self.upload(record)?;
+        let zd = self.upload(z_bf16)?;
+        let bq = DeviceBuf::alloc(m * 384)?;
+        let bs = DeviceBuf::alloc(m * 24)?;
+        self.mxfp4_quantize_vec_dev(&zd, &bq, &bs, m, 768)?;
+        let out = DeviceBuf::alloc(m * 4096 * 4)?;
+        self.moe_w1_mxfp4_omma_dev(&rd, &bq, &bs, &out, m)?;
+        self.stream.synchronize()?;
+        self.read(&out, m * 4096)
+    }
+
+    // -----------------------------------------------------------------------
+    // gdp.cu
+    // -----------------------------------------------------------------------
+
+    pub fn gdp_conv1d_silu(
+        &self,
+        mixed_qkv: &[u16],
+        conv_w: &[u16],
+        state: &mut [f32],
+        mut snapshots: Option<&mut [f32]>,
+        rows: usize,
+        channels: usize,
+    ) -> KResult<Vec<u16>> {
+        if mixed_qkv.len() != rows * channels
+            || conv_w.len() != channels * 4
+            || state.len() != channels * 3
+        {
+            return Err("gdp_conv1d_silu: bad shape".into());
+        }
+        if let Some(s) = snapshots.as_ref() {
+            if s.len() != rows * channels * 3 {
+                return Err("gdp_conv1d_silu: snapshot shape".into());
+            }
+        }
+        let xd = self.upload(mixed_qkv)?;
+        let wd = self.upload(conv_w)?;
+        let out = DeviceBuf::alloc(rows * channels * 2)?;
+        let stated = self.upload(state)?;
+        let snap = match snapshots.as_deref_mut() {
+            Some(s) => Some((self.upload(&*s)?, s.len())),
+            None => None,
+        };
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(out.ptr());
+        a.push_ptr(stated.ptr());
+        a.push_ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr()));
+        a.push_i32(rows as i32);
+        a.push_i32(channels as i32);
+        self.run(
+            &self.m_gdp,
+            "gdp_conv1d_silu_kernel",
+            (ceil_div(channels, 256), 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let new_state: Vec<f32> = self.read(&stated, channels * 3)?;
+        state.copy_from_slice(&new_state);
+        if let (Some((buf, len)), Some(dst)) = (snap, snapshots) {
+            let data: Vec<f32> = self.read(&buf, len)?;
+            dst.copy_from_slice(&data);
+        }
+        self.read(&out, rows * channels)
+    }
+
+    pub fn gdp_state_snapshot(&self, state: &[f32]) -> KResult<Vec<f32>> {
+        self.gdp_state_copy(state)
+    }
+
+    pub fn gdp_state_restore(&self, snapshot: &[f32]) -> KResult<Vec<f32>> {
+        self.gdp_state_copy(snapshot)
+    }
+
+    fn gdp_state_copy(&self, src: &[f32]) -> KResult<Vec<f32>> {
+        let sd = self.upload(src)?;
+        let dd = DeviceBuf::alloc(src.len() * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(sd.ptr());
+        a.push_ptr(dd.ptr());
+        a.push_i32(src.len() as i32);
+        self.run(
+            &self.m_gdp,
+            "gdp_state_copy_kernel",
+            (ceil_div(src.len(), 256).max(1), 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&dd, src.len())
+    }
+
+    pub fn gdp_delta_h3_gate_norm(
+        &self,
+        q: &[u16],
+        k: &[u16],
+        v: &[u16],
+        gate_raw: &[u16],
+        decay: &[f32],
+        beta: &[f32],
+        a_log: &[u16],
+        dt_bias: &[u16],
+        o_norm: &[u16],
+        state: &mut [f32],
+        mut snapshots: Option<&mut [f32]>,
+        rows: usize,
+    ) -> KResult<Vec<u16>> {
+        if q.len() != rows * 24 * 128
+            || k.len() != rows * 24 * 3 * 128
+            || v.len() != rows * 24 * 3 * 64
+            || gate_raw.len() != rows * 24 * 64
+            || decay.len() != rows * 24
+            || beta.len() != rows * 24 * 3
+            || a_log.len() != 24
+            || dt_bias.len() != 24
+            || o_norm.len() != 24 * 64
+            || state.len() != 24 * 64 * 128
+        {
+            return Err("gdp_delta_h3_gate_norm: bad shape".into());
+        }
+        if let Some(s) = snapshots.as_ref() {
+            if s.len() != rows * 24 * 64 * 128 {
+                return Err("gdp_delta_h3_gate_norm: snapshot shape".into());
+            }
+        }
+        let qd = self.upload(q)?;
+        let kd = self.upload(k)?;
+        let vd = self.upload(v)?;
+        let gd = self.upload(gate_raw)?;
+        let decd = self.upload(decay)?;
+        let betad = self.upload(beta)?;
+        let ad = self.upload(a_log)?;
+        let dtd = self.upload(dt_bias)?;
+        let ond = self.upload(o_norm)?;
+        let stated = self.upload(state)?;
+        let out = DeviceBuf::alloc(rows * 24 * 64 * 2)?;
+        let snap = match snapshots.as_deref_mut() {
+            Some(s) => Some((self.upload(&*s)?, s.len())),
+            None => None,
+        };
+        let mut a = KernelArgs::new();
+        a.push_ptr(qd.ptr());
+        a.push_ptr(kd.ptr());
+        a.push_ptr(vd.ptr());
+        a.push_ptr(gd.ptr());
+        a.push_ptr(decd.ptr());
+        a.push_ptr(betad.ptr());
+        a.push_ptr(ad.ptr());
+        a.push_ptr(dtd.ptr());
+        a.push_ptr(ond.ptr());
+        a.push_ptr(stated.ptr());
+        a.push_ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr()));
+        a.push_ptr(out.ptr());
+        a.push_i32(rows as i32);
+        self.run(
+            &self.m_gdp,
+            "gdp_delta_h3_gate_norm_kernel",
+            (24, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let new_state: Vec<f32> = self.read(&stated, state.len())?;
+        state.copy_from_slice(&new_state);
+        if let (Some((buf, len)), Some(dst)) = (snap, snapshots) {
+            let data: Vec<f32> = self.read(&buf, len)?;
+            dst.copy_from_slice(&data);
+        }
+        self.read(&out, rows * 24 * 64)
+    }
+
+    // -----------------------------------------------------------------------
+    // dsa.cu
+    // -----------------------------------------------------------------------
+
+    pub fn dsa_kv_append_nvfp4(
+        &self,
+        k: &[u16],
+        v: &[u16],
+        k_q: &mut [u8],
+        k_s: &mut [u16],
+        v_q: &mut [u8],
+        v_s: &mut [u16],
+        pos0: usize,
+        rows: usize,
+    ) -> KResult<()> {
+        let cap = k_q.len() / 128;
+        if k.len() != rows * 256
+            || v.len() != rows * 256
+            || k_q.len() != cap * 128
+            || k_s.len() != cap * 16
+            || v_q.len() != cap * 128
+            || v_s.len() != cap * 16
+            || pos0 + rows > cap
+        {
+            return Err("dsa_kv_append_nvfp4: bad shape".into());
+        }
+        let kd = self.upload(k)?;
+        let vd = self.upload(v)?;
+        let kqd = self.upload(k_q)?;
+        let ksd = self.upload(k_s)?;
+        let vqd = self.upload(v_q)?;
+        let vsd = self.upload(v_s)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(kd.ptr());
+        a.push_ptr(vd.ptr());
+        a.push_ptr(kqd.ptr());
+        a.push_ptr(ksd.ptr());
+        a.push_ptr(vqd.ptr());
+        a.push_ptr(vsd.ptr());
+        a.push_i32(pos0 as i32);
+        a.push_i32(rows as i32);
+        self.run(
+            &self.m_dsa,
+            "dsa_kv_append_nvfp4_kernel",
+            (rows as u32, 1, 1),
+            (64, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let nkq: Vec<u8> = self.read(&kqd, k_q.len())?;
+        let nks: Vec<u16> = self.read(&ksd, k_s.len())?;
+        let nvq: Vec<u8> = self.read(&vqd, v_q.len())?;
+        let nvs: Vec<u16> = self.read(&vsd, v_s.len())?;
+        k_q.copy_from_slice(&nkq);
+        k_s.copy_from_slice(&nks);
+        v_q.copy_from_slice(&nvq);
+        v_s.copy_from_slice(&nvs);
+        Ok(())
+    }
+
+    /// FP8 indexer K cache: packed 132-byte rows (128 FP8 bytes + 4-byte F32 scale).
+    pub fn dsa_indexer_k_append_fp8(
+        &self,
+        kw: &[u16],
+        k_norm_w: &[u16],
+        k_norm_b: &[u16],
+        k_cache: &mut [u8],
+        pos0: usize,
+        rows: usize,
+    ) -> KResult<()> {
+        let cap = k_cache.len() / 132;
+        if kw.len() != rows * 132
+            || k_norm_w.len() != 128
+            || k_norm_b.len() != 128
+            || k_cache.len() != cap * 132
+            || pos0 + rows > cap
+        {
+            return Err("dsa_indexer_k_append_fp8: bad shape".into());
+        }
+        let kwd = self.upload(kw)?;
+        let nwd = self.upload(k_norm_w)?;
+        let nbd = self.upload(k_norm_b)?;
+        let kcd = self.upload(k_cache)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(kwd.ptr());
+        a.push_ptr(nwd.ptr());
+        a.push_ptr(nbd.ptr());
+        a.push_ptr(kcd.ptr());
+        a.push_i32(pos0 as i32);
+        a.push_i32(rows as i32);
+        self.run(
+            &self.m_dsa,
+            "dsa_indexer_k_append_fp8_kernel",
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let nf: Vec<u8> = self.read(&kcd, k_cache.len())?;
+        k_cache.copy_from_slice(&nf);
+        Ok(())
+    }
+
+    /// k_cache is packed [n_keys, 132] bytes (128 FP8 + F32 scale).
+    pub fn dsa_indexer_scores_fp8(
+        &self,
+        q_idx: &[u16],
+        w_h: &[u16],
+        k_cache: &[u8],
+        n_keys: usize,
+        q_pos: usize,
+    ) -> KResult<Vec<f32>> {
+        if q_idx.len() != 4 * 128 || w_h.len() != 4 || k_cache.len() != n_keys * 132 {
+            return Err("dsa_indexer_scores_fp8: bad shape".into());
+        }
+        let qd = self.upload(q_idx)?;
+        let wd = self.upload(w_h)?;
+        let kd = self.upload(k_cache)?;
+        let out = DeviceBuf::alloc(n_keys * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(qd.ptr());
+        a.push_ptr(wd.ptr());
+        a.push_ptr(kd.ptr());
+        a.push_i32(n_keys as i32);
+        a.push_i32(q_pos as i32);
+        a.push_ptr(out.ptr());
+        self.run(
+            &self.m_dsa,
+            "dsa_indexer_scores_fp8_kernel",
+            (ceil_div(n_keys, 8), 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, n_keys)
+    }
+
+    pub fn dsa_indexer_topk2048(&self, scores: &[f32], topk: usize) -> KResult<Vec<i32>> {
+        if scores.len() <= topk {
+            return Ok(Vec::new());
+        }
+        let sd = self.upload(scores)?;
+        let out = DeviceBuf::alloc(topk * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(sd.ptr());
+        a.push_i32(scores.len() as i32);
+        a.push_i32(topk as i32);
+        a.push_ptr(out.ptr());
+        self.run(
+            &self.m_dsa,
+            "dsa_indexer_topk2048_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, topk)
+    }
+
+    pub fn dsa_mqa_attn_nvfp4(
+        &self,
+        q: &[u16],
+        k_q: &[u8],
+        k_s: &[u16],
+        v_q: &[u8],
+        v_s: &[u16],
+        indices: Option<&[i32]>,
+        n_attend: usize,
+    ) -> KResult<Vec<u16>> {
+        if q.len() != 16 * 256 {
+            return Err("dsa_mqa_attn_nvfp4: bad q shape".into());
+        }
+        let cap = k_q.len() / 128;
+        if k_q.len() != cap * 128 || k_s.len() != cap * 16 || v_q.len() != cap * 128 || v_s.len() != cap * 16 {
+            return Err("dsa_mqa_attn_nvfp4: bad kv cache shape".into());
+        }
+        if let Some(idx) = indices {
+            if idx.len() != n_attend {
+                return Err("dsa_mqa_attn_nvfp4: indices len".into());
+            }
+        }
+        let qd = self.upload(q)?;
+        let kqd = self.upload(k_q)?;
+        let ksd = self.upload(k_s)?;
+        let vqd = self.upload(v_q)?;
+        let vsd = self.upload(v_s)?;
+        let idxd = match indices {
+            Some(idx) => Some(self.upload(idx)?),
+            None => None,
+        };
+        let out = DeviceBuf::alloc(16 * 256 * 2)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(qd.ptr());
+        a.push_ptr(kqd.ptr());
+        a.push_ptr(ksd.ptr());
+        a.push_ptr(vqd.ptr());
+        a.push_ptr(vsd.ptr());
+        a.push_ptr(idxd.as_ref().map_or(0, |b| b.ptr()));
+        a.push_i32(n_attend as i32);
+        a.push_ptr(out.ptr());
+        self.run(
+            &self.m_dsa,
+            "dsa_mqa_attn_nvfp4_kernel",
+            (16, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, 16 * 256)
+    }
+
+    // -----------------------------------------------------------------------
+    // sample.cu
+    // -----------------------------------------------------------------------
+
+    pub fn gpu_argmax_f32(&self, logits: &[f32]) -> KResult<(u32, f32)> {
+        if logits.is_empty() {
+            return Err("gpu_argmax_f32: empty".into());
+        }
+        let ld = self.upload(logits)?;
+        let id = DeviceBuf::alloc(4)?;
+        let mx = DeviceBuf::alloc(4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(ld.ptr());
+        a.push_i32(logits.len() as i32);
+        a.push_ptr(id.ptr());
+        a.push_ptr(mx.ptr());
+        self.run(
+            &self.m_sample,
+            "gpu_argmax_f32_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let ids: Vec<u32> = self.read(&id, 1)?;
+        let maxv: Vec<f32> = self.read(&mx, 1)?;
+        Ok((ids[0], maxv[0]))
+    }
+
+    pub fn gpu_sample_top_p(
+        &self,
+        logits: &[f32],
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        counter: u64,
+    ) -> KResult<u32> {
+        if logits.is_empty() {
+            return Err("gpu_sample_top_p: empty".into());
+        }
+        let ld = self.upload(logits)?;
+        let probs = DeviceBuf::alloc(logits.len() * 4)?;
+        let tok = DeviceBuf::alloc(4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(ld.ptr());
+        a.push_ptr(probs.ptr());
+        a.push_i32(logits.len() as i32);
+        a.push_f32(temperature);
+        a.push_f32(top_p);
+        a.push_u64(seed);
+        a.push_u64(counter);
+        a.push_ptr(tok.ptr());
+        self.run(
+            &self.m_sample,
+            "gpu_sample_top_p_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.stream.synchronize()?;
+        let ids: Vec<u32> = self.read(&tok, 1)?;
+        Ok(ids[0])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text smoke test kernels (unchanged from Milestone 1)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SmokeReport {
+    pub device_name: String,
+    pub compute_capability: (i32, i32),
+    pub driver_version: i32,
+    pub vram_free_before: usize,
+    pub vram_total: usize,
+    pub vram_free_after: usize,
+    pub add_checked: usize,
+    pub add_sample: u32,
+    pub mapped_add_ok: bool,
+    pub registered_pinned_mapped: bool,
+    pub d2d_ok: bool,
+    pub graph_launch_ms: f32,
+    pub graph_ok: bool,
+    pub omma_scale_a: f32,
+    pub omma_scale_b: f32,
+}
+
+fn write_u32_slice(dst: &mut [u8], values: &[u32]) {
+    for (chunk, &v) in dst.chunks_exact_mut(4).zip(values) {
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn read_u32_vec(src: &[u8]) -> Vec<u32> {
+    src.chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+pub fn run_smoke() -> std::result::Result<SmokeReport, Box<dyn std::error::Error>> {
+    cuda::init()?;
+    let driver_version = cuda::driver_version()?;
+    let count = Device::count()?;
+    if count < 1 {
+        return Err("no CUDA device".into());
+    }
+    let device = Device::get(0)?;
+    let device_name = device.name()?;
+    let compute_capability = device.compute_capability()?;
+
+    let _ctx = Context::new(&device)?;
+    let (vram_free_before, vram_total) = cuda::mem_get_info()?;
+    let (_least_priority, greatest_priority) = Stream::priority_range()?;
+    let stream = Stream::with_priority(greatest_priority)?;
+
+    let module = Module::load_data(SMOKE_CUBIN)?;
+    let f_add: Function = module.function("smoke_add")?;
+    let f_omma: Function = module.function("smoke_omma_mxfp4")?;
+
+    const N: usize = 1024;
+    const BYTES: usize = N * 4;
+    let host_a: Vec<u32> = (0..N).map(|i| (i as u32) * 3 + 1).collect();
+    let host_b: Vec<u32> = (0..N).map(|i| (i as u32) * 5 + 7).collect();
+    let expected: Vec<u32> = host_a.iter().zip(&host_b).map(|(a, b)| a + b).collect();
+
+    let mut pinned_a = PinnedBuf::alloc(BYTES)?;
+    let mut pinned_b = PinnedBuf::alloc(BYTES)?;
+    let mut pinned_out = PinnedBuf::alloc(BYTES)?;
+    write_u32_slice(pinned_a.as_mut_slice(), &host_a);
+    write_u32_slice(pinned_b.as_mut_slice(), &host_b);
+
+    let dev_a = DeviceBuf::alloc(BYTES)?;
+    let dev_b = DeviceBuf::alloc(BYTES)?;
+    let dev_out = DeviceBuf::alloc(BYTES)?;
+    let dev_out2 = DeviceBuf::alloc(BYTES)?;
+    let dev_graph = DeviceBuf::alloc(BYTES)?;
+
+    dev_a.copy_from_host_async(pinned_a.as_slice(), &stream)?;
+    dev_b.copy_from_host_async(pinned_b.as_slice(), &stream)?;
+
+    let ev_start = Event::new()?;
+    let ev_end = Event::new()?;
+    ev_start.record(&stream)?;
+
+    let mut p_a = dev_a.ptr();
+    let mut p_b = dev_b.ptr();
+    let mut p_out = dev_out.ptr();
+    let mut p_n: i32 = N as i32;
+    let mut params: [*mut c_void; 4] = [
+        (&mut p_a as *mut u64).cast(),
+        (&mut p_b as *mut u64).cast(),
+        (&mut p_out as *mut u64).cast(),
+        (&mut p_n as *mut i32).cast(),
+    ];
+    f_add.launch((16, 1, 1), (64, 1, 1), 0, Some(&stream), &mut params)?;
+    ev_end.record(&stream)?;
+    dev_out.copy_to_host_async(pinned_out.as_mut_slice(), &stream)?;
+    ev_end.synchronize()?;
+    stream.synchronize()?;
+    let add_ms = Event::elapsed_ms(&ev_start, &ev_end)?;
+    let _ = add_ms;
+
+    let got = read_u32_vec(pinned_out.as_slice());
+    if got != expected {
+        let idx = got
+            .iter()
+            .zip(&expected)
+            .position(|(g, e)| g != e)
+            .unwrap_or(0);
+        return Err(format!(
+            "smoke_add mismatch at index {idx}: got {}, expected {}",
+            got[idx], expected[idx]
+        )
+        .into());
+    }
+    if !stream.query()? {
+        return Err("stream not idle after synchronize".into());
+    }
+
+    dev_out2.copy_from_device(&dev_out)?;
+    let mut d2d_bytes = vec![0u8; BYTES];
+    dev_out2.copy_to_host(&mut d2d_bytes)?;
+    let d2d_ok = read_u32_vec(&d2d_bytes) == expected;
+
+    let mapped_a = pinned_a
+        .device_mapped_ptr()
+        .ok_or("PinnedBuf::alloc did not produce a device-mapped pointer")?;
+    let reg_data = pinned_b.as_slice().to_vec();
+    let mut reg_pinned = PinnedBuf::from_vec(reg_data)?;
+    let reg_mapped = reg_pinned.device_mapped_ptr();
+    let registered_pinned_mapped = reg_mapped.is_some();
+    if let Some(m) = reg_mapped {
+        let src = pinned_b.as_slice().to_vec();
+        reg_pinned.as_mut_slice().copy_from_slice(&src);
+        let mut p_ma = mapped_a.ptr;
+        let mut p_mb = m.ptr;
+        let mut p_o: u64 = dev_out2.ptr();
+        let mut p_len: i32 = N as i32;
+        let mut params2: [*mut c_void; 4] = [
+            (&mut p_ma as *mut u64).cast(),
+            (&mut p_mb as *mut u64).cast(),
+            (&mut p_o as *mut u64).cast(),
+            (&mut p_len as *mut i32).cast(),
+        ];
+        f_add.launch((16, 1, 1), (64, 1, 1), 0, Some(&stream), &mut params2)?;
+        stream.synchronize()?;
+    }
+    let mut mapped_bytes = vec![0u8; BYTES];
+    dev_out2.copy_to_host(&mut mapped_bytes)?;
+    let mapped_add_ok = read_u32_vec(&mapped_bytes) == expected;
+
+    let zeros = vec![0u8; BYTES];
+    dev_graph.copy_from_host(&zeros)?;
+    stream.begin_capture(CaptureMode::Global)?;
+    let mut p_a = dev_a.ptr();
+    let mut p_b = dev_b.ptr();
+    let mut p_g = dev_graph.ptr();
+    let mut p_n: i32 = N as i32;
+    let mut gparams: [*mut c_void; 4] = [
+        (&mut p_a as *mut u64).cast(),
+        (&mut p_b as *mut u64).cast(),
+        (&mut p_g as *mut u64).cast(),
+        (&mut p_n as *mut i32).cast(),
+    ];
+    f_add.launch((16, 1, 1), (64, 1, 1), 0, Some(&stream), &mut gparams)?;
+    let graph = stream.end_capture()?;
+    let graph_exec = graph.instantiate()?;
+    graph_exec.upload(&stream)?;
+
+    let g_start = Event::new()?;
+    let g_end = Event::new()?;
+    g_start.record(&stream)?;
+    graph_exec.launch(&stream)?;
+    g_end.record(&stream)?;
+    g_end.synchronize()?;
+    stream.synchronize()?;
+    let graph_launch_ms = Event::elapsed_ms(&g_start, &g_end)?;
+    let mut graph_bytes = vec![0u8; BYTES];
+    dev_graph.copy_to_host(&mut graph_bytes)?;
+    let graph_ok = read_u32_vec(&graph_bytes) == expected;
+
+    let omma_out = DeviceBuf::alloc(32 * 4 * 4)?;
+    let run_omma = |aword: u32, bword: u32, sa: u32, sb: u32| -> Result<f32, cuda::CudaError> {
+        let mut p_o = omma_out.ptr();
+        let mut p_aw = aword;
+        let mut p_bw = bword;
+        let mut p_sa = sa;
+        let mut p_sb = sb;
+        let mut p: [*mut c_void; 5] = [
+            (&mut p_o as *mut u64).cast(),
+            (&mut p_aw as *mut u32).cast(),
+            (&mut p_bw as *mut u32).cast(),
+            (&mut p_sa as *mut u32).cast(),
+            (&mut p_sb as *mut u32).cast(),
+        ];
+        f_omma.launch((1, 1, 1), (32, 1, 1), 0, Some(&stream), &mut p)?;
+        stream.synchronize()?;
+        let mut out_bytes = [0u8; 128 * 4];
+        omma_out.copy_to_host(&mut out_bytes)?;
+        let mut v = f32::from_le_bytes(out_bytes[0..4].try_into().unwrap());
+        for i in 0..128 {
+            let x = f32::from_le_bytes(out_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            if i == 0 {
+                v = x;
+            } else if x != v {
+                return Err(cuda::CudaError::Invalid(format!(
+                    "OMMA lane {i} value {x} != {v}"
+                )));
+            }
+        }
+        Ok(v)
+    };
+    let omma_scale_a = run_omma(0x2222_2222, 0x2222_2222, 0x0000_807f, 0x0000_7f7f)?;
+    let omma_scale_b = run_omma(0x2222_2222, 0x2222_2222, 0x0000_7f7f, 0x0000_807f)?;
+    if omma_scale_a != 96.0 || omma_scale_b != 96.0 {
+        return Err(format!(
+            "OMMA.SF MXFP4 expected 96.0, got a={omma_scale_a} b={omma_scale_b}"
+        )
+        .into());
+    }
+
+    let (vram_free_after, _) = cuda::mem_get_info()?;
+
+    Ok(SmokeReport {
+        device_name,
+        compute_capability,
+        driver_version,
+        vram_free_before,
+        vram_total,
+        vram_free_after,
+        add_checked: N,
+        add_sample: got[0],
+        mapped_add_ok,
+        registered_pinned_mapped,
+        d2d_ok,
+        graph_launch_ms,
+        graph_ok,
+        omma_scale_a,
+        omma_scale_b,
+    })
+}
+
+#[cfg(test)]
+mod tests;

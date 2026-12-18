@@ -1,0 +1,13 @@
+[package]
+name = "nemochonk-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenAI-compatible HTTP server with strict single-request serialization and SSE streaming"
+
+[dependencies]
+nemochonk-tokenizer = { path = "../tokenizer" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = "0.2"

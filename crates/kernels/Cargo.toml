@@ -1,0 +1,11 @@
+[package]
+name = "nemochonk-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CUDA sm_120a cubin build scaffold and driver smoke test (incl. OMMA.SF MXFP4)"
+
+[dependencies]
+nemochonk-cuda = { path = "../cuda" }
+nemochonk-model = { path = "../model" }

@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cuda",
+    "crates/model",
+    "crates/kernels",
+    "crates/store",
+    "crates/tokenizer",
+    "crates/engine",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/IlyaasK/nemochonk-5070"
+
+[workspace.dependencies]
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package]
+name = "nemochonk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "NemoChonk-Nano local inference runtime for RTX 5070 (sm_120a)"
+
+[[bin]]
+name = "nemochonk"
+path = "src/main.rs"
+
+[dependencies]
+ nemochonk-cuda = { path = "crates/cuda" }
+ nemochonk-model = { path = "crates/model" }
+ nemochonk-kernels = { path = "crates/kernels" }
+ nemochonk-engine = { path = "crates/engine" }
