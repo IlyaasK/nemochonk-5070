@@ -59,6 +59,8 @@ extern "C" __global__ void router_select_from_logits_kernel(
     __shared__ float s_val[N];
     __shared__ float s_key[N];
     __shared__ uint8_t used[N];
+    __shared__ float red_key[256];
+    __shared__ int32_t red_idx[256];
     int tid = threadIdx.x;
     for (int i = tid; i < N; i += 256) {
         float sig = sigmoid_dev(logits[(size_t)m * N + i]);
@@ -68,26 +70,48 @@ extern "C" __global__ void router_select_from_logits_kernel(
         used[i] = 0;
     }
     __syncthreads();
-    if (tid == 0) {
-        int32_t ids[TOPK];
-        float top_s[TOPK];
-        float sum = 0.0f;
-        for (int t = 0; t < TOPK; ++t) {
-            int best_idx = -1;
-            float best_key = -INFINITY;
-            for (int e = 0; e < N; ++e) {
-                if (used[e]) continue;
-                float k = s_key[e];
-                if (best_idx < 0 || k > best_key || (k == best_key && e < best_idx)) {
-                    best_key = k;
-                    best_idx = e;
+    int32_t ids[TOPK];
+    float top_s[TOPK];
+    float sum = 0.0f;
+    for (int t = 0; t < TOPK; ++t) {
+        // Parallel exact top-1 over unused experts with the original
+        // (key desc, lowest expert index wins ties) total order.
+        int32_t best_i = -1;
+        float best_k = -INFINITY;
+        for (int e = tid; e < N; e += 256) {
+            if (used[e]) continue;
+            float k = s_key[e];
+            if (best_i < 0 || k > best_k || (k == best_k && e < best_i)) {
+                best_k = k;
+                best_i = e;
+            }
+        }
+        red_key[tid] = best_k;
+        red_idx[tid] = best_i;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float ka = red_key[tid];
+                int32_t ia = red_idx[tid];
+                float kb = red_key[tid + stride];
+                int32_t ib = red_idx[tid + stride];
+                if (ib >= 0 && (ia < 0 || kb > ka || (kb == ka && ib < ia))) {
+                    red_key[tid] = kb;
+                    red_idx[tid] = ib;
                 }
             }
-            used[best_idx] = 1;
-            ids[t] = best_idx;
-            top_s[t] = s_val[best_idx];
+            __syncthreads();
+        }
+        int32_t best = red_idx[0];
+        if (tid == 0) {
+            used[best] = 1;
+            ids[t] = best;
+            top_s[t] = s_val[best];
             sum += top_s[t];
         }
+        __syncthreads();
+    }
+    if (tid == 0) {
         int32_t* id_out = out_ids + (size_t)m * TOPK;
         float* w_out = out_weights + (size_t)m * TOPK;
         for (int t = 0; t < TOPK; ++t) {

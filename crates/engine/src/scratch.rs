@@ -40,6 +40,7 @@ pub struct ScratchLayout {
     pub dsa_kw: u64,           // [M,132] bf16
     pub dsa_scores: u64,       // [ctx] f32
     pub dsa_topk: u64,         // [2048] i32
+    pub dsa_partials: u64,     // Split-MQA scratch: 16 heads x 48 splits x 260 f32
     pub dense_h: u64,          // [M,12288] bf16
     pub moe_z: u64,            // [M,768] bf16
     pub moe_z_rot: u64,        // [M,768] f32
@@ -53,7 +54,10 @@ pub struct ScratchLayout {
     pub moe_weights_dev: u64,  // [M,10] f32
     pub moe_record_addrs: u64, // [M,10] u64
     pub moe_h_addrs: u64,      // [M,10] u64
-    pub moe_h_rot: u64,        // [M,10,4096] f32
+    pub moe_hot_record_addrs: u64, // [M,10] u64 compact hot subset
+    pub moe_cold_record_addrs: u64, // [M,10] u64 compact cold/RAM subset
+    pub moe_h_rot: u64,        // [M,10,4096] f32 (hot W1 compact output)
+    pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
     pub moe_counters: u64,     // [28,512] u32
     pub router_logits: u64,    // [M,512] f32
@@ -118,6 +122,7 @@ impl ScratchLayout {
         let dsa_kw = b.a(m * 132 * 2);
         let dsa_scores = b.a(ctx * 4);
         let dsa_topk = b.a(2048 * 4);
+        let dsa_partials = b.a(48 * 16 * 260 * 4);
         let dense_h = b.a(m * 12288 * 2);
         let moe_z = b.a(m * LATENT * 2);
         let moe_z_rot = b.a(m * LATENT * 4);
@@ -131,7 +136,10 @@ impl ScratchLayout {
         let moe_weights_dev = b.a(m * TOPK * 4);
         let moe_record_addrs = b.a(m * TOPK * 8);
         let moe_h_addrs = b.a(m * TOPK * 8);
+        let moe_hot_record_addrs = b.a(m * TOPK * 8);
+        let moe_cold_record_addrs = b.a(m * TOPK * 8);
         let moe_h_rot = b.a(m * TOPK * HIDDEN * 4);
+        let moe_h_cold = b.a(m * TOPK * HIDDEN * 4);
         let moe_cpu_out = b.a(m * LATENT * 4);
         let moe_counters = b.a(28 * 512 * 4);
         let router_logits = b.a(m * 512 * 4);
@@ -178,6 +186,7 @@ impl ScratchLayout {
             dsa_kw,
             dsa_scores,
             dsa_topk,
+            dsa_partials,
             dense_h,
             moe_z,
             moe_z_rot,
@@ -191,7 +200,10 @@ impl ScratchLayout {
             moe_weights_dev,
             moe_record_addrs,
             moe_h_addrs,
+            moe_hot_record_addrs,
+            moe_cold_record_addrs,
             moe_h_rot,
+            moe_h_cold,
             moe_cpu_out,
             moe_counters,
             router_logits,

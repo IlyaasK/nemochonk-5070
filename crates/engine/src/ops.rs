@@ -815,24 +815,56 @@ impl Gpu {
         indices: u64,
         n_attend: usize,
         out: u64,
+        partials: u64,
     ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(q)
-            .p(k_q)
-            .p(k_s)
-            .p(v_q)
-            .p(v_s)
-            .p(indices)
-            .i(n_attend as i32)
-            .p(out);
-        self.go(
-            &self.m_dsa,
-            "dsa_mqa_attn_nvfp4_kernel",
-            (16, 1, 1),
-            (32, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        if n_attend > 128 {
+            let splits = (48u32).min(ceil_div(n_attend, 16));
+            let mut a = Args::new();
+            a.p(q)
+                .p(k_q)
+                .p(k_s)
+                .p(v_q)
+                .p(v_s)
+                .p(indices)
+                .i(n_attend as i32)
+                .p(partials);
+            self.go(
+                &self.m_dsa,
+                "dsa_mqa_split_kernel",
+                (splits, 1, 1),
+                (512, 1, 1),
+                &self.compute,
+                &mut a,
+            )?;
+            let mut m = Args::new();
+            m.p(partials).i(splits as i32).p(out);
+            self.go(
+                &self.m_dsa,
+                "dsa_mqa_merge_kernel",
+                (128, 1, 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut m,
+            )
+        } else {
+            let mut a = Args::new();
+            a.p(q)
+                .p(k_q)
+                .p(k_s)
+                .p(v_q)
+                .p(v_s)
+                .p(indices)
+                .i(n_attend as i32)
+                .p(out);
+            self.go(
+                &self.m_dsa,
+                "dsa_mqa_attn_nvfp4_kernel",
+                (16, 1, 1),
+                (32, 1, 1),
+                &self.compute,
+                &mut a,
+            )
+        }
     }
 
     // ------------------------------------------------------------------

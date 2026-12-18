@@ -2,6 +2,7 @@
 //! mapped-host router readback, continuous-QD NVMe waves, CPU hybrid lane, and MTP.
 
 use crate::cache::{CacheStats, HotCache, RamPins};
+use crate::graphs::EngineGraphs;
 use crate::ops::{EResult, Gpu};
 use crate::profiler::{GpuTimers, Phase, Profiler};
 use crate::scratch::{Scratch, DIM, HIDDEN, LATENT, LOGIT_ROWS, TOPK, VOCAB};
@@ -43,11 +44,24 @@ struct CpuEntry {
 struct PendingMoe {
     cold: Vec<(u32, Option<u64>)>,
     layer: usize,
-    lookahead: Vec<(usize, Vec<u32>)>,
+    look_targets: Vec<LookTarget>,
+    look_rows: usize,
     cpu_lane: bool,
     gpu_counts: Vec<usize>,
     cpu_per_token: Vec<Vec<CpuEntry>>,
     cpu_pins: Vec<(u8, u32)>,
+    // GPU split path: pure VRAM-hot entries run before NVMe waits; RAM/NVMe
+    // staged entries run after the DMA event. Compact per-token arrays.
+    ram_copies: Vec<(u64, usize, u32)>,
+    hot_counts: Vec<usize>,
+    cold_counts: Vec<usize>,
+    hot_off: Vec<usize>,
+    cold_off: Vec<usize>,
+    hot_rec: Vec<u64>,
+    cold_rec: Vec<u64>,
+    full_rec: Vec<u64>,
+    full_h: Vec<u64>,
+    full_w: Vec<f32>,
 }
 
 pub struct ForwardCtx<'a> {
@@ -66,11 +80,14 @@ pub struct ForwardCtx<'a> {
     pub stats: &'a mut CacheStats,
     pub prefetch_ahead: bool,
     pub prefetch_depth: usize,
+    pub prefetch_cap: usize,
     pub cpu_lane: bool,
     pub router_host_ids: &'a PinnedBuf,
     pub router_host_weights: &'a PinnedBuf,
     pub look_host_ids: &'a [PinnedBuf; 2],
     pub look_host_weights: &'a [PinnedBuf; 2],
+    pub graphs: &'a EngineGraphs,
+    pub mtp_argmax_done: &'a mut bool,
 }
 
 fn mapped_dev(buf: &PinnedBuf) -> EResult<u64> {
@@ -123,10 +140,10 @@ impl<'a> ForwardCtx<'a> {
     }
 
     fn future_targets(&self, current_block: usize) -> Vec<LookTarget> {
-        if !self.prefetch_ahead || self.prefetch_depth == 0 {
+        if !self.prefetch_ahead || self.prefetch_cap == 0 || self.prefetch_depth == 0 {
             return Vec::new();
         }
-        let depth = self.prefetch_depth.min(2);
+        let depth = self.prefetch_depth.min(1);
         let mut out = Vec::with_capacity(depth);
         for b in self.weights.blocks.iter().skip(current_block + 1) {
             if out.len() >= depth {
@@ -152,17 +169,166 @@ impl<'a> ForwardCtx<'a> {
         ids_h: &[i32],
         weights_h: &[f32],
     ) -> EResult<PendingMoe> {
-        // Previous block's H2D copies are ordered before the previous W1/W2 by
-        // compute.wait_event; the router event wait already proved they finished.
-        self.pins.release(self.store, true)?;
         let ids_u32: Vec<u32> = ids_h.iter().map(|&e| e as u32).collect();
         for &e in ids_h {
             if e < 0 || e as usize >= 512 {
                 return Err(format!("router produced invalid expert id {e}").into());
             }
         }
+        if self.cpu_lane {
+            return self.prepare_moe_hybrid(rows, moe_idx, ids_h, &ids_u32, weights_h);
+        }
+        let lay = self.scratch.layout;
+        // Query previous block's DMA event; finalize waits only after current
+        // NVMe reads have already been submitted.
+        self.pins.release(self.store, false)?;
         self.store.record_access(moe_idx, &ids_u32);
+        let class = self.store.ledger().class_of_layer(moe_idx);
         let rec_len = self.store.header().layers[moe_idx].record_size as usize;
+        let h_rot_base = self.p(lay.moe_h_rot);
+        let h_cold_base = self.p(lay.moe_h_cold);
+        let mut full_rec = vec![0u64; rows * TOPK];
+        let mut full_h = vec![0u64; rows * TOPK];
+        let mut full_w = vec![0f32; rows * TOPK];
+        let mut cold: Vec<(u32, Option<u64>)> = Vec::new();
+        let mut cold_seen: HashSet<u32> = HashSet::new();
+        let mut ram_copies: Vec<(u64, usize, u32)> = Vec::new();
+        let mut ram_seen: HashSet<(u8, u32)> = HashSet::new();
+        let mut staged_experts: HashSet<usize> = HashSet::new();
+        let mut hot_counts = vec![0usize; rows];
+        let mut cold_counts = vec![0usize; rows];
+        let mut hot_rec = Vec::new();
+        let mut cold_rec = Vec::new();
+
+        for idx in 0..rows * TOPK {
+            let m = idx / TOPK;
+            let e_i = ids_h[idx];
+            let e = e_i as usize;
+            let weight = weights_h[idx];
+            self.stats.requests += 1;
+            // An expert first seen in this block as RAM/NVMe is staged by DMA;
+            // later tokens referencing it must stay in the cold group even
+            // though reserve() has inserted it into the HotCache map.
+            if staged_experts.contains(&e) {
+                let slot = self
+                    .hot
+                    .get(moe_idx, e)
+                    .ok_or("staged expert missing hot slot")?;
+                let dest = self.hot.slot_ptr(moe_idx, slot);
+                match self.store.state(moe_idx, e) {
+                    ExpertState::Ram(_) => self.stats.ram_hits += 1,
+                    _ => self.stats.nvme_misses += 1,
+                }
+                let pos = cold_counts[m];
+                cold_counts[m] += 1;
+                let hp = h_cold_base + ((m * TOPK + pos) * HIDDEN * 4) as u64;
+                full_rec[idx] = dest;
+                full_h[idx] = hp;
+                full_w[idx] = weight;
+                cold_rec.push(dest);
+                continue;
+            }
+            if let Some(slot) = self.hot.get(moe_idx, e) {
+                self.hot.reserve(moe_idx, e)?;
+                self.stats.vram_hits += 1;
+                let pos = hot_counts[m];
+                hot_counts[m] += 1;
+                let dest = self.hot.slot_ptr(moe_idx, slot);
+                let hp = h_rot_base + ((m * TOPK + pos) * HIDDEN * 4) as u64;
+                full_rec[idx] = dest;
+                full_h[idx] = hp;
+                full_w[idx] = weight;
+                hot_rec.push(dest);
+                continue;
+            }
+            staged_experts.insert(e);
+            match self.store.state(moe_idx, e) {
+                ExpertState::Ram(ram_slot) => {
+                    let slot = self.hot.reserve(moe_idx, e)?;
+                    if !self.store.pin_ram_slot(class, ram_slot)? {
+                        return Err("failed to pin resident RAM slot".into());
+                    }
+                    let dest = self.hot.slot_ptr(moe_idx, slot);
+                    if ram_seen.insert((class as u8, ram_slot)) {
+                        ram_copies.push((dest, class, ram_slot));
+                        self.stats.dma_bytes += rec_len as u64;
+                    }
+                    self.stats.ram_hits += 1;
+                    let pos = cold_counts[m];
+                    cold_counts[m] += 1;
+                    let hp = h_cold_base + ((m * TOPK + pos) * HIDDEN * 4) as u64;
+                    full_rec[idx] = dest;
+                    full_h[idx] = hp;
+                    full_w[idx] = weight;
+                    cold_rec.push(dest);
+                }
+                ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
+                    let slot = self.hot.reserve(moe_idx, e)?;
+                    let slot_ptr = self.hot.slot_ptr(moe_idx, slot);
+                    if cold_seen.insert(e_i as u32) {
+                        cold.push((e_i as u32, Some(slot_ptr)));
+                    }
+                    self.stats.nvme_misses += 1;
+                    let pos = cold_counts[m];
+                    cold_counts[m] += 1;
+                    let hp = h_cold_base + ((m * TOPK + pos) * HIDDEN * 4) as u64;
+                    full_rec[idx] = slot_ptr;
+                    full_h[idx] = hp;
+                    full_w[idx] = weight;
+                    cold_rec.push(slot_ptr);
+                }
+                ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
+                    return Err(format!(
+                        "unexpected store state for layer {moe_idx} expert {e}"
+                    )
+                    .into());
+                }
+            }
+        }
+        let mut hot_off = vec![0usize; rows];
+        let mut cold_off = vec![0usize; rows];
+        let mut acc = 0usize;
+        for m in 0..rows {
+            hot_off[m] = acc;
+            acc += hot_counts[m];
+        }
+        let mut acc = 0usize;
+        for m in 0..rows {
+            cold_off[m] = acc;
+            acc += cold_counts[m];
+        }
+        Ok(PendingMoe {
+            cold,
+            layer: moe_idx,
+            look_targets: Vec::new(),
+            look_rows: rows,
+            cpu_lane: false,
+            gpu_counts: vec![0usize; rows],
+            cpu_per_token: Vec::new(),
+            cpu_pins: Vec::new(),
+            ram_copies,
+            hot_counts,
+            cold_counts,
+            hot_off,
+            cold_off,
+            hot_rec,
+            cold_rec,
+            full_rec,
+            full_h,
+            full_w,
+        })
+    }
+
+    fn prepare_moe_hybrid(
+        &mut self,
+        rows: usize,
+        moe_idx: usize,
+        ids_h: &[i32],
+        ids_u32: &[u32],
+        weights_h: &[f32],
+    ) -> EResult<PendingMoe> {
+        self.pins.release(self.store, true)?;
+        self.store.record_access(moe_idx, ids_u32);
         let class = self.store.ledger().class_of_layer(moe_idx);
         let mut record_addrs = vec![0u64; rows * TOPK];
         let mut h_addrs = vec![0u64; rows * TOPK];
@@ -174,7 +340,6 @@ impl<'a> ForwardCtx<'a> {
         let mut cpu_per_token: Vec<Vec<CpuEntry>> = (0..rows).map(|_| Vec::new()).collect();
         let mut cpu_pins: Vec<(u8, u32)> = Vec::new();
         let mut pinned_seen: HashSet<(u8, u32)> = HashSet::new();
-
         for idx in 0..rows * TOPK {
             let m = idx / TOPK;
             let e_i = ids_h[idx];
@@ -184,81 +349,31 @@ impl<'a> ForwardCtx<'a> {
             if let Some(slot) = self.hot.get(moe_idx, e) {
                 self.hot.reserve(moe_idx, e)?;
                 self.stats.vram_hits += 1;
-                let dst_idx = if self.cpu_lane {
-                    let d = gpu_counts[m];
-                    gpu_counts[m] += 1;
-                    m * TOPK + d
-                } else {
-                    idx
-                };
+                let d = gpu_counts[m];
+                gpu_counts[m] += 1;
+                let dst_idx = m * TOPK + d;
                 record_addrs[dst_idx] = self.hot.slot_ptr(moe_idx, slot);
                 h_addrs[dst_idx] = h_rot_base + (dst_idx * HIDDEN * 4) as u64;
                 gpu_weights[dst_idx] = weight;
                 continue;
             }
-            if self.cpu_lane {
-                self.stats.cpu_lane_experts += 1;
-                match self.store.state(moe_idx, e) {
-                    ExpertState::Ram(ram_slot) => {
-                        if self.store.pin_ram_slot(class, ram_slot)? {
-                            if pinned_seen.insert((class as u8, ram_slot)) {
-                                cpu_pins.push((class as u8, ram_slot));
-                            }
-                        }
-                        self.stats.ram_hits += 1;
-                        cpu_per_token[m].push(CpuEntry {
-                            expert: e_i as u32,
-                            weight,
-                        });
-                    }
-                    ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
-                        self.stats.nvme_misses += 1;
-                        cpu_per_token[m].push(CpuEntry {
-                            expert: e_i as u32,
-                            weight,
-                        });
-                        if cold_seen.insert(e_i as u32) {
-                            cold.push((e_i as u32, None));
-                        }
-                    }
-                    ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
-                        return Err(format!(
-                            "unexpected store state for layer {moe_idx} expert {e}"
-                        )
-                        .into());
-                    }
-                }
-                continue;
-            }
-            // Pure GPU/PCIe path: stage non-hot experts into exact-class VRAM slots.
+            self.stats.cpu_lane_experts += 1;
             match self.store.state(moe_idx, e) {
                 ExpertState::Ram(ram_slot) => {
-                    let slot = self.hot.reserve(moe_idx, e)?;
-                    if !self.store.pin_ram_slot(class, ram_slot)? {
-                        return Err("failed to pin resident RAM slot".into());
+                    if self.store.pin_ram_slot(class, ram_slot)? {
+                        if pinned_seen.insert((class as u8, ram_slot)) {
+                            cpu_pins.push((class as u8, ram_slot));
+                        }
                     }
-                    self.pins.add(class, ram_slot);
-                    let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
-                    let src = unsafe {
-                        std::slice::from_raw_parts(src_addr as *const u8, rec_len)
-                    };
-                    self.gpu.h2d(self.hot.slot_ptr(moe_idx, slot), src, &self.gpu.dma)?;
                     self.stats.ram_hits += 1;
-                    self.stats.dma_bytes += rec_len as u64;
-                    record_addrs[idx] = self.hot.slot_ptr(moe_idx, slot);
-                    h_addrs[idx] = h_rot_base + (idx * HIDDEN * 4) as u64;
-                    gpu_weights[idx] = weight;
+                    cpu_per_token[m].push(CpuEntry { expert: e_i as u32, weight });
                 }
                 ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
-                    let slot = self.hot.reserve(moe_idx, e)?;
-                    let slot_ptr = self.hot.slot_ptr(moe_idx, slot);
-                    if cold_seen.insert(e_i as u32) {
-                        cold.push((e_i as u32, Some(slot_ptr)));
-                    }
                     self.stats.nvme_misses += 1;
-                    record_addrs[idx] = slot_ptr;
-                    h_addrs[idx] = h_rot_base + (idx * HIDDEN * 4) as u64;
-                    gpu_weights[idx] = weight;
+                    cpu_per_token[m].push(CpuEntry { expert: e_i as u32, weight });
+                    if cold_seen.insert(e_i as u32) {
+                        cold.push((e_i as u32, None));
+                    }
                 }
                 ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
                     return Err(format!(
@@ -274,12 +389,52 @@ impl<'a> ForwardCtx<'a> {
         Ok(PendingMoe {
             cold,
             layer: moe_idx,
-            lookahead: Vec::new(),
-            cpu_lane: self.cpu_lane,
+            look_targets: Vec::new(),
+            look_rows: rows,
+            cpu_lane: true,
             gpu_counts,
             cpu_per_token,
             cpu_pins,
+            ram_copies: Vec::new(),
+            hot_counts: vec![0; rows],
+            cold_counts: vec![0; rows],
+            hot_off: vec![0; rows],
+            cold_off: vec![0; rows],
+            hot_rec: Vec::new(),
+            cold_rec: Vec::new(),
+            full_rec: Vec::new(),
+            full_h: Vec::new(),
+            full_w: Vec::new(),
         })
+    }
+
+    /// Release previous pins, start RAM->VRAM DMA for this block, and upload
+    /// the compact hot/cold index arrays. Called AFTER current NVMe reads have
+    /// been submitted so io_uring runs in hardware during the host work.
+    fn finalize_gpu_moe(&mut self, pending: &mut PendingMoe) -> EResult<()> {
+        let lay = self.scratch.layout;
+        self.pins.release(self.store, true)?;
+        let rec_len = self.store.header().layers[pending.layer].record_size as usize;
+        for &(dest, class, ram_slot) in &pending.ram_copies {
+            if !self.store.pin_ram_slot(class, ram_slot)? {
+                return Err("failed to pin RAM slot for DMA copy".into());
+            }
+            self.pins.add(class, ram_slot);
+            let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
+            let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
+            self.gpu.h2d(dest, src, &self.gpu.dma)?;
+        }
+        self.upload_u64s(self.p(lay.moe_hot_record_addrs), &pending.hot_rec)?;
+        self.upload_u64s(self.p(lay.moe_cold_record_addrs), &pending.cold_rec)?;
+        self.upload_u64s(self.p(lay.moe_record_addrs), &pending.full_rec)?;
+        self.upload_u64s(self.p(lay.moe_h_addrs), &pending.full_h)?;
+        self.upload_f32s(self.p(lay.moe_weights_dev), &pending.full_w)?;
+        pending.hot_rec.clear();
+        pending.cold_rec.clear();
+        pending.full_rec.clear();
+        pending.full_h.clear();
+        pending.full_w.clear();
+        Ok(())
     }
 
     fn pump_store(&mut self, pending: &mut PendingMoe, remaining: &[(u32, Option<u64>)]) -> EResult<()> {
@@ -297,24 +452,6 @@ impl<'a> ForwardCtx<'a> {
                 .collect();
             if !to_resubmit.is_empty() {
                 let _ = self.store.submit_prefetch(pending.layer, &to_resubmit)?;
-            }
-        }
-        for (layer, list) in &pending.lookahead {
-            if self.store.pending_nvme() >= qd {
-                break;
-            }
-            let to_resubmit: Vec<u32> = list
-                .iter()
-                .copied()
-                .filter(|e| {
-                    matches!(
-                        self.store.state(*layer, *e as usize),
-                        ExpertState::NvmeOnly
-                    )
-                })
-                .collect();
-            if !to_resubmit.is_empty() {
-                let _ = self.store.submit_prefetch(*layer, &to_resubmit)?;
             }
         }
         Ok(())
@@ -376,7 +513,7 @@ impl<'a> ForwardCtx<'a> {
                 self.prof.add(Phase::NvmeWait, t.elapsed());
             }
         }
-        if !self.pins.is_empty() {
+        if !pending.cpu_lane && !self.pins.is_empty() {
             self.pins.arm(&self.gpu.dma)?;
             if self.prof.enabled {
                 let s = self.timers.begin(&self.gpu.compute);
@@ -387,6 +524,59 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 self.gpu.compute.wait_event(self.pins.event())?;
             }
+        }
+        Ok(())
+    }
+
+    fn submit_lookahead(&mut self, pending: &mut PendingMoe) -> EResult<()> {
+        if !self.prefetch_ahead || self.prefetch_cap == 0 || pending.look_targets.is_empty() {
+            pending.look_targets.clear();
+            return Ok(());
+        }
+        let t_wait = if self.prof.enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.lookahead_event.synchronize()?;
+        if let Some(t) = t_wait {
+            self.prof.add(Phase::RouterHostWait, t.elapsed());
+        }
+        let t_prep = if self.prof.enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let rows = pending.look_rows;
+        // k=1 ONLY: only layer b+1's gate, capped to the top `prefetch_cap`
+        // NVMe-only experts (never flood the ring with low-confidence misses).
+        if let Some(target) = pending.look_targets.first() {
+            let ids = read_host_i32(&self.look_host_ids[0], rows * TOPK)?;
+            let ws = read_host_f32(&self.look_host_weights[0], rows * TOPK)?;
+            let mut seen = HashSet::new();
+            let mut candidates: Vec<(f32, u32)> = Vec::new();
+            for i in 0..rows * TOPK {
+                let e = ids[i];
+                if e < 0 || e as usize >= 512 {
+                    return Err("lookahead router produced invalid expert id".into());
+                }
+                let eu = e as usize;
+                if seen.insert(eu)
+                    && matches!(self.store.state(target.moe_idx, eu), ExpertState::NvmeOnly)
+                {
+                    candidates.push((ws[i], e as u32));
+                }
+            }
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            candidates.truncate(self.prefetch_cap);
+            if !candidates.is_empty() && self.store.pending_nvme() < self.store.io_queue_depth() {
+                let cold: Vec<u32> = candidates.into_iter().map(|(_, e)| e).collect();
+                let _ = self.store.submit_prefetch(target.moe_idx, &cold)?;
+            }
+        }
+        pending.look_targets.clear();
+        if let Some(t) = t_prep {
+            self.prof.add(Phase::HostPrep, t.elapsed());
         }
         Ok(())
     }
@@ -405,50 +595,64 @@ impl<'a> ForwardCtx<'a> {
             None
         };
         let mut pending = self.prepare_moe(rows, moe_idx, ids_h, weights_h)?;
-        if !targets.is_empty() {
-            if self.prof.enabled {
-                let tw = Instant::now();
-                self.lookahead_event.synchronize()?;
-                self.prof.add(Phase::RouterHostWait, tw.elapsed());
-            } else {
-                self.lookahead_event.synchronize()?;
-            }
-            for (d, t) in targets.iter().enumerate().take(2) {
-                let ids = read_host_i32(&self.look_host_ids[d], rows * TOPK)?;
-                let mut seen = HashSet::new();
-                let mut cold = Vec::new();
-                for e in ids {
-                    if e < 0 || e as usize >= 512 {
-                        return Err("lookahead router produced invalid expert id".into());
-                    }
-                    let eu = e as usize;
-                    if seen.insert(eu)
-                        && matches!(self.store.state(t.moe_idx, eu), ExpertState::NvmeOnly)
-                    {
-                        cold.push(e as u32);
-                    }
-                }
-                if !cold.is_empty() {
-                    pending.lookahead.push((t.moe_idx, cold));
-                }
-            }
-        }
-        // Fire current block cold reads first, then lookahead reads in leftover QD.
+        // IMMEDIATELY submit the current layer's unique cold experts as one
+        // QD-batched io_uring wave BEFORE any attention/shared work is queued
+        // and before RAM DMA/array uploads happen.
         if !pending.cold.is_empty() {
             let ids: Vec<u32> = pending.cold.iter().map(|(e, _)| *e).collect();
             let _ = self.store.submit_prefetch(moe_idx, &ids)?;
         }
-        let qd = self.store.io_queue_depth();
-        for (layer, list) in &pending.lookahead {
-            if self.store.pending_nvme() >= qd {
-                break;
-            }
-            let _ = self.store.submit_prefetch(*layer, list)?;
+        if !pending.cpu_lane {
+            self.finalize_gpu_moe(&mut pending)?;
         }
+        pending.look_targets = targets.to_vec();
+        pending.look_rows = rows;
         if let Some(t) = t_prep {
             self.prof.add(Phase::HostPrep, t.elapsed());
         }
         Ok(pending)
+    }
+
+    fn launch_hot_moe(
+        &self,
+        moe_idx: usize,
+        pending: &PendingMoe,
+        rows: usize,
+    ) -> EResult<()> {
+        if pending.cpu_lane || pending.hot_counts.iter().all(|&x| x == 0) {
+            return Ok(());
+        }
+        let lay = self.scratch.layout;
+        let w1_fmt = ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?;
+        let rec_base = self.p(lay.moe_hot_record_addrs);
+        let hrot_base = self.p(lay.moe_h_rot);
+        for m in 0..rows {
+            let e = pending.hot_counts[m];
+            if e == 0 {
+                continue;
+            }
+            let off = pending.hot_off[m];
+            let rec_ptr = rec_base + (off * 8) as u64;
+            let out_ptr = hrot_base + ((m * TOPK) * HIDDEN * 4) as u64;
+            match w1_fmt {
+                ExpertFormat::AbsVq4d256 => self.gpu.w1_absvq4d_multi(
+                    self.p(lay.moe_z_rot) + (m * LATENT * 4) as u64,
+                    rec_ptr,
+                    out_ptr,
+                    1,
+                    e,
+                )?,
+                ExpertFormat::Mxfp4 => self.gpu.w1_mxfp4_multi(
+                    self.p(lay.moe_z) + (m * LATENT * 2) as u64,
+                    rec_ptr,
+                    out_ptr,
+                    1,
+                    e,
+                )?,
+                other => return Err(format!("unsupported main W1 format {other:?}").into()),
+            }
+        }
+        Ok(())
     }
 
     fn forward_dsa(
@@ -513,6 +717,7 @@ impl<'a> ForwardCtx<'a> {
             let out_ptr = self.p(lay.dsa_attn) + (i * 4096 * 2) as u64;
             self.gpu.dsa_mqa_attn(
                 q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend, out_ptr,
+                self.p(lay.dsa_partials),
             )?;
         }
         self.gpu.int8_linear(
@@ -624,6 +829,7 @@ impl<'a> ForwardCtx<'a> {
         &mut self,
         block: &crate::weights::BlockWeights,
         moe: &MoeWeights,
+        pending: &PendingMoe,
         rows: usize,
     ) -> EResult<()> {
         let moe_idx = block.moe_index.unwrap_or(0);
@@ -635,28 +841,49 @@ impl<'a> ForwardCtx<'a> {
             let w2_scale_off = w2_weight_off + meta.w2_weight_bytes as usize;
             (w1_fmt, w2_weight_off, w2_scale_off)
         };
-        let rec = self.p(lay.moe_record_addrs);
-        let h_addrs = self.p(lay.moe_h_addrs);
-        let wdev = self.p(lay.moe_weights_dev);
-        let hrot = self.p(lay.moe_h_rot);
-        match w1_fmt {
-            ExpertFormat::AbsVq4d256 => {
-                self.gpu.w1_absvq4d_multi(self.p(lay.moe_z_rot), rec, hrot, rows, TOPK)?;
+        let hrot_base = self.p(lay.moe_h_cold);
+        let rec_base = self.p(lay.moe_cold_record_addrs);
+        for m in 0..rows {
+            let e = pending.cold_counts[m];
+            if e == 0 {
+                continue;
             }
-            ExpertFormat::Mxfp4 => {
-                self.gpu.w1_mxfp4_multi(self.p(lay.moe_z), rec, hrot, rows, TOPK)?;
+            let off = pending.cold_off[m];
+            let rec_ptr = rec_base + (off * 8) as u64;
+            let out_ptr = hrot_base + ((m * TOPK) * HIDDEN * 4) as u64;
+            match w1_fmt {
+                ExpertFormat::AbsVq4d256 => self.gpu.w1_absvq4d_multi(
+                    self.p(lay.moe_z_rot) + (m * LATENT * 4) as u64,
+                    rec_ptr,
+                    out_ptr,
+                    1,
+                    e,
+                )?,
+                ExpertFormat::Mxfp4 => self.gpu.w1_mxfp4_multi(
+                    self.p(lay.moe_z) + (m * LATENT * 2) as u64,
+                    rec_ptr,
+                    out_ptr,
+                    1,
+                    e,
+                )?,
+                other => return Err(format!("unsupported main W1 format {other:?}").into()),
             }
-            other => return Err(format!("unsupported main W1 format {other:?}").into()),
         }
+        // W2 stays one E=10 launch per token in the original top-10 order so
+        // the accumulator order (and greedy output) is bit-identical.
+        let full_rec = self.p(lay.moe_record_addrs);
+        let full_h = self.p(lay.moe_h_addrs);
+        let full_w = self.p(lay.moe_weights_dev);
+        let z_out = self.p(lay.moe_z_out);
         for m in 0..rows {
             self.gpu.w2_absvq8d16_multi(
-                h_addrs + (m * TOPK * 8) as u64,
-                rec + (m * TOPK * 8) as u64,
-                wdev + (m * TOPK * 4) as u64,
+                full_h + (m * TOPK * 8) as u64,
+                full_rec + (m * TOPK * 8) as u64,
+                full_w + (m * TOPK * 4) as u64,
                 TOPK,
                 w2_weight_off,
                 w2_scale_off,
-                self.p(lay.moe_z_out) + (m * LATENT * 4) as u64,
+                z_out + (m * LATENT * 4) as u64,
                 false,
             )?;
         }
@@ -837,57 +1064,81 @@ impl<'a> ForwardCtx<'a> {
         let nblocks = self.weights.blocks.len();
         for bi in 0..nblocks {
             let block = self.weights.blocks[bi].clone();
+            let block_graph = if self.graphs.enabled && !self.cpu_lane {
+                if rows == 1 && !save_gdp_snapshots {
+                    self.graphs.blocks.get(bi).map(|b| &b.rows1)
+                } else if rows == 4 && save_gdp_snapshots {
+                    self.graphs.blocks.get(bi).and_then(|b| b.rows4.as_ref())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
+            let mut pending_opt: Option<PendingMoe> = None;
+            let mut moe_idx_opt: Option<usize> = None;
+            let mut targets_saved: Vec<LookTarget> = Vec::new();
             // ---- router / wide-read phase ----
             let r_start = if self.prof.enabled {
                 self.timers.begin(&self.gpu.compute)
             } else {
                 None
             };
-            self.gpu.wide_read_f32(
-                self.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
-                self.p(lay.x_attn), rows, DIM, 1e-5,
-            )?;
-            let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
-            let mut pending_opt: Option<PendingMoe> = None;
-            if has_moe {
-                let moe = match &block.ffn {
-                    FfnWeights::Moe(m) => m.clone(),
-                    _ => unreachable!(),
-                };
-                let moe_idx = block.moe_index.unwrap_or(0);
-                self.gpu.wide_read_f32(
-                    self.p(lay.streams), moe.shortcut_read_logit, moe.shortcut_pre_norm,
-                    self.p(lay.x_sc), rows, DIM, 1e-5,
-                )?;
-                // Parallel gate GEMV + tiny selection kernel -> mapped host buffers.
-                self.gpu.bf16_linear(
-                    moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits),
-                    rows, 512, DIM, true,
-                )?;
-                self.gpu.router_select_from_logits(
-                    self.p(lay.router_logits), moe.router_biases,
-                    router_ids_dev, router_w_dev, self.scratch.counters(),
-                    rows, moe_idx as i32, 3.16,
-                )?;
+            let router_graph = block_graph.and_then(|bg| bg.router_front.as_ref());
+            if let Some(rf) = router_graph {
+                rf.launch(&self.gpu.compute)?;
                 self.router_event.record(&self.gpu.compute)?;
-                // Down projection + H_256 queued after select so GPU works while host wakes.
-                self.gpu.int8_linear(
-                    moe.down.w, moe.down.scale, self.p(lay.x_sc), self.p(lay.moe_z),
-                    rows, LATENT, DIM, false,
+                if let Some(rp) = block_graph.and_then(|bg| bg.router_post.as_ref()) {
+                    rp.launch(&self.gpu.compute)?;
+                }
+            } else {
+                self.gpu.wide_read_f32(
+                    self.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
+                    self.p(lay.x_attn), rows, DIM, 1e-5,
                 )?;
-                let w1_fmt = ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?;
-                if w1_fmt != ExpertFormat::Mxfp4 {
-                    self.gpu.fwht_256_vec(
-                        self.p(lay.moe_z), self.p(lay.moe_z_rot), rows, LATENT,
+                if has_moe {
+                    let moe = match &block.ffn {
+                        FfnWeights::Moe(m) => m.clone(),
+                        _ => unreachable!(),
+                    };
+                    let moe_idx = block.moe_index.unwrap_or(0);
+                    self.gpu.wide_read_f32(
+                        self.p(lay.streams), moe.shortcut_read_logit, moe.shortcut_pre_norm,
+                        self.p(lay.x_sc), rows, DIM, 1e-5,
                     )?;
+                    self.gpu.bf16_linear(
+                        moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits),
+                        rows, 512, DIM, true,
+                    )?;
+                    self.gpu.router_select_from_logits(
+                        self.p(lay.router_logits), moe.router_biases,
+                        router_ids_dev, router_w_dev, self.scratch.counters(),
+                        rows, moe_idx as i32, 3.16,
+                    )?;
+                    self.router_event.record(&self.gpu.compute)?;
+                    self.gpu.int8_linear(
+                        moe.down.w, moe.down.scale, self.p(lay.x_sc), self.p(lay.moe_z),
+                        rows, LATENT, DIM, false,
+                    )?;
+                    let w1_fmt = ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?;
+                    if w1_fmt != ExpertFormat::Mxfp4 {
+                        self.gpu.fwht_256_vec(
+                            self.p(lay.moe_z), self.p(lay.moe_z_rot), rows, LATENT,
+                        )?;
+                    }
+                    if self.cpu_lane {
+                        self.down_event.record(&self.gpu.compute)?;
+                    }
                 }
-                if self.cpu_lane {
-                    self.down_event.record(&self.gpu.compute)?;
-                }
-                // Lookahead gate routers for next 1-2 MoE layers on S_b.
+            }
+            if has_moe {
+                let moe_idx = block.moe_index.unwrap_or(0);
+                moe_idx_opt = Some(moe_idx);
                 let targets = self.future_targets(block.block_index);
+                targets_saved = targets.clone();
                 let mut any_look = false;
-                for (d, t) in targets.iter().enumerate().take(2) {
+                for (d, t) in targets.iter().enumerate().take(1) {
                     self.gpu.wide_read_f32(
                         self.p(lay.streams), t.read_logit, t.pre_norm,
                         self.p(lay.look_x), rows, DIM, 1e-5,
@@ -906,23 +1157,8 @@ impl<'a> ForwardCtx<'a> {
                 if any_look {
                     self.lookahead_event.record(&self.gpu.compute)?;
                 }
-                if let Some(s) = r_start {
-                    self.timers.end(Phase::RouterNorm, s, &self.gpu.compute);
-                }
-                // Event wait instead of full cuStreamSynchronize; read mapped pinned host memory.
-                if self.prof.enabled {
-                    let t = Instant::now();
-                    self.router_event.synchronize()?;
-                    self.prof.add(Phase::RouterHostWait, t.elapsed());
-                } else {
-                    self.router_event.synchronize()?;
-                }
-                let ids_h = read_host_i32(self.router_host_ids, rows * TOPK)?;
-                let weights_h = read_host_f32(self.router_host_weights, rows * TOPK)?;
-                pending_opt = Some(self.prepare_and_submit_moe(
-                    moe_idx, &ids_h, &weights_h, &targets, rows,
-                )?);
-            } else if let Some(s) = r_start {
+            }
+            if let Some(s) = r_start {
                 self.timers.end(Phase::RouterNorm, s, &self.gpu.compute);
             }
 
@@ -932,70 +1168,132 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 None
             };
-            match &block.mixer {
-                MixerWeights::Gdp(g) => {
-                    self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, save_gdp_snapshots)?;
+            if let Some(bg) = block_graph {
+                match &block.mixer {
+                    MixerWeights::Gdp(_) => {
+                        if let Some(core) = bg.core.as_ref() {
+                            core.launch(&self.gpu.compute)?;
+                        } else {
+                            return Err("graph core missing for GDP block".into());
+                        }
+                    }
+                    MixerWeights::Dsa(d) => {
+                        self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos0, rows)?;
+                        if let Some(core) = bg.core.as_ref() {
+                            core.launch(&self.gpu.compute)?;
+                        } else {
+                            return Err("graph core missing for DSA block".into());
+                        }
+                    }
                 }
-                MixerWeights::Dsa(d) => {
-                    self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos0, rows)?;
+            } else {
+                match &block.mixer {
+                    MixerWeights::Gdp(g) => {
+                        self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, save_gdp_snapshots)?;
+                    }
+                    MixerWeights::Dsa(d) => {
+                        self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos0, rows)?;
+                    }
                 }
-            }
-            let conn_a = block.attention.conn;
-            self.gpu.wide_write_f32(
-                self.p(lay.streams), conn_a.write, conn_a.retention,
-                self.p(lay.trunk_out), 0, self.p(lay.streams), rows, DIM, 0.1,
-            )?;
-            match &block.ffn {
-                FfnWeights::None => {}
-                FfnWeights::Dense(df) => {
-                    let ffn = block.ffn_conn.unwrap();
-                    self.gpu.wide_read_f32(
-                        self.p(lay.streams), ffn.conn.read, ffn.norm_w,
-                        self.p(lay.x_ffn), rows, DIM, 1e-5,
-                    )?;
-                    self.dense_ffn(df, rows)?;
-                    self.gpu.wide_write_f32(
-                        self.p(lay.streams), ffn.conn.write, ffn.conn.retention,
-                        self.p(lay.trunk_out), 0, self.p(lay.streams), rows, DIM, 0.1,
-                    )?;
-                }
-                FfnWeights::Moe(moe) => {
-                    let ffn = block.ffn_conn.unwrap();
-                    self.gpu.wide_read_f32(
-                        self.p(lay.streams), ffn.conn.read, ffn.norm_w,
-                        self.p(lay.x_ffn), rows, DIM, 1e-5,
-                    )?;
-                    self.gpu.int8_linear(
-                        moe.shared_w1.w, moe.shared_w1.scale, self.p(lay.x_ffn),
-                        self.p(lay.moe_shared_h), rows, HIDDEN, DIM, false,
-                    )?;
-                    self.gpu.clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
-                    self.gpu.int8_linear(
-                        moe.shared_w2.w, moe.shared_w2.scale, self.p(lay.moe_shared_h),
-                        self.p(lay.moe_shared_out), rows, DIM, HIDDEN, false,
-                    )?;
+                let conn_a = block.attention.conn;
+                self.gpu.wide_write_f32(
+                    self.p(lay.streams), conn_a.write, conn_a.retention,
+                    self.p(lay.trunk_out), 0, self.p(lay.streams), rows, DIM, 0.1,
+                )?;
+                match &block.ffn {
+                    FfnWeights::None => {}
+                    FfnWeights::Dense(df) => {
+                        let ffn = block.ffn_conn.unwrap();
+                        self.gpu.wide_read_f32(
+                            self.p(lay.streams), ffn.conn.read, ffn.norm_w,
+                            self.p(lay.x_ffn), rows, DIM, 1e-5,
+                        )?;
+                        self.dense_ffn(df, rows)?;
+                        self.gpu.wide_write_f32(
+                            self.p(lay.streams), ffn.conn.write, ffn.conn.retention,
+                            self.p(lay.trunk_out), 0, self.p(lay.streams), rows, DIM, 0.1,
+                        )?;
+                    }
+                    FfnWeights::Moe(moe) => {
+                        let ffn = block.ffn_conn.unwrap();
+                        self.gpu.wide_read_f32(
+                            self.p(lay.streams), ffn.conn.read, ffn.norm_w,
+                            self.p(lay.x_ffn), rows, DIM, 1e-5,
+                        )?;
+                        self.gpu.int8_linear(
+                            moe.shared_w1.w, moe.shared_w1.scale, self.p(lay.x_ffn),
+                            self.p(lay.moe_shared_h), rows, HIDDEN, DIM, false,
+                        )?;
+                        self.gpu.clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
+                        self.gpu.int8_linear(
+                            moe.shared_w2.w, moe.shared_w2.scale, self.p(lay.moe_shared_h),
+                            self.p(lay.moe_shared_out), rows, DIM, HIDDEN, false,
+                        )?;
+                    }
                 }
             }
             if let Some(s) = d_start {
                 self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
             }
 
+            // Host router read + expert classification/NVMe submission happen
+            // AFTER the block's attention + shared expert have been queued, so
+            // the GPU executes them while the host wakes on router_event.
+            if let Some(moe_idx) = moe_idx_opt {
+                if self.prof.enabled {
+                    let t = Instant::now();
+                    self.router_event.synchronize()?;
+                    self.prof.add(Phase::RouterHostWait, t.elapsed());
+                } else {
+                    self.router_event.synchronize()?;
+                }
+                let ids_h = read_host_i32(&self.router_host_ids, rows * TOPK)?;
+                let weights_h = read_host_f32(&self.router_host_weights, rows * TOPK)?;
+                pending_opt = Some(self.prepare_and_submit_moe(
+                    moe_idx, &ids_h, &weights_h, &targets_saved, rows,
+                )?);
+            }
+
             // ---- MoE store waits + expert compute + wide FFN write ----
             if let (Some(mut pending), FfnWeights::Moe(moe)) = (pending_opt, &block.ffn) {
-                self.finish_moe(&mut pending, rows)?;
-                let v_start = if self.prof.enabled {
-                    self.timers.begin(&self.gpu.compute)
-                } else {
-                    None
-                };
                 let moe_c = moe.clone();
                 if pending.cpu_lane {
+                    self.finish_moe(&mut pending, rows)?;
+                    let v_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
                     self.moe_experts_compute_hybrid(&block, &moe_c, &mut pending, rows)?;
+                    if let Some(s) = v_start {
+                        self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                    }
                 } else {
-                    self.moe_experts_compute_gpu(&block, &moe_c, rows)?;
-                }
-                if let Some(s) = v_start {
-                    self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                    // Launch ALL pure-VRAM hot experts on compute_stream BEFORE
+                    // host waits for NVMe/DMA so they overlap the io_uring wait.
+                    if pending.hot_counts.iter().any(|&c| c > 0) {
+                        let v_hot = if self.prof.enabled {
+                            self.timers.begin(&self.gpu.compute)
+                        } else {
+                            None
+                        };
+                        self.launch_hot_moe(block.moe_index.unwrap_or(0), &pending, rows)?;
+                        if let Some(s) = v_hot {
+                            self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                        }
+                    }
+                    // Lookahead (k=1, capped) uses leftover QD while hot MoE runs.
+                    self.submit_lookahead(&mut pending)?;
+                    self.finish_moe(&mut pending, rows)?;
+                    let v_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
+                    self.moe_experts_compute_gpu(&block, &moe_c, &pending, rows)?;
+                    if let Some(s) = v_start {
+                        self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                    }
                 }
             }
             if self.prof.enabled {
@@ -1039,6 +1337,43 @@ impl<'a> ForwardCtx<'a> {
             let src_ptr = self.weights.tok_embed_row_ptr(tokens[m])?;
             let src = unsafe { std::slice::from_raw_parts(src_ptr, row_bytes) };
             self.gpu.h2d(self.p(lay.embed) + (m * row_bytes) as u64, src, &self.gpu.compute)?;
+        }
+        let use_graph = self.graphs.enabled
+            && rows == 1
+            && h_in == self.p(lay.mtp_h_in)
+            && !self.cpu_lane
+            && self.graphs.mtp.is_some();
+        if use_graph {
+            let g = self.graphs.mtp.as_ref().unwrap();
+            g.front.launch(&self.gpu.compute)?;
+            self.router_event.record(&self.gpu.compute)?;
+            g.mid.launch(&self.gpu.compute)?;
+            self.router_event.synchronize()?;
+            let ids_h = read_host_i32(self.router_host_ids, TOPK)?;
+            let weights_h = read_host_f32(self.router_host_weights, TOPK)?;
+            let mut rec_addrs = vec![0u64; TOPK];
+            let mut h_addrs = vec![0u64; TOPK];
+            let hrot = self.p(lay.moe_h_rot);
+            for idx in 0..TOPK {
+                let e = ids_h[idx];
+                if e < 0 || e as usize >= 512 {
+                    return Err(format!("MTP router invalid expert {e}").into());
+                }
+                rec_addrs[idx] = self.weights.mtp_record_ptr(e as usize)?;
+                h_addrs[idx] = hrot + (idx * HIDDEN * 4) as u64;
+            }
+            self.upload_u64s(self.p(lay.moe_record_addrs), &rec_addrs)?;
+            self.upload_u64s(self.p(lay.moe_h_addrs), &h_addrs)?;
+            self.upload_f32s(self.p(lay.moe_weights_dev), &weights_h)?;
+            self.forward_dsa(&mtp.dsa, crate::state::DSA_MTP_LAYER, mtp_pos0, 1)?;
+            g.tail_a.launch(&self.gpu.compute)?;
+            if compute_logits {
+                g.tail_b_logits.launch(&self.gpu.compute)?;
+                *self.mtp_argmax_done = true;
+            } else {
+                g.tail_b_nologits.launch(&self.gpu.compute)?;
+            }
+            return Ok(());
         }
         self.gpu.mtp_embed_concat_norm(
             self.p(lay.embed), h_in, mtp.mtp_norm_e, mtp.mtp_norm_h,

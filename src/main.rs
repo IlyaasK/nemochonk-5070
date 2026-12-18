@@ -33,9 +33,11 @@ fn usage() {
         "nemochonk — NemoChonk-Nano-95B-A7B-Siphon-5090 (RTX 5070 / sm_120a)
 
 USAGE:
-    nemochonk verify [--model-dir DIR] [--ram-gb 10] [--ctx 32768]
-                     [--mtp] [--prefetch-ahead] [--profile] [--max-tokens 128]
-                     [--prompt TEXT] [--temp 0] [--top-p 1.0] [--seed N]
+    nemochonk verify [--model-dir DIR] [--ram-gb 10|auto] [--ctx 32768]
+                     [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
+                     [--no-cuda-graphs] [--profile] [--max-tokens 128]
+                     [--prompt TEXT] [--prompt-file PATH] [--temp 0]
+                     [--top-p 1.0] [--seed N]
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
     nemochonk bench  [common flags] [--prompt TEXT]
     nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
@@ -73,6 +75,10 @@ struct Common {
     profile_path: Option<PathBuf>,
     cpu_lane: bool,
     prefetch_depth: usize,
+    prefetch_cap: usize,
+    ram_gb_auto: bool,
+    cuda_graphs: bool,
+    prompt_file: Option<PathBuf>,
 }
 
 impl Default for Common {
@@ -97,7 +103,11 @@ impl Default for Common {
             port: 8080,
             profile_path: None,
             cpu_lane: false,
-            prefetch_depth: 2,
+            prefetch_depth: 1,
+            prefetch_cap: 3,
+            ram_gb_auto: false,
+            cuda_graphs: true,
+            prompt_file: None,
         }
     }
 }
@@ -116,7 +126,16 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
         match a {
             "--model-dir" => c.model_dir = PathBuf::from(take(a)?),
             "--nchk" => c.nchk_path = Some(PathBuf::from(take(a)?)),
-            "--ram-gb" => c.ram_gb = take(a)?.parse()?,
+            "--ram-gb" => {
+                let v = take(a)?;
+                if v.eq_ignore_ascii_case("auto") {
+                    c.ram_gb_auto = true;
+                    c.ram_gb = 0.0;
+                } else {
+                    c.ram_gb_auto = false;
+                    c.ram_gb = v.parse()?;
+                }
+            }
             "--ctx" => c.ctx = take(a)?.parse()?,
             "--chunk-size" => c.chunk_size = take(a)?.parse()?,
             "--max-tokens" => c.max_tokens = take(a)?.parse()?,
@@ -124,11 +143,15 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--top-p" => c.top_p = take(a)?.parse()?,
             "--seed" => c.seed = take(a)?.parse()?,
             "--prompt" => c.prompt = Some(take(a)?),
+            "--prompt-file" => c.prompt_file = Some(PathBuf::from(take(a)?)),
             "--system" => c.system = Some(take(a)?),
             "--effort" => c.effort = Some(take(a)?),
             "--profile-path" => c.profile_path = Some(PathBuf::from(take(a)?)),
             "--cpu-lane" => c.cpu_lane = true,
             "--prefetch-depth" => c.prefetch_depth = take(a)?.parse()?,
+            "--prefetch-cap" => c.prefetch_cap = take(a)?.parse()?,
+            "--no-cuda-graphs" => c.cuda_graphs = false,
+            "--cuda-graphs" => c.cuda_graphs = true,
             "--host" => c.host = take(a)?,
             "--port" => c.port = take(a)?.parse()?,
             "--mtp" => c.mtp = true,
@@ -154,6 +177,9 @@ fn engine_config(c: &Common) -> EngineConfig {
         chunk_size: c.chunk_size,
         cpu_lane: c.cpu_lane,
         prefetch_depth: c.prefetch_depth,
+        prefetch_cap: c.prefetch_cap,
+        ram_gb_auto: c.ram_gb_auto,
+        cuda_graphs: c.cuda_graphs,
         profile_path: c.profile_path.clone(),
     }
 }
@@ -197,8 +223,9 @@ fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
         stats.effective_chunk_size
     );
     println!(
-        "options: cpu_lane={} prefetch_depth={} profile_path={} (nonzero {})",
-        stats.cpu_lane, stats.prefetch_depth, stats.profile_path, stats.profile_nonzero
+        "options: cpu_lane={} prefetch_depth={} prefetch_cap={} ram_auto={} cuda_graphs={} graphs={} profile_path={} (nonzero {})",
+        stats.cpu_lane, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
+        stats.cuda_graphs, stats.graph_count, stats.profile_path, stats.profile_nonzero
     );
     println!(
         "memory: KV {:.3} GiB, state {:.3} GiB, snapshots {:.3} GiB, scratch {:.3} GiB, MTP experts {:.3} GiB",
@@ -292,7 +319,11 @@ fn print_run_stats(stats: &EngineStats) {
 
 fn print_generation(label: &str, prompt: &str, g: &Generation) {
     println!("--- {label} ---");
-    println!("prompt: {prompt}");
+    if prompt.len() > 240 {
+        println!("prompt: {}... [{} bytes]", &prompt[..240], prompt.len());
+    } else {
+        println!("prompt: {prompt}");
+    }
     println!("output: {}", g.text);
     println!(
         "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} mtp={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3}",
@@ -336,9 +367,18 @@ fn cmd_engine_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let init_secs = t_init.elapsed().as_secs_f64();
     print_engine_banner(&engine.stats(), init_secs);
     let opts = gen_options(&c);
-    let prompts: Vec<String> = match &c.prompt {
-        Some(p) => vec![p.clone()],
-        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+    let opts = GenOptions { use_mtp: c.mtp.then_some(true), ..opts };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
     };
     let mut texts = Vec::new();
     for (i, p) in prompts.iter().enumerate() {
@@ -354,7 +394,7 @@ fn cmd_engine_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let stats = engine.stats();
     print_run_stats(&stats);
-    if c.prompt.is_none() && texts.len() == 2 {
+    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
         let p1_ok = !texts[0].trim().is_empty();
         let p2_ok = texts[1].contains("493");
         let think_like = texts.iter().any(|t| t.contains("[THINK]") || t.contains("[/THINK]") || t.contains("493"));

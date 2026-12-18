@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod forward;
+mod graphs;
 pub mod hot_profile;
 pub mod ops;
 pub mod profiler;
@@ -11,6 +12,7 @@ pub mod weights;
 
 use crate::cache::{CacheStats, HotCache, RamPins};
 use crate::forward::{ForwardCtx, LogitsMode};
+use crate::graphs::EngineGraphs;
 use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
 use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
@@ -49,6 +51,9 @@ pub struct EngineConfig {
     pub chunk_size: usize,
     pub cpu_lane: bool,
     pub prefetch_depth: usize,
+    pub prefetch_cap: usize,
+    pub ram_gb_auto: bool,
+    pub cuda_graphs: bool,
     pub profile_path: Option<PathBuf>,
 }
 
@@ -66,7 +71,10 @@ impl Default for EngineConfig {
             profile: false,
             chunk_size: 64,
             cpu_lane: false,
-            prefetch_depth: 2,
+            prefetch_depth: 1,
+            prefetch_cap: 3,
+            ram_gb_auto: false,
+            cuda_graphs: true,
             profile_path: None,
         }
     }
@@ -137,6 +145,10 @@ pub struct EngineStats {
     pub profiler: Profiler,
     pub vram_free_min: usize,
     pub ram_avail_min: u64,
+    pub cuda_graphs: bool,
+    pub graph_count: usize,
+    pub prefetch_cap: usize,
+    pub ram_gb_auto: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +287,8 @@ pub struct Engine {
     pub prewarm_ram: usize,
     pub prewarm_hot: usize,
     rng_counter: u64,
+    graphs: EngineGraphs,
+    mtp_argmax_done: bool,
     // Must be dropped last (context owns module/stream lifetimes).
     pub gpu: Gpu,
 }
@@ -320,16 +334,19 @@ fn prewarm_store(
         for &(layer, expert) in selected {
             by_layer[layer].push(expert);
         }
-        // Fetch the hottest RAM set with continuous QD (no per-32 drain gaps).
+        // Fetch the hottest RAM set in QD=32 waves. Sort expert ids within a
+        // layer so O_DIRECT reads walk the packed .nchk slab ascending instead
+        // of random score order.
         for layer in 0..layers {
-            let exps = &by_layer[layer];
+            let exps = &mut by_layer[layer];
             if exps.is_empty() {
                 continue;
             }
+            exps.sort_unstable();
             let mut guard = 0usize;
             loop {
                 let mut not_ram = Vec::new();
-                for &e in exps {
+                for &e in exps.iter() {
                     if !matches!(store.state(layer, e), ExpertState::Ram(_)) {
                         not_ram.push(e as u32);
                     }
@@ -337,16 +354,22 @@ fn prewarm_store(
                 if not_ram.is_empty() {
                     break;
                 }
-                let _ = store.submit_prefetch(layer, &not_ram)?;
-                if store.pending_nvme() == 0 {
-                    guard += 1;
-                    if guard > 10000 {
-                        return Err("prewarm stalled with zero pending NVMe".into());
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(25));
-                    continue;
+                guard += 1;
+                if guard > 100000 {
+                    return Err("prewarm stalled".into());
                 }
-                let _ = store.wait_completions()?;
+                if store.pending_nvme() == 0 {
+                    let rep = store.submit_prefetch(layer, &not_ram)?;
+                    if store.pending_nvme() == 0 && rep.nvme_deferred == 0 && rep.nvme_submitted == 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(25));
+                        continue;
+                    }
+                    if store.pending_nvme() > 0 {
+                        let _ = store.drain(100000)?;
+                    }
+                } else {
+                    let _ = store.wait_completions()?;
+                }
             }
         }
         total_ram += selected.len();
@@ -390,8 +413,8 @@ impl Engine {
         if config.chunk_size == 0 {
             config.chunk_size = 64;
         }
-        if config.prefetch_depth > 2 {
-            config.prefetch_depth = 2;
+        if config.prefetch_depth > 1 {
+            config.prefetch_depth = 1;
         }
         let model_dir = config.model_dir.clone();
         let cfg = Config::load(&model_dir)?;
@@ -429,11 +452,16 @@ impl Engine {
             gpu.compute.synchronize()?;
         }
 
-        // Pinned RAM budget: min(cli_ram_gb, MemAvailable - 4.5 GiB).
+        // Pinned RAM budget: min(cli_ram_gb, MemAvailable - 4.5 GiB), or
+        // --ram-gb auto = min(24 GiB, MemAvailable - 4.5 GiB).
         let avail = cuda::mem_available_bytes()?;
         let ram_floor = (4.5 * (GIB as f64)) as u64;
         let ram_room = avail.saturating_sub(ram_floor);
-        let requested_ram = (config.ram_gb.max(0.0) * (GIB as f64)) as u64;
+        let requested_ram = if config.ram_gb_auto {
+            (24.0 * (GIB as f64)) as u64
+        } else {
+            (config.ram_gb.max(0.0) * (GIB as f64)) as u64
+        };
         let ram_budget = requested_ram.min(ram_room);
         if ram_budget < 2 * 2_285_568 {
             return Err(format!(
@@ -525,7 +553,7 @@ impl Engine {
         let revision = store.header().revision_str();
         let model_id = "nemochonk-nano-95b-a7b-siphon-5090".to_string();
         let _ = dist_slots;
-        Ok(Engine {
+        let mut engine = Engine {
             config,
             tokenizer: tekken,
             weights,
@@ -557,7 +585,23 @@ impl Engine {
             prewarm_hot,
             rng_counter: 0,
             gpu,
-        })
+            graphs: EngineGraphs::disabled(),
+            mtp_argmax_done: false,
+        };
+        if engine.config.cuda_graphs && !engine.config.cpu_lane {
+            let gs = graphs::capture_engine_graphs(
+                &engine.gpu,
+                &engine.scratch,
+                &engine.states,
+                &engine.weights,
+                &engine.store,
+                &engine.router_host_ids,
+                &engine.router_host_weights,
+                engine.config.mtp,
+            )?;
+            engine.graphs = gs;
+        }
+        Ok(engine)
     }
 
     pub fn model_id(&self) -> &str {
@@ -611,6 +655,10 @@ impl Engine {
             profiler: self.prof.clone(),
             vram_free_min,
             ram_avail_min,
+            cuda_graphs: self.graphs.enabled,
+            graph_count: self.graphs.count,
+            prefetch_cap: self.config.prefetch_cap,
+            ram_gb_auto: self.config.ram_gb_auto,
         }
     }
 
@@ -682,11 +730,14 @@ impl Engine {
                 stats: &mut self.cache_stats,
                 prefetch_ahead: self.config.prefetch_ahead,
                 prefetch_depth: self.config.prefetch_depth,
+                prefetch_cap: self.config.prefetch_cap,
                 cpu_lane: self.config.cpu_lane,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
                 look_host_ids: &self.look_host_ids,
                 look_host_weights: &self.look_host_weights,
+                graphs: &self.graphs,
+                mtp_argmax_done: &mut self.mtp_argmax_done,
             };
             ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
         }
@@ -704,6 +755,7 @@ impl Engine {
         h_in: u64,
         compute_logits: bool,
     ) -> EResult<()> {
+        self.mtp_argmax_done = false;
         let mut ctx = ForwardCtx {
             gpu: &self.gpu,
             weights: &self.weights,
@@ -720,11 +772,14 @@ impl Engine {
             stats: &mut self.cache_stats,
             prefetch_ahead: self.config.prefetch_ahead,
             prefetch_depth: self.config.prefetch_depth,
+            prefetch_cap: self.config.prefetch_cap,
             cpu_lane: self.config.cpu_lane,
             router_host_ids: &self.router_host_ids,
             router_host_weights: &self.router_host_weights,
             look_host_ids: &self.look_host_ids,
             look_host_weights: &self.look_host_weights,
+            graphs: &self.graphs,
+            mtp_argmax_done: &mut self.mtp_argmax_done,
         };
         ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits)
     }
@@ -809,7 +864,11 @@ impl Engine {
                 &self.gpu.compute,
             )?;
             self.mtp_pos += 1;
-            let next = self.argmax_logits_row(0)?;
+            let next = if self.mtp_argmax_done {
+                self.read_u32_device(self.scratch.p(lay.sample_id))?
+            } else {
+                self.argmax_logits_row(0)?
+            };
             drafts.push(next);
         }
         Ok(drafts)
