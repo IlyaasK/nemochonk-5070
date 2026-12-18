@@ -10,8 +10,11 @@ pub const TOPK: usize = 10;
 pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
-pub const PREFILL_WAVE_SLOTS: usize = 32;
-pub const PREFILL_STAGE_BYTES: usize = PREFILL_WAVE_SLOTS * 2_285_568;
+pub const PREFILL_WAVE_SLOTS: usize = 16;
+pub const PREFILL_STAGE_BUFFERS: usize = 2;
+pub const PREFILL_STAGE_SLOT_BYTES: usize = 2_285_568;
+pub const PREFILL_STAGE_BYTES: usize =
+    PREFILL_STAGE_BUFFERS * PREFILL_WAVE_SLOTS * PREFILL_STAGE_SLOT_BYTES;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScratchLayout {
@@ -44,7 +47,9 @@ pub struct ScratchLayout {
     pub dsa_scores: u64,       // [ctx] f32
     pub dsa_scores_b: u64,     // [DSA_BATCH, ctx] f32 (batched FP8 indexer)
     pub dsa_topk: u64,         // [2048] i32
+    pub dsa_topk_b: u64,       // [DSA_BATCH, 2048] i32 (batched top-k)
     pub dsa_partials: u64,     // Split-MQA scratch: 16 heads x 48 splits x 260 f32
+    pub dsa_partials_b: u64,   // [DSA_BATCH, 16, max(splits*260)] fits 16x12 and 4x48
     pub dense_h: u64,          // [M,12288] bf16
     pub moe_z: u64,            // [M,768] bf16
     pub moe_z_rot: u64,        // [M,768] f32
@@ -64,8 +69,7 @@ pub struct ScratchLayout {
     pub pf_tok_ids: u64,       // [M*10] i32 compact grouped routing
     pub pf_slot_ids: u64,      // [M*10] i32 routed slot (m*10+rank)
     pub pf_weights: u64,       // [M*10] f32 compact grouped weights
-    pub pf_h_out: u64,         // [M,4096] f32 grouped W1 output
-    pub pf_stage: u64,         // PREFILL_WAVE_SLOTS staged expert records
+    pub pf_stage: u64,         // 2 x PREFILL_WAVE_SLOTS ping-pong staged expert records
     pub moe_h_rot: u64,        // [M,10,4096] f32 (hot W1 compact output)
     pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
@@ -136,7 +140,9 @@ impl ScratchLayout {
         let dsa_scores = b.a(ctx * 4);
         let dsa_scores_b = b.a(DSA_BATCH * ctx * 4);
         let dsa_topk = b.a(2048 * 4);
+        let dsa_topk_b = b.a(DSA_BATCH * 2048 * 4);
         let dsa_partials = b.a(48 * 16 * 260 * 4);
+        let dsa_partials_b = b.a(DSA_BATCH * 16 * 12 * 260 * 4);
         let dense_h = b.a(m * 12288 * 2);
         let moe_z = b.a(m * LATENT * 2);
         let moe_z_rot = b.a(m * LATENT * 4);
@@ -156,7 +162,6 @@ impl ScratchLayout {
         let pf_tok_ids = b.a(m * TOPK * 4);
         let pf_slot_ids = b.a(m * TOPK * 4);
         let pf_weights = b.a(m * TOPK * 4);
-        let pf_h_out = b.a(m * HIDDEN * 4);
         let pf_stage = b.a(PREFILL_STAGE_BYTES);
         let moe_h_rot = b.a(m * TOPK * HIDDEN * 4);
         // Only the <=8-row decode/small-batch path uses the cold compact buffer.
@@ -211,7 +216,9 @@ impl ScratchLayout {
             dsa_scores,
             dsa_scores_b,
             dsa_topk,
+            dsa_topk_b,
             dsa_partials,
+            dsa_partials_b,
             dense_h,
             moe_z,
             moe_z_rot,
@@ -231,7 +238,6 @@ impl ScratchLayout {
             pf_tok_ids,
             pf_slot_ids,
             pf_weights,
-            pf_h_out,
             pf_stage,
             moe_h_rot,
             moe_h_cold,

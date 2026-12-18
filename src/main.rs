@@ -50,7 +50,7 @@ USAGE:
 Defaults:
     model_dir = {DEFAULT_CHECKPOINT_DIR}
     cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
-    prefill chunk_size = 256 (wave-streamed grouped MoE)
+    prefill chunk_size = 512 (wave-streamed grouped MoE)
     prefetch-ahead = off (E054: capped k=1 lookahead lost to the static hot set)
 "
     );
@@ -94,7 +94,7 @@ impl Default for Common {
             mtp: false,
             prefetch_ahead: false,
             profile: false,
-            chunk_size: 256,
+            chunk_size: 512,
             max_tokens: 128,
             temperature: 0.0,
             top_p: 1.0,
@@ -252,7 +252,7 @@ fn print_run_stats(stats: &EngineStats) {
     let c = &stats.cache;
     let p = &stats.profiler;
     println!(
-        "cache: requests={} VRAM hits={} ({:.1}%) RAM hits={} ({:.1}%) NVMe misses={} ({:.1}%) DMA {:.2} GB NVMe {:.2} GB",
+        "cache: requests={} VRAM hits={} ({:.1}%) RAM hits={} ({:.1}%) NVMe misses={} ({:.1}%) DMA {:.2} GB NVMe {:.2} GB resubmits={}",
         c.requests,
         c.vram_hits,
         pct(c.vram_hits, c.requests),
@@ -261,7 +261,8 @@ fn print_run_stats(stats: &EngineStats) {
         c.nvme_misses,
         pct(c.nvme_misses, c.requests),
         c.dma_bytes as f64 / 1e9,
-        c.nvme_bytes as f64 / 1e9
+        c.nvme_bytes as f64 / 1e9,
+        c.nvme_resubmits
     );
     if p.mtp_rounds > 0 || p.mtp_drafts > 0 {
         println!(

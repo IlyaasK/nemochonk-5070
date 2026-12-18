@@ -152,3 +152,44 @@ Consequences:
 - CUDA smoke: `sm_120a` cubin load/launch, async copies, pinned + mapped memory, priority stream,
   events, graph capture/instantiate/upload/launch, and `OMMA.SF` MXFP4 result 96.0.
 - Expert store: 14,336 experts, byte-for-byte verifier vs safetensors shards (blocks 13/14 MXFP4).
+
+## 6. Sustained sm_120a silicon ceilings and final subsystem gaps (Milestone 7 audit)
+
+Standalone microbench `target/tmp/hw_ceiling.cu` (`sm_120a`, 48 SMs, 8x256-thread blocks/CTA, 100 ms
+`nvidia-smi` sampling). The RTX 5070 power limit is 250 W; these are **unthrottled sustained peaks**
+(2.917-2.932 GHz SM clock, 79-171 W measured, 37-53 C, no power/thermal throttling).
+
+| Operation / instruction | SASS | Measured peak | Clock | Power median | Temperature |
+|---|---|---:|---:|---:|---:|
+| BF16 -> F32 `HMMA.16816` | `HMMA.16816.F32.BF16` | **72.02 TFLOPS** | 2925 MHz | 78.7 W | 37.1 C |
+| FP16 -> FP16 `HMMA.16816` | `HMMA.16816.F16` | **143.74 TFLOPS** (144.0) | 2925 MHz | 89.0 W | 39.5 C |
+| FP8 E4M3 -> F32 `QMMA.16832` | `QMMA.16832.F32.E4M3.E4M3` | **144.00 TFLOPS** | 2925 MHz | 80.6 W | 38.8 C |
+| INT8 -> S32 `IMMA.16832` | `IMMA.16832.S8.S8` | **287.62 TOPS** | 2925 MHz | 97.3 W | 41.2 C |
+| MXFP4 -> F32 `OMMA.SF.16864` | `OMMA.SF.16864.F32.E2M1.E2M1.E8` | **572.44 TFLOPS** | 2917 MHz | 109.5 W | 44.2 C |
+| FP32 FFMA (reference for AbsVQ W2) | `FFMA` | **34.11 TFLOPS** | 2880 MHz | 170.7 W | 52.6 C |
+| GDDR7 read-only (256 MiB, 256 MiB L2 flush; 48 MiB L2) | vector loads | **612.73 GB/s** | 2932 MHz | 132.9 W | 43.0 C |
+| GDDR7 warm-L2 read (`lm_head`) | vector loads | **636.8 GB/s** | - | - | - |
+
+The 570.7 GB/s in section 1 is the initial `cuMemcpyDtoD` M1 copy ceiling; cold-L2 streaming reads
+sustain **612.73 GB/s**, and the 805 MiB `lm_head` cold read (does not fit in 48 MiB L2) reaches
+**611.0 GB/s = 99.7%** of that physical read ceiling. Ratios vs BF16: FP16 2.00x, FP8 2.00x,
+INT8 3.99x, MXFP4 7.95x.
+
+### Final efficiency vs physical ceiling (honest remaining gaps)
+
+| Kernel / path | Achieved | Ceiling | % of physical ceiling | Remaining gap |
+|---|---:|---:|---:|---|
+| `int8_gemm` (dense prefill, Round 5A) | **68.94 TF** | 72.02 TF BF16->F32 | **95.7%** | 4.3% M-dependent tile/wave overhead |
+| `lm_head` `int8_gemv_f32 [262144,3072]` M=1 cold | **611.0 GB/s** | 612.73 GB/s GDDR7 | **99.7%** | 0.3% floor; M=4 warm 633.9 GB/s |
+| `dsa_indexer_scores_fp8` (batched) | **566.3 GB/s** | 580 GB/s D2D / 612.73 GB/s read | **97.6% D2D** | indexer K FP8 scaling + launch tail |
+| `moe_w2_absvq8d16_batched_slots` (Round 5B) | **37.97 TF** | 72.02 TF BF16 / 34.11 TF FP32 | **52.7% of BF16** (111% of FP32 FFMA) | scalar FP32 transform/dequant vs tensor-core W2 |
+| `moe_w1_absvq4d256_batched` / MXFP4 batched | 5.7-11.1x faster than per-expert loops | mixed AbsVQ dequant + HMMA | still BF16-dot path where OMMA.SF can apply | AbsVQ 4D decode overhead; MXFP4 OMMA.SF path available for M>=4 |
+| 32K prefill NVMe (`nvme_wait`) | **121.62 GB / 20.04 s = 6.07 GB/s** | 6.44 GB/s PM9F1 wire | **94.2% of wire** | 5.8% io_uring/pipeline bubbles; `resubmits=0` |
+| 32K prefill end-to-end (`p32768`, chunk512, RAM10) | **739.61 tok/s** (44.30 s) | GPU compute ~14.5 s + NVMe floor ~18.9 s | compute/NVMe overlap-limited | remaining 20.0 s NVMe wait + 14.5 s GPU non-overlapped |
+| 4K prefill (`p4096`, chunk512, RAM10) | **560.40 tok/s** (7.30 s) | - | - | NVMe 30.62 GB / 4.56 s wait; VramMoe 0.97 s, DenseTrunk 0.73 s |
+| Stochastic MTP story (`story600`, 725 tok, RAM7.5, T0.8) | **26.75-29.26 tok/s** | memory/NVMe bound | - | 25.9% RAM miss; NVMe wait 2.65-2.95 s of 4.34-4.75 s decode |
+| `dsa_mqa_attn_nvfp4` batched (Round 5C) | 3.2x faster | - | - | long-context decode NVMe/memory bound |
+| `gpu_spec_verify` multi-CTA `sample.cu` | **112 us** (was 13.9 ms) | - | - | 124x faster; `mtp_verify` 21.6 ms per 127-token story |
+
+Sustained BF16 peak 72.02 TF explains all reported MFU percentages; no 100% claim is made where
+the kernel does not physically reach it.

@@ -21,6 +21,9 @@ pub struct CacheStats {
     pub dma_bytes: u64,
     pub nvme_bytes: u64,
     pub cpu_lane_experts: u64,
+    /// Silent NVMe re-fetches caused by a resident expert being evicted before
+    /// its queued prefill wave reached DMA (should remain 0).
+    pub nvme_resubmits: u64,
 }
 
 fn key_of(layer: usize, expert: usize) -> u64 {

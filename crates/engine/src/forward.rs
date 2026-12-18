@@ -1,11 +1,12 @@
 //! Exact 40-block main forward, GDP/DSA helpers, two-class MoE scheduling,
 //! mapped-host router readback, continuous-QD NVMe waves, CPU hybrid lane, and MTP.
 
-use crate::cache::{CacheStats, HotCache, RamPins};
+use crate::cache::{CacheStats, HotCache, RamPins, RECORD_SIZE_MXFP4};
 use crate::graphs::EngineGraphs;
 use crate::ops::{EResult, Gpu};
 use crate::profiler::{GpuTimers, Phase, Profiler};
 use crate::scratch::{Scratch, DIM, HIDDEN, LATENT, LOGIT_ROWS, TOPK, VOCAB};
+use crate::staging::PrefillStaging;
 use crate::state::{StateManager, MAX_VERIFY};
 use crate::weights::{
     DenseFfn, DsaWeights, FfnWeights, GdpWeights, MixerWeights, ModelWeights, MoeWeights,
@@ -48,55 +49,85 @@ struct PrefillGroup {
     len: usize,
 }
 
-fn launch_prefill_group(
-    gpu: &Gpu,
-    scratch_base: u64,
-    lay: crate::scratch::ScratchLayout,
-    w1_fmt: ExpertFormat,
-    w1_weights: u64,
-    w2_weights: u64,
-    w2_scales: u64,
-    rec_ptr: u64,
-    group: &PrefillGroup,
-) -> EResult<()> {
-    let p = |off: u64| scratch_base + off;
-    let tok_ids = p(lay.pf_tok_ids) + (group.off * 4) as u64;
-    let slot_ids = p(lay.pf_slot_ids) + (group.off * 4) as u64;
-    let weights = p(lay.pf_weights) + (group.off * 4) as u64;
-    let h_out = p(lay.pf_h_out);
-    let z_slots = p(lay.moe_z_slots);
-    let w1_bytes = rec_ptr;
-    let w1_scale_ptr = rec_ptr + w1_weights;
-    let w2_bytes = rec_ptr + w2_weights;
-    let w2_scale_ptr = rec_ptr + w2_scales;
-    match w1_fmt {
-        ExpertFormat::AbsVq4d256 => gpu.w1_grouped_absvq4d(
-            p(lay.moe_z_rot),
-            tok_ids,
-            w1_bytes,
-            w1_scale_ptr,
-            h_out,
-            group.len,
-        )?,
-        ExpertFormat::Mxfp4 => gpu.w1_grouped_mxfp4(
-            p(lay.moe_z),
-            tok_ids,
-            w1_bytes,
-            w1_scale_ptr,
-            h_out,
-            group.len,
-        )?,
-        other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+const PREFILL_PIN_RESERVE: usize = 48;
+
+/// Bounded per-layer RAM pin set for prefill. Keeps at least
+/// `PREFILL_PIN_RESERVE` RAM slots unpinned for in-flight NVMe reads so a
+/// small class (e.g. class-1 MXFP4 with ~312 slots) can never deadlock.
+struct LayerPins {
+    class: usize,
+    budget: usize,
+    slots: Vec<u32>,
+    owned: HashSet<u32>,
+}
+
+impl LayerPins {
+    fn new(class: usize, ram_slots: usize) -> Self {
+        Self {
+            class,
+            budget: ram_slots.saturating_sub(PREFILL_PIN_RESERVE),
+            slots: Vec::new(),
+            owned: HashSet::new(),
+        }
     }
-    gpu.w2_grouped_absvq8d16_slots(
-        h_out,
-        slot_ids,
-        weights,
-        w2_bytes,
-        w2_scale_ptr,
-        z_slots,
-        group.len,
-    )
+
+    fn len(&self) -> usize {
+        self.owned.len()
+    }
+
+    fn try_pin_slot(&mut self, store: &mut ExpertStore, slot: u32) -> EResult<bool> {
+        if self.owned.contains(&slot) {
+            return Ok(true);
+        }
+        // Already pinned by another wave/buffer: treat as protected without
+        // taking ownership (we must not unpin someone else's pin).
+        if store.ledger().is_ram_slot_pinned(self.class, slot) {
+            return Ok(true);
+        }
+        if self.owned.len() >= self.budget {
+            return Ok(false);
+        }
+        if !store.pin_ram_slot(self.class, slot)? {
+            return Ok(false);
+        }
+        self.owned.insert(slot);
+        self.slots.push(slot);
+        Ok(true)
+    }
+
+    fn try_pin_expert(
+        &mut self,
+        store: &mut ExpertStore,
+        layer: usize,
+        expert: u32,
+    ) -> EResult<bool> {
+        match store.state(layer, expert as usize) {
+            ExpertState::Ram(slot) => self.try_pin_slot(store, slot),
+            _ => Ok(false),
+        }
+    }
+
+    /// Remove ownership of a pinned slot without unpinning it (ownership is
+    /// transferred to the stage buffer's RamPins batch).
+    fn disown_take(&mut self, slot: u32) -> bool {
+        if self.owned.remove(&slot) {
+            if let Some(pos) = self.slots.iter().position(|&s| s == slot) {
+                self.slots.swap_remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_all(&mut self, store: &mut ExpertStore) -> EResult<()> {
+        for slot in self.slots.drain(..) {
+            self.owned.remove(&slot);
+            store.unpin_ram_slot(self.class, slot)?;
+        }
+        self.owned.clear();
+        Ok(())
+    }
 }
 
 struct PendingMoe {
@@ -133,7 +164,10 @@ pub struct ForwardCtx<'a> {
     pub router_event: &'a cuda::Event,
     pub lookahead_event: &'a cuda::Event,
     pub down_event: &'a cuda::Event,
-    pub stage_event: &'a Event,
+    pub stage_dma_done: &'a [Event; 2],
+    pub stage_compute_done: &'a [Event; 2],
+    pub staging: &'a mut PrefillStaging,
+    pub wave_pins: &'a mut [RamPins; 2],
     pub timers: &'a mut GpuTimers,
     pub prof: &'a mut Profiler,
     pub stats: &'a mut CacheStats,
@@ -179,32 +213,17 @@ impl<'a> ForwardCtx<'a> {
         self.scratch.p(off)
     }
 
-    fn upload_u64s(&self, dst: u64, v: &[u64]) -> EResult<()> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                v.as_ptr() as *const u8,
-                v.len() * std::mem::size_of::<u64>(),
-            )
-        };
-        self.gpu.h2d(dst, bytes, &self.gpu.compute)
+    fn upload_u64s(&mut self, dst: u64, v: &[u64]) -> EResult<()> {
+        let gpu = self.gpu;
+        self.staging.uploads.upload_u64s(gpu, dst, v, &gpu.compute)
     }
-    fn upload_i32s(&self, dst: u64, v: &[i32]) -> EResult<()> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                v.as_ptr() as *const u8,
-                v.len() * std::mem::size_of::<i32>(),
-            )
-        };
-        self.gpu.h2d(dst, bytes, &self.gpu.compute)
+    fn upload_i32s(&mut self, dst: u64, v: &[i32]) -> EResult<()> {
+        let gpu = self.gpu;
+        self.staging.uploads.upload_i32s(gpu, dst, v, &gpu.compute)
     }
-    fn upload_f32s(&self, dst: u64, v: &[f32]) -> EResult<()> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                v.as_ptr() as *const u8,
-                v.len() * std::mem::size_of::<f32>(),
-            )
-        };
-        self.gpu.h2d(dst, bytes, &self.gpu.compute)
+    fn upload_f32s(&mut self, dst: u64, v: &[f32]) -> EResult<()> {
+        let gpu = self.gpu;
+        self.staging.uploads.upload_f32s(gpu, dst, v, &gpu.compute)
     }
 
     fn future_targets(&self, current_block: usize) -> Vec<LookTarget> {
@@ -804,26 +823,20 @@ impl<'a> ForwardCtx<'a> {
                 self.gpu.dsa_indexer_scores_batched(
                     q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base,
                 )?;
-                for t in 0..qn {
-                    let i = q_off + t;
-                    let pos = pos0 + i;
-                    let n_keys = pos + 1;
-                    let score_row = scores_base + (t * stride * 4) as u64;
-                    let (idx_ptr, n_attend) = if n_keys > 2048 {
-                        self.gpu.dsa_indexer_topk(
-                            score_row, n_keys, 2048, self.p(lay.dsa_topk),
-                        )?;
-                        (self.p(lay.dsa_topk), 2048usize)
-                    } else {
-                        (0u64, n_keys)
-                    };
-                    let q_ptr = self.p(lay.dsa_q) + (i * 4096 * 2) as u64;
-                    let out_ptr = self.p(lay.dsa_attn) + (i * 4096 * 2) as u64;
-                    self.gpu.dsa_mqa_attn(
-                        q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend, out_ptr,
-                        self.p(lay.dsa_partials),
+                let needs_topk = base + qn > 2048;
+                if needs_topk {
+                    self.gpu.dsa_indexer_topk2048_batched(
+                        scores_base, stride, base, qn, 2048, self.p(lay.dsa_topk_b),
                     )?;
                 }
+                let q_ptr = self.p(lay.dsa_q) + (q_off * 4096 * 2) as u64;
+                let out_ptr = self.p(lay.dsa_attn) + (q_off * 4096 * 2) as u64;
+                let idx_ptr = if needs_topk { self.p(lay.dsa_topk_b) } else { 0 };
+                let splits = if qn <= 4 { 48 } else { 12 };
+                self.gpu.dsa_mqa_attn_nvfp4_batched(
+                    q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr,
+                    base, qn, splits, out_ptr, self.p(lay.dsa_partials_b),
+                )?;
                 q_off += qn;
             }
         }
@@ -1111,13 +1124,7 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
             // Upload CPU partial and add it to z_out on the compute stream.
-            let cpu_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    cpu_out.as_ptr() as *const u8,
-                    cpu_out.len() * 4,
-                )
-            };
-            self.gpu.h2d(self.p(lay.moe_cpu_out), cpu_bytes, &self.gpu.compute)?;
+            self.upload_f32s(self.p(lay.moe_cpu_out), &cpu_out)?;
             self.gpu.add_f32(
                 self.p(lay.moe_z_out), self.p(lay.moe_cpu_out), self.p(lay.moe_z_out),
                 rows * LATENT,
@@ -1147,15 +1154,80 @@ impl<'a> ForwardCtx<'a> {
         &mut self,
         moe_idx: usize,
         wave: &[PrefillGroup],
+        seen: &mut HashSet<u32>,
     ) -> EResult<()> {
         let mut to_submit = Vec::new();
         for g in wave {
-            if matches!(self.store.state(moe_idx, g.expert as usize), ExpertState::NvmeOnly) {
-                to_submit.push(g.expert);
+            match self.store.state(moe_idx, g.expert as usize) {
+                ExpertState::NvmeOnly => {
+                    if seen.remove(&g.expert) {
+                        self.stats.nvme_resubmits += 1;
+                    }
+                    to_submit.push(g.expert);
+                }
+                ExpertState::InFlightNvme(_) | ExpertState::Ram(_) => {
+                    seen.insert(g.expert);
+                }
+                ExpertState::InFlightDma(_) | ExpertState::Vram(_) => {
+                    return Err(format!(
+                        "unexpected VRAM state in prefill submit for layer {moe_idx} expert {}",
+                        g.expert
+                    )
+                    .into());
+                }
             }
         }
         if !to_submit.is_empty() {
             let _ = self.store.submit_prefetch(moe_idx, &to_submit)?;
+            for e in to_submit {
+                if matches!(
+                    self.store.state(moe_idx, e as usize),
+                    ExpertState::InFlightNvme(_) | ExpertState::Ram(_)
+                ) {
+                    seen.insert(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pin every RAM-resident expert in `pending` waves (up to the layer pin
+    /// budget) so newly submitted NVMe reads cannot evict already-completed
+    /// experts before their wave reaches DMA. Returns the number of RAM groups
+    /// that could not be pinned (0 in all supported budgets).
+    fn pin_pending_wave_rams(
+        &mut self,
+        moe_idx: usize,
+        pending: &[Vec<PrefillGroup>],
+        layer_pins: &mut LayerPins,
+    ) -> EResult<usize> {
+        let mut unpinned = 0usize;
+        for wave in pending {
+            for g in wave {
+                let st = self.store.state(moe_idx, g.expert as usize);
+                if let ExpertState::Ram(slot) = st {
+                    if !layer_pins.try_pin_slot(&mut self.store, slot)? {
+                        unpinned += 1;
+                    }
+                }
+            }
+        }
+        Ok(unpinned)
+    }
+
+    fn release_stage_buffer_pins(&mut self, buf: usize) -> EResult<()> {
+        if !self.wave_pins[buf].is_empty() {
+            self.stage_dma_done[buf].synchronize()?;
+            self.wave_pins[buf].release(self.store, true)?;
+            // If pins were added before `arm` (e.g. on an early error path),
+            // release() is a no-op while `armed` is false; drain them manually.
+            if !self.wave_pins[buf].is_empty() {
+                for class in 0..2 {
+                    for slot in self.wave_pins[buf].slots[class].drain(..) {
+                        self.store.unpin_ram_slot(class, slot)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1165,6 +1237,9 @@ impl<'a> ForwardCtx<'a> {
         moe_idx: usize,
         wave: &[PrefillGroup],
         rec_len: usize,
+        layer_pins: &mut LayerPins,
+        pending: &[Vec<PrefillGroup>],
+        seen: &mut HashSet<u32>,
     ) -> EResult<()> {
         let mut guard = 0usize;
         loop {
@@ -1172,13 +1247,16 @@ impl<'a> ForwardCtx<'a> {
             let mut all_ram = true;
             for g in wave {
                 match self.store.state(moe_idx, g.expert as usize) {
-                    ExpertState::Ram(_) => {}
+                    ExpertState::Ram(_) => {
+                        seen.insert(g.expert);
+                    }
                     ExpertState::NvmeOnly => {
                         all_ram = false;
                         pending_submit.push(g.expert);
                     }
                     ExpertState::InFlightNvme(_) | ExpertState::InFlightDma(_) => {
                         all_ram = false;
+                        seen.insert(g.expert);
                     }
                     ExpertState::Vram(_) => {
                         return Err(format!(
@@ -1189,6 +1267,9 @@ impl<'a> ForwardCtx<'a> {
                     }
                 }
             }
+            // Pin completed experts in this and all later waves immediately so
+            // any subsequent NVMe allocation cannot evict them.
+            let _unpinned = self.pin_pending_wave_rams(moe_idx, pending, layer_pins)?;
             if all_ram {
                 return Ok(());
             }
@@ -1197,7 +1278,20 @@ impl<'a> ForwardCtx<'a> {
                 return Err("prefill NVMe wait exceeded iteration limit".into());
             }
             if !pending_submit.is_empty() {
+                for &e in &pending_submit {
+                    if seen.remove(&e) {
+                        self.stats.nvme_resubmits += 1;
+                    }
+                }
                 let _ = self.store.submit_prefetch(moe_idx, &pending_submit)?;
+                for &e in &pending_submit {
+                    if matches!(
+                        self.store.state(moe_idx, e as usize),
+                        ExpertState::InFlightNvme(_) | ExpertState::Ram(_)
+                    ) {
+                        seen.insert(e);
+                    }
+                }
             }
             if self.store.pending_nvme() == 0 {
                 std::thread::sleep(std::time::Duration::from_micros(25));
@@ -1212,6 +1306,258 @@ impl<'a> ForwardCtx<'a> {
                 self.prof.add(Phase::NvmeWait, t.elapsed());
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_cold_wave(
+        &mut self,
+        moe_idx: usize,
+        wave: &[PrefillGroup],
+        buf: usize,
+        w1_fmt: ExpertFormat,
+        class: usize,
+        rec_len: usize,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        tok_ids_dev: u64,
+        slot_ids_dev: u64,
+        weights_dev: u64,
+        h_slots: u64,
+        z_slots: u64,
+        layer_pins: &mut LayerPins,
+    ) -> EResult<()> {
+        let lay = self.scratch.layout;
+        // Release pins of wave wi-2 that used this ping-pong staging buffer.
+        self.release_stage_buffer_pins(buf)?;
+        // Only wave wi-2 used this staging buffer; never wait on wi-1.
+        self.gpu.dma.wait_event(&self.stage_compute_done[buf])?;
+        let stage_base = self.p(lay.pf_stage)
+            + (buf * crate::scratch::PREFILL_WAVE_SLOTS * RECORD_SIZE_MXFP4) as u64;
+        let mut rec_ptrs = Vec::with_capacity(wave.len());
+        let mut offs = Vec::with_capacity(wave.len());
+        let mut lens = Vec::with_capacity(wave.len());
+        for (slot, g) in wave.iter().enumerate() {
+            let ram_slot = match self.store.state(moe_idx, g.expert as usize) {
+                ExpertState::Ram(s) => s,
+                other => {
+                    return Err(format!(
+                        "prefill expert {} not RAM-resident: {other:?}",
+                        g.expert
+                    )
+                    .into());
+                }
+            };
+            let owned = layer_pins.disown_take(ram_slot);
+            if owned {
+                self.wave_pins[buf].add(class, ram_slot);
+            } else {
+                let already = self.store.ledger().is_ram_slot_pinned(class, ram_slot);
+                if !already {
+                    if !self.store.pin_ram_slot(class, ram_slot)? {
+                        return Err("failed to pin RAM slot for prefill DMA".into());
+                    }
+                    self.wave_pins[buf].add(class, ram_slot);
+                }
+            }
+            let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
+            let src = unsafe {
+                std::slice::from_raw_parts(src_addr as *const u8, rec_len)
+            };
+            let dst = stage_base + (slot * RECORD_SIZE_MXFP4) as u64;
+            self.gpu.h2d(dst, src, &self.gpu.dma)?;
+            self.stats.dma_bytes += rec_len as u64;
+            rec_ptrs.push(dst);
+            offs.push(g.off as i32);
+            lens.push(g.len as i32);
+        }
+        self.stage_dma_done[buf].record(&self.gpu.dma)?;
+        self.wave_pins[buf].arm(&self.gpu.dma)?;
+        let dma_start = if self.prof.enabled {
+            self.timers.begin(&self.gpu.compute)
+        } else {
+            None
+        };
+        self.gpu.compute.wait_event(&self.stage_dma_done[buf])?;
+        if let Some(s) = dma_start {
+            self.timers.end(Phase::PcieDmaWait, s, &self.gpu.compute);
+        }
+        let gpu = self.gpu;
+        self.staging
+            .cold[buf]
+            .upload(gpu, &rec_ptrs, &offs, &lens, &gpu.compute)?;
+        let batch = self.staging.cold[buf].batch(slot_ids_dev, wave.len());
+        let v_start = if self.prof.enabled {
+            self.timers.begin(&gpu.compute)
+        } else {
+            None
+        };
+        match w1_fmt {
+            ExpertFormat::AbsVq4d256 => gpu.w1_batched_absvq4d_f32(
+                self.p(lay.moe_z_rot),
+                tok_ids_dev,
+                &batch,
+                w1_weights,
+                h_slots,
+            )?,
+            ExpertFormat::Mxfp4 => gpu.w1_batched_mxfp4(
+                self.p(lay.moe_z),
+                tok_ids_dev,
+                &batch,
+                w1_weights,
+                h_slots,
+            )?,
+            other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+        }
+        gpu.w2_batched_absvq8d16_slots(
+            h_slots,
+            weights_dev,
+            &batch,
+            w2_weights,
+            w2_scales,
+            z_slots,
+        )?;
+        if let Some(s) = v_start {
+            self.timers.end(Phase::VramMoe, s, &gpu.compute);
+        }
+        self.stage_compute_done[buf].record(&gpu.compute)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_cold_waves_inner(
+        &mut self,
+        moe_idx: usize,
+        w1_fmt: ExpertFormat,
+        class: usize,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        rec_len: usize,
+        ram_waves: &[Vec<PrefillGroup>],
+        nvme_waves: &[Vec<PrefillGroup>],
+        tok_ids_dev: u64,
+        slot_ids_dev: u64,
+        weights_dev: u64,
+        h_slots: u64,
+        z_slots: u64,
+        layer_pins: &mut LayerPins,
+        seen: &mut HashSet<u32>,
+    ) -> EResult<()> {
+        let ram_slots = self.store.ledger().ram_slots(class);
+        for (wi, wave) in ram_waves.iter().enumerate() {
+            if wave.is_empty() {
+                continue;
+            }
+            self.run_prefill_cold_wave(
+                moe_idx, wave, wi & 1, w1_fmt, class, rec_len,
+                w1_weights, w2_weights, w2_scales,
+                tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots,
+                layer_pins,
+            )?;
+        }
+        // All RAM-resident cold groups have been DSM'ed (or are in the last
+        // ping-pong buffers). Release their pins before any NVMe allocation so
+        // those slots become eviction candidates, and so >=48 slots are free
+        // for NVMe waves even on class-1 (312 slots < 512 experts).
+        for buf in 0..2 {
+            self.release_stage_buffer_pins(buf)?;
+        }
+        layer_pins.release_all(self.store)?;
+        if nvme_waves.is_empty() {
+            return Ok(());
+        }
+        // Pre-submit first two NVMe waves only when there are enough unpinned
+        // RAM slots (>= PREFILL_PIN_RESERVE) for in-flight reads.
+        for wave in nvme_waves.iter().take(2) {
+            let unpinned = self.pin_pending_wave_rams(moe_idx, nvme_waves, layer_pins)?;
+            if unpinned == 0
+                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
+            {
+                self.submit_prefill_wave(moe_idx, wave, seen)?;
+            }
+        }
+        // Triple-overlapped cold waves with 2x16 ping-pong staging:
+        // NVMe(wi+2) || DMA(wi) || Compute(wi-2).
+        for (wi, wave) in nvme_waves.iter().enumerate() {
+            if wave.is_empty() {
+                continue;
+            }
+            let pending = &nvme_waves[wi..];
+            let unpinned = self.pin_pending_wave_rams(moe_idx, pending, layer_pins)?;
+            if wi + 2 < nvme_waves.len()
+                && unpinned == 0
+                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
+            {
+                self.submit_prefill_wave(moe_idx, &nvme_waves[wi + 2], seen)?;
+            }
+            self.wait_prefill_wave_ram(
+                moe_idx, wave, rec_len, layer_pins, pending, seen,
+            )?;
+            self.run_prefill_cold_wave(
+                moe_idx, wave, wi & 1, w1_fmt, class, rec_len,
+                w1_weights, w2_weights, w2_scales,
+                tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots,
+                layer_pins,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_cold_waves(
+        &mut self,
+        moe_idx: usize,
+        w1_fmt: ExpertFormat,
+        class: usize,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        rec_len: usize,
+        ram_waves: &[Vec<PrefillGroup>],
+        nvme_waves: &[Vec<PrefillGroup>],
+        tok_ids_dev: u64,
+        slot_ids_dev: u64,
+        weights_dev: u64,
+        h_slots: u64,
+        z_slots: u64,
+    ) -> EResult<()> {
+        let ram_slots = self.store.ledger().ram_slots(class);
+        let mut layer_pins = LayerPins::new(class, ram_slots);
+        let mut seen: HashSet<u32> = HashSet::new();
+        // Pin RAM-resident cold groups immediately (up to budget) so no new
+        // allocation can evict them while queued for DMA.
+        for wave in ram_waves {
+            for g in wave {
+                let _ = layer_pins.try_pin_expert(self.store, moe_idx, g.expert)?;
+            }
+        }
+        let res = self.prefill_cold_waves_inner(
+            moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
+            ram_waves, nvme_waves,
+            tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots,
+            &mut layer_pins, &mut seen,
+        );
+        // Guaranteed cleanup on every normal/error path: zero leaked pins.
+        let mut cleanup_err: Option<Box<dyn std::error::Error>> = None;
+        for buf in 0..2 {
+            if let Err(e) = self.release_stage_buffer_pins(buf) {
+                if cleanup_err.is_none() {
+                    cleanup_err = Some(e);
+                }
+            }
+        }
+        if let Err(e) = layer_pins.release_all(self.store) {
+            if cleanup_err.is_none() {
+                cleanup_err = Some(e);
+            }
+        }
+        if let Some(e) = cleanup_err {
+            if res.is_ok() {
+                return Err(e);
+            }
+        }
+        res
     }
 
     fn prefill_moe_grouped(
@@ -1258,13 +1604,13 @@ impl<'a> ForwardCtx<'a> {
             }
         }
         self.stats.requests += (rows * TOPK) as u64;
-        self.store.record_access(moe_idx, &unique_ids);
 
         let mut flat_ids = Vec::with_capacity(rows * TOPK);
         let mut flat_slots = Vec::with_capacity(rows * TOPK);
         let mut flat_weights = Vec::with_capacity(rows * TOPK);
         let mut hot_groups: Vec<(PrefillGroup, u64)> = Vec::new();
-        let mut cold_groups: Vec<PrefillGroup> = Vec::new();
+        let mut ram_cold: Vec<PrefillGroup> = Vec::new();
+        let mut nvme_cold: Vec<PrefillGroup> = Vec::new();
         for &e in &unique_ids {
             let list = &buckets[e as usize];
             let off = flat_ids.len();
@@ -1280,9 +1626,13 @@ impl<'a> ForwardCtx<'a> {
                 hot_groups.push((group, self.hot.slot_ptr(moe_idx, slot)));
             } else {
                 match self.store.state(moe_idx, e as usize) {
-                    ExpertState::Ram(_) => self.stats.ram_hits += len as u64,
+                    ExpertState::Ram(_) => {
+                        self.stats.ram_hits += len as u64;
+                        ram_cold.push(group);
+                    }
                     ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
                         self.stats.nvme_misses += len as u64;
+                        nvme_cold.push(group);
                     }
                     ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
                         return Err(format!(
@@ -1291,125 +1641,99 @@ impl<'a> ForwardCtx<'a> {
                         .into());
                     }
                 }
-                cold_groups.push(group);
             }
         }
-        if self.prof.enabled {
-            // Account for the host routing/classification work in the same
-            // phase used by the decode path.
-            // (Measured host time is tiny for rows=256; GPU kernel timing is
-            // accounted by the surrounding DenseTrunk/VramMoe windows.)
-        }
-        self.upload_i32s(self.p(lay.pf_tok_ids), &flat_ids)?;
-        self.upload_i32s(self.p(lay.pf_slot_ids), &flat_slots)?;
-        self.upload_f32s(self.p(lay.pf_weights), &flat_weights)?;
-        let base = self.scratch.base();
-
-        let waves: Vec<Vec<PrefillGroup>> = cold_groups
+        // Winning flat +1 per unique expert per chunk (Variant A). Token-count
+        // weighted EMA without decay let early/large groups lock in RAM slots
+        // and doubled NVMe traffic on 32K prefill.
+        self.store.record_access(moe_idx, &unique_ids);
+        let ram_waves: Vec<Vec<PrefillGroup>> = ram_cold
             .chunks(crate::scratch::PREFILL_WAVE_SLOTS)
             .map(|s| s.to_vec())
             .collect();
-        if waves.is_empty() {
+        let nvme_waves: Vec<Vec<PrefillGroup>> = nvme_cold
+            .chunks(crate::scratch::PREFILL_WAVE_SLOTS)
+            .map(|s| s.to_vec())
+            .collect();
+        // RAM-resident cold groups are processed first and NVMe groups only
+        // after; this prevents NVMe slot allocation from evicting RAM experts
+        // queued in later waves of the same layer (self-eviction).
+        // Nothing is pre-submitted here; the cold phase starts NVMe reads only
+        // after all RAM waves are consumed and their pins released.
+
+        // Stage flat routing arrays through persistent pinned buffers, then
+        // H2D on the compute stream for all batched W1/W2 launches.
+        self.upload_i32s(self.p(lay.pf_tok_ids), &flat_ids)?;
+        self.upload_i32s(self.p(lay.pf_slot_ids), &flat_slots)?;
+        self.upload_f32s(self.p(lay.pf_weights), &flat_weights)?;
+        let tok_ids_dev = self.p(lay.pf_tok_ids);
+        let slot_ids_dev = self.p(lay.pf_slot_ids);
+        let weights_dev = self.p(lay.pf_weights);
+        let h_slots = self.p(lay.moe_h_rot);
+        let z_slots = self.p(lay.moe_z_slots);
+
+        // One 48-SM batched W1 + W2 launch covers the entire hot set.
+        if !hot_groups.is_empty() {
+            let recs: Vec<u64> = hot_groups.iter().map(|(_, p)| *p).collect();
+            let offs: Vec<i32> = hot_groups.iter().map(|(g, _)| g.off as i32).collect();
+            let lens: Vec<i32> = hot_groups.iter().map(|(g, _)| g.len as i32).collect();
+            let gpu = self.gpu;
+            self.staging
+                .hot
+                .upload(gpu, &recs, &offs, &lens, &gpu.compute)?;
+            let batch = self.staging.hot.batch(slot_ids_dev, hot_groups.len());
             let v_start = if self.prof.enabled {
-                self.timers.begin(&self.gpu.compute)
+                self.timers.begin(&gpu.compute)
             } else {
                 None
             };
-            for (g, rec_ptr) in &hot_groups {
-                launch_prefill_group(
-                    &self.gpu, base, lay, w1_fmt, w1_weights, w2_weights,
-                    w2_scales, *rec_ptr, g,
-                )?;
+            match w1_fmt {
+                ExpertFormat::AbsVq4d256 => gpu.w1_batched_absvq4d_f32(
+                    self.p(lay.moe_z_rot),
+                    tok_ids_dev,
+                    &batch,
+                    w1_weights,
+                    h_slots,
+                )?,
+                ExpertFormat::Mxfp4 => gpu.w1_batched_mxfp4(
+                    self.p(lay.moe_z),
+                    tok_ids_dev,
+                    &batch,
+                    w1_weights,
+                    h_slots,
+                )?,
+                other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
             }
+            gpu.w2_batched_absvq8d16_slots(
+                h_slots,
+                weights_dev,
+                &batch,
+                w2_weights,
+                w2_scales,
+                z_slots,
+            )?;
             if let Some(s) = v_start {
-                self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                self.timers.end(Phase::VramMoe, s, &gpu.compute);
             }
-        } else {
-            let _ = self.pins.release(self.store, false);
-            self.submit_prefill_wave(moe_idx, &waves[0])?;
-            // Pure-VRAM hot experts run on compute_stream while NVMe wave 0 lands.
-            if !hot_groups.is_empty() {
-                let v_start = if self.prof.enabled {
-                    self.timers.begin(&self.gpu.compute)
-                } else {
-                    None
-                };
-                for (g, rec_ptr) in &hot_groups {
-                    launch_prefill_group(
-                        &self.gpu, base, lay, w1_fmt, w1_weights, w2_weights,
-                        w2_scales, *rec_ptr, g,
-                    )?;
-                }
-                if let Some(s) = v_start {
-                    self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
-                }
-            }
-            let wave_done = Event::new()?;
-            for (wi, wave) in waves.iter().enumerate() {
-                if wi > 0 {
-                    self.submit_prefill_wave(moe_idx, wave)?;
-                }
-                self.wait_prefill_wave_ram(moe_idx, wave, rec_len)?;
-                // Staging overwrite barrier: wait for previous wave's compute
-                // (or the prior block's last staging reader for wave 0).
-                if wi == 0 {
-                    self.gpu.dma.wait_event(self.stage_event)?;
-                } else {
-                    self.gpu.dma.wait_event(&wave_done)?;
-                }
-                let stage_base = self.p(lay.pf_stage);
-                for (slot, g) in wave.iter().enumerate() {
-                    let ram_slot = match self.store.state(moe_idx, g.expert as usize) {
-                        ExpertState::Ram(s) => s,
-                        other => {
-                            return Err(format!(
-                                "prefill expert {} not RAM-resident: {other:?}",
-                                g.expert
-                            )
-                            .into());
-                        }
-                    };
-                    if !self.store.pin_ram_slot(class, ram_slot)? {
-                        return Err("failed to pin RAM slot for prefill DMA".into());
-                    }
-                    self.pins.add(class, ram_slot);
-                    let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
-                    let src = unsafe {
-                        std::slice::from_raw_parts(src_addr as *const u8, rec_len)
-                    };
-                    let dst = stage_base + (slot * rec_len) as u64;
-                    self.gpu.h2d(dst, src, &self.gpu.dma)?;
-                    self.stats.dma_bytes += rec_len as u64;
-                }
-                self.pins.arm(&self.gpu.dma)?;
-                let dma_start = if self.prof.enabled {
-                    self.timers.begin(&self.gpu.compute)
-                } else {
-                    None
-                };
-                self.gpu.compute.wait_event(self.pins.event())?;
-                if let Some(s) = dma_start {
-                    self.timers.end(Phase::PcieDmaWait, s, &self.gpu.compute);
-                }
-                let v_start = if self.prof.enabled {
-                    self.timers.begin(&self.gpu.compute)
-                } else {
-                    None
-                };
-                for (slot, g) in wave.iter().enumerate() {
-                    let rec_ptr = stage_base + (slot * rec_len) as u64;
-                    launch_prefill_group(
-                        &self.gpu, base, lay, w1_fmt, w1_weights, w2_weights,
-                        w2_scales, rec_ptr, g,
-                    )?;
-                }
-                if let Some(s) = v_start {
-                    self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
-                }
-                wave_done.record(&self.gpu.compute)?;
-                let _ = self.pins.release(self.store, false);
-            }
-            self.stage_event.record(&self.gpu.compute)?;
+        }
+
+        if !ram_waves.is_empty() || !nvme_waves.is_empty() {
+            self.prefill_cold_waves(
+                moe_idx,
+                w1_fmt,
+                class,
+                w1_weights,
+                w2_weights,
+                w2_scales,
+                rec_len,
+                &ram_waves,
+                &nvme_waves,
+                tok_ids_dev,
+                slot_ids_dev,
+                weights_dev,
+                h_slots,
+                z_slots,
+            )?;
         }
 
         self.gpu.combine_slots(

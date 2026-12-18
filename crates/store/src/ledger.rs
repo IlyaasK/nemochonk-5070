@@ -327,6 +327,35 @@ impl ExpertLedger {
         self.ema[eid] = (self.ema[eid] + 1.0).min(1.0e6);
     }
 
+    /// Seed EMA from a persisted hotness profile so prewarmed RAM/VRAM
+    /// residents are never treated as zero-EMA eviction victims.
+    pub fn seed_ema(&mut self, layer: usize, expert: usize, score: f32) {
+        if layer >= NUM_LAYERS || expert >= NUM_EXPERTS {
+            return;
+        }
+        let eid = expert_eid(layer, expert);
+        let s = score.max(0.0).min(1.0e6);
+        if s > self.ema[eid] {
+            self.ema[eid] = s;
+        }
+    }
+
+    /// Frequency-weighted access bump (e.g. number of routed tokens for an
+    /// expert in a prefill chunk) so one-token cold stragglers cannot evict
+    /// genuinely hot experts.
+    pub fn record_access_weighted(&mut self, layer: usize, expert: usize, weight: f32) {
+        let eid = expert_eid(layer, expert);
+        self.ema[eid] = (self.ema[eid] + weight.max(0.0)).min(1.0e6);
+    }
+
+    pub fn record_access_weighted_batch(&mut self, layer: usize, experts: &[(u32, f32)]) {
+        for &(e, w) in experts {
+            if (e as usize) < NUM_EXPERTS {
+                self.record_access_weighted(layer, e as usize, w);
+            }
+        }
+    }
+
     pub fn record_access_batch(&mut self, layer: usize, experts: &[u32]) {
         for &e in experts {
             if (e as usize) < NUM_EXPERTS {
@@ -358,6 +387,8 @@ impl ExpertLedger {
             debug_assert!(self.ram_owner[class][slot as usize].is_none());
             return Some(slot);
         }
+        // Winning policy (Variant A): lowest-EMA eviction with deterministic
+        // eid tie-break, flat +1 per unique expert access, no prefill seed.
         let mut victim: Option<(usize, u32, f32)> = None;
         for (slot, owner) in self.ram_owner[class].iter().enumerate() {
             let Some(eid) = *owner else { continue };
@@ -371,7 +402,9 @@ impl ExpertLedger {
             let better = match victim {
                 None => true,
                 Some((ve, vs, vscore)) => {
-                    score < vscore || (score == vscore && (eid < ve || (eid == ve && (slot as u32) < vs)))
+                    score < vscore
+                        || (score == vscore
+                            && (eid < ve || (eid == ve && (slot as u32) < vs)))
                 }
             };
             if better {

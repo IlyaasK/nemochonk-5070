@@ -387,7 +387,12 @@ fn load_moe(tm: &TensorMap, raw: &str, with_shortcut_reader: bool) -> EResult<Mo
 }
 
 impl ModelWeights {
-    pub fn load_dense(gpu: &Gpu, config: &Config, ckpt: &Checkpoint) -> EResult<ModelWeights> {
+    pub fn load_dense(
+        gpu: &Gpu,
+        config: &Config,
+        ckpt: &Checkpoint,
+        embed_rows: usize,
+    ) -> EResult<ModelWeights> {
         // Allocate dense trunk arena (everything except tok_embeddings and expert slabs).
         let mut names: Vec<&String> = ckpt
             .tensors
@@ -433,8 +438,8 @@ impl ModelWeights {
             return Err("unexpected tok_embeddings layout".into());
         }
         let tok_embed_base = tok_view.data.as_ptr() as usize;
-        // Engine clamps prefill chunk rows to <= 256; m_cap * 3072 * 2 = 1.5 MiB.
-        let embed_stage = PinnedBuf::alloc(256 * 3072 * 2)?;
+        // m_cap * 3072 * 2 = 3.0 MiB at chunk_size 512.
+        let embed_stage = PinnedBuf::alloc(embed_rows * 3072 * 2)?;
         let embed_event = Event::new()?;
         embed_event.record(&gpu.compute)?;
 

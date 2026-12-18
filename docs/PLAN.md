@@ -314,3 +314,94 @@ Why `lab.py` speed gate reports ~20 tok/s vs 32.18 tok/s warm stochastic MTP on 
 | Recipe size | 519 B | 519 B |
 
 Live stochastic MTP at gate temps (separate 675-token story verify, `--ram-gb 7.5 --mtp --seed 0`): `temp=0.8` **53.7%** accept (79/147, 49 rounds, 32.18 tok/s decode); `temp=0.6` **40.2%** accept (70/174, 58 rounds, 28.49 tok/s decode).
+
+---
+
+## Milestone 7 — Astra Round 5 wiring, NVMe/EMA A/B, and final 2-pass Omarchy SAFE (2026-12-18)
+
+Host/workload: RTX 5070 12,227 MiB, 31 GiB host RAM, Samsung PM9F1 NVMe (`io_uring` O_DIRECT ceiling 6.44 GB/s), `TMPDIR=$PWD/target/tmp`; desktop floors >=1 GiB free VRAM and >=4 GiB `MemAvailable` held throughout.
+
+### Kernel rounds landed before engine wiring
+
+- **Round 5A (`b554072`, `crates/kernels/csrc/dense_int8.cu`)**:
+  - `int8_gemm` reaches **68.94 TF = 95.7%** of the measured 72.02 TF BF16->F32 `HMMA.16816` ceiling.
+  - `bf16_gemm_f32` (router gate / GDP decay+beta) 21-52x faster; `int8_gemv M=4` 1.47-1.75x faster.
+- **Round 5B (`f36c627`, `crates/kernels/csrc/moe_absvq.cu`)**:
+  - Single-launch 48-SM Tensor Core batched W1/W2 (`moe_w1_absvq4d256_batched_f32_kernel`, `moe_w1_mxfp4_batched_kernel`, `moe_w2_absvq8d16_batched_slots_kernel`): 5.7-11.1x faster than per-expert loops; decode W2/MXFP4 cold -28.6% / -32.1%; W2 batched 37.97 TF = 52.7% of BF16 peak (111% of 34.11 TF FP32 FFMA).
+- **Round 5C (`afcb641`, `dsa.cu`, `sample.cu`, `gdp.cu`, `engine_ops.cu`)**:
+  - Batched DSA `topk2048` 16.4x; batched `mqa_attn_nvfp4` 3.2x; multi-CTA `sample.cu` 61-147x (`gpu_spec_verify` 13.9 ms -> 112 us); 48-SM `gdp_delta` 1.80x; warp-only `router_select` 3.19x.
+  - All rounds verified at 102/102 workspace tests, 36/36 `bench_kernels`, zero spills and zero sanitizer hazards at commit time.
+
+### Engine wiring (uncommitted working tree on top of `afcb641`)
+
+1. **Single-launch batched MoE in `prefill_moe_grouped`** (`forward.rs`, `scratch.rs`, `staging.rs`, `ops.rs`):
+   - Per-expert `for (g, rec_ptr)` launch loops replaced by ONE batched W1 + ONE batched W2 launch per hot set and per cold wave.
+   - Removed `pf_h_out` scratch; `moe_h_rot [m_cap*10, 4096]` holds all slot outputs directly.
+   - Added pinned host + device staging (`crates/engine/src/staging.rs`) for group metadata (`rec_ptrs`, `group_offs`, `group_lens`) in 3 slots (hot up to 512 groups + 2 cold ping-pong 16-group slots) and reusable pinned staging for `flat_ids`, `flat_slots`, `flat_weights`, router arrays, and CPU-lane partials; async `cuMemcpyHtoDAsync_v2` never reads pageable temporary `Vec`s.
+2. **2x16 ping-pong `pf_stage` + NVMe lookahead**:
+   - Kept exact `PREFILL_WAVE_SLOTS=16`, `PREFILL_STAGE_BUFFERS=2`, slot stride `RECORD_SIZE_MXFP4=2,285,568 B` (`73,138,176 B` = 69.75 MiB `pf_stage`).
+   - Two ping-pong events + pin batches (`stage_dma_done[2]`, `stage_compute_done[2]`, `wave_pins[2]`) maintain NVMe(`wi+2`) || DMA(`wi`) || Compute(`wi-2`) overlap.
+   - Fixed Scout's **self-eviction bug**: cold groups now partition into RAM-first waves (`Ram` state) then NVMe-only waves; `LayerPins` pins up to `ram_slots - 48` (class-1 MXFP4 312 slots -> budget 264) leaving >=48 unpinned slots for in-flight reads; completed pending-wave experts are pinned immediately after `wait_completions`; pins transfer to the wave buffer and release on `stage_dma_done` with guaranteed error-path cleanup. `resubmits=0` in every run.
+   - Added `nvme_resubmits` cache counter.
+3. **Batched DSA engine wiring** (`forward.rs`):
+   - `rows > 1` (prefill `qn<=16` and MTP verify `rows=4`) uses ONE `dsa_indexer_topk_batched` + ONE `dsa_mqa_attn_batched` (`splits = 48` for `qn<=4`, `12` otherwise -> 192 CTAs), with `dsa_topk_b [16,2048]` and `dsa_partials_b` (3.05 MiB) scratch; `rows==1` keeps single-row path.
+4. **Pinned-staged mmap embeddings and chunk size**:
+   - `tok_embeddings.weight` remains file-backed mmap with cached base pointer; gathered rows copied into pinned staging (`m_cap*3072*2 = 3.0 MiB` at chunk 512) before async H2D.
+   - Allow `chunk_size<=512`; A/B proved **512 wins** (32K 739.61 vs 558.46 tok/s at chunk256; 4K 560.40 vs 367.30 tok/s), default set to **512**.
+5. **EMA/eviction 3-variant A/B screen** (`p32768`, RAM10, chunk512 unless noted, all `resubmits=0`):
+
+| Variant | Policy | Chunk | Prefill tok/s | Wall | `nvme_wait` | NVMe GB | `nvme_misses` | Result |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **A (winner)** | flat `+1`/unique, no `seed_ema` | 512 | **739.61** | **44.30 s** | **20.04 s** | **121.62** (6.07 GB/s = 94.2% wire) | 160,899 (1.8%) | selected |
+| A | flat `+1`, no seed | 256 | 558.46 | 58.67 s | 24.64 s | 149.49 | 127,741 (1.4%) | 512 wins |
+| B | `seed_ema=0.01*ln1p`, `step()`/chunk, `ln1p(len)` | 512 | 594.21 | 55.14 s | 30.73 s | 197.08 | 219,197 (2.4%) | reject |
+| C-fair | flat `+1`, fair-layer LRU | 512 | 560.71 | 58.43 s | 33.60 s | 215.60 | 735,272 (8.0%) | reject |
+| C-lru | flat `+1`, global LRU | 512 | 282.91 | 115.81 s | 101.34 s | 673.48 | 2,718,837 (29.6%) | reject |
+| before `b4f0650` | flat `+1`, no seed, chunk256, pre-pin pipeline | 256 | 386.76 | 84.71 s | 30.90 s | 147.14 | 126,083 (1.4%) | baseline |
+
+   - `nvme_misses` counts token-slot hits; `nvme_bytes / record_size` is the true record read count (~66k records now vs ~79k baseline). The flat `+1`, no-seed policy avoids early-group/undecayed-EMA lock-in and restores `--ram-gb 10 --mtp` decode to baseline while improving auto and prefill.
+   - Clean winning policy kept: lowest-EMA eviction with deterministic eid tie-break, flat `+1` per unique expert per chunk, no prewarm EMA seed. Experimental env hooks removed.
+6. **Final 4K/32K/decode/stochastic numbers (winner A)**:
+   - 4K `p4096` (4090 tok, `--ctx 131072 --ram-gb 10 --mtp --temp 0 --max-tokens 16 --profile`): prefill **560.40 tok/s** (7.298 s), decode 39.79 tok/s, `VramMoe` 972.65 ms, `DenseTrunk` 733.71 ms, `RouterNorm` 30.51 ms, `RouterHostWait` 274.03 ms, `PcieDmaWait` 1207.72 ms, `NvmeWait` 4559.90 ms, DMA 92.55 GB, NVMe 30.62 GB, `resubmits=0`.
+   - 32K `p32768` (32,762 tok, chunk512): prefill **739.61 tok/s** (44.296 s), decode 34.21 tok/s, `VramMoe` 7736.23 ms, `DenseTrunk` 6581.22 ms, `RouterNorm` 246.07 ms, `RouterHostWait` 2386.40 ms, `PcieDmaWait` 8753.25 ms, `NvmeWait` 20042.93 ms, DMA 714.27 GB, NVMe 121.62 GB, `resubmits=0`; min VRAM 1.434 GiB, MemAvailable 6.857 GiB.
+   - 32K chunk256: prefill 558.46 tok/s, NVMe 149.49 GB, `nvme_wait` 24.64 s, `resubmits=0`.
+   - Greedy decode median-of-3 (default 3 prompts, `--temp 0 --profile`):
+     - `--ram-gb 10 --mtp`: **48.77 tok/s** (runs 48.77 / 40.54 / 49.02), prefill median 59.95 tok/s, MTP accept 56.3%, NVMe misses 14,669 (12.5%), NVMe 18.94 GB.
+     - `--ram-gb auto --mtp`: **60.28 tok/s** (runs 60.28 / 60.41 / 56.08), prefill median 95.42 tok/s, accept 56.3%, NVMe misses 7,689 (6.6%), NVMe 10.92 GB.
+     - Before baselines: ram10 48.67 tok/s, auto 54.39 tok/s.
+   - Stochastic story (`story600.txt`, 725 prompt tokens, `--ram-gb 7.5 --mtp --temp 0.8 --seed 0 --max-tokens 128`): two runs **26.75 / 29.26 tok/s**, prefill 233.96 / 223.48 tok/s, accept 29.4% (60/204, 68 rounds), `mtp_draft` 492.04 / 467.67 ms, `mtp_verify` 21.59 / 21.76 ms, NVMe 30.11 / 30.04 GB, `resubmits=0`. vs pre-fix story baseline 24.23 tok/s (+10.4% / +20.8%), `mtp_draft` 1436 ms -> 468-492 ms, `mtp_verify` 587 ms -> 21.6 ms.
+   - Cache invariance: `--ram-gb 7.0` vs `8.5` on 4K post-GDP-fix `--temp 0`, 16 tok: output **byte-identical** (`resubmits=0`). Floor at `--ram-gb 7.5 --ctx 131072 --mtp`: VRAM min_free **1.436 GiB (1470 MiB)**.
+   - Verification: `cargo test --release --workspace` **104 passed / 0 failed** (added store tests: `seed_ema_protects_prewarmed_slots_from_cold_eviction`, `class1_pin_budget_312_slots_never_deadlocks_with_512_experts`); `bench_kernels` **36/36 PASS, ALL_KERNELS_PASSED**; `compute-sanitizer memcheck` on engine tests **0 errors**; fast `racecheck` on combine-slots test **0 hazards**.
+
+### Round 5 final silicon ceilings and remaining gaps
+
+Measured with `target/tmp/hw_ceiling.cu` (`sm_120a`, 250 W limit unthrottled, 2.917-2.932 GHz): BF16->F32 **72.02 TF**, FP16 **143.74 TF**, FP8 **144.00 TF**, INT8 **287.62 TOPS**, MXFP4 OMMA.SF **572.44 TF**, FP32 FFMA **34.11 TF**, cold GDDR7 read **612.73 GB/s** (warm 636.8 GB/s). Final honest efficiency: `int8_gemm` 68.94 TF (**95.7%**), `lm_head` cold 611 GB/s (**99.7%**), batched FP8 DSA indexer 566.3 GB/s (**97.6% D2D**), W2 batched 37.97 TF (**52.7%** BF16 / 111% of FP32 FFMA), 32K `nvme_wait` 6.07 GB/s (**94.2%** of 6.44 GB/s PM9F1 wire). Remaining prefill wall time is primarily non-overlapped NVMe wait (20.04 s) + GPU work (~14.5 s); decode remains memory/pipeline bound.
+
+### Transferable orchestration ideas audited (not yet implemented)
+
+Audited from `anthropics/FlashProve@c0b9013` for future follow-up (not claimed as implemented here):
+1. **Event-ring staging** — round-robin pin/staging rings indexed by monotonic events to reduce synchronization bubbles; our 2x16 ping-pong is a simpler two-slot instance.
+2. **CUDA graph upload** (`cuGraphUpload`) — pre-upload captured graph executables to a stream to remove first-launch upload latency; current graphs are instantiated and launched directly.
+3. **Programmatic Dependent Launch (PDL)** — overlap prod-dependent kernels in hardware rather than host launch gaps.
+4. **Warp-bitwise top-k / device histogram** — reduce DSA topk and routing selection to warp primitives/histograms; current topk batching already gives 16.4x, histogram variant is future work.
+
+### Final official Omarchy Local AI 6-gate SAFE proof (post-Round-5 binary)
+
+`scripts/run-omarchy-gates.sh`: `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, `CTX=131072`, flags `--ctx 131072 --ram-gb 7.5 --mtp --host 127.0.0.1 --port 8080 --profile-path omarchy-hot_profile.bin`. Launch SHA-256 identical both passes: **`6f025aef074f52faa5741e89de3a0deff105d564f401b9aee46e53842098bec4`**.
+
+| Metric | Pass 1 | Pass 2 |
+|---|---:|---:|
+| Run dir | `scripts/omarchy-runs/20261218T232609Z` | `scripts/omarchy-runs/20261218T233414Z` |
+| Gates `load/chat/reasoning/tools/context/speed` | all **True** | all **True** |
+| Launch SHA-256 | `6f025aef074f52faa5741e89de3a0deff105d564f401b9aee46e53842098bec4` | identical |
+| Speed gate (lab.py, 30 s tokenizer) | **28.8 tok/s** (865 tok / 30.1 s; total 7297 tok / 198.8 s) | **23.9 tok/s** (718 tok / 30.0 s; total 6844 tok / 184.9 s) |
+| Prefill (context gate) | **333 tok/s** | **337 tok/s** |
+| Context gate | **`"58213"`** in **262.1 s** from 87,244 prompt tokens | **`"58213"`** in **258.7 s** from 87,244 prompt tokens |
+| VRAM min_free | **1469 MiB** (peak 10358 MiB) | **1469 MiB** (peak 10358 MiB) |
+| MemAvailable min | **9588 MiB** (`before=18012`, drop 8424 MiB = 8.23 GiB) | **9463 MiB** (`before=17579`, drop 8116 MiB = 7.93 GiB) |
+| `host_ram_gb_candidate` | **8.23 GiB** | **7.93 GiB** |
+| `watchdog_killed` | `no` | `no` |
+| `floor_verdict` | **SAFE** | **SAFE** |
+| Recipe | 519 B, pin `nemochonk-nano-siphon-5090-128k@6bdea994d851` | 519 B, same pin |
+
+Prior Milestone 6 passes (`20261218T200243Z` / `20261218T201339Z`) were superseded by this post-Round-5 run and removed in final cleanup; only the two final pass dirs are retained.

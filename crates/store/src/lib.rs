@@ -635,6 +635,14 @@ impl ExpertStore {
         self.ledger.record_access_batch(layer, experts);
     }
 
+    pub fn seed_ema(&mut self, layer: usize, expert: usize, score: f32) {
+        self.ledger.seed_ema(layer, expert, score);
+    }
+
+    pub fn record_access_weighted(&mut self, layer: usize, experts: &[(u32, f32)]) {
+        self.ledger.record_access_weighted_batch(layer, experts);
+    }
+
     pub fn submit_prefetch(&mut self, layer: usize, experts: &[u32]) -> Result<PrefetchReport> {
         let weighted: Vec<(u32, f32)> = experts.iter().map(|&e| (e, 1.0)).collect();
         self.submit_prefetch_weighted(layer, &weighted)
@@ -1800,5 +1808,90 @@ mod tests {
             assert_eq!(store.state(0, 1), ExpertState::NvmeOnly);
             assert_eq!(store.indirection_table()[expert_eid(0, 1)], -1);
         });
+    }
+
+    #[test]
+    fn seed_ema_protects_prewarmed_slots_from_cold_eviction() {
+        let mut ledger = ExpertLedger::new(
+            [0u8; NUM_LAYERS],
+            [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+            [2, 2],
+            [2, 2],
+            LedgerSettings::default(),
+        );
+        for e in 0..2usize {
+            let slot = ledger.alloc_ram_slot(0, None).unwrap();
+            assert!(ledger.begin_nvme_read(0, e, slot));
+            assert!(ledger.complete_nvme_read(0, e, slot));
+        }
+        // Prewarmed expert 0 has positive seeded EMA; cold expert 1 has 0.
+        ledger.seed_ema(0, 0, 3.0);
+        ledger.seed_ema(0, 1, 0.0);
+        assert_eq!(ledger.ema_score(0, 0), 3.0);
+        assert_eq!(ledger.ema_score(0, 1), 0.0);
+        // Allocating a third slot must evict expert 1 (0 EMA), never expert 0.
+        let _slot = ledger.alloc_ram_slot(0, None).unwrap();
+        assert!(matches!(ledger.state(0, 0), ExpertState::Ram(_)));
+        assert_eq!(ledger.state(0, 1), ExpertState::NvmeOnly);
+        // Frequency-weighted access bumps by token count, not flat +1.
+        ledger.record_access_weighted(0, 0, 2.5);
+        assert!((ledger.ema_score(0, 0) - 5.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn class1_pin_budget_312_slots_never_deadlocks_with_512_experts() {
+        // Class-1 MXFP4 RAM tier at --ram-gb 7.5 has ~312 slots for 512
+        // experts per layer. With a 48-slot reserve the pin budget is 264;
+        // fetching all remaining 200 experts in 16-wide waves must always
+        // find an allocatable slot and never deadlock.
+        let ram_slots = 312usize;
+        let mut ledger = ExpertLedger::new(
+            [1u8; NUM_LAYERS],
+            [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+            [8, ram_slots as u32],
+            [2, 2],
+            LedgerSettings::default(),
+        );
+        for e in 0..ram_slots {
+            let slot = ledger.alloc_ram_slot(1, None).unwrap();
+            assert!(ledger.begin_nvme_read(0, e, slot));
+            assert!(ledger.complete_nvme_read(0, e, slot));
+        }
+        let pin_budget = ram_slots - 48;
+        assert_eq!(pin_budget, 264);
+        let mut pinned: Vec<u32> = Vec::new();
+        let mut fetched = 0usize;
+        for wave_start in (ram_slots..NUM_EXPERTS).step_by(16) {
+            let end = (wave_start + 16).min(NUM_EXPERTS);
+            let mut wave_slots = Vec::new();
+            for e in wave_start..end {
+                let unpinned_avail = ram_slots - pinned.len();
+                assert!(
+                    unpinned_avail >= 48,
+                    "reserve violated before expert {e}: pinned={}",
+                    pinned.len()
+                );
+                let slot = ledger
+                    .alloc_ram_slot(1, None)
+                    .expect("NVMe slot allocation must not fail/deadlock");
+                assert!(ledger.begin_nvme_read(0, e, slot));
+                assert!(ledger.complete_nvme_read(0, e, slot));
+                assert!(ledger.pin_ram_slot(1, slot));
+                pinned.push(slot);
+                wave_slots.push(slot);
+                assert!(pinned.len() <= pin_budget);
+                assert!(matches!(ledger.state(0, e), ExpertState::Ram(_)));
+            }
+            fetched += wave_slots.len();
+            // DMA done for this wave releases its pins.
+            for slot in wave_slots {
+                assert!(ledger.unpin_ram_slot(1, slot));
+                if let Some(pos) = pinned.iter().position(|&s| s == slot) {
+                    pinned.swap_remove(pos);
+                }
+            }
+        }
+        assert_eq!(fetched, NUM_EXPERTS - ram_slots);
+        assert!(pinned.is_empty());
     }
 }

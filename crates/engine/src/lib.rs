@@ -7,6 +7,7 @@ pub mod hot_profile;
 pub mod ops;
 pub mod profiler;
 pub mod scratch;
+pub mod staging;
 pub mod state;
 pub mod weights;
 
@@ -17,6 +18,7 @@ use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
 use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
 use crate::scratch::{Scratch, DIM, TOPK, VOCAB};
+use crate::staging::PrefillStaging;
 use crate::state::StateManager;
 use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
 use nemochonk_cuda as cuda;
@@ -72,7 +74,7 @@ impl Default for EngineConfig {
             mtp: false,
             prefetch_ahead: false,
             profile: false,
-            chunk_size: 256,
+            chunk_size: 512,
             cpu_lane: false,
             prefetch_depth: 1,
             prefetch_cap: 3,
@@ -272,7 +274,10 @@ pub struct Engine {
     pub router_event: Event,
     pub lookahead_event: Event,
     pub down_event: Event,
-    pub stage_event: Event,
+    pub stage_dma_done: [Event; 2],
+    pub stage_compute_done: [Event; 2],
+    pub wave_pins: [RamPins; 2],
+    pub staging: PrefillStaging,
     pub router_host_ids: PinnedBuf,
     pub router_host_weights: PinnedBuf,
     pub look_host_ids: [PinnedBuf; 2],
@@ -324,6 +329,10 @@ fn prewarm_store(
         let ram_slots = store.ledger().ram_slots(class);
         let k = ram_slots.min(ranked.len());
         let selected = &ranked[..k];
+        // Flat-EMA winner (Variant A): prewarmed residents start at EMA 0;
+        // selecting the top-RAM set by profile is sufficient, and avoiding
+        // seeded/undecayed-EMA lock-in preserves cross-layer reuse during
+        // long prefill (121 GB NVMe vs 242 GB with seeded weighted EMA).
         let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); layers];
         for &(layer, expert) in selected {
             by_layer[layer].push(expert);
@@ -422,8 +431,8 @@ impl Engine {
         if config.chunk_size == 0 {
             config.chunk_size = 256;
         }
-        if config.chunk_size > 256 {
-            config.chunk_size = 256;
+        if config.chunk_size > 512 {
+            config.chunk_size = 512;
         }
         if config.prefetch_depth > 1 {
             config.prefetch_depth = 1;
@@ -434,9 +443,9 @@ impl Engine {
         let gpu = Gpu::new()?;
 
         let ckpt = Checkpoint::open(&model_dir)?;
-        let mut weights = ModelWeights::load_dense(&gpu, &cfg, &ckpt)?;
-
         let m_cap = config.chunk_size.max(8);
+        let mut weights = ModelWeights::load_dense(&gpu, &cfg, &ckpt, m_cap)?;
+
         let scratch_b = scratch::scratch_bytes(m_cap, config.ctx);
         let kv_b = state::kv_bytes(config.ctx, config.mtp);
         let state_b = state::state_bytes();
@@ -565,8 +574,14 @@ impl Engine {
         let router_event = Event::new()?;
         let lookahead_event = Event::new()?;
         let down_event = Event::new()?;
-        let stage_event = Event::new()?;
-        stage_event.record(&gpu.compute)?;
+        let stage_dma_done = [Event::new()?, Event::new()?];
+        let stage_compute_done = [Event::new()?, Event::new()?];
+        for i in 0..2 {
+            stage_dma_done[i].record(&gpu.dma)?;
+            stage_compute_done[i].record(&gpu.compute)?;
+        }
+        let wave_pins = [RamPins::new()?, RamPins::new()?];
+        let staging = PrefillStaging::new(scratch.base(), &scratch.layout, m_cap * TOPK)?;
         let rb = m_cap * TOPK * 4;
         let router_host_ids = PinnedBuf::alloc(rb)?;
         let router_host_weights = PinnedBuf::alloc(rb)?;
@@ -590,7 +605,10 @@ impl Engine {
             router_event,
             lookahead_event,
             down_event,
-            stage_event,
+            stage_dma_done,
+            stage_compute_done,
+            wave_pins,
+            staging,
             router_host_ids,
             router_host_weights,
             look_host_ids,
@@ -743,7 +761,10 @@ impl Engine {
                 router_event: &self.router_event,
                 lookahead_event: &self.lookahead_event,
                 down_event: &self.down_event,
-                stage_event: &self.stage_event,
+                stage_dma_done: &self.stage_dma_done,
+                stage_compute_done: &self.stage_compute_done,
+                staging: &mut self.staging,
+                wave_pins: &mut self.wave_pins,
                 timers: &mut self.timers,
                 prof: &mut self.prof,
                 stats: &mut self.cache_stats,
@@ -787,7 +808,10 @@ impl Engine {
             router_event: &self.router_event,
             lookahead_event: &self.lookahead_event,
             down_event: &self.down_event,
-            stage_event: &self.stage_event,
+            stage_dma_done: &self.stage_dma_done,
+            stage_compute_done: &self.stage_compute_done,
+            staging: &mut self.staging,
+            wave_pins: &mut self.wave_pins,
             timers: &mut self.timers,
             prof: &mut self.prof,
             stats: &mut self.cache_stats,
