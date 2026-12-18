@@ -5,19 +5,20 @@ __device__ __forceinline__ float softplus_dev(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-__device__ __forceinline__ float block_sum_256(float v, float* smem) {
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    v = warp_sum(v);
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float x = (lane < 8) ? smem[lane] : 0.0f;
-        x = warp_sum(x);
-        if (lane == 0) smem[0] = x;
+// Each lane contributes four interleaved columns to a 128-element row.
+__device__ __forceinline__ float gdp_row_dot(const float4 (&s)[8],
+                                             const float4 (&x)[8]) {
+    float a = 0, b = 0, c = 0, d = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a = fmaf(s[i].x, x[i].x, a);
+        b = fmaf(s[i].y, x[i].y, b);
+        c = fmaf(s[i].z, x[i].z, c);
+        d = fmaf(s[i].w, x[i].w, d);
     }
-    __syncthreads();
-    return smem[0];
+    float dot = (a + b) + (c + d);
+    dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+    return dot + __shfl_xor_sync(0xffffffffu, dot, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -108,121 +109,93 @@ extern "C" __global__ void gdp_delta_h3_gate_norm_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    __shared__ float qhat[DQK];
-    __shared__ float khat[NR][DQK];
-    __shared__ float dvec[DV];
-    __shared__ float cvec[DV];
-    __shared__ float ytilde[DV];
-    __shared__ float beta_s[NR];
-    __shared__ float red[8];
+    // One warp normalizes each of the three keys and the query. The other
+    // warps prepare the gate, beta and decay while those reductions run.
+    __shared__ float4 unit[NR + 1][DQK / 4];
+    __shared__ float gain[NR], decay_factor, gate[DV], gated[DV];
+    int row = tid >> 2;
+    int part = tid & 3;
+    int idx = row * (DQK / 4) + part;
+    float4* S = reinterpret_cast<float4*>(state + h * SDIM);
+    float4 s[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s[i] = S[idx + i * 4];
 
-    float* S = state + (size_t)h * SDIM;
-    float a_val = bf16_to_f32_dev(a_log[h]);
-    float dtb = bf16_to_f32_dev(dt_bias[h]);
+    float a = -expf(bf16_to_f32_dev(a_log[h]));
+    float bias = bf16_to_f32_dev(dt_bias[h]);
+    float norm0 = bf16_to_f32_dev(o_norm[h * DV + lane]);
+    float norm1 = bf16_to_f32_dev(o_norm[h * DV + lane + 32]);
 
     for (int m = 0; m < M; ++m) {
-        const uint16_t* q_m = q + ((size_t)m * HEADS + h) * DQK;
-        const uint16_t* k_m = k + (((size_t)m * HEADS + h) * NR) * DQK;
-        const uint16_t* v_m = v + (((size_t)m * HEADS + h) * NR) * DV;
-        const uint16_t* gate_m = gate_raw + ((size_t)m * HEADS + h) * DV;
-        const uint16_t* onorm_m = o_norm + h * DV;
-        float decay_m = decay[(size_t)m * HEADS + h];
-        const float* beta_m = beta + ((size_t)m * HEADS + h) * NR;
-
-        // g_h = exp(-exp(A_log) * softplus(a + dt_bias))
-        float sp = softplus_dev(decay_m + dtb);
-        float g_h = expf(-expf(a_val) * sp);
-        // beta_{h,r} = sigmoid(raw w_beta projection) in F32
-        if (tid < NR) beta_s[tid] = sigmoid_dev(beta_m[tid]);
-
-        // qhat = L2norm(q) * 1/sqrt(128)
-        float qv = (tid < DQK) ? bf16_to_f32_dev(q_m[tid]) : 0.0f;
-        float qsum = block_sum_256(qv * qv, red);
-        float qinv = 1.0f / sqrtf(qsum + 1e-6f);
-        if (tid < DQK) qhat[tid] = qv * qinv * (1.0f / sqrtf(128.0f));
-
-        // khat[r] = L2norm(k_r)
+        size_t head = (size_t)m * HEADS + h;
+        float values[NR];
         #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            float kv = (tid < DQK) ? bf16_to_f32_dev(k_m[r * DQK + tid]) : 0.0f;
-            float ksum = block_sum_256(kv * kv, red);
-            float kinv = 1.0f / sqrtf(ksum + 1e-6f);
-            if (tid < DQK) khat[r][tid] = kv * kinv;
+        for (int r = 0; r < NR; ++r)
+            values[r] = bf16_to_f32_dev(v[(head * NR + r) * DV + row]);
+
+        if (warp < 4) {
+            const uint16_t* src = warp == NR ? q + head * DQK : k + (head * NR + warp) * DQK;
+            ushort4 x = reinterpret_cast<const ushort4*>(src)[lane];
+            float x0 = bf16_to_f32_dev(x.x), x1 = bf16_to_f32_dev(x.y);
+            float x2 = bf16_to_f32_dev(x.z), x3 = bf16_to_f32_dev(x.w);
+            float ss = (x0*x0 + x1*x1) + (x2*x2 + x3*x3);
+            float inv = rsqrtf(warp_sum_xor(ss) + 1e-6f);
+            if (warp == NR) inv *= 1.0f / sqrtf(128.0f);
+            unit[warp][lane] = make_float4(x0*inv, x1*inv, x2*inv, x3*inv);
+        } else if (warp < 6) {
+            int j = tid - 128;
+            float gr = bf16_to_f32_dev(gate_raw[head * DV + j]);
+            gate[j] = gr / (1.0f + expf(-gr));
+        } else if (warp == 6 && lane < NR) {
+            gain[lane] = sigmoid_dev(beta[head * NR + lane]);
+        } else if (tid == 224) {
+            decay_factor = expf(a * softplus_dev(decay[head] + bias));
         }
+        // Also protects the previous token's gated[] reads against reuse.
         __syncthreads();
 
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
-            // S *= g_h
-            for (int idx = tid; idx < SDIM; idx += 256) {
-                S[idx] *= g_h;
-            }
-            __syncthreads();
-
-            // d = S * khat_r (64 rows, one warp per row in 8 waves)
-            for (int row = warp; row < DV; row += 8) {
-                float acc = 0.0f;
-                const float* srow = S + row * DQK;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    int col = lane * 4 + j;
-                    acc = fmaf(srow[col], khat[r][col], acc);
-                }
-                acc = warp_sum(acc);
-                if (lane == 0) dvec[row] = acc;
-            }
-            __syncthreads();
-
-            if (tid < DV) {
-                float vv = bf16_to_f32_dev(v_m[r * DV + tid]);
-                cvec[tid] = beta_s[r] * (vv - dvec[tid]);
-            }
-            __syncthreads();
-
-            // Rank-1 update: S += c * khat_r^T
-            for (int idx = tid; idx < SDIM; idx += 256) {
-                int row = idx >> 7;
-                int col = idx & 127;
-                S[idx] = fmaf(cvec[row], khat[r][col], S[idx]);
-            }
-            __syncthreads();
-        }
-
-        // y = S * qhat
-        for (int row = warp; row < DV; row += 8) {
-            float acc = 0.0f;
-            const float* srow = S + row * DQK;
+            float4 key[8];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int col = lane * 4 + j;
-                acc = fmaf(srow[col], qhat[col], acc);
+            for (int i = 0; i < 8; ++i) {
+                key[i] = unit[r][part + i * 4];
+                s[i].x *= decay_factor;
+                s[i].y *= decay_factor;
+                s[i].z *= decay_factor;
+                s[i].w *= decay_factor;
             }
-            acc = warp_sum(acc);
-            if (lane == 0) dvec[row] = acc;
+            float c = gain[r] * (values[r] - gdp_row_dot(s, key));
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s[i].x = fmaf(c, key[i].x, s[i].x);
+                s[i].y = fmaf(c, key[i].y, s[i].y);
+                s[i].z = fmaf(c, key[i].z, s[i].z);
+                s[i].w = fmaf(c, key[i].w, s[i].w);
+            }
         }
+
+        float4 query[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) query[i] = unit[NR][part + i * 4];
+        float y = gdp_row_dot(s, query) * gate[row];
+        if (part == 0) gated[row] = y;
+        // All readers of unit, gain, decay_factor and gate have finished.
         __syncthreads();
 
-        if (tid < DV) {
-            float gr = bf16_to_f32_dev(gate_m[tid]);
-            float silu = gr / (1.0f + expf(-gr));
-            ytilde[tid] = dvec[tid] * silu;
+        if (warp == 0) {
+            float y0 = gated[lane], y1 = gated[lane + 32];
+            float ss = warp_sum_xor(y0*y0 + y1*y1);
+            float inv = rsqrtf(ss / DV + 1e-5f);
+            out[head * DV + lane] = f32_to_bf16_bits_dev((y0 * inv) * norm0);
+            out[head * DV + lane + 32] = f32_to_bf16_bits_dev((y1 * inv) * norm1);
         }
-        __syncthreads();
-
-        float ss = (tid < DV) ? ytilde[tid] * ytilde[tid] : 0.0f;
-        float ysum = block_sum_256(ss, red);
-        float inv = 1.0f / sqrtf(ysum / (float)DV + 1e-5f);
-        if (tid < DV) {
-            float onw = bf16_to_f32_dev(onorm_m[tid]);
-            float y = (ytilde[tid] * inv) * onw;
-            out[((size_t)m * HEADS + h) * DV + tid] = f32_to_bf16_bits_dev(y);
-        }
-        __syncthreads();
-
         if (snapshots) {
-            float* snap = snapshots + ((size_t)m * HEADS + h) * SDIM;
-            for (int idx = tid; idx < SDIM; idx += 256) snap[idx] = S[idx];
+            float4* snap = reinterpret_cast<float4*>(snapshots + head * SDIM);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) snap[idx + i * 4] = s[i];
         }
-        __syncthreads();
     }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) S[idx + i * 4] = s[i];
 }

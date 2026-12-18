@@ -109,70 +109,145 @@ extern "C" __global__ void fwht_256_vec_kernel(const uint16_t* __restrict__ x_bf
 }
 
 // ---------------------------------------------------------------------------
-// W1 AbsVQ-4D-256 (26 main blocks): rotated z F32 [768] -> clamped_relu2 -> H_256 -> F32 [4096].
-// Record layout: w1_weight at 0 (4096*288 u8), w1_scale at 4096*288 (4096*3 f16).
-// Block computes one 256-output chunk (grid.x=16); 8 warps compute 256 rows, then warp 0 applies H_256.
+// W1: each warp owns 32 consecutive rows. Lane l keeps the same eight
+// activation columns of all three chunks in registers across those rows.
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void w1_absvq4d_chunk_block(const float* __restrict__ z_rot,
-                                                       const uint8_t* __restrict__ record,
-                                                       const uint8_t* __restrict__ cb4d,
-                                                       float* __restrict__ out,
-                                                       int chunk) {
-    constexpr int ROWS = 4096, K = 768;
-    constexpr size_t W1_BYTES = (size_t)ROWS * 288;
-    __shared__ float sz[K];
-    __shared__ float sh[256];
-    int tid = threadIdx.x;
-    for (int i = tid; i < K; i += 256) sz[i] = z_rot[i];
+__device__ __forceinline__ float half_scale(const uint8_t* p) {
+    uint16_t bits = __ldg(reinterpret_cast<const uint16_t*>(p));
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(bits));
+    return x;
+}
+
+__device__ __forceinline__ float moe_round_bf16(float x) {
+    uint16_t b;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(b) : "f"(x));
+    return bf16_to_f32_dev(b);
+}
+
+// Same two rounding points as clamped_relu2_dev, using native BF16 conversion.
+__device__ __forceinline__ float moe_activate(float x) {
+    float t = fminf(fmaxf(x / 16.f, -10.f), 10.f);
+    float r = fmaxf(moe_round_bf16(16.f * tanhf(t)), 0.f);
+    return moe_round_bf16(r * r);
+}
+
+__device__ __forceinline__ float hadamard_step(float x, int mask) {
+    float other = __shfl_xor_sync(0xffffffffu, x, mask);
+    return (threadIdx.x & mask) ? other - x : x + other;
+}
+
+// Run the nonlinearity once per thread. After strides 1..16, transpose
+// eight groups of 32 into 32 groups of eight for the remaining strides.
+__device__ __forceinline__ void w1_finish(float* dots, float* out) {
+    __shared__ float tmp[8][36];
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __syncwarp();
+    float x = moe_activate(dots[threadIdx.x]);
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) x = hadamard_step(x, d);
+    tmp[warp][lane] = x;
+    __syncthreads();
+    int hi = lane % 8, lo = threadIdx.x / 8;
+    x = tmp[hi][lo];
+    #pragma unroll
+    for (int d = 1; d < 8; d *= 2) x = hadamard_step(x, d);
+    out[hi * 32 + lo] = x * 0.0625f;
+}
+
+__device__ __forceinline__ float dot4(float4 w, float4 x) {
+    return fmaf(w.w, x.w, fmaf(w.z, x.z, fmaf(w.y, x.y, w.x * x.x)));
+}
+
+__device__ __forceinline__ float with_sign(float x, unsigned signs, int bit) {
+    return __uint_as_float(__float_as_uint(x) ^ ((signs << (31 - bit)) & 0x80000000u));
+}
+
+__device__ __forceinline__ float4 signed_four(float4 x, unsigned signs) {
+    return make_float4(with_sign(x.x, signs, 0), with_sign(x.y, signs, 1),
+                       with_sign(x.z, signs, 2), with_sign(x.w, signs, 3));
+}
+
+// All u8/64 centroids have at most eight significant bits, so packing
+// each adjacent pair into one BF16x2 word loses no precision.
+__device__ __forceinline__ uint32_t packed_pair(float a, float b) {
+    return (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
+}
+
+__device__ __forceinline__ float4 unpack_four(uint32_t lo, uint32_t hi) {
+    return make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xffff0000u),
+                       __uint_as_float(hi << 16), __uint_as_float(hi & 0xffff0000u));
+}
+
+__device__ __forceinline__ void load_eight(const float* p, float4& a, float4& b) {
+    asm("ld.global.nc.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=f"(a.x), "=f"(a.y), "=f"(a.z), "=f"(a.w),
+          "=f"(b.x), "=f"(b.y), "=f"(b.z), "=f"(b.w) : "l"(p));
+}
+
+// Duplicate the low two sign bits into the sign positions of a BF16 pair.
+__device__ __forceinline__ uint32_t apply_pair_signs(uint32_t v, uint32_t s) {
+    return v ^ ((s * 0x40008000u) & 0x80008000u);
+}
+
+template<int D>
+__device__ __forceinline__ void w1_absvq_chunk_block(const float* __restrict__ z_rot,
+                                                     const uint8_t* __restrict__ record,
+                                                     const uint8_t* __restrict__ cb,
+                                                     float* __restrict__ out,
+                                                     int chunk) {
+    constexpr int STRIDE = (D == 4 ? 96 : 64);
+    __shared__ __align__(16) uint2 table[256][D / 4];
+    __shared__ float dots[256];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ float scale[3][256];
+    float4 z[3][2];
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        load_eight(z_rot + c * 256 + lane * 8, z[c][0], z[c][1]);
+        scale[c][tid] = half_scale(record + 4096 * 3 * STRIDE + (chunk * 256 + tid) * 6 + 2 * c);
+    }
+    #pragma unroll
+    for (int j = 0; j < D / 4; ++j) {
+        const uint8_t* p = cb + tid * D + j * 4;
+        table[tid][j] = make_uint2(packed_pair(p[0] / 64.f, p[1] / 64.f),
+                                   packed_pair(p[2] / 64.f, p[3] / 64.f));
+    }
     __syncthreads();
 
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    const uint8_t* scale_base = record + W1_BYTES;
-    for (int local = warp; local < 256; local += 8) {
+    #pragma unroll 8
+    for (int i = 0; i < 32; ++i) {
+        int local = warp * 32 + i;
         int row = chunk * 256 + local;
-        const uint8_t* wrow = record + (size_t)row * 288;
-        const uint8_t* srow = scale_base + (size_t)row * 6;
-        float acc = 0.0f;
+        float acc = 0;
         #pragma unroll
         for (int c = 0; c < 3; ++c) {
-            const uint8_t* chunk_ptr = wrow + c * 96;
-            uint32_t idx0 = chunk_ptr[2 * lane];
-            uint32_t idx1 = chunk_ptr[2 * lane + 1];
-            uint8_t sgn = chunk_ptr[64 + lane];
-            float scale = f16_from_bytes_dev(srow + c * 2);
-            const float* zc = sz + c * 256 + lane * 8;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float w0 = cb4d_dev(cb4d, idx0, j) * (((sgn >> j) & 1u) ? -1.0f : 1.0f) * scale;
-                float w1 = cb4d_dev(cb4d, idx1, j) * (((sgn >> (j + 4)) & 1u) ? -1.0f : 1.0f) * scale;
-                acc = fmaf(w0, zc[j], acc);
-                acc = fmaf(w1, zc[4 + j], acc);
-            }
+            const uint8_t* p = record + (row * 3 + c) * STRIDE;
+            unsigned code = __ldg(reinterpret_cast<const uint16_t*>(p) + lane);
+            unsigned signs = D == 4 ? __ldg(p + 64 + lane) : code >> 8;
+            unsigned first = code & 255, second = D == 4 ? code >> 8 : first;
+            uint2 a = table[first][0], b = table[second][D / 4 - 1];
+            float4 lo = unpack_four(apply_pair_signs(a.x, signs),
+                                    apply_pair_signs(a.y, signs >> 2));
+            float4 hi = unpack_four(apply_pair_signs(b.x, signs >> 4),
+                                    apply_pair_signs(b.y, signs >> 6));
+            float dot = dot4(lo, z[c][0]) + dot4(hi, z[c][1]);
+            acc = fmaf(dot, scale[c][local], acc);
         }
         float y = warp_sum(acc);
-        if (lane == 0) sh[local] = clamped_relu2_dev(y);
+        if (lane == 0) dots[local] = y;
     }
-    __syncthreads();
-    if (warp == 0) {
-        float r[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) r[j] = sh[lane * 8 + j];
-        warp_fwht_256(r, lane);
-        float* dst = out + chunk * 256 + lane * 8;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) dst[j] = r[j];
-    }
+    w1_finish(dots, out + chunk * 256);
 }
 
 extern "C" __global__ void moe_w1_absvq4d256_single_kernel(const float* z_rot,
                                                            const uint8_t* record,
                                                            const uint8_t* cb4d,
                                                            float* out) {
-    w1_absvq4d_chunk_block(z_rot, record, cb4d, out, blockIdx.x);
+    w1_absvq_chunk_block<4>(z_rot, record, cb4d, out, blockIdx.x);
 }
 
-extern "C" __global__ void moe_w1_absvq4d256_multi_kernel(const float* __restrict__ z_rot,
+extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq4d256_multi_kernel(const float* __restrict__ z_rot,
                                                            const uint64_t* __restrict__ record_addrs,
                                                            const uint8_t* __restrict__ cb4d,
                                                            float* __restrict__ out,
@@ -183,60 +258,58 @@ extern "C" __global__ void moe_w1_absvq4d256_multi_kernel(const float* __restric
     const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[(size_t)token * E + slot];
     const float* z = z_rot + (size_t)token * 768;
     float* o = out + ((size_t)token * E + slot) * 4096;
-    w1_absvq4d_chunk_block(z, record, cb4d, o, blockIdx.x);
+    w1_absvq_chunk_block<4>(z, record, cb4d, o, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
 // W1 MXFP4 (blocks 13/14): unrotated z BF16 [768] -> clamped_relu2 -> H_256 -> F32 [4096].
 // Record layout: w1_weight at 0 (4096*384 u8), w1_scale at 4096*384 (4096*24 u8 UE8M0).
 // ---------------------------------------------------------------------------
+// Blackwell converts a pair of E2M1 nibbles exactly, including signed zero.
+__device__ __forceinline__ float2 decode_pair(uint32_t byte) {
+    uint32_t pair;
+    asm("{ .reg .b8 low, high; mov.b16 {low, high}, %1; "
+        "cvt.rn.bf16x2.e2m1x2 %0, low; }" : "=r"(pair) : "h"((uint16_t)byte));
+    return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
+}
+
 __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict__ z_bf16,
                                                      const uint8_t* __restrict__ record,
                                                      float* __restrict__ out,
                                                      int chunk) {
-    constexpr int ROWS = 4096, K = 768;
-    constexpr size_t W1_BYTES = (size_t)ROWS * 384;
-    __shared__ float sz[K];
-    __shared__ float sh[256];
-    int tid = threadIdx.x;
-    for (int i = tid; i < K; i += 256) sz[i] = bf16_to_f32_dev(z_bf16[i]);
-    __syncthreads();
+    __shared__ float dots[256];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float z[3][8];
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const uint16_t* p = z_bf16 + c * 256 + lane * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) z[c][j] = bf16_to_f32_dev(p[j]);
+    }
 
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    const uint8_t* scale_base = record + W1_BYTES;
-    for (int local = warp; local < 256; local += 8) {
+    #pragma unroll 8
+    for (int i = 0; i < 32; ++i) {
+        int local = warp * 32 + i;
         int row = chunk * 256 + local;
-        const uint8_t* wrow = record + (size_t)row * 384;
-        const uint8_t* srow = scale_base + (size_t)row * 24;
-        float acc = 0.0f;
+        const uint8_t* scales = record + 4096 * 384 + row * 24;
+        float acc = 0;
         #pragma unroll
         for (int c = 0; c < 3; ++c) {
-            const uint8_t* payload = wrow + c * 128 + lane * 4;
-            float scale = e8m0_to_f32_dev(srow[c * 8 + (lane >> 2)]);
-            const float* zc = sz + c * 256 + lane * 8;
+            uint32_t bits = reinterpret_cast<const uint32_t*>(record + row * 384)[c * 32 + lane];
+            float scale = e8m0_to_f32_dev(scales[c * 8 + lane / 4]);
+            float even = 0, odd = 0;
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                uint8_t byte = payload[b];
-                float v0 = e2m1_decode_dev(byte & 0x0fu) * scale;
-                float v1 = e2m1_decode_dev(byte >> 4) * scale;
-                acc = fmaf(v0, zc[2 * b], acc);
-                acc = fmaf(v1, zc[2 * b + 1], acc);
+                float2 w = decode_pair(bits >> (8 * b));
+                even = fmaf(w.x, z[c][b * 2], even);
+                odd = fmaf(w.y, z[c][b * 2 + 1], odd);
             }
+            acc = fmaf(even + odd, scale, acc);
         }
         float y = warp_sum(acc);
-        if (lane == 0) sh[local] = clamped_relu2_dev(y);
+        if (lane == 0) dots[local] = y;
     }
-    __syncthreads();
-    if (warp == 0) {
-        float r[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) r[j] = sh[lane * 8 + j];
-        warp_fwht_256(r, lane);
-        float* dst = out + chunk * 256 + lane * 8;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) dst[j] = r[j];
-    }
+    w1_finish(dots, out + chunk * 256);
 }
 
 extern "C" __global__ void moe_w1_mxfp4_single_kernel(const uint16_t* z_bf16,
@@ -263,64 +336,14 @@ extern "C" __global__ void moe_w1_mxfp4_multi_kernel(const uint16_t* __restrict_
 // Record layout: w1_weight at 0 (4096*192 u8 = 32 u16 LE codes/row/chunk),
 // w1_scale at 4096*192 (4096*3 f16).
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void w1_absvq8d256_chunk_block(const float* __restrict__ z_rot,
-                                                          const uint8_t* __restrict__ record,
-                                                          const uint8_t* __restrict__ cb8d256,
-                                                          float* __restrict__ out,
-                                                          int chunk) {
-    constexpr int ROWS = 4096, K = 768;
-    constexpr size_t W1_BYTES = (size_t)ROWS * 192;
-    __shared__ float sz[K];
-    __shared__ float sh[256];
-    int tid = threadIdx.x;
-    for (int i = tid; i < K; i += 256) sz[i] = z_rot[i];
-    __syncthreads();
-
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    const uint8_t* scale_base = record + W1_BYTES;
-    for (int local = warp; local < 256; local += 8) {
-        int row = chunk * 256 + local;
-        const uint8_t* wrow = record + (size_t)row * 192;
-        const uint8_t* srow = scale_base + (size_t)row * 6;
-        float acc = 0.0f;
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            const uint8_t* chunk_ptr = wrow + c * 64;
-            uint16_t code = (uint16_t)chunk_ptr[2 * lane] | ((uint16_t)chunk_ptr[2 * lane + 1] << 8);
-            uint32_t idx = code & 0xffu;
-            uint8_t sgn = (uint8_t)(code >> 8);
-            float scale = f16_from_bytes_dev(srow + c * 2);
-            const float* zc = sz + c * 256 + lane * 8;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float w = cb8_dev(cb8d256, idx, j) * (((sgn >> j) & 1u) ? -1.0f : 1.0f) * scale;
-                acc = fmaf(w, zc[j], acc);
-            }
-        }
-        float y = warp_sum(acc);
-        if (lane == 0) sh[local] = clamped_relu2_dev(y);
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float r[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) r[j] = sh[lane * 8 + j];
-        warp_fwht_256(r, lane);
-        float* dst = out + chunk * 256 + lane * 8;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) dst[j] = r[j];
-    }
-}
-
 extern "C" __global__ void moe_w1_absvq8d256_single_kernel(const float* z_rot,
                                                            const uint8_t* record,
                                                            const uint8_t* cb8d256,
                                                            float* out) {
-    w1_absvq8d256_chunk_block(z_rot, record, cb8d256, out, blockIdx.x);
+    w1_absvq_chunk_block<8>(z_rot, record, cb8d256, out, blockIdx.x);
 }
 
-extern "C" __global__ void moe_w1_absvq8d256_multi_kernel(const float* __restrict__ z_rot,
+extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_multi_kernel(const float* __restrict__ z_rot,
                                                            const uint64_t* __restrict__ record_addrs,
                                                            const uint8_t* __restrict__ cb8d256,
                                                            float* __restrict__ out,
@@ -331,14 +354,89 @@ extern "C" __global__ void moe_w1_absvq8d256_multi_kernel(const float* __restric
     const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[(size_t)token * E + slot];
     const float* z = z_rot + (size_t)token * 768;
     float* o = out + ((size_t)token * E + slot) * 4096;
-    w1_absvq8d256_chunk_block(z, record, cb8d256, o, blockIdx.x);
+    w1_absvq_chunk_block<8>(z, record, cb8d256, o, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
-// W2 AbsVQ-8D-16 accumulation:
-// h_rot F32 [4096] + record (w2 at record+w2_weight_off, scales at record+w2_scale_off)
-// z_out[768] += weight * (W2 @ h). Grid 96 blocks x 8 warps (one warp per output row).
+// W2 AbsVQ-8D-16. Split K across all eight warps. A lane owns two adjacent
+// vectors, so a single byte contains both indices and a ushort both signs.
+// Each of the 4096 activations is loaded once per block and reused for 8 rows.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float w2_dot8(const uint32_t (&table)[4][64],
+                                        unsigned idx, unsigned signs,
+                                        float4 x0, float4 x1) {
+    unsigned offset = __cvta_generic_to_shared(table) + idx * 16;
+    unsigned a, b, c, d;
+    asm("ld.shared.u32 %0, [%1];" : "=r"(a) : "r"(offset | ((signs << 2) & 12)));
+    asm("ld.shared.u32 %0, [%1+256];" : "=r"(b) : "r"(offset | (signs & 12)));
+    asm("ld.shared.u32 %0, [%1+512];" : "=r"(c) : "r"(offset | ((signs >> 2) & 12)));
+    asm("ld.shared.u32 %0, [%1+768];" : "=r"(d) : "r"(offset | ((signs >> 4) & 12)));
+    float4 lo = unpack_four(a, b);
+    float4 hi = unpack_four(c, d);
+    float dot = dot4(lo, x0);
+    dot = fmaf(hi.x, x1.x, dot);
+    dot = fmaf(hi.y, x1.y, dot);
+    dot = fmaf(hi.z, x1.z, dot);
+    return fmaf(hi.w, x1.w, dot);
+}
+
+template<bool MULTI>
+__device__ __forceinline__ void w2_block(
+    const float* h, const uint8_t* record, float weight,
+    const uint64_t* h_addrs, const uint64_t* record_addrs, const float* weights,
+    int E, int w2_weight_off, int w2_scale_off, const uint8_t* cb8d16,
+    float* z_out, bool add_existing) {
+    int tid = threadIdx.x;
+    int lane = tid & 31, warp = tid >> 5;
+    int c = tid / 16, pair = tid % 16;
+    int first_row = blockIdx.x * 8;
+    // Each pair has 16 * 4 possible bit patterns, at most two per bank.
+    __shared__ __align__(16) uint32_t table[4][64];
+    int j = tid / 64, index = (tid / 4) % 16;
+    const uint8_t* p = cb8d16 + index * 8 + j * 2;
+    table[j][tid % 64] = packed_pair(with_sign(p[0] / 64.f, tid, 0),
+                                      with_sign(p[1] / 64.f, tid, 1));
+    __syncthreads();
+
+    float sums[8] = {};
+    #pragma unroll
+    for (int e = 0; e < E; ++e) {
+        if constexpr (MULTI) {
+            record = (const uint8_t*)(uintptr_t)record_addrs[e];
+            h = (const float*)(uintptr_t)h_addrs[e];
+            weight = weights[e];
+        }
+        float4 x0, x1, x2, x3;
+        load_eight(h + tid * 16, x0, x1);
+        load_eight(h + tid * 16 + 8, x2, x3);
+        const uint8_t* w = record + w2_weight_off + first_row * 768 + c * 48;
+        const uint8_t* scales = record + w2_scale_off + first_row * 32 + c * 2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const uint8_t* chunk = w + r * 768;
+            unsigned codes = __ldg(chunk + pair);
+            unsigned signs = __ldg(reinterpret_cast<const uint16_t*>(chunk + 16) + pair);
+            float a = w2_dot8(table, codes & 15, signs & 255, x0, x1);
+            float b = w2_dot8(table, codes >> 4, signs >> 8, x2, x3);
+            sums[r] = fmaf(a + b, weight * half_scale(scales + r * 32), sums[r]);
+        }
+    }
+    // The eight row sums are independent across experts and K partitions.
+    // Only the final merge needs a block barrier.
+    __shared__ float partial[8][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = warp_sum(sums[r]);
+        if (lane == 0) partial[r][warp] = v;
+    }
+    __syncthreads();
+    float total = partial[warp][lane & 7];
+    #pragma unroll
+    for (int d = 4; d > 0; d >>= 1) total += __shfl_down_sync(0xffffffffu, total, d);
+    int row = first_row + warp;
+    if (lane == 0) z_out[row] = add_existing ? z_out[row] + total : total;
+}
+
 extern "C" __global__ void moe_w2_absvq8d16_accum_kernel(
     const float* __restrict__ h_rot,
     const uint8_t* __restrict__ record,
@@ -347,42 +445,11 @@ extern "C" __global__ void moe_w2_absvq8d16_accum_kernel(
     float weight,
     const uint8_t* __restrict__ cb8d16,
     float* __restrict__ z_out) {
-    __shared__ float sh[4096];
-    __shared__ uint8_t scb[128];
-    int tid = threadIdx.x;
-    for (int i = tid; i < 4096; i += 256) sh[i] = h_rot[i];
-    if (tid < 128) scb[tid] = cb8d16[tid];
-    __syncthreads();
-
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    int row = blockIdx.x * 8 + warp;
-    if (row >= 768) return;
-    const uint8_t* wrow = record + w2_weight_off + (size_t)row * 768;
-    const uint8_t* srow = record + w2_scale_off + (size_t)row * 32;
-    float acc = 0.0f;
-    #pragma unroll
-    for (int c = 0; c < 16; ++c) {
-        const uint8_t* chunk = wrow + c * 48;
-        uint8_t nib = chunk[lane >> 1];
-        uint32_t idx = (lane & 1) ? (nib >> 4) : (nib & 0x0f);
-        uint8_t sgn = chunk[16 + lane];
-        float scale = f16_from_bytes_dev(srow + c * 2);
-        const float* hc = sh + c * 256 + lane * 8;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float w = (float)scb[idx * 8 + j] * (1.0f / 64.0f)
-                    * (((sgn >> j) & 1u) ? -1.0f : 1.0f) * scale;
-            acc = fmaf(w, hc[j], acc);
-        }
-    }
-    float y = warp_sum(acc);
-    if (lane == 0) {
-        z_out[row] = fmaf(weight, y, z_out[row]);
-    }
+    w2_block<false>(h_rot, record, weight, nullptr, nullptr, nullptr, 1,
+                    w2_weight_off, w2_scale_off, cb8d16, z_out, true);
 }
 
-extern "C" __global__ void moe_w2_absvq8d16_accum_multi_kernel(
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_accum_multi_kernel(
     const uint64_t* __restrict__ h_addrs,
     const uint64_t* __restrict__ record_addrs,
     const float* __restrict__ weights,
@@ -392,47 +459,12 @@ extern "C" __global__ void moe_w2_absvq8d16_accum_multi_kernel(
     const uint8_t* __restrict__ cb8d16,
     float* __restrict__ z_out,
     int add_existing) {
-    __shared__ float sh[4096];
-    __shared__ uint8_t scb[128];
-    int tid = threadIdx.x;
-    if (tid < 128) scb[tid] = cb8d16[tid];
-    __syncthreads();
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    int row = blockIdx.x * 8 + warp;
-    float total = 0.0f;
-
-    for (int e = 0; e < E; ++e) {
-        const float* h = (const float*)(uintptr_t)h_addrs[e];
-        for (int i = tid; i < 4096; i += 256) sh[i] = h[i];
-        __syncthreads();
-        if (row < 768) {
-            const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[e];
-            const uint8_t* wrow = record + w2_weight_off + (size_t)row * 768;
-            const uint8_t* srow = record + w2_scale_off + (size_t)row * 32;
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < 16; ++c) {
-                const uint8_t* chunk = wrow + c * 48;
-                uint8_t nib = chunk[lane >> 1];
-                uint32_t idx = (lane & 1) ? (nib >> 4) : (nib & 0x0f);
-                uint8_t sgn = chunk[16 + lane];
-                float scale = f16_from_bytes_dev(srow + c * 2);
-                const float* hc = sh + c * 256 + lane * 8;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    float w = (float)scb[idx * 8 + j] * (1.0f / 64.0f)
-                            * (((sgn >> j) & 1u) ? -1.0f : 1.0f) * scale;
-                    acc = fmaf(w, hc[j], acc);
-                }
-            }
-            float y = warp_sum(acc);
-            if (lane == 0) total = fmaf(weights[e], y, total);
-        }
-        __syncthreads();
-    }
-    if (row < 768 && lane == 0) {
-        z_out[row] = add_existing ? (z_out[row] + total) : total;
+    if (E == 10) {
+        w2_block<true>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, 10,
+                       w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
+    } else {
+        w2_block<true>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, E,
+                       w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
     }
 }
 
@@ -487,11 +519,8 @@ extern "C" __global__ void mxfp4_quantize_vec_kernel(const uint16_t* __restrict_
 }
 
 // ---------------------------------------------------------------------------
-// OMMA.SF MXFP4 W1 path for M >= 4 tokens (single expert).
-// record: same contiguous expert record as above. z_bq [M,384], z_bs [M,24] quantized activations.
-// Output out [M, 4096] F32 (clamped_relu2 -> H_256 per 256 chunk).
-// Grid: (16 chunks, ceil(M/8) token tiles, 1), block 256 threads (8 warps).
-// Each warp computes 32 weight rows (2 m16 tiles) x 8 tokens via OMMA.SF m16n8k64.
+// OMMA.SF W1. One CTA per 256 rows and up to eight quantized tokens.
+// A warp computes two m16n8 tiles with a common B fragment.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void mma_mxf4_dev(float (&c)[4],
                                             const uint32_t (&a)[4],
@@ -510,119 +539,76 @@ extern "C" __global__ void moe_w1_mxfp4_omma_kernel(
     const uint8_t* __restrict__ z_bs,
     float* __restrict__ out,
     int M) {
-    constexpr int ROWS = 4096;
-    constexpr size_t W1_BYTES = (size_t)ROWS * 384;
-    constexpr int B_ROW = 400; // 384 payload + 16 padding
-    __shared__ __align__(16) uint8_t sBq[8][B_ROW];
-    __shared__ uint8_t sBs[8][24];
-    __shared__ float sh[8][256];
-
-    int chunk = blockIdx.x;            // 0..15
-    int tile = blockIdx.y;             // token tile of 8
-    int tid = threadIdx.x;
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    int g = lane >> 2;
-    int tq = lane & 3;
-    int lm = lane >> 3;
-    int lr = lane & 7;
-
-    // Load token tile activations into shared (zero-pad missing tokens and padding).
-    for (int i = tid; i < 8 * B_ROW; i += 256) {
-        int t = i / B_ROW;
-        int off = i - t * B_ROW;
-        int m = tile * 8 + t;
-        uint8_t v = 0;
-        if (off < 384 && m < M) {
-            v = z_bq[(size_t)m * 384 + off];
-        }
-        sBq[t][off] = v;
-    }
-    for (int i = tid; i < 8 * 24; i += 256) {
-        int t = i / 24;
-        int off = i - t * 24;
-        int m = tile * 8 + t;
-        sBs[t][off] = (m < M) ? z_bs[(size_t)m * 24 + off] : 0;
-    }
-    __syncthreads();
-
-    int chunk_row_base = chunk * 256;
-    float acc[2][4];
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int group = lane / 4, kcol = lane % 4;
+    int row = blockIdx.x * 256 + warp * 32 + group;
+    int m0 = blockIdx.y * 8;
+    // A tail lane can use any valid column. Only active columns are stored.
+    int m = m0 + group < M ? m0 + group : m0;
+    const uint4* a = reinterpret_cast<const uint4*>(record) + (row - group) * 24;
+    const uint32_t* b = reinterpret_cast<const uint32_t*>(z_bq + (size_t)m * 384) + kcol;
+    // Lanes 0 and 1 of each quad supply packed scales for rows g and g+8.
+    const uint32_t* sa = reinterpret_cast<const uint32_t*>(record + 4096 * 384)
+                         + (row + 8 * (lane & 1)) * 6;
+    const uint32_t* sb = reinterpret_cast<const uint32_t*>(z_bs + (size_t)m * 24);
+    __shared__ uint4 stage[8][32][8];
+    float acc[2][4] = {};
     #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
-    }
-    const uint8_t* wq_base = record;
-    const uint8_t* ws_base = record + W1_BYTES;
-
-    for (int b = 0; b < 24; b += 2) {
-        uint32_t A[2][4];
-        uint32_t sa[2];
+    for (int base = 0; base < 12; base += 4) {
+        // Four K tiles per stage, swizzled so that one 128-byte stripe
+        // uses all banks both during the stores and in ldmatrix.
         #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            int row0 = chunk_row_base + warp * 32 + mt * 16;
-            uint32_t raw0, raw1, eb0, eb1;
-            uint32_t raw20, raw21, eb20, eb21;
-            {
-                int r0 = row0 + g;
-                int r1 = row0 + g + 8;
-                raw0 = *reinterpret_cast<const uint32_t*>(wq_base + (size_t)r0 * 384 + b * 16 + tq * 4);
-                raw1 = *reinterpret_cast<const uint32_t*>(wq_base + (size_t)r1 * 384 + b * 16 + tq * 4);
-                eb0 = ws_base[(size_t)r0 * 24 + b];
-                eb1 = ws_base[(size_t)r1 * 24 + b];
-                raw20 = *reinterpret_cast<const uint32_t*>(wq_base + (size_t)r0 * 384 + (b + 1) * 16 + tq * 4);
-                raw21 = *reinterpret_cast<const uint32_t*>(wq_base + (size_t)r1 * 384 + (b + 1) * 16 + tq * 4);
-                eb20 = ws_base[(size_t)r0 * 24 + b + 1];
-                eb21 = ws_base[(size_t)r1 * 24 + b + 1];
-            }
-            A[mt][0] = raw0;
-            A[mt][1] = raw1;
-            A[mt][2] = raw20;
-            A[mt][3] = raw21;
-            sa[mt] = (lane & 1) ? (eb1 | (eb21 << 8)) : (eb0 | (eb20 << 8));
+        for (int i = 0; i < 8; ++i) {
+            int r = lane / 8 + 4 * i;
+            int col = lane % 8;
+            stage[warp][r][col ^ (r & 7)] = a[r * 24 + 2 * base + col];
         }
-
-        uint32_t Bf[4];
-        const uint8_t* ld_addr = &sBq[lr][(b + (lm & 1)) * 16];
-        uint32_t saddr = (uint32_t)__cvta_generic_to_shared(ld_addr);
-        asm volatile(
-            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-            : "=r"(Bf[0]), "=r"(Bf[1]), "=r"(Bf[2]), "=r"(Bf[3])
-            : "r"(saddr));
-        uint32_t sb = *reinterpret_cast<const uint16_t*>(&sBs[g][b]);
-
-        #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            mma_mxf4_dev(acc[mt], A[mt], Bf[0], Bf[1], sa[mt], sb);
-        }
-    }
-
-    // Epilogue: D layout for m16n8: row = g + 8*(i>>1), col(token) = 2*tq + (i&1).
-    #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+        __syncwarp();
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            int row_local = warp * 32 + mt * 16 + g + 8 * (i >> 1);
-            int token_local = 2 * tq + (i & 1);
-            int m = tile * 8 + token_local;
-            if (m < M) {
-                sh[token_local][row_local] = clamped_relu2_dev(acc[mt][i]);
+            int t = base + i, k = t * 8;
+            uint32_t b0 = b[k], b1 = b[k + 4];
+            int shift = (t % 2) * 16;
+            uint32_t bs = sb[t / 2] >> shift;
+            #pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+                uint32_t as = sa[tile * 16 * 6 + t / 2] >> shift;
+                int r = tile * 16 + lane % 16;
+                int col = 2 * i + lane / 16;
+                uint32_t addr = __cvta_generic_to_shared(&stage[warp][r][col ^ (r & 7)]);
+                uint32_t frag[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+                             : "r"(addr) : "memory");
+                mma_mxf4_dev(acc[tile], frag, b0, b1, as, bs);
             }
         }
+        __syncwarp();
+    }
+
+    // Each lane has two adjacent tokens and four rows separated by eight.
+    __shared__ float dots[8][260];
+    #pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int r = warp * 32 + tile * 16 + group + 8 * (i / 2);
+            dots[2 * kcol + (i & 1)][r] = acc[tile][i];
+        }
+    }
+    if (M - m0 == 1) {
+        w1_finish(dots[0], out + (size_t)m0 * 4096 + blockIdx.x * 256);
+        return;
     }
     __syncthreads();
-
-    // Each warp handles one token of the tile: H_256 across the 256-row chunk.
-    if (warp < 8) {
-        int m = tile * 8 + warp;
-        if (m < M) {
-            float r[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) r[j] = sh[warp][lane * 8 + j];
-            warp_fwht_256(r, lane);
-            float* dst = out + (size_t)m * 4096 + chunk * 256 + lane * 8;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) dst[j] = r[j];
-        }
+    if (m0 + warp < M) {
+        float r[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            r[i] = moe_activate(dots[warp][lane * 8 + i]);
+        warp_fwht_256(r, lane);
+        float* dst = out + (size_t)(m0 + warp) * 4096 + blockIdx.x * 256 + lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dst[i] = r[i];
     }
 }
