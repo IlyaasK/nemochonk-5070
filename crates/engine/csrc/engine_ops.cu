@@ -130,6 +130,22 @@ extern "C" __global__ void zero_f32_kernel(float* __restrict__ x, int n) {
     for (; i < n; i += stride) x[i] = 0.0f;
 }
 
+// Deterministic prefill MoE combine: sum per-slot expert contributions in
+// fixed top-10 order so cache residency cannot change floating-point order.
+extern "C" __global__ void moe_combine_slots_kernel(const float* __restrict__ slots,
+                                                    float* __restrict__ out,
+                                                    int rows, int dim, int topk) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * dim) return;
+    int row = i / dim;
+    int j = i - row * dim;
+    float acc = 0.0f;
+    for (int rank = 0; rank < topk; ++rank) {
+        acc += slots[((size_t)row * topk + rank) * dim + j];
+    }
+    out[i] = acc;
+}
+
 extern "C" __global__ void add_f32_kernel(const float* __restrict__ a,
                                           const float* __restrict__ b,
                                           float* __restrict__ out, int n) {

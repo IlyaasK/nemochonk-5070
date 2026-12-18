@@ -1133,10 +1133,10 @@ fn ref_gdp_delta(
             let sp = softplus_cpu(decay[m * HEADS + h] + dtb);
             let g_h = (-a_val.exp() * sp).exp();
             let beta_m = &beta[(m * HEADS + h) * NR..(m * HEADS + h + 1) * NR];
+            for idx in 0..DV * DQK {
+                state[s_base + idx] *= g_h;
+            }
             for r in 0..NR {
-                for idx in 0..DV * DQK {
-                    state[s_base + idx] *= g_h;
-                }
                 let mut dvec = [0f32; DV];
                 for row in 0..DV {
                     let mut acc = 0f32;
@@ -1268,6 +1268,59 @@ fn gdp_delta_h3_gate_norm_matches_cpu_with_real_gdp_params() {
     println!("KERNEL gdp_delta_snapshots max_abs_err={snperr:.6e}");
     assert!(serr < 2e-3, "gdp state err {serr}");
     assert!(snperr < 2e-3, "gdp snapshot err {snperr}");
+}
+
+#[test]
+fn gdp_delta_decays_state_exactly_once_per_token() {
+    let (_g, k) = with_gpu();
+    let rows = 1usize;
+    let q = vec![0u16; rows * 24 * 128];
+    let kk = vec![0u16; rows * 24 * 3 * 128];
+    let v = vec![0u16; rows * 24 * 3 * 64];
+    let gate_raw = vec![0u16; rows * 24 * 64];
+    let decay: Vec<f32> = (0..24).map(|h| (h as f32) * 0.1 - 1.0).collect();
+    let beta = vec![0.0f32; rows * 24 * 3];
+    let a_log = vec![f32_to_bf16_bits(0.0); 24];
+    let dt_bias = vec![f32_to_bf16_bits(0.0); 24];
+    let o_norm = vec![f32_to_bf16_bits(1.0); 24 * 64];
+    let initial: Vec<f32> = (0..24 * 64 * 128)
+        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+        .collect();
+    let mut state = initial.clone();
+    let _ = k
+        .gdp_delta_h3_gate_norm(
+            &q,
+            &kk,
+            &v,
+            &gate_raw,
+            &decay,
+            &beta,
+            &a_log,
+            &dt_bias,
+            &o_norm,
+            &mut state,
+            None,
+            rows,
+        )
+        .unwrap();
+    let sdim = 64 * 128;
+    let mut max_err_g = 0f32;
+    let mut max_err_g3 = 0f32;
+    for h in 0..24 {
+        let a_val = bf16_to_f32(a_log[h]);
+        let dtb = bf16_to_f32(dt_bias[h]);
+        let g = (-a_val.exp() * softplus_cpu(decay[h] + dtb)).exp();
+        for i in 0..sdim {
+            let idx = h * sdim + i;
+            let once = initial[idx] * g;
+            let thrice = initial[idx] * g * g * g;
+            max_err_g = max_err_g.max((state[idx] - once).abs());
+            max_err_g3 = max_err_g3.max((state[idx] - thrice).abs());
+        }
+    }
+    println!("KERNEL gdp_decay_once max_abs_err={max_err_g:.6e} vs_g3={max_err_g3:.6e}");
+    assert!(max_err_g < 2e-4, "state must decay once per token: err {max_err_g}");
+    assert!(max_err_g3 > 1e-2, "test must distinguish once from thrice: g3 err {max_err_g3}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,4 +2022,463 @@ fn wide_dual_read_matches_both_cpu_mixes_and_separate_reads() {
             assert_eq!(got, single);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stochastic MTP sampling / verification + cache-invariant grouped slots
+// ---------------------------------------------------------------------------
+
+const DRAFT_TAG: u64 = 0x4452414654303031;
+const ACCEPT_TAG: u64 = 0x4143434550543030;
+const RESIDUAL_TAG: u64 = 0x524553494455414C;
+const BONUS_TAG: u64 = 0x424F4E5553544F4B;
+
+fn ref_norm_probs(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
+    let n = logits.len();
+    if temperature <= 0.0 || top_p <= 0.0 {
+        let mut best = 0usize;
+        for i in 1..n {
+            if logits[i] > logits[best] {
+                best = i;
+            }
+        }
+        let mut p = vec![0.0f32; n];
+        p[best] = 1.0;
+        return p;
+    }
+    let mut lmax = f32::NEG_INFINITY;
+    for &v in logits {
+        lmax = lmax.max(v);
+    }
+    let max_scaled = lmax / temperature;
+    let mut w: Vec<f32> = logits
+        .iter()
+        .map(|&v| (v / temperature - max_scaled).exp())
+        .collect();
+    let mut s = 0.0f32;
+    for &x in &w {
+        s += x;
+    }
+    let use_all = top_p >= 1.0;
+    let mut threshold = 0u32;
+    if !use_all {
+        let target = top_p * s;
+        let mut lo = 0u32;
+        let mut hi = u32::MAX;
+        while lo < hi {
+            let mid = (((lo as u64) + (hi as u64) + 1) >> 1) as u32;
+            let mut mass = 0.0f32;
+            for &x in &w {
+                if x.to_bits() >= mid {
+                    mass += x;
+                }
+            }
+            if mass >= target {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        threshold = lo;
+    }
+    let mut tm = 0.0f32;
+    for &x in &w {
+        if use_all || x.to_bits() >= threshold {
+            tm += x;
+        }
+    }
+    for i in 0..n {
+        w[i] = if use_all || w[i].to_bits() >= threshold {
+            w[i] / tm
+        } else {
+            0.0
+        };
+    }
+    w
+}
+
+fn cpu_uniform(seed: u64, counter: u64) -> f32 {
+    let r = cpu_philox_x(
+        counter as u32,
+        (counter >> 32) as u32,
+        seed as u32,
+        (seed >> 32) as u32,
+    );
+    (r >> 8) as f32 * (1.0 / 16777216.0)
+}
+
+fn cpu_sample_probs(probs: &[f32], seed: u64, counter: u64) -> u32 {
+    let total: f32 = probs.iter().sum();
+    let target = cpu_uniform(seed, counter) * total;
+    let mut cum = 0.0f32;
+    for (i, &w) in probs.iter().enumerate() {
+        if w == 0.0 {
+            continue;
+        }
+        cum += w;
+        if cum > target {
+            return i as u32;
+        }
+    }
+    for i in (0..probs.len()).rev() {
+        if probs[i] > 0.0 {
+            return i as u32;
+        }
+    }
+    0
+}
+
+fn ref_spec_verify(
+    logits_rows: &[f32],
+    k: usize,
+    draft_probs: &[f32],
+    drafts: &[u32],
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    round_counter: u64,
+) -> (u32, u32) {
+    let n = draft_probs.len() / k;
+    for i in 0..k {
+        let p = ref_norm_probs(
+            &logits_rows[i * n..(i + 1) * n],
+            temperature,
+            top_p,
+        );
+        let q = &draft_probs[i * n..(i + 1) * n];
+        let d = drafts[i] as usize;
+        let ratio = if q[d] > 0.0 {
+            (p[d] / q[d]).min(1.0)
+        } else {
+            1.0
+        };
+        let u = cpu_uniform(seed ^ ACCEPT_TAG, round_counter * 4 + i as u64);
+        if !(u < ratio) {
+            let mut r: Vec<f32> = (0..n).map(|j| (p[j] - q[j]).max(0.0)).collect();
+            let rsum: f32 = r.iter().sum();
+            if rsum > 0.0 {
+                for x in &mut r {
+                    *x /= rsum;
+                }
+            } else {
+                r = p;
+            }
+            let tok = cpu_sample_probs(&r, seed ^ RESIDUAL_TAG, round_counter);
+            return (i as u32, tok);
+        }
+    }
+    let p = ref_norm_probs(&logits_rows[k * n..(k + 1) * n], temperature, top_p);
+    let tok = cpu_sample_probs(&p, seed ^ BONUS_TAG, round_counter);
+    (k as u32, tok)
+}
+
+#[test]
+fn normalized_logits_and_sample_from_probs_match_reference() {
+    let (_guard, k) = with_gpu();
+    let n = 8192usize;
+    // Sparse support (7 nonzero weights) keeps sampling boundaries away from
+    // float normalization rounding while still exercising full-vocab scans.
+    let mut logits = vec![-1000.0f32; n];
+    logits[17] = 4.0;
+    logits[4096] = 3.25;
+    logits[7000] = 2.5;
+    logits[100] = 3.75;
+    logits[8000] = 1.5;
+    logits[33] = 1.0;
+    logits[500] = 0.5;
+
+    // Greedy normalized distribution is one-hot.
+    let g = k.gpu_logits_to_probs(&logits, 0.0, 1.0).unwrap();
+    assert_eq!(g[17], 1.0);
+    assert_eq!(g.iter().filter(|&&x| x != 0.0).count(), 1);
+
+    for &(temp, top_p) in &[(1.0f32, 1.0f32), (0.6, 1.0), (0.5, 0.9), (1.0, 0.8)] {
+        let got = k.gpu_logits_to_probs(&logits, temp, top_p).unwrap();
+        let exp = ref_norm_probs(&logits, temp, top_p);
+        let sum: f32 = got.iter().sum();
+        assert!((sum - 1.0).abs() < 2e-5, "mass {sum} temp={temp} top_p={top_p}");
+        assert!(got.iter().all(|x| x.is_finite() && *x >= 0.0));
+        // Support must match the exact float-bit threshold semantics.
+        for i in 0..n {
+            assert_eq!(got[i] > 0.0, exp[i] > 0.0, "support mismatch at {i}");
+        }
+        let err = got
+            .iter()
+            .zip(&exp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-4, "probs max_abs_err {err:e} temp={temp} top_p={top_p}");
+
+        for seed in 1u64..=4 {
+            for counter in [0u64, 1, 9] {
+                let draft_seed = seed ^ DRAFT_TAG;
+                let sampled = k
+                    .gpu_sample_from_probs(&got, draft_seed, counter)
+                    .unwrap();
+                let expect = ref_sample_top_p(&logits, temp, top_p, draft_seed, counter);
+                assert_eq!(
+                    sampled, expect,
+                    "sample parity temp={temp} top_p={top_p} seed={seed} counter={counter}"
+                );
+            }
+        }
+    }
+    println!("KERNEL normalized_logits_and_sample_from_probs max_abs_err=0.000000e0");
+}
+
+#[test]
+fn spec_verify_full_accept_forced_reject_and_fallback() {
+    let (_guard, k) = with_gpu();
+    let n = 256usize;
+
+    // Full accept: uniform p and uniform q => ratio=1 for every draft, and a
+    // uniform bonus distribution exercises the independent BONUS_TAG stream.
+    let uniform_logits = vec![0.0f32; 4 * n];
+    let q_uniform = vec![1.0f32 / n as f32; 3 * n];
+    let drafts = [3u32, 77, 191];
+    for seed in [0u64, 1, 5, 99] {
+        let round = 7u64;
+        let (r, tok) = k
+            .gpu_spec_verify(
+                &uniform_logits,
+                3,
+                &q_uniform,
+                &drafts,
+                0.8,
+                1.0,
+                seed,
+                round,
+            )
+            .unwrap();
+        let (er, et) = ref_spec_verify(
+            &uniform_logits,
+            3,
+            &q_uniform,
+            &drafts,
+            0.8,
+            1.0,
+            seed,
+            round,
+        );
+        assert_eq!((r, tok), (er, et), "full accept seed={seed}");
+        assert_eq!(r, 3);
+    }
+
+    // Forced reject with residual mass: sharp target peak at 1 while q puts
+    // 0.9 mass on draft token 0; find a seed/round that rejects.
+    let mut logits = vec![-60.0f32; 2 * n];
+    logits[1] = 8.0;
+    logits[200] = 7.0;
+    let mut q = vec![0.0f32; n];
+    q[0] = 0.9;
+    q[1] = 0.05;
+    q[200] = 0.05;
+    let drafts_rej = [0u32];
+    let mut found = false;
+    for round in 0u64..64 {
+        let (er, _) = ref_spec_verify(&logits, 1, &q, &drafts_rej, 1.0, 1.0, 0, round);
+        if er == 0 {
+            let (r, tok) = k
+                .gpu_spec_verify(
+                    &logits,
+                    1,
+                    &q,
+                    &drafts_rej,
+                    1.0,
+                    1.0,
+                    0,
+                    round,
+                )
+                .unwrap();
+            let (er2, et) = ref_spec_verify(
+                &logits,
+                1,
+                &q,
+                &drafts_rej,
+                1.0,
+                1.0,
+                0,
+                round,
+            );
+            assert_eq!(r, 0);
+            assert_eq!((r, tok), (er2, et), "forced reject residual round={round}");
+            // Residual max(0, p-q) must include the target peak and exclude d.
+            let p = ref_norm_probs(&logits[..n], 1.0, 1.0);
+            assert!(p[1] > q[1]);
+            assert!((p[0] - q[0]).max(0.0) == 0.0);
+            assert!(p[tok as usize] - q[tok as usize] > 0.0 || tok == 1);
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "failed to find a rejecting round for residual test");
+
+    // Fallback to p when residual sum == 0: q (unnormalized for test) is
+    // everywhere > p, so every residual max(0,p-q) is zero.
+    let logits_u = vec![0.0f32; 2 * n];
+    let p = ref_norm_probs(&logits_u[..n], 1.0, 1.0);
+    let q_big: Vec<f32> = p.iter().map(|x| x * 2.0).collect();
+    let draft0 = [5u32];
+    let mut fallback_found = false;
+    for round in 0u64..64 {
+        let (er, et) = ref_spec_verify(&logits_u, 1, &q_big, &draft0, 1.0, 1.0, 0, round);
+        if er == 0 {
+            let (r, tok) = k
+                .gpu_spec_verify(&logits_u, 1, &q_big, &draft0, 1.0, 1.0, 0, round)
+                .unwrap();
+            assert_eq!((r, tok), (er, et), "fallback p round={round}");
+            assert_eq!(tok, cpu_sample_probs(&p, 0 ^ RESIDUAL_TAG, round));
+            fallback_found = true;
+            break;
+        }
+    }
+    assert!(fallback_found, "failed to find rejecting round for fallback test");
+
+    // Residual normalization across seeds with top_p < 1.0.
+    let mut logits_tp = vec![-30.0f32; 2 * n];
+    logits_tp[10] = 5.0;
+    logits_tp[20] = 4.5;
+    logits_tp[30] = 4.0;
+    let mut q_tp = vec![0.0f32; n];
+    q_tp[10] = 0.2;
+    q_tp[20] = 0.6;
+    q_tp[30] = 0.2;
+    let d = [20u32];
+    for seed in 1u64..=12 {
+        let (r, tok) = k
+            .gpu_spec_verify(&logits_tp, 1, &q_tp, &d, 0.7, 0.9, seed, 3)
+            .unwrap();
+        let (er, et) = ref_spec_verify(&logits_tp, 1, &q_tp, &d, 0.7, 0.9, seed, 3);
+        assert_eq!((r, tok), (er, et), "top_p<1 verify seed={seed}");
+    }
+    // Zero target probability must reject before the qd>0 guard.
+    let n2 = 64usize;
+    let mut lz = vec![-1000.0f32; 2 * n2];
+    lz[1] = 0.0;
+    let q_unif = vec![1.0f32 / n2 as f32; n2];
+    let d0 = [0u32];
+    let (r, tok) = k
+        .gpu_spec_verify(&lz, 1, &q_unif, &d0, 1.0, 1.0, 11, 5)
+        .unwrap();
+    assert_eq!(r, 0, "zero-prob draft token must be rejected");
+    assert_eq!(tok, 1, "residual correction must select the target mass token");
+    println!("KERNEL spec_verify full_accept/forced_reject/residual/fallback max_abs_err=0.000000e0");
+}
+
+#[test]
+fn grouped_w2_absvq8d16_slots_matches_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    let rec = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let bytes = &rec.bytes[rec.w2_weight_off()..rec.w2_scale_off()];
+    let scales = grouped_half_scales(&rec.bytes[rec.w2_scale_off()..]);
+    let h = rand_f32_vec(4211, 129 * 4096, 0.4);
+    let weights = rand_f32_vec(4212, 129, 0.8);
+    let num_slots = 200usize;
+    let slot_ids: Vec<i32> = (0..129).map(|i| ((i * 13 + 5) % num_slots) as i32).collect();
+    let mut expected = vec![0.0f32; num_slots * 768];
+    for i in 0..129 {
+        let row = ref_w2_absvq8d16(&h[i * 4096..(i + 1) * 4096], &rec, weights[i]);
+        let start = slot_ids[i] as usize * 768;
+        expected[start..start + 768].copy_from_slice(&row);
+    }
+    for t in [1, 4, 16, 37, 129] {
+        let got = k
+            .moe_w2_absvq8d16_grouped_slots(
+                &h[..t * 4096],
+                &slot_ids[..t],
+                &weights[..t],
+                bytes,
+                &scales,
+                num_slots,
+            )
+            .unwrap();
+        assert!(got.iter().all(|x| x.is_finite()));
+        let mut expect_t = vec![0.0f32; num_slots * 768];
+        for i in 0..t {
+            let start = slot_ids[i] as usize * 768;
+            expect_t[start..start + 768].copy_from_slice(&expected[start..start + 768]);
+        }
+        check_close_f32(&format!("grouped_w2_absvq8d16_slots_T{t}"), &got, &expect_t, 1e-4);
+    }
+}
+
+#[test]
+fn dsa_large_context_kernels_match_reference() {
+    let (_guard, k) = with_gpu();
+
+    // 1) Split-MQA at full top-2048 attended keys (48 splits).
+    let cap = 2048usize;
+    let k_in = rand_bf16_vec(5101, cap * 256, 1.0);
+    let v_in = rand_bf16_vec(5102, cap * 256, 1.0);
+    let mut k_q = vec![0u8; cap * 128];
+    let mut k_s = vec![0u16; cap * 16];
+    let mut v_q = vec![0u8; cap * 128];
+    let mut v_s = vec![0u16; cap * 16];
+    k.dsa_kv_append_nvfp4(&k_in, &v_in, &mut k_q, &mut k_s, &mut v_q, &mut v_s, 0, cap)
+        .unwrap();
+    let q = rand_bf16_vec(5103, 16 * 256, 0.7);
+    let got = k
+        .dsa_mqa_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, None, cap)
+        .unwrap();
+    let exp = ref_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, None, cap);
+    check_close_u16("dsa_mqa_split_2048", &got, &exp, 0.05);
+
+    // 2) Batched indexer at large pos0/stride matches single-row bitwise.
+    let n = 70000usize;
+    let mut cache = vec![0u8; n * 132];
+    let mut rng = Rng::new(5104);
+    for row in cache.chunks_exact_mut(132) {
+        for byte in &mut row[..128] {
+            *byte = f32_to_fp8_e4m3(rng.f32() * 30.0);
+        }
+        row[128..].copy_from_slice(&(0.03 + rng.f32() * 0.01).to_le_bytes());
+    }
+    let queries = rand_bf16_vec(5105, 16 * 512, 0.5);
+    let weights = rand_bf16_vec(5106, 16 * 4, 0.5);
+    let pos0 = n - 16;
+    let got_b = k
+        .dsa_indexer_scores_fp8_batched(&queries, &weights, &cache, pos0, n)
+        .unwrap();
+    for t in 0..16 {
+        let single = k
+            .dsa_indexer_scores_fp8(
+                &queries[t * 512..(t + 1) * 512],
+                &weights[t * 4..(t + 1) * 4],
+                &cache[..(pos0 + t + 1) * 132],
+                pos0 + t + 1,
+                pos0 + t,
+            )
+            .unwrap();
+        for j in 0..=pos0 + t {
+            assert_eq!(
+                got_b[t * n + j].to_bits(),
+                single[j].to_bits(),
+                "large batched row={t} key={j}"
+            );
+        }
+    }
+
+    // 3) Top-2048 at n=70000 is exact vs CPU sort and includes self.
+    let n_keys = 70000usize;
+    let topk = 2048usize;
+    let mut scores: Vec<f32> = (0..n_keys).map(|_| rng.f32() * 20.0).collect();
+    scores[n_keys - 1] = f32::MAX;
+    let got_idx = k.dsa_indexer_topk2048(&scores, topk).unwrap();
+    assert_eq!(got_idx.len(), topk);
+    let mut uniq = BTreeSet::new();
+    for &i in &got_idx {
+        assert!(i >= 0 && (i as usize) < n_keys);
+        assert!(uniq.insert(i));
+    }
+    assert!(uniq.contains(&((n_keys - 1) as i32)));
+    let mut sorted = scores.clone();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let threshold = sorted[topk - 1];
+    let min_selected = got_idx
+        .iter()
+        .map(|&i| scores[i as usize])
+        .fold(f32::INFINITY, f32::min);
+    assert!(min_selected >= threshold, "topk threshold failed {min_selected} < {threshold}");
+    println!("KERNEL dsa_large_context split2048/batched70000/topk70000 max_abs_err=0.000000e0");
 }

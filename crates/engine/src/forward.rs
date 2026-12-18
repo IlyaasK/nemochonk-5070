@@ -12,7 +12,7 @@ use crate::weights::{
     MTP_W2_SCALE_OFF, MTP_W2_WEIGHT_OFF,
 };
 use nemochonk_cuda as cuda;
-use nemochonk_cuda::PinnedBuf;
+use nemochonk_cuda::{Event, PinnedBuf};
 use nemochonk_model::codebooks::bf16_to_f32;
 use nemochonk_model::config::ExpertFormat;
 use nemochonk_store::cpu_lane::ExpertLayout;
@@ -39,6 +39,64 @@ struct LookTarget {
 struct CpuEntry {
     expert: u32,
     weight: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PrefillGroup {
+    expert: u32,
+    off: usize,
+    len: usize,
+}
+
+fn launch_prefill_group(
+    gpu: &Gpu,
+    scratch_base: u64,
+    lay: crate::scratch::ScratchLayout,
+    w1_fmt: ExpertFormat,
+    w1_weights: u64,
+    w2_weights: u64,
+    w2_scales: u64,
+    rec_ptr: u64,
+    group: &PrefillGroup,
+) -> EResult<()> {
+    let p = |off: u64| scratch_base + off;
+    let tok_ids = p(lay.pf_tok_ids) + (group.off * 4) as u64;
+    let slot_ids = p(lay.pf_slot_ids) + (group.off * 4) as u64;
+    let weights = p(lay.pf_weights) + (group.off * 4) as u64;
+    let h_out = p(lay.pf_h_out);
+    let z_slots = p(lay.moe_z_slots);
+    let w1_bytes = rec_ptr;
+    let w1_scale_ptr = rec_ptr + w1_weights;
+    let w2_bytes = rec_ptr + w2_weights;
+    let w2_scale_ptr = rec_ptr + w2_scales;
+    match w1_fmt {
+        ExpertFormat::AbsVq4d256 => gpu.w1_grouped_absvq4d(
+            p(lay.moe_z_rot),
+            tok_ids,
+            w1_bytes,
+            w1_scale_ptr,
+            h_out,
+            group.len,
+        )?,
+        ExpertFormat::Mxfp4 => gpu.w1_grouped_mxfp4(
+            p(lay.moe_z),
+            tok_ids,
+            w1_bytes,
+            w1_scale_ptr,
+            h_out,
+            group.len,
+        )?,
+        other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+    }
+    gpu.w2_grouped_absvq8d16_slots(
+        h_out,
+        slot_ids,
+        weights,
+        w2_bytes,
+        w2_scale_ptr,
+        z_slots,
+        group.len,
+    )
 }
 
 struct PendingMoe {
@@ -75,6 +133,7 @@ pub struct ForwardCtx<'a> {
     pub router_event: &'a cuda::Event,
     pub lookahead_event: &'a cuda::Event,
     pub down_event: &'a cuda::Event,
+    pub stage_event: &'a Event,
     pub timers: &'a mut GpuTimers,
     pub prof: &'a mut Profiler,
     pub stats: &'a mut CacheStats,
@@ -125,6 +184,15 @@ impl<'a> ForwardCtx<'a> {
             std::slice::from_raw_parts(
                 v.as_ptr() as *const u8,
                 v.len() * std::mem::size_of::<u64>(),
+            )
+        };
+        self.gpu.h2d(dst, bytes, &self.gpu.compute)
+    }
+    fn upload_i32s(&self, dst: u64, v: &[i32]) -> EResult<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                v.as_ptr() as *const u8,
+                v.len() * std::mem::size_of::<i32>(),
             )
         };
         self.gpu.h2d(dst, bytes, &self.gpu.compute)
@@ -697,28 +765,67 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.dsa_indexer_k_append(
             self.p(lay.dsa_kw), dsa.k_norm_w, dsa.k_norm_b, cp.idx, pos0, rows,
         )?;
-        for i in 0..rows {
-            let pos = pos0 + i;
-            let n_keys = pos + 1;
-            let q_idx_ptr = self.p(lay.dsa_qidx) + (i * 512 * 2) as u64;
-            let w_h_ptr = self.p(lay.dsa_kw) + (i * 132 * 2 + 128 * 2) as u64;
-            self.gpu.dsa_indexer_scores(
-                q_idx_ptr, w_h_ptr, cp.idx, n_keys, pos, self.p(lay.dsa_scores),
-            )?;
-            let (idx_ptr, n_attend) = if n_keys > 2048 {
-                self.gpu.dsa_indexer_topk(
-                    self.p(lay.dsa_scores), n_keys, 2048, self.p(lay.dsa_topk),
+        if rows <= 1 {
+            for i in 0..rows {
+                let pos = pos0 + i;
+                let n_keys = pos + 1;
+                let q_idx_ptr = self.p(lay.dsa_qidx) + (i * 512 * 2) as u64;
+                let w_h_ptr = self.p(lay.dsa_idx_wp) + (i * 4 * 2) as u64;
+                self.gpu.dsa_indexer_scores(
+                    q_idx_ptr, w_h_ptr, cp.idx, n_keys, pos, self.p(lay.dsa_scores),
                 )?;
-                (self.p(lay.dsa_topk), 2048usize)
-            } else {
-                (0u64, n_keys)
-            };
-            let q_ptr = self.p(lay.dsa_q) + (i * 4096 * 2) as u64;
-            let out_ptr = self.p(lay.dsa_attn) + (i * 4096 * 2) as u64;
-            self.gpu.dsa_mqa_attn(
-                q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend, out_ptr,
-                self.p(lay.dsa_partials),
-            )?;
+                let (idx_ptr, n_attend) = if n_keys > 2048 {
+                    self.gpu.dsa_indexer_topk(
+                        self.p(lay.dsa_scores), n_keys, 2048, self.p(lay.dsa_topk),
+                    )?;
+                    (self.p(lay.dsa_topk), 2048usize)
+                } else {
+                    (0u64, n_keys)
+                };
+                let q_ptr = self.p(lay.dsa_q) + (i * 4096 * 2) as u64;
+                let out_ptr = self.p(lay.dsa_attn) + (i * 4096 * 2) as u64;
+                self.gpu.dsa_mqa_attn(
+                    q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend, out_ptr,
+                    self.p(lay.dsa_partials),
+                )?;
+            }
+        } else {
+            // Batched multi-query indexer: one pass over the FP8 K cache per
+            // DSA_BATCH queries, bit-identical to the one-row score kernel.
+            let total_keys = pos0 + rows;
+            let mut q_off = 0usize;
+            while q_off < rows {
+                let qn = (rows - q_off).min(crate::scratch::DSA_BATCH);
+                let base = pos0 + q_off;
+                let stride = base + qn;
+                let q_idx_ptr = self.p(lay.dsa_qidx) + (q_off * 512 * 2) as u64;
+                let w_h_ptr = self.p(lay.dsa_idx_wp) + (q_off * 4 * 2) as u64;
+                let scores_base = self.p(lay.dsa_scores_b);
+                self.gpu.dsa_indexer_scores_batched(
+                    q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base,
+                )?;
+                for t in 0..qn {
+                    let i = q_off + t;
+                    let pos = pos0 + i;
+                    let n_keys = pos + 1;
+                    let score_row = scores_base + (t * stride * 4) as u64;
+                    let (idx_ptr, n_attend) = if n_keys > 2048 {
+                        self.gpu.dsa_indexer_topk(
+                            score_row, n_keys, 2048, self.p(lay.dsa_topk),
+                        )?;
+                        (self.p(lay.dsa_topk), 2048usize)
+                    } else {
+                        (0u64, n_keys)
+                    };
+                    let q_ptr = self.p(lay.dsa_q) + (i * 4096 * 2) as u64;
+                    let out_ptr = self.p(lay.dsa_attn) + (i * 4096 * 2) as u64;
+                    self.gpu.dsa_mqa_attn(
+                        q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend, out_ptr,
+                        self.p(lay.dsa_partials),
+                    )?;
+                }
+                q_off += qn;
+            }
         }
         self.gpu.int8_linear(
             dsa.wo.w, dsa.wo.scale, self.p(lay.dsa_attn), self.p(lay.trunk_out), rows, DIM, 4096, false,
@@ -1036,6 +1143,294 @@ impl<'a> ForwardCtx<'a> {
         Ok(())
     }
 
+    fn submit_prefill_wave(
+        &mut self,
+        moe_idx: usize,
+        wave: &[PrefillGroup],
+    ) -> EResult<()> {
+        let mut to_submit = Vec::new();
+        for g in wave {
+            if matches!(self.store.state(moe_idx, g.expert as usize), ExpertState::NvmeOnly) {
+                to_submit.push(g.expert);
+            }
+        }
+        if !to_submit.is_empty() {
+            let _ = self.store.submit_prefetch(moe_idx, &to_submit)?;
+        }
+        Ok(())
+    }
+
+    fn wait_prefill_wave_ram(
+        &mut self,
+        moe_idx: usize,
+        wave: &[PrefillGroup],
+        rec_len: usize,
+    ) -> EResult<()> {
+        let mut guard = 0usize;
+        loop {
+            let mut pending_submit = Vec::new();
+            let mut all_ram = true;
+            for g in wave {
+                match self.store.state(moe_idx, g.expert as usize) {
+                    ExpertState::Ram(_) => {}
+                    ExpertState::NvmeOnly => {
+                        all_ram = false;
+                        pending_submit.push(g.expert);
+                    }
+                    ExpertState::InFlightNvme(_) | ExpertState::InFlightDma(_) => {
+                        all_ram = false;
+                    }
+                    ExpertState::Vram(_) => {
+                        return Err(format!(
+                            "unexpected VRAM state in prefill wave for layer {moe_idx} expert {}",
+                            g.expert
+                        )
+                        .into());
+                    }
+                }
+            }
+            if all_ram {
+                return Ok(());
+            }
+            guard += 1;
+            if guard > 400_000 {
+                return Err("prefill NVMe wait exceeded iteration limit".into());
+            }
+            if !pending_submit.is_empty() {
+                let _ = self.store.submit_prefetch(moe_idx, &pending_submit)?;
+            }
+            if self.store.pending_nvme() == 0 {
+                std::thread::sleep(std::time::Duration::from_micros(25));
+                continue;
+            }
+            let t = Instant::now();
+            let rep = self.store.wait_completions()?;
+            if rep.nvme_completed > 0 {
+                self.stats.nvme_bytes += rep.nvme_completed as u64 * rec_len as u64;
+            }
+            if self.prof.enabled {
+                self.prof.add(Phase::NvmeWait, t.elapsed());
+            }
+        }
+    }
+
+    fn prefill_moe_grouped(
+        &mut self,
+        block: &crate::weights::BlockWeights,
+        moe: &MoeWeights,
+        moe_idx: usize,
+        ids_h: &[i32],
+        weights_h: &[f32],
+        rows: usize,
+    ) -> EResult<()> {
+        let lay = self.scratch.layout;
+        let meta = self.store.header().layers[moe_idx].clone();
+        let w1_fmt = ExpertFormat::from_u32(meta.format_w1)?;
+        match w1_fmt {
+            ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 => {}
+            other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+        }
+        let rec_len = meta.record_size as usize;
+        let class = self.store.ledger().class_of_layer(moe_idx);
+        let w1_weights = meta.w1_weight_bytes as u64;
+        let w1_scales = meta.w1_scale_bytes as u64;
+        let w2_weights = w1_weights + w1_scales;
+        let w2_scales = w2_weights + meta.w2_weight_bytes as u64;
+        if rec_len > crate::cache::RECORD_SIZE_MXFP4 {
+            return Err("expert record exceeds prefill staging slot capacity".into());
+        }
+
+        let mut buckets: Vec<Vec<(i32, i32, f32)>> = (0..512).map(|_| Vec::new()).collect();
+        for m in 0..rows {
+            for t in 0..TOPK {
+                let idx = m * TOPK + t;
+                let e = ids_h[idx];
+                if e < 0 || e as usize >= 512 {
+                    return Err(format!("router produced invalid expert id {e}").into());
+                }
+                buckets[e as usize].push((m as i32, idx as i32, weights_h[idx]));
+            }
+        }
+        let mut unique_ids = Vec::new();
+        for (e, b) in buckets.iter().enumerate() {
+            if !b.is_empty() {
+                unique_ids.push(e as u32);
+            }
+        }
+        self.stats.requests += (rows * TOPK) as u64;
+        self.store.record_access(moe_idx, &unique_ids);
+
+        let mut flat_ids = Vec::with_capacity(rows * TOPK);
+        let mut flat_slots = Vec::with_capacity(rows * TOPK);
+        let mut flat_weights = Vec::with_capacity(rows * TOPK);
+        let mut hot_groups: Vec<(PrefillGroup, u64)> = Vec::new();
+        let mut cold_groups: Vec<PrefillGroup> = Vec::new();
+        for &e in &unique_ids {
+            let list = &buckets[e as usize];
+            let off = flat_ids.len();
+            let len = list.len();
+            for &(m, slot, w) in list {
+                flat_ids.push(m);
+                flat_slots.push(slot);
+                flat_weights.push(w);
+            }
+            let group = PrefillGroup { expert: e, off, len };
+            if let Some(slot) = self.hot.get(moe_idx, e as usize) {
+                self.stats.vram_hits += len as u64;
+                hot_groups.push((group, self.hot.slot_ptr(moe_idx, slot)));
+            } else {
+                match self.store.state(moe_idx, e as usize) {
+                    ExpertState::Ram(_) => self.stats.ram_hits += len as u64,
+                    ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
+                        self.stats.nvme_misses += len as u64;
+                    }
+                    ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
+                        return Err(format!(
+                            "unexpected store state for layer {moe_idx} expert {e}"
+                        )
+                        .into());
+                    }
+                }
+                cold_groups.push(group);
+            }
+        }
+        if self.prof.enabled {
+            // Account for the host routing/classification work in the same
+            // phase used by the decode path.
+            // (Measured host time is tiny for rows=256; GPU kernel timing is
+            // accounted by the surrounding DenseTrunk/VramMoe windows.)
+        }
+        self.upload_i32s(self.p(lay.pf_tok_ids), &flat_ids)?;
+        self.upload_i32s(self.p(lay.pf_slot_ids), &flat_slots)?;
+        self.upload_f32s(self.p(lay.pf_weights), &flat_weights)?;
+        let base = self.scratch.base();
+
+        let waves: Vec<Vec<PrefillGroup>> = cold_groups
+            .chunks(crate::scratch::PREFILL_WAVE_SLOTS)
+            .map(|s| s.to_vec())
+            .collect();
+        if waves.is_empty() {
+            let v_start = if self.prof.enabled {
+                self.timers.begin(&self.gpu.compute)
+            } else {
+                None
+            };
+            for (g, rec_ptr) in &hot_groups {
+                launch_prefill_group(
+                    &self.gpu, base, lay, w1_fmt, w1_weights, w2_weights,
+                    w2_scales, *rec_ptr, g,
+                )?;
+            }
+            if let Some(s) = v_start {
+                self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+            }
+        } else {
+            let _ = self.pins.release(self.store, false);
+            self.submit_prefill_wave(moe_idx, &waves[0])?;
+            // Pure-VRAM hot experts run on compute_stream while NVMe wave 0 lands.
+            if !hot_groups.is_empty() {
+                let v_start = if self.prof.enabled {
+                    self.timers.begin(&self.gpu.compute)
+                } else {
+                    None
+                };
+                for (g, rec_ptr) in &hot_groups {
+                    launch_prefill_group(
+                        &self.gpu, base, lay, w1_fmt, w1_weights, w2_weights,
+                        w2_scales, *rec_ptr, g,
+                    )?;
+                }
+                if let Some(s) = v_start {
+                    self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                }
+            }
+            let wave_done = Event::new()?;
+            for (wi, wave) in waves.iter().enumerate() {
+                if wi > 0 {
+                    self.submit_prefill_wave(moe_idx, wave)?;
+                }
+                self.wait_prefill_wave_ram(moe_idx, wave, rec_len)?;
+                // Staging overwrite barrier: wait for previous wave's compute
+                // (or the prior block's last staging reader for wave 0).
+                if wi == 0 {
+                    self.gpu.dma.wait_event(self.stage_event)?;
+                } else {
+                    self.gpu.dma.wait_event(&wave_done)?;
+                }
+                let stage_base = self.p(lay.pf_stage);
+                for (slot, g) in wave.iter().enumerate() {
+                    let ram_slot = match self.store.state(moe_idx, g.expert as usize) {
+                        ExpertState::Ram(s) => s,
+                        other => {
+                            return Err(format!(
+                                "prefill expert {} not RAM-resident: {other:?}",
+                                g.expert
+                            )
+                            .into());
+                        }
+                    };
+                    if !self.store.pin_ram_slot(class, ram_slot)? {
+                        return Err("failed to pin RAM slot for prefill DMA".into());
+                    }
+                    self.pins.add(class, ram_slot);
+                    let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
+                    let src = unsafe {
+                        std::slice::from_raw_parts(src_addr as *const u8, rec_len)
+                    };
+                    let dst = stage_base + (slot * rec_len) as u64;
+                    self.gpu.h2d(dst, src, &self.gpu.dma)?;
+                    self.stats.dma_bytes += rec_len as u64;
+                }
+                self.pins.arm(&self.gpu.dma)?;
+                let dma_start = if self.prof.enabled {
+                    self.timers.begin(&self.gpu.compute)
+                } else {
+                    None
+                };
+                self.gpu.compute.wait_event(self.pins.event())?;
+                if let Some(s) = dma_start {
+                    self.timers.end(Phase::PcieDmaWait, s, &self.gpu.compute);
+                }
+                let v_start = if self.prof.enabled {
+                    self.timers.begin(&self.gpu.compute)
+                } else {
+                    None
+                };
+                for (slot, g) in wave.iter().enumerate() {
+                    let rec_ptr = stage_base + (slot * rec_len) as u64;
+                    launch_prefill_group(
+                        &self.gpu, base, lay, w1_fmt, w1_weights, w2_weights,
+                        w2_scales, rec_ptr, g,
+                    )?;
+                }
+                if let Some(s) = v_start {
+                    self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
+                }
+                wave_done.record(&self.gpu.compute)?;
+                let _ = self.pins.release(self.store, false);
+            }
+            self.stage_event.record(&self.gpu.compute)?;
+        }
+
+        self.gpu.combine_slots(
+            self.p(lay.moe_z_slots), self.p(lay.moe_z_out), rows, LATENT, TOPK,
+        )?;
+        self.gpu.rms_norm_f32_to_bf16(
+            self.p(lay.moe_z_out), moe.routed_norm, self.p(lay.moe_z_norm), rows, LATENT, 1e-5,
+        )?;
+        self.gpu.int8_linear(
+            moe.up.w, moe.up.scale, self.p(lay.moe_z_norm), self.p(lay.moe_routed_out),
+            rows, DIM, LATENT, false,
+        )?;
+        let conn = block.ffn_conn.unwrap().conn;
+        self.gpu.wide_write_f32(
+            self.p(lay.streams), conn.write, conn.retention,
+            self.p(lay.moe_routed_out), self.p(lay.moe_shared_out), self.p(lay.streams),
+            rows, DIM, 0.1,
+        )?;
+        Ok(())
+    }
+
     pub fn forward_main(
         &mut self,
         rows: usize,
@@ -1077,6 +1472,7 @@ impl<'a> ForwardCtx<'a> {
             };
             let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
             let mut pending_opt: Option<PendingMoe> = None;
+            let mut prefill_done = false;
             let mut moe_idx_opt: Option<usize> = None;
             let mut targets_saved: Vec<LookTarget> = Vec::new();
             // ---- router / wide-read phase ----
@@ -1093,19 +1489,17 @@ impl<'a> ForwardCtx<'a> {
                     rp.launch(&self.gpu.compute)?;
                 }
             } else {
-                self.gpu.wide_read_f32(
-                    self.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
-                    self.p(lay.x_attn), rows, DIM, 1e-5,
-                )?;
                 if has_moe {
                     let moe = match &block.ffn {
                         FfnWeights::Moe(m) => m.clone(),
                         _ => unreachable!(),
                     };
                     let moe_idx = block.moe_index.unwrap_or(0);
-                    self.gpu.wide_read_f32(
-                        self.p(lay.streams), moe.shortcut_read_logit, moe.shortcut_pre_norm,
-                        self.p(lay.x_sc), rows, DIM, 1e-5,
+                    // Read the three wide-residual streams once for both norms.
+                    self.gpu.wide_dual_read_f32(
+                        self.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
+                        moe.shortcut_read_logit, moe.shortcut_pre_norm,
+                        self.p(lay.x_attn), self.p(lay.x_sc), rows, DIM, 1e-5,
                     )?;
                     self.gpu.bf16_linear(
                         moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits),
@@ -1130,6 +1524,11 @@ impl<'a> ForwardCtx<'a> {
                     if self.cpu_lane {
                         self.down_event.record(&self.gpu.compute)?;
                     }
+                } else {
+                    self.gpu.wide_read_f32(
+                        self.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
+                        self.p(lay.x_attn), rows, DIM, 1e-5,
+                    )?;
                 }
             }
             if has_moe {
@@ -1249,12 +1648,21 @@ impl<'a> ForwardCtx<'a> {
                 }
                 let ids_h = read_host_i32(&self.router_host_ids, rows * TOPK)?;
                 let weights_h = read_host_f32(&self.router_host_weights, rows * TOPK)?;
-                pending_opt = Some(self.prepare_and_submit_moe(
-                    moe_idx, &ids_h, &weights_h, &targets_saved, rows,
-                )?);
+                if rows > 8 && !self.cpu_lane {
+                    if let FfnWeights::Moe(moe) = &block.ffn {
+                        self.prefill_moe_grouped(&block, moe, moe_idx, &ids_h, &weights_h, rows)?;
+                        prefill_done = true;
+                    }
+                }
+                if !prefill_done {
+                    pending_opt = Some(self.prepare_and_submit_moe(
+                        moe_idx, &ids_h, &weights_h, &targets_saved, rows,
+                    )?);
+                }
             }
 
             // ---- MoE store waits + expert compute + wide FFN write ----
+            if !prefill_done {
             if let (Some(mut pending), FfnWeights::Moe(moe)) = (pending_opt, &block.ffn) {
                 let moe_c = moe.clone();
                 if pending.cpu_lane {
@@ -1296,6 +1704,7 @@ impl<'a> ForwardCtx<'a> {
                     }
                 }
             }
+            }
             if self.prof.enabled {
                 self.prof.sample_headroom();
             }
@@ -1326,18 +1735,15 @@ impl<'a> ForwardCtx<'a> {
         tokens: &[u32],
         h_in: u64,
         compute_logits: bool,
+        logits_only: bool,
     ) -> EResult<()> {
         if rows == 0 || rows > self.scratch.m_cap || tokens.len() != rows {
             return Err("forward_mtp bad rows/tokens".into());
         }
         let lay = self.scratch.layout;
         let mtp = self.weights.mtp.clone();
-        let row_bytes = DIM * 2;
-        for m in 0..rows {
-            let src_ptr = self.weights.tok_embed_row_ptr(tokens[m])?;
-            let src = unsafe { std::slice::from_raw_parts(src_ptr, row_bytes) };
-            self.gpu.h2d(self.p(lay.embed) + (m * row_bytes) as u64, src, &self.gpu.compute)?;
-        }
+        self.weights
+            .gather_embed(self.gpu, tokens, self.p(lay.embed), &self.gpu.compute)?;
         let use_graph = self.graphs.enabled
             && rows == 1
             && h_in == self.p(lay.mtp_h_in)
@@ -1368,8 +1774,12 @@ impl<'a> ForwardCtx<'a> {
             self.forward_dsa(&mtp.dsa, crate::state::DSA_MTP_LAYER, mtp_pos0, 1)?;
             g.tail_a.launch(&self.gpu.compute)?;
             if compute_logits {
-                g.tail_b_logits.launch(&self.gpu.compute)?;
-                *self.mtp_argmax_done = true;
+                if logits_only {
+                    g.tail_b_logits_only.launch(&self.gpu.compute)?;
+                } else {
+                    g.tail_b_logits.launch(&self.gpu.compute)?;
+                    *self.mtp_argmax_done = true;
+                }
             } else {
                 g.tail_b_nologits.launch(&self.gpu.compute)?;
             }

@@ -1046,6 +1046,55 @@ impl Kernels {
         Ok(())
     }
 
+    /// Non-atomic slot-indexed grouped W2: each routed (token, rank) slot is
+    /// written exactly once, making prefill accumulation cache-invariant.
+    pub fn moe_w2_absvq8d16_grouped_slots(
+        &self,
+        h_rot_all: &[f32],
+        slot_ids: &[i32],
+        weights: &[f32],
+        w2_bytes: &[u8],
+        w2_scales: &[u16],
+        num_slots: usize,
+    ) -> KResult<Vec<f32>> {
+        let t = slot_ids.len();
+        if t == 0
+            || num_slots == 0
+            || h_rot_all.len() != t * 4096
+            || weights.len() != t
+            || w2_bytes.len() != 768 * 768
+            || w2_scales.len() != 768 * 16
+        {
+            return Err("moe_w2_absvq8d16_grouped_slots: bad shape".into());
+        }
+        for &slot in slot_ids {
+            if slot < 0 || slot as usize >= num_slots {
+                return Err("moe_w2_absvq8d16_grouped_slots: slot out of range".into());
+            }
+        }
+        let h = self.upload(h_rot_all)?;
+        let ids = self.upload(slot_ids)?;
+        let weights = self.upload(weights)?;
+        let w = self.upload(w2_bytes)?;
+        let scales = self.upload(w2_scales)?;
+        let zeros = vec![0.0f32; num_slots * 768];
+        let z = self.upload(&zeros)?;
+        let mut args = KernelArgs::new();
+        for buf in [&h, &ids, &weights, &w, &scales, &self.cb8d16, &z] {
+            args.push_ptr(buf.ptr());
+        }
+        args.push_i32(t as i32);
+        self.run(
+            &self.m_moe,
+            "moe_w2_absvq8d16_grouped_slots_kernel",
+            (96, 1, 1),
+            (256, 1, 1),
+            &mut args,
+        )?;
+        self.sync_stream()?;
+        self.read(&z, num_slots * 768)
+    }
+
     pub fn moe_w1_absvq4d256(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
         self.moe_w1_absvq4d256_single(z_rot, record)
     }
@@ -1882,6 +1931,126 @@ impl Kernels {
         self.stream.synchronize()?;
         let ids: Vec<u32> = self.read(&tok, 1)?;
         Ok(ids[0])
+    }
+
+    /// Normalized distribution (temperature + exact top-p semantics) matching
+    /// gpu_sample_top_p_kernel's logits -> probs computation.
+    pub fn gpu_logits_to_probs(
+        &self,
+        logits: &[f32],
+        temperature: f32,
+        top_p: f32,
+    ) -> KResult<Vec<f32>> {
+        if logits.is_empty() {
+            return Err("gpu_logits_to_probs: empty".into());
+        }
+        let ld = self.upload(logits)?;
+        let probs = DeviceBuf::alloc(logits.len() * 4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(ld.ptr());
+        a.push_ptr(probs.ptr());
+        a.push_i32(logits.len() as i32);
+        a.push_f32(temperature);
+        a.push_f32(top_p);
+        self.run(
+            &self.m_sample,
+            "gpu_logits_to_probs_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.sync_stream()?;
+        self.read(&probs, logits.len())
+    }
+
+    /// Sample one token from a normalized probability distribution.
+    pub fn gpu_sample_from_probs(
+        &self,
+        probs: &[f32],
+        seed: u64,
+        counter: u64,
+    ) -> KResult<u32> {
+        if probs.is_empty() {
+            return Err("gpu_sample_from_probs: empty".into());
+        }
+        let pd = self.upload(probs)?;
+        let tok = DeviceBuf::alloc(4)?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(pd.ptr());
+        a.push_i32(probs.len() as i32);
+        a.push_u64(seed);
+        a.push_u64(counter);
+        a.push_ptr(tok.ptr());
+        self.run(
+            &self.m_sample,
+            "gpu_sample_from_probs_kernel",
+            (1, 1, 1),
+            (32, 1, 1),
+            &mut a,
+        )?;
+        self.sync_stream()?;
+        let ids: Vec<u32> = self.read(&tok, 1)?;
+        Ok(ids[0])
+    }
+
+    /// Run GPU speculative verify + residual correction + bonus sampling.
+    /// `logits_rows` is [(k+1), n] and `draft_probs` is [k, n] normalized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_spec_verify(
+        &self,
+        logits_rows: &[f32],
+        k: usize,
+        draft_probs: &[f32],
+        drafts: &[u32],
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        round_counter: u64,
+    ) -> KResult<(u32, u32)> {
+        if k == 0 || k > 3 || drafts.len() != k || draft_probs.len() % k != 0 {
+            return Err("gpu_spec_verify: bad shape".into());
+        }
+        let n = draft_probs.len() / k;
+        if n == 0 || logits_rows.len() != (k + 1) * n {
+            return Err("gpu_spec_verify: logits/draft probs shape mismatch".into());
+        }
+        let ld = self.upload(logits_rows)?;
+        let qd = self.upload(draft_probs)?;
+        let ws = DeviceBuf::alloc(n * 4)?;
+        let res = DeviceBuf::alloc(64)?;
+        let d = [
+            drafts.first().copied().unwrap_or(0),
+            drafts.get(1).copied().unwrap_or(0),
+            drafts.get(2).copied().unwrap_or(0),
+        ];
+        let mut a = KernelArgs::new();
+        a.push_ptr(ld.ptr());
+        a.push_ptr(qd.ptr());
+        a.push_i32(d[0] as i32);
+        a.push_i32(d[1] as i32);
+        a.push_i32(d[2] as i32);
+        a.push_i32(k as i32);
+        a.push_i32(n as i32);
+        a.push_f32(temperature);
+        a.push_f32(top_p);
+        a.push_u64(seed);
+        a.push_u64(round_counter);
+        a.push_ptr(ws.ptr());
+        a.push_ptr(res.ptr());
+        self.run(
+            &self.m_sample,
+            "gpu_spec_verify_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &mut a,
+        )?;
+        self.sync_stream()?;
+        let raw: Vec<u32> = self.read(&res, 2)?;
+        let accepted = raw[0] as i32;
+        if accepted < 0 || accepted as usize > k {
+            return Err("gpu_spec_verify: invalid accepted count".into());
+        }
+        Ok((accepted as u32, raw[1]))
     }
 }
 

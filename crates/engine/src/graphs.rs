@@ -41,6 +41,7 @@ pub struct MtpGraphs {
     pub mid: GraphExec,
     pub tail_a: GraphExec,
     pub tail_b_logits: GraphExec,
+    pub tail_b_logits_only: GraphExec,
     pub tail_b_nologits: GraphExec,
 }
 
@@ -170,13 +171,10 @@ fn capture_block(
         let moe_idx = block.moe_index.ok_or("moe block missing index")? as i32;
         let moe_c = moe.clone();
         router_front = Some(capture(gpu, || {
-            gpu.wide_read_f32(
+            gpu.wide_dual_read_f32(
                 p(lay.streams), block.attention.conn.read, block.attention.norm_w,
-                p(lay.x_attn), rows, DIM, 1e-5,
-            )?;
-            gpu.wide_read_f32(
-                p(lay.streams), moe_c.shortcut_read_logit, moe_c.shortcut_pre_norm,
-                p(lay.x_sc), rows, DIM, 1e-5,
+                moe_c.shortcut_read_logit, moe_c.shortcut_pre_norm,
+                p(lay.x_attn), p(lay.x_sc), rows, DIM, 1e-5,
             )?;
             gpu.bf16_linear(moe_c.gate.w, p(lay.x_sc), p(lay.router_logits), rows, 512, DIM, true)?;
             gpu.router_select_from_logits(
@@ -281,7 +279,7 @@ fn capture_mtp(
     let moe_b = moe.clone();
     let mtp_norm = mtp.mtp_norm;
     let out_w = weights.output;
-    let make_tail_b = |logits: bool| -> EResult<GraphExec> {
+    let make_tail_b = |logits: bool, argmax: bool| -> EResult<GraphExec> {
         capture(gpu, || {
             gpu.w1_absvq8d256_multi(
                 p(lay.moe_z_rot), p(lay.moe_record_addrs), p(lay.moe_h_rot), 1, TOPK,
@@ -308,18 +306,22 @@ fn capture_mtp(
                     out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
                     1, VOCAB, DIM, true,
                 )?;
-                gpu.argmax_f32(p(lay.logits), VOCAB, p(lay.sample_id), p(lay.sample_max))?;
+                if argmax {
+                    gpu.argmax_f32(p(lay.logits), VOCAB, p(lay.sample_id), p(lay.sample_max))?;
+                }
             }
             Ok(())
         })
     };
-    let tail_b_logits = make_tail_b(true)?;
-    let tail_b_nologits = make_tail_b(false)?;
+    let tail_b_logits = make_tail_b(true, true)?;
+    let tail_b_logits_only = make_tail_b(true, false)?;
+    let tail_b_nologits = make_tail_b(false, false)?;
     Ok(MtpGraphs {
         front,
         mid,
         tail_a,
         tail_b_logits,
+        tail_b_logits_only,
         tail_b_nologits,
     })
 }

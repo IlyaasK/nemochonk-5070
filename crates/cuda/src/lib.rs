@@ -805,6 +805,19 @@ impl PinnedBuf {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
+    /// Copy bytes into this pinned buffer through a shared reference. Callers
+    /// must serialize access (the engine reuses its embedding staging buffer
+    /// only after the previous H2D event has completed).
+    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<()> {
+        if offset.checked_add(src.len()).map_or(true, |end| end > self.len) {
+            return Err(CudaError::Invalid("PinnedBuf::write_bytes out of range".into()));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
+        }
+        Ok(())
+    }
+
     pub fn device_mapped_ptr(&self) -> Option<DeviceMappedPtr> {
         self.mapped.map(|ptr| DeviceMappedPtr { ptr, len: self.len })
     }

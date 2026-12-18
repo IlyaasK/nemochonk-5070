@@ -534,10 +534,10 @@ fn ref_gdp_delta(
             let sp = softplus_cpu(decay[m * HEADS + h] + dtb);
             let g_h = (-a_val.exp() * sp).exp();
             let beta_m = &beta[(m * HEADS + h) * NR..(m * HEADS + h + 1) * NR];
+            for idx in 0..DV * DQK {
+                state[s_base + idx] *= g_h;
+            }
             for r in 0..NR {
-                for idx in 0..DV * DQK {
-                    state[s_base + idx] *= g_h;
-                }
                 let mut dvec = [0f32; DV];
                 for row in 0..DV {
                     let mut acc = 0f32;

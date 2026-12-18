@@ -36,6 +36,9 @@ pub use nemochonk_tokenizer::{
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
+// Independent RNG key tag for stochastic MTP draft sampling (seed ^ DRAFT_TAG);
+// accept/residual/bonus streams use disjoint tags inside gpu_spec_verify_kernel.
+const DRAFT_TAG: u64 = 0x4452414654303031;
 
 pub type EngineResult<T> = EResult<T>;
 
@@ -69,12 +72,12 @@ impl Default for EngineConfig {
             mtp: false,
             prefetch_ahead: false,
             profile: false,
-            chunk_size: 64,
+            chunk_size: 256,
             cpu_lane: false,
             prefetch_depth: 1,
             prefetch_cap: 3,
             ram_gb_auto: false,
-            cuda_graphs: true,
+            cuda_graphs: false,
             profile_path: None,
         }
     }
@@ -269,6 +272,7 @@ pub struct Engine {
     pub router_event: Event,
     pub lookahead_event: Event,
     pub down_event: Event,
+    pub stage_event: Event,
     pub router_host_ids: PinnedBuf,
     pub router_host_weights: PinnedBuf,
     pub look_host_ids: [PinnedBuf; 2],
@@ -287,6 +291,7 @@ pub struct Engine {
     pub prewarm_ram: usize,
     pub prewarm_hot: usize,
     rng_counter: u64,
+    draft_rng_counter: u64,
     graphs: EngineGraphs,
     mtp_argmax_done: bool,
     // Must be dropped last (context owns module/stream lifetimes).
@@ -394,13 +399,31 @@ fn dist_slots(total: usize, n: usize) -> Vec<usize> {
     v
 }
 
+/// Rollback/catch-up bookkeeping for speculative MTP: after accepting `r`
+/// drafts, the main state resumes at `base_pos + r + 1` and the MTP stream
+/// catches up over the accepted drafts followed by the correction/bonus token.
+fn spec_rollback_plan(
+    base_pos: usize,
+    r: usize,
+    drafts: &[u32],
+    next_tok: u32,
+) -> (usize, Vec<u32>) {
+    let mut catch_toks = Vec::with_capacity(r + 1);
+    catch_toks.extend_from_slice(&drafts[..r]);
+    catch_toks.push(next_tok);
+    (base_pos + r + 1, catch_toks)
+}
+
 impl Engine {
     pub fn new(mut config: EngineConfig) -> EResult<Engine> {
         if config.ctx < 2048 {
             return Err("context size must be >= 2048".into());
         }
         if config.chunk_size == 0 {
-            config.chunk_size = 64;
+            config.chunk_size = 256;
+        }
+        if config.chunk_size > 256 {
+            config.chunk_size = 256;
         }
         if config.prefetch_depth > 1 {
             config.prefetch_depth = 1;
@@ -420,7 +443,9 @@ impl Engine {
         let snap_b = if config.mtp { state::snapshot_bytes() } else { 0 };
         let mtp_b = if config.mtp { 512 * MTP_RECORD_SIZE } else { 0 };
         let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
-        let reserve = (1.15 * (GIB as f64)) as usize;
+        // Keep >1.4 GiB free after startup so transient desktop/display VRAM
+        // growth cannot push the live free-VRAM floor below 1 GiB.
+        let reserve = (1.45 * (GIB as f64)) as usize;
         let (free_now, _total) = cuda::mem_get_info()?;
         if free_now < fixed_total + reserve + (64 * MIB) as usize {
             return Err(format!(
@@ -503,15 +528,23 @@ impl Engine {
         }
         let ram_slots0 = store.ledger().ram_slots(0);
         let ram_slots1 = store.ledger().ram_slots(1);
-        let effective_chunk = config
+        // GPU prefill now uses wave-streamed grouped MoE staging, so the prompt
+        // chunk is decoupled from resident hot/RAM slot counts. The CPU hybrid
+        // lane still uses the old per-token staging path and keeps its cap.
+        let legacy_chunk = config
             .chunk_size
             .min(hot.slots_class(0) / TOPK)
             .min(hot.slots_class(1) / TOPK)
             .min(ram_slots0 / TOPK)
             .min(ram_slots1 / TOPK);
-        if effective_chunk == 0 {
+        if legacy_chunk == 0 {
             return Err("no co-resident hot/RAM slots for MoE staging".into());
         }
+        let effective_chunk = if config.cpu_lane {
+            legacy_chunk
+        } else {
+            config.chunk_size
+        };
 
         let profile_path = config
             .profile_path
@@ -528,10 +561,12 @@ impl Engine {
             .into());
         }
         let pins = RamPins::new()?;
-        let timers = GpuTimers::new(256)?;
+        let timers = GpuTimers::new(1024)?;
         let router_event = Event::new()?;
         let lookahead_event = Event::new()?;
         let down_event = Event::new()?;
+        let stage_event = Event::new()?;
+        stage_event.record(&gpu.compute)?;
         let rb = m_cap * TOPK * 4;
         let router_host_ids = PinnedBuf::alloc(rb)?;
         let router_host_weights = PinnedBuf::alloc(rb)?;
@@ -555,6 +590,7 @@ impl Engine {
             router_event,
             lookahead_event,
             down_event,
+            stage_event,
             router_host_ids,
             router_host_weights,
             look_host_ids,
@@ -573,6 +609,7 @@ impl Engine {
             prewarm_ram,
             prewarm_hot,
             rng_counter: 0,
+            draft_rng_counter: 0,
             gpu,
             graphs: EngineGraphs::disabled(),
             mtp_argmax_done: false,
@@ -678,21 +715,13 @@ impl Engine {
         self.main_pos = 0;
         self.mtp_pos = 0;
         self.rng_counter = 0;
+        self.draft_rng_counter = 0;
         Ok(())
     }
 
     fn gather_embed(&self, tokens: &[u32], dst: u64) -> EResult<()> {
-        let row_bytes = self.weights.tok_row_bytes();
-        for (i, &tok) in tokens.iter().enumerate() {
-            let src_ptr = self.weights.tok_embed_row_ptr(tok)?;
-            let src = unsafe { std::slice::from_raw_parts(src_ptr, row_bytes) };
-            self.gpu.h2d(
-                dst + (i * row_bytes) as u64,
-                src,
-                &self.gpu.compute,
-            )?;
-        }
-        Ok(())
+        self.weights
+            .gather_embed(&self.gpu, tokens, dst, &self.gpu.compute)
     }
 
     fn run_main_forward(
@@ -714,6 +743,7 @@ impl Engine {
                 router_event: &self.router_event,
                 lookahead_event: &self.lookahead_event,
                 down_event: &self.down_event,
+                stage_event: &self.stage_event,
                 timers: &mut self.timers,
                 prof: &mut self.prof,
                 stats: &mut self.cache_stats,
@@ -743,6 +773,7 @@ impl Engine {
         tokens: &[u32],
         h_in: u64,
         compute_logits: bool,
+        logits_only: bool,
     ) -> EResult<()> {
         self.mtp_argmax_done = false;
         let mut ctx = ForwardCtx {
@@ -756,6 +787,7 @@ impl Engine {
             router_event: &self.router_event,
             lookahead_event: &self.lookahead_event,
             down_event: &self.down_event,
+            stage_event: &self.stage_event,
             timers: &mut self.timers,
             prof: &mut self.prof,
             stats: &mut self.cache_stats,
@@ -770,7 +802,7 @@ impl Engine {
             graphs: &self.graphs,
             mtp_argmax_done: &mut self.mtp_argmax_done,
         };
-        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits)
+        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only)
     }
 
     fn read_u32_device(&self, ptr: u64) -> EResult<u32> {
@@ -778,6 +810,22 @@ impl Engine {
         self.gpu.d2h(&mut v, ptr, &self.gpu.compute)?;
         self.gpu.compute.synchronize()?;
         Ok(u32::from_le_bytes(v))
+    }
+
+    fn read_spec_result(&self) -> EResult<(u32, u32)> {
+        let mut v = [0u8; 8];
+        self.gpu.d2h(
+            &mut v,
+            self.scratch.p(self.scratch.layout.spec_result),
+            &self.gpu.compute,
+        )?;
+        self.gpu.compute.synchronize()?;
+        let accepted = i32::from_le_bytes(v[0..4].try_into().unwrap());
+        let next_tok = u32::from_le_bytes(v[4..8].try_into().unwrap());
+        if accepted < 0 {
+            return Err("gpu_spec_verify returned negative accepted count".into());
+        }
+        Ok((accepted as u32, next_tok))
     }
 
     fn argmax_logits_row(&mut self, row: usize) -> EResult<u32> {
@@ -845,7 +893,7 @@ impl Engine {
             let tok = *drafts.last().unwrap();
             let pos = self.mtp_pos;
             let h_in = self.scratch.p(lay.mtp_h_in);
-            self.run_mtp_forward(1, pos, &[tok], h_in, true)?;
+            self.run_mtp_forward(1, pos, &[tok], h_in, true, false)?;
             self.gpu.d2d(
                 self.scratch.p(lay.mtp_h_in),
                 self.scratch.p(lay.mtp_h_out),
@@ -858,6 +906,55 @@ impl Engine {
             } else {
                 self.argmax_logits_row(0)?
             };
+            drafts.push(next);
+        }
+        Ok(drafts)
+    }
+
+    /// Normalize MTP logits into `mtp_draft_probs[slot]` and sample one draft
+    /// token with the independent draft RNG stream (seed ^ DRAFT_TAG).
+    fn sample_draft_from_logits(&mut self, slot: usize, opts: &GenOptions) -> EResult<u32> {
+        let lay = self.scratch.layout;
+        let probs = self.scratch.p(lay.mtp_draft_probs) + (slot * VOCAB * 4) as u64;
+        self.gpu.normalize_logits(
+            self.scratch.p(lay.logits),
+            probs,
+            VOCAB,
+            opts.temperature,
+            opts.top_p,
+        )?;
+        self.draft_rng_counter = self.draft_rng_counter.wrapping_add(1);
+        self.gpu.sample_from_probs(
+            probs,
+            VOCAB,
+            opts.seed ^ DRAFT_TAG,
+            self.draft_rng_counter,
+            self.scratch.p(lay.sample_id),
+        )?;
+        self.read_u32_device(self.scratch.p(lay.sample_id))
+    }
+
+    fn draft_chain_stochastic(
+        &mut self,
+        first: u32,
+        opts: &GenOptions,
+        depth: usize,
+    ) -> EResult<Vec<u32>> {
+        let lay = self.scratch.layout;
+        let mut drafts = vec![first];
+        for slot in 1..depth {
+            let tok = *drafts.last().unwrap();
+            let pos = self.mtp_pos;
+            let h_in = self.scratch.p(lay.mtp_h_in);
+            self.run_mtp_forward(1, pos, &[tok], h_in, true, true)?;
+            self.gpu.d2d(
+                self.scratch.p(lay.mtp_h_in),
+                self.scratch.p(lay.mtp_h_out),
+                DIM * 2,
+                &self.gpu.compute,
+            )?;
+            self.mtp_pos += 1;
+            let next = self.sample_draft_from_logits(slot, opts)?;
             drafts.push(next);
         }
         Ok(drafts)
@@ -896,8 +993,8 @@ impl Engine {
         let n = prompt_ids.len();
         let use_mtp = self.config.mtp
             && self.states.has_mtp
-            && opts.use_mtp.unwrap_or(true)
-            && opts.temperature <= 0.0;
+            && opts.use_mtp.unwrap_or(true);
+        let greedy = opts.temperature <= 0.0 || opts.top_p <= 0.0;
         let chunk = self.chunk_size.max(1);
         let lay = self.scratch.layout;
 
@@ -931,7 +1028,7 @@ impl Engine {
                     toks.push(prompt_ids[start + 1 + j]);
                 }
                 let h_in = self.scratch.p(lay.h_final);
-                self.run_mtp_forward(m, start, &toks, h_in, false)?;
+                self.run_mtp_forward(m, start, &toks, h_in, false, !greedy)?;
                 self.mtp_pos = start + m;
             }
             if is_last {
@@ -962,7 +1059,7 @@ impl Engine {
             }
             toks.push(t0);
             let h_in = self.scratch.p(lay.h_final);
-            self.run_mtp_forward(m, last_chunk_start, &toks, h_in, true)?;
+            self.run_mtp_forward(m, last_chunk_start, &toks, h_in, true, !greedy)?;
             self.mtp_pos = last_chunk_start + m;
             let src = self.scratch.p(lay.mtp_h_out)
                 + ((m - 1) * DIM * 2) as u64;
@@ -987,10 +1084,19 @@ impl Engine {
                     if base_pos + 1 > self.config.ctx {
                         break;
                     }
-                    let d1 = self.argmax_logits_row(0)?;
-                    let t_draft = Instant::now();
-                    let mut drafts = self.draft_chain(d1, 3)?;
-                    self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                    let mut drafts = if greedy {
+                        let d1 = self.argmax_logits_row(0)?;
+                        let t_draft = Instant::now();
+                        let drafts = self.draft_chain(d1, 3)?;
+                        self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                        drafts
+                    } else {
+                        let t_draft = Instant::now();
+                        let d1 = self.sample_draft_from_logits(0, opts)?;
+                        let drafts = self.draft_chain_stochastic(d1, opts, 3)?;
+                        self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                        drafts
+                    };
                     let max_drafts = self.config.ctx.saturating_sub(base_pos + 1);
                     if max_drafts == 0 {
                         break;
@@ -1014,18 +1120,48 @@ impl Engine {
                         LogitsMode::AllRows,
                     )?;
                     let t_verify = Instant::now();
-                    let mut target_arg = vec![0u32; mv];
-                    for i in 0..mv {
-                        target_arg[i] = self.argmax_logits_row(i)?;
-                    }
-                    let mut r = 0usize;
-                    while r < k && drafts[r] == target_arg[r] {
-                        r += 1;
-                    }
-                    let next_tok = if r < k {
-                        target_arg[r]
+                    let (r, next_tok) = if greedy {
+                        let mut target_arg = vec![0u32; mv];
+                        for i in 0..mv {
+                            target_arg[i] = self.argmax_logits_row(i)?;
+                        }
+                        let mut r = 0usize;
+                        while r < k && drafts[r] == target_arg[r] {
+                            r += 1;
+                        }
+                        let next_tok = if r < k {
+                            target_arg[r]
+                        } else {
+                            target_arg[k]
+                        };
+                        (r, next_tok)
                     } else {
-                        target_arg[k]
+                        let mut dargs = [0u32; 3];
+                        for i in 0..k {
+                            dargs[i] = drafts[i];
+                        }
+                        self.rng_counter = self.rng_counter.wrapping_add(1);
+                        let round_counter = self.rng_counter;
+                        self.gpu.spec_verify(
+                            self.scratch.p(lay.logits),
+                            self.scratch.p(lay.mtp_draft_probs),
+                            dargs[0],
+                            dargs[1],
+                            dargs[2],
+                            k,
+                            VOCAB,
+                            opts.temperature,
+                            opts.top_p,
+                            opts.seed,
+                            round_counter,
+                            self.scratch.p(lay.spec_probs),
+                            self.scratch.p(lay.spec_result),
+                        )?;
+                        let (r, next_tok) = self.read_spec_result()?;
+                        if r as usize > k {
+                            return Err("spec verify accepted count exceeds k".into());
+                        }
+                        (r as usize, next_tok)
                     };
                     self.prof.add(Phase::MtpVerify, t_verify.elapsed());
                     self.prof.mtp_drafts += k as u64;
@@ -1078,12 +1214,9 @@ impl Engine {
 
                     // Roll back main state to snapshot row r, and MTP cache to base_pos.
                     let t_catch = Instant::now();
+                    let (new_pos, catch_toks) = spec_rollback_plan(base_pos, r, &drafts, next_tok);
                     self.states.restore_gdp_snapshot(&self.gpu, r)?;
-                    self.main_pos = base_pos + r + 1;
-
-                    let mut catch_toks = Vec::with_capacity(r + 1);
-                    catch_toks.extend_from_slice(&drafts[..r]);
-                    catch_toks.push(next_tok);
+                    self.main_pos = new_pos;
                     let h_in = self.scratch.p(lay.h_final);
                     self.run_mtp_forward(
                         r + 1,
@@ -1091,8 +1224,9 @@ impl Engine {
                         &catch_toks,
                         h_in,
                         true,
+                        !greedy,
                     )?;
-                    self.mtp_pos = base_pos + r + 1;
+                    self.mtp_pos = new_pos;
                     let src = self.scratch.p(lay.mtp_h_out)
                         + (r * DIM * 2) as u64;
                     self.gpu.d2d(
@@ -1203,5 +1337,125 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.save_profile();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn combine_slots_kernel_matches_fixed_rank_cpu() {
+        let gpu = Gpu::new().expect("gpu");
+        let rows = 3usize;
+        let dim = 64usize;
+        let topk = TOPK;
+        let mut slots = vec![0f32; rows * topk * dim];
+        for r in 0..rows {
+            for k in 0..topk {
+                for d in 0..dim {
+                    slots[(r * topk + k) * dim + d] =
+                        (r as f32 + 1.0) * (k as f32 + 0.5) - (d as f32) * 0.01;
+                }
+            }
+        }
+        let slots_dev = cuda::DeviceBuf::alloc(slots.len() * 4).unwrap();
+        slots_dev.copy_from_host(unsafe {
+            std::slice::from_raw_parts(slots.as_ptr() as *const u8, slots.len() * 4)
+        }).unwrap();
+        let out_dev = cuda::DeviceBuf::alloc(rows * dim * 4).unwrap();
+        gpu.combine_slots(
+            slots_dev.ptr() as u64,
+            out_dev.ptr() as u64,
+            rows,
+            dim,
+            topk,
+        )
+        .unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mut out_bytes = vec![0u8; rows * dim * 4];
+        out_dev.copy_to_host(&mut out_bytes).unwrap();
+        let got: Vec<f32> = out_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        for r in 0..rows {
+            for d in 0..dim {
+                let mut acc = 0f32;
+                for rank in 0..topk {
+                    acc += slots[(r * topk + rank) * dim + d];
+                }
+                assert!((got[r * dim + d] - acc).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn stochastic_mtp_rollback_plan_r0_to_r3() {
+        let drafts = [101u32, 202, 303];
+        for r in 0..=3usize {
+            let (next_pos, catch) = spec_rollback_plan(500, r, &drafts, 999);
+            assert_eq!(next_pos, 500 + r + 1);
+            assert_eq!(catch.len(), r + 1);
+            assert_eq!(&catch[..r], &drafts[..r]);
+            assert_eq!(*catch.last().unwrap(), 999);
+        }
+    }
+
+    #[test]
+    fn greedy_parity_and_stochastic_mtp_determinism() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let profile = dir.join(format!("engine_test_hot_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&profile);
+        let config = EngineConfig {
+            model_dir: PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR),
+            ram_gb: 4.0,
+            ctx: 4096,
+            mtp: true,
+            chunk_size: 64,
+            profile_path: Some(profile.clone()),
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::new(config).expect("engine init");
+        let prompt = eng.tokenizer().encode_ordinary(
+            "Explain in 3 concise sentences why PCIe Gen5 helps MoE offloading on a 12 GB GPU.",
+        );
+        assert!(!prompt.is_empty());
+        let mut sink = |_: &GeneratedToken| true;
+
+        let greedy = GenOptions {
+            max_tokens: 12,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            use_mtp: None,
+            reasoning_effort: None,
+        };
+        let plain = eng
+            .generate_stream(&prompt, &GenOptions { use_mtp: Some(false), ..greedy.clone() }, &mut sink)
+            .expect("plain greedy");
+        let mtp = eng
+            .generate_stream(&prompt, &GenOptions { use_mtp: Some(true), ..greedy }, &mut sink)
+            .expect("mtp greedy");
+        assert!(!mtp.used_mtp || mtp.tokens == plain.tokens);
+        assert_eq!(plain.tokens, mtp.tokens, "greedy parity plain vs MTP");
+
+        let stoch = GenOptions {
+            max_tokens: 12,
+            temperature: 0.8,
+            top_p: 1.0,
+            seed: 7,
+            use_mtp: Some(true),
+            reasoning_effort: None,
+        };
+        let s1 = eng.generate_stream(&prompt, &stoch, &mut sink).expect("stoch 1");
+        let s2 = eng.generate_stream(&prompt, &stoch, &mut sink).expect("stoch 2");
+        assert!(s1.used_mtp, "stochastic MTP must stay enabled");
+        assert_eq!(s1.tokens, s2.tokens, "stochastic MTP deterministic per seed");
+        assert_eq!(s1.tokens.first().is_some(), true);
+        let _ = std::fs::remove_file(&profile);
     }
 }

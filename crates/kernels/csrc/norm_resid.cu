@@ -213,6 +213,14 @@ extern "C" __global__ void wide_residual_dual_read_norm_kernel(
     wide_read<2>(streams, attn_logit, attn_norm, attn, sc_logit, sc_norm, sc, rows, dim, eps);
 }
 
+// F32 streams variant used by the engine's 3-stream wide residual.
+extern "C" __global__ void wide_residual_dual_read_norm_f32_kernel(
+    const float* streams, const uint16_t* attn_logit, const uint16_t* attn_norm,
+    const uint16_t* sc_logit, const uint16_t* sc_norm, uint16_t* attn, uint16_t* sc,
+    int rows, int dim, float eps) {
+    wide_read<2>(streams, attn_logit, attn_norm, attn, sc_logit, sc_norm, sc, rows, dim, eps);
+}
+
 // F32 activation -> BF16 output RMSNorm (used for routed_expert_norm over F32 z_out [768]).
 extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__ x,
                                                        const uint16_t* __restrict__ w,

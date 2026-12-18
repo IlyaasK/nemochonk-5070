@@ -35,9 +35,9 @@ fn usage() {
 USAGE:
     nemochonk verify [--model-dir DIR] [--ram-gb 10|auto] [--ctx 32768]
                      [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
-                     [--no-cuda-graphs] [--profile] [--max-tokens 128]
-                     [--prompt TEXT] [--prompt-file PATH] [--temp 0]
-                     [--top-p 1.0] [--seed N]
+                     [--cuda-graphs] [--chunk-size 256] [--profile]
+                     [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
+                     [--temp 0] [--top-p 1.0] [--seed N]
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
     nemochonk bench  [common flags] [--prompt TEXT]
     nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
@@ -49,6 +49,9 @@ USAGE:
 
 Defaults:
     model_dir = {DEFAULT_CHECKPOINT_DIR}
+    cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
+    prefill chunk_size = 256 (wave-streamed grouped MoE)
+    prefetch-ahead = off (E054: capped k=1 lookahead lost to the static hot set)
 "
     );
 }
@@ -91,7 +94,7 @@ impl Default for Common {
             mtp: false,
             prefetch_ahead: false,
             profile: false,
-            chunk_size: 64,
+            chunk_size: 256,
             max_tokens: 128,
             temperature: 0.0,
             top_p: 1.0,
@@ -106,7 +109,7 @@ impl Default for Common {
             prefetch_depth: 1,
             prefetch_cap: 3,
             ram_gb_auto: false,
-            cuda_graphs: true,
+            cuda_graphs: false,
             prompt_file: None,
         }
     }
@@ -487,6 +490,21 @@ impl ServeBackend {
     }
 }
 
+fn fresh_request_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut bytes).is_ok() {
+            return u64::from_le_bytes(bytes);
+        }
+    }
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    ns ^ ((std::process::id() as u64) << 32) ^ (&ns as *const u64 as u64)
+}
+
 impl InferenceBackend for ServeBackend {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -511,7 +529,7 @@ impl InferenceBackend for ServeBackend {
             max_tokens: req.max_tokens,
             temperature: req.temperature,
             top_p: req.top_p,
-            seed: req.seed.unwrap_or(0),
+            seed: req.seed.unwrap_or_else(fresh_request_seed),
             use_mtp: None,
             reasoning_effort: Some(ReasoningEffort::High),
         };

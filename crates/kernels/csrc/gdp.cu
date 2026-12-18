@@ -155,16 +155,17 @@ extern "C" __global__ void gdp_delta_h3_gate_norm_kernel(
         __syncthreads();
 
         #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s[i].x *= decay_factor;
+            s[i].y *= decay_factor;
+            s[i].z *= decay_factor;
+            s[i].w *= decay_factor;
+        }
+        #pragma unroll
         for (int r = 0; r < NR; ++r) {
             float4 key[8];
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                key[i] = unit[r][part + i * 4];
-                s[i].x *= decay_factor;
-                s[i].y *= decay_factor;
-                s[i].z *= decay_factor;
-                s[i].w *= decay_factor;
-            }
+            for (int i = 0; i < 8; ++i) key[i] = unit[r][part + i * 4];
             float c = gain[r] * (values[r] - gdp_row_dot(s, key));
             #pragma unroll
             for (int i = 0; i < 8; ++i) {

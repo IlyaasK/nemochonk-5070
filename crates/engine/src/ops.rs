@@ -273,6 +273,41 @@ impl Gpu {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn wide_dual_read_f32(
+        &self,
+        streams: u64,
+        attn_logit: u64,
+        attn_norm: u64,
+        sc_logit: u64,
+        sc_norm: u64,
+        attn_out: u64,
+        sc_out: u64,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(streams)
+            .p(attn_logit)
+            .p(attn_norm)
+            .p(sc_logit)
+            .p(sc_norm)
+            .p(attn_out)
+            .p(sc_out)
+            .i(rows as i32)
+            .i(dim as i32)
+            .f(eps);
+        self.go(
+            &self.m_norm,
+            "wide_residual_dual_read_norm_f32_kernel",
+            (rows as u32, 1, 1),
+            (384, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     pub fn clamped_relu2_inplace(&self, x: u64, n: usize) -> EResult<()> {
         let mut a = Args::new();
         a.p(x).i(n as i32);
@@ -611,6 +646,89 @@ impl Gpu {
         )
     }
 
+    pub fn w1_grouped_absvq4d(
+        &self,
+        z_rot_all: u64,
+        tok_ids: u64,
+        w1_bytes: u64,
+        w1_scales: u64,
+        h_out: u64,
+        t: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(z_rot_all)
+            .p(tok_ids)
+            .p(w1_bytes)
+            .p(w1_scales)
+            .p(self.cb4d.ptr())
+            .p(h_out)
+            .i(t as i32);
+        self.go(
+            &self.m_moe,
+            "moe_w1_absvq4d256_grouped_kernel",
+            (16, 1, 1),
+            (512, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn w1_grouped_mxfp4(
+        &self,
+        z_bf16_all: u64,
+        tok_ids: u64,
+        w1_bytes: u64,
+        w1_scales: u64,
+        h_out: u64,
+        t: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(z_bf16_all)
+            .p(tok_ids)
+            .p(w1_bytes)
+            .p(w1_scales)
+            .p(h_out)
+            .i(t as i32);
+        self.go(
+            &self.m_moe,
+            "moe_w1_mxfp4_grouped_kernel",
+            (16, 1, 1),
+            (512, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w2_grouped_absvq8d16_slots(
+        &self,
+        h_rot_all: u64,
+        slot_ids: u64,
+        weights: u64,
+        w2_bytes: u64,
+        w2_scales: u64,
+        z_slots: u64,
+        t: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(h_rot_all)
+            .p(slot_ids)
+            .p(weights)
+            .p(w2_bytes)
+            .p(w2_scales)
+            .p(self.cb8d16.ptr())
+            .p(z_slots)
+            .i(t as i32);
+        self.go(
+            &self.m_moe,
+            "moe_w2_absvq8d16_grouped_slots_kernel",
+            (96, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     // ------------------------------------------------------------------
     // gdp
     // ------------------------------------------------------------------
@@ -775,7 +893,38 @@ impl Gpu {
         self.go(
             &self.m_dsa,
             "dsa_indexer_scores_fp8_kernel",
-            (ceil_div(n_keys, 8), 1, 1),
+            (ceil_div(n_keys, 32), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_scores_batched(
+        &self,
+        q_idx: u64,
+        w_h: u64,
+        k_cache: u64,
+        n_keys: usize,
+        pos0: usize,
+        queries: usize,
+        stride: usize,
+        scores: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q_idx)
+            .p(w_h)
+            .p(k_cache)
+            .i(n_keys as i32)
+            .i(pos0 as i32)
+            .i(queries as i32)
+            .i(stride as i32)
+            .p(scores);
+        self.go(
+            &self.m_dsa,
+            "dsa_indexer_scores_fp8_batched_kernel",
+            (ceil_div(stride, 32), 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,
@@ -914,6 +1063,87 @@ impl Gpu {
         )
     }
 
+    pub fn normalize_logits(
+        &self,
+        logits: u64,
+        probs: u64,
+        n: usize,
+        temperature: f32,
+        top_p: f32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(logits).p(probs).i(n as i32).f(temperature).f(top_p);
+        self.go(
+            &self.m_sample,
+            "gpu_logits_to_probs_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn sample_from_probs(
+        &self,
+        probs: u64,
+        n: usize,
+        seed: u64,
+        counter: u64,
+        out_tok: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(probs).i(n as i32).p(seed).p(counter).p(out_tok);
+        self.go(
+            &self.m_sample,
+            "gpu_sample_from_probs_kernel",
+            (1, 1, 1),
+            (32, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec_verify(
+        &self,
+        logits_rows: u64,
+        draft_probs: u64,
+        draft0: u32,
+        draft1: u32,
+        draft2: u32,
+        k: usize,
+        n: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        round_counter: u64,
+        probs_ws: u64,
+        out_result: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(logits_rows)
+            .p(draft_probs)
+            .i(draft0 as i32)
+            .i(draft1 as i32)
+            .i(draft2 as i32)
+            .i(k as i32)
+            .i(n as i32)
+            .f(temperature)
+            .f(top_p)
+            .p(seed)
+            .p(round_counter)
+            .p(probs_ws)
+            .p(out_result);
+        self.go(
+            &self.m_sample,
+            "gpu_spec_verify_kernel",
+            (1, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     // ------------------------------------------------------------------
     // engine_ops
     // ------------------------------------------------------------------
@@ -931,6 +1161,26 @@ impl Gpu {
             &self.m_ops,
             "embed_to_streams_f32_kernel",
             (ceil_div(total, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn combine_slots(
+        &self,
+        slots: u64,
+        out: u64,
+        rows: usize,
+        dim: usize,
+        topk: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(slots).p(out).i(rows as i32).i(dim as i32).i(topk as i32);
+        self.go(
+            &self.m_ops,
+            "moe_combine_slots_kernel",
+            (ceil_div(rows * dim, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,

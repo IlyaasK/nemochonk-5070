@@ -772,6 +772,21 @@ fn sampling_fields_reasoning_effort_stop_and_stream_truncation() {
     assert!((req.top_p - 0.9).abs() < 1e-5);
     assert_eq!(req.seed, Some(12345));
 
+    // Omitted max_tokens defaults to all remaining context, not a 4096 cap.
+    server.backend().push_script("y</s>");
+    let resp = post_json(
+        server.addr(),
+        "/v1/chat/completions",
+        &json!({
+            "model": "nemochonk-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none"
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let req = server.backend().last_request();
+    assert_eq!(req.max_tokens, 131_072 - req.prompt_tokens.len());
+
     for (effort, label) in [("low", "low"), ("high", "high"), ("max", "max")] {
         server.backend().push_script("x</s>");
         let resp = post_json(

@@ -243,3 +243,74 @@ Reference pre-M5 baseline binary was built from `HEAD` (`target/tmp/nemochonk_ba
 - Requested workspace test gate after final cleanup: `TMPDIR=$PWD/target/tmp cargo test --release --workspace` → **all pass** (cuda 1, kernels 18, model 14, server 13, store 18, tokenizer 16; 80 tests across suites, 0 failed; 7.38 s wall).
 - Final plain + MTP 128-token verifies after dead-scratch cleanup (`m6_final_plain.log`, `m6_final_mtp.log`) passed verification and matched reference outputs exactly; plain decode 47.33 tok/s / MTP decode 52.39 tok/s (single runs), minVRAM ≥1.143 GiB, minMemAvail ≥6.592 GiB.
 - Server tests (13/13) cover OpenAI endpoints; live `serve` smoke from M4 was not re-run in M5.
+
+
+---
+
+## Milestone 6 — Final Engine Wiring, GDP Math Fix, and Official Omarchy SAFE Qualification (2026-12-18)
+
+Exact final binary tested on RTX 5070 (12,227 MiB), 32 GiB host RAM, `TMPDIR=$PWD/target/tmp`. Desktop safety floors held: >=1 GiB free VRAM, >=4 GiB `MemAvailable`.
+
+### Final fixes and wiring
+
+1. **Astra Round 4 wiring**
+   - Wave-streamed grouped prefill MoE with **cache-invariant per-slot W2 output**: non-atomic `moe_w2_absvq8d16_grouped_slots_kernel`, `moe_z_slots [M*10,768] f32` scratch (7.86 MB), and `moe_combine_slots_kernel` summing `rank = 0..9` in fixed router-rank order. Existing `moe_w2_absvq8d16_grouped_accum_kernel` kept untouched for the kernel oracle.
+   - Batched FP8 DSA indexer (`dsa_indexer_scores_fp8_batched_kernel`) wired into prefill; fixed single-row overlaunch (`ceil_div(n_keys,32)`).
+   - Fused wide-residual dual read/write norm (`norm_resid.cu`).
+   - Mmap `tok_embeddings.weight` (saves 1.5 GiB host RAM), cached base pointer, and reusable 1.5 MiB **pinned staging buffer** with event-guarded reuse before async H2D so DMA never reads pageable mmap pages.
+   - `--no-cuda-graphs` default (graphs opt-in); logits-only MTP graph tail added for stochastic MTP.
+2. **GPU-resident lossless stochastic MTP** (`temperature > 0`)
+   - Removed the `temperature <= 0` restriction on `use_mtp`; greedy argmax draft/verify path preserved bit-exactly for `temp <= 0 || top_p <= 0`.
+   - Added `gpu_logits_to_probs_kernel` (exact `max_scaled`/`exp(logits/T-max_scaled)`/top-p float-bit threshold semantics), `gpu_sample_from_probs_kernel`, and single-readback `gpu_spec_verify_kernel` (accept ratio, normalized `max(0,p-q)` residual, zero-mass fallback to `p`, bonus sampling, 8-byte result).
+   - Independent Philox streams: draft `(seed ^ DRAFT_TAG, draft_rng_counter)` reset per sequence; accept `(seed ^ ACCEPT_TAG, round*4+i)`; residual `(seed ^ RESIDUAL_TAG, round)`; bonus `(seed ^ BONUS_TAG, round)`.
+   - Added explicit `pd <= 0` rejection before the `qd > 0` guard; rollback/catch-up structurally unchanged (`r=0..3` helper test).
+3. **GDP Householder-3 decay root-cause fix** (`crates/kernels/csrc/gdp.cu`)
+   - `s[i] *= decay_factor` was inside the `r=0..2` loop, decaying state by `g^3` and later updates by `g^2`/`g`; corrected to decay **once** before the three rank-1 updates, matching `laminar/stdlib/mistral5.lam:2497-2521`.
+   - Fixed duplicated CPU references in `crates/kernels/src/tests.rs` and `examples/bench_kernels.rs`; added `gdp_delta_decays_state_exactly_once_per_token` (`max_abs_err 5.96e-8`, `g^3` error `0.3849`).
+4. **Server defaults** (`crates/server/src/api.rs`, `src/main.rs`)
+   - Omitted `max_tokens` now defaults to full remaining context (not capped at 4096).
+   - Omitted `seed` in `ServeBackend` now draws a fresh `/dev/urandom` entropy seed per request; explicit `seed: Some(s)` remains deterministic.
+   - Added server test for omitted `max_tokens`; all kernel/engine/server tests green.
+
+### Final kernel evidence
+
+- `compute-sanitizer --tool memcheck`: **0 errors**; `--tool racecheck`: **0 hazards** on GDP/sample/verify/combine/grouped-slot tests.
+- `cargo test --release --workspace`: **93 passed / 0 failed**.
+- `bench_kernels`: **36/36 PASS**, `ALL_KERNELS_PASSED`.
+- Post-fix `gdp_delta_h3_gate_norm`: **5.28 µs** M=1 (`max_abs_err 2.2352e-8`), **7.87 µs** M=4 (`2.6077e-8`), **66.86 µs** M=64 (`2.4414e-4`), vs M4 pre-fix `14.05 / 43.76 / 634.56 µs`.
+
+### Final hill-climb medians on exact post-GDP-fix binary (`nemochonk verify`, default 3 prompts, greedy `--temp 0`)
+
+| Config | Aggregate decode median | Prompt 1 / Prompt 2 decode medians | Aggregate prefill median | Total median | MTP accept | Min VRAM free / MemAvailable |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain `--ram-gb 10` | **42.18 tok/s** (44.62 / 41.58 / 42.18) | 42.16 / 43.24 tok/s | 60.24 tok/s | 6.73 s | — | 1.464 GiB / 5.811 GiB |
+| `--ram-gb 10 --mtp` | **49.81 tok/s** (50.60 / 48.70 / 49.81) | 46.16 / **54.98** tok/s | 59.75 tok/s | 5.88 s | **56.1%** (148/264 accepted, 88 rounds) | 1.434 GiB / 6.001 GiB |
+| `--ram-gb auto --mtp` (11.566 GiB pinned) | **54.06 tok/s** (54.30 / 46.06 / 54.06) | 49.07 / **61.48** median, **63.21 peak** | 67.96 tok/s | 5.38 s | **56.1%** (148/264 accepted) | 1.434 GiB / 4.166 GiB |
+
+Long-context checks (`--ram-gb 10 --mtp --ctx 131072 --temp 0 --max-tokens 128`):
+- 4K (`prompt_tokens=4096`): prefill **491.54 tok/s** (8.333 s), decode **34.67 tok/s** (127 tok, 3.663 s), MTP accept **42.3%** (71/168, 56 rounds), min VRAM 1.463 GiB / Mem 5.763 GiB.
+- 32K (`prompt_tokens=32556`): prefill **465.91 tok/s** (69.876 s), decode **31.74 tok/s** (127 tok, 4.002 s), MTP accept **45.7%** (74/162, 54 rounds), min VRAM 1.465 GiB / Mem 5.667 GiB.
+- 87,244-token context gate at `--ram-gb 7.5 --mtp`: prefill **240 / 246 tok/s** (Pass 1/2), exact `"58213"` answer both runs.
+
+Why `lab.py` speed gate reports ~20 tok/s vs 32.18 tok/s warm stochastic MTP on a fresh 675-token story: gate runs at `--ram-gb 7.5` with the bumped 1.45 GiB VRAM reserve (fewer hot slots), immediately after the 87K context gate flushed/churned hotness; speed measurement is client-side tokenizer count over the first 30 s after first token including SSE/chunk framing and cold first-token stalls, whereas `verify` uses a warm profile and reports direct decode timer throughput. Gate prompt itself is the 600-word lighthouse story at `temp=0.8`.
+
+### Official Omarchy Local AI 6-gate SAFE proof (two consecutive passes)
+
+`scripts/run-omarchy-gates.sh` defaults: `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, flags `--ctx 131072 --ram-gb 7.5 --mtp` (no `--prefetch-ahead`).
+
+| Metric | Pass 1 | Pass 2 |
+|---|---|---|
+| Run dir | `scripts/omarchy-runs/20261218T200243Z` | `scripts/omarchy-runs/20261218T201339Z` |
+| gates `load/chat/reasoning/tools/context/speed` | all `True` | all `True` |
+| Launch SHA-256 | `a09d289eb4f0404e9770ebeb10332be558c2183282a8f5c1d05e135ce5326f04` | identical |
+| Decode speed gate | **20.4 tok/s** (613/30 s) | **20.0 tok/s** (599/30 s) |
+| Prefill (context gate) | **240 tok/s** (`87244` tok, 363.3 s) | **246 tok/s** (`87244` tok, 355.1 s) |
+| Context content | **`"58213"`** | **`"58213"`** |
+| VRAM min_free | **1469 MiB** (peak 10358) | **1499 MiB** (peak 10328) |
+| MemAvailable min | **7650 MiB** (drop 8.23 GiB) | **7613 MiB** (drop 7.98 GiB) |
+| `host_ram_gb_candidate` | **8.23 GiB** | **7.98 GiB** |
+| `watchdog_killed` | `no` | `no` |
+| `floor_verdict` | **SAFE** | **SAFE** |
+| Recipe size | 519 B | 519 B |
+
+Live stochastic MTP at gate temps (separate 675-token story verify, `--ram-gb 7.5 --mtp --seed 0`): `temp=0.8` **53.7%** accept (79/147, 49 rounds, 32.18 tok/s decode); `temp=0.6` **40.2%** accept (70/174, 58 rounds, 28.49 tok/s decode).

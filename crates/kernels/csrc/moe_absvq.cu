@@ -834,3 +834,59 @@ extern "C" __global__ void moe_w2_absvq8d16_grouped_accum_kernel(
         __syncthreads();
     }
 }
+
+// Non-atomic, slot-indexed variant used by the engine prefill path: each
+// routed (token, rank) slot is written exactly once, so results are invariant
+// to expert residency and execution order.
+extern "C" __global__ void moe_w2_absvq8d16_grouped_slots_kernel(
+    const float* h_rot_all, const int32_t* slot_ids, const float* weights,
+    const uint8_t* w2_bytes, const uint16_t* w2_scales, const uint8_t* cb8d16,
+    float* z_slots, int T) {
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int first = blockIdx.x * 8, chunk = tid / 16, pair = tid & 15;
+    __shared__ uint4 table[16];
+    __shared__ float partial[8][8];
+    init_w2_table(cb8d16, table);
+    uint4 signed_w[8][2];
+    float scale[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        int idx = (first + r) * 16 + chunk;
+        const uint8_t* p = w2_bytes + idx * 48;
+        unsigned codes = p[pair];
+        unsigned signs = reinterpret_cast<const uint16_t*>(p + 16)[pair];
+        scale[r] = half_scale(reinterpret_cast<const uint8_t*>(w2_scales + idx));
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint4 v = table[(codes >> (4 * j)) & 15];
+            unsigned s = (signs >> (8 * j)) & 255;
+            signed_w[r][j] = make_uint4(apply_pair_signs<0>(v.x, s), apply_pair_signs<1>(v.y, s),
+                                         apply_pair_signs<2>(v.z, s), apply_pair_signs<3>(v.w, s));
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const float* src = h_rot_all + (size_t)t * 4096 + tid * 16;
+        float4 x[4];
+        load_eight(src, x[0], x[1]);
+        load_eight(src + 8, x[2], x[3]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float sum = 0;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint4 v = signed_w[r][j];
+                sum += dot4(unpack_four(v.x, v.y), x[2 * j])
+                     + dot4(unpack_four(v.z, v.w), x[2 * j + 1]);
+            }
+            sum = warp_sum(sum * scale[r]);
+            if (lane == 0) partial[r][warp] = sum;
+        }
+        __syncthreads();
+        float total = partial[warp][lane & 7];
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) total += __shfl_down_sync(0xffffffffu, total, d);
+        if (lane == 0)
+            z_slots[(size_t)slot_ids[t] * 768 + first + warp] = weights[t] * total;
+        __syncthreads();
+    }
+}

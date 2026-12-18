@@ -4,3 +4,4 @@
 target/
 *.nchk
 assets/*.mp4
+scripts/omarchy-runs/

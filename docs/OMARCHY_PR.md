@@ -90,9 +90,8 @@ Use a frozen host launch (not a template engine profile): `nemochonk` is a host 
     "--model-dir",
     "models/nemochonk-nano-siphon-5090-8d90b7b0",
     "--ram-gb",
-    "10",
+    "7.5",
     "--mtp",
-    "--prefetch-ahead",
     "--host",
     "127.0.0.1",
     "--port",
@@ -118,7 +117,7 @@ Use a frozen host launch (not a template engine profile): `nemochonk` is a host 
   "source": "https://github.com/IlyaasK/nemochonk-5070/tree/<FULL_COMMIT_SHA>",
   "setup": "One RTX 5070 12GB (sm_120a, PCIe 5.0 x16), 32GB system RAM, local NVMe SSD. Weights are the text-only Siphon-5090 checkpoint. After downloading weights, build the expert pack on the host: target/release/nemochonk pack models/nemochonk-nano-siphon-5090-8d90b7b0 models/nemochonk-nano-siphon-5090-8d90b7b0/experts.nchk (~26.55 GB, counted in needs.disk_gb). Safety floors: >=1 GiB free VRAM and >=4 GiB MemAvailable at all times.",
   "needs": {
-    "host_ram_gb": 12.0,
+    "host_ram_gb": 10.0,
     "disk_gb": 59.82,
     "fast_storage": "nvme"
   }
@@ -126,7 +125,8 @@ Use a frozen host launch (not a template engine profile): `nemochonk` is a host 
 ```
 
 Notes for reviewers:
-- Replace `needs.host_ram_gb` `12.0` with the measured `host_ram_gb_candidate` from `summary.txt` (rounded up with headroom) before the final gating run. Host `pin()` does **not** include `needs`, but `proof.launch_sha256` hashes the rendered launch including `needs`; keep the launch unchanged after the final gate run as registry rules require.
+- `needs.host_ram_gb` is **10.0** (measured candidates 8.23 / 7.98 GiB plus >1.7 GiB headroom; matches the exact passing launch). Host `pin()` does **not** include `needs`, but `proof.launch_sha256` hashes the rendered launch including `needs`; keep the launch unchanged after the final gate run as registry rules require.
+- The two final passing passes used repo HEAD `52a4c159a77388c10175d486bfe9fed6b9cc85a1` at gate time (captured in `run-info.txt`, `launch.json`, and the resolved launch SHA-256 `a09d289eb4f0404e9770ebeb10332be558c2183282a8f5c1d05e135ce5326f04`). When opening the registry PR from the final commit, replace `<FULL_COMMIT_SHA>` in `install`/`source` with the final commit hash (and re-gate if the launch hash must bind that commit).
 - `--profile-path omarchy-hot_profile.bin` keeps adaptive hotness persistence out of the shared model directory; it is written in the launch working directory.
 - The `install` string above creates a `target/release/nemochonk` symlink so the command is cwd-relative; `scripts/run-omarchy-gates.sh` reproduces this cwd/relative layout privately under `OUT_DIR/run-cwd` without touching the registry checkout.
 - If maintainers prefer `--host 0.0.0.0` for host-launch parity with existing examples, that changes the host `pin()` hash: set `HOST=0.0.0.0` before gating and use the same command in the launch file; keep the endpoint `http://127.0.0.1:8080`.
@@ -192,15 +192,73 @@ Checklist before opening the PR:
 6. If any image digest was added (Docker option), add the approved builder entry to `lab/image_trust.py` if needed and run image trust verification; for `kind: host` no image trust entry is needed.
 7. Open a fork branch and PR against `sybil-solutions/local-ai-registry` with: machine details (RTX 5070, PCIe generation/width, CPU, 32 GB RAM, NVMe, desktop VRAM during runs), recipe/engine/ctx/tps/prefill/VRAM peak/`needs.host_ram_gb` table, measured `summary.txt` peaks, and "what failed" runs with numbers. Confirm `git status` contains only intended registry files + generated outputs + run evidence.
 
-## 7. Local gate run workflow (not yet executed; GPU is busy with nemochonk-builder)
+## 7. Local gate run workflow (EXECUTED — two consecutive 6-gate SAFE passes; final evidence below)
 
-`scripts/run-omarchy-gates.sh` is written and `chmod +x` but **was not run** (zero GPU usage); only `bash -n scripts/run-omarchy-gates.sh` was executed to verify shell syntax. It:
+`scripts/run-omarchy-gates.sh` was executed twice successfully with final defaults `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, `SERVE_FLAGS="--mtp"`; the earlier "not yet executed" note is superseded by the final evidence section below. It:
 
 - Preflights `nvidia-smi`, `curl`, `python3`, `awk`, `timeout`, `du`, registry checkout, model (`tekken.json`, `experts.nchk`), binary, and baseline floors (**free VRAM >= 1024 MiB, MemAvailable >= 4096 MiB**); refuses to start if floors are already below.
 - Builds a private `registry-shadow` under `OUT_DIR` (copies `lab/lab.py` and the card JSON read-only; creates the candidate host launch JSON) and a private `run-cwd` with symlinks `target/release/nemochonk` and `models/nemochonk-nano-siphon-5090-8d90b7b0`, so the canonical launch command/pin matches the registry candidate while the external checkout stays untouched.
-- Starts `nemochonk serve --ctx 131072 --model-dir models/nemochonk-nano-siphon-5090-8d90b7b0 --ram-gb 10 --mtp --prefetch-ahead --host 127.0.0.1 --port 8080 --profile-path omarchy-hot_profile.bin` with `SERVE_LOG` and a background 0.5 s watchdog that samples `/proc/meminfo` `MemAvailable` + `nvidia-smi` memory; on breach it records the reason and sends SIGTERM (then SIGKILL after 2 s) only to the PID it launched.
+- Starts `nemochonk serve --ctx 131072 --model-dir models/nemochonk-nano-siphon-5090-8d90b7b0 --ram-gb 7.5 --mtp --host 127.0.0.1 --port 8080 --profile-path omarchy-hot_profile.bin` with `SERVE_LOG` and a background 0.5 s watchdog that samples `/proc/meminfo` `MemAvailable` + `nvidia-smi` memory; on breach it records the reason and sends SIGTERM (then SIGKILL after 2 s) only to the PID it launched.
 - Waits for `GET /v1/models` (`READY_TIMEOUT_S=300`), then runs `python3 lab/lab.py try <weights> --model nemochonk-nano-siphon-5090 --engine nemochonk-nano-siphon-5090-128k --card rtx-5070-12gb --on endpoint --endpoint http://127.0.0.1:8080 --gpu "RTX 5070"` with full output teed to `gates.log` (`GATES_TIMEOUT_S=5400`).
 - On any exit (normal, gate failure, Ctrl-C/SIGTERM, watchdog kill), the `EXIT` trap stops the watchdog, sends SIGTERM to `nemochonk serve` for its built-in graceful drain (waits `DRAIN_TIMEOUT_S=25`), then SIGKILLs if needed, and writes `summary.txt`: baseline/peak VRAM used, minimum free VRAM/headroom, MemAvailable drop, `host_ram_gb_candidate`, floor verdict, and watchdog status. It preserves `gates.log`, `serve.log`, `memory.csv`, `run-info.txt`, `launch.json`, `recipe.json` (only if gates passed), `gates-evidence.json` + original run filename.
 - Artifacts default to `scripts/omarchy-runs/<UTC timestamp>/`.
 
-After the builder releases the GPU: build release (`cargo build --release`), verify `target/release/nemochonk`, ensure no other server and sufficient free VRAM/RAM, run `scripts/run-omarchy-gates.sh`. If it passes six gates, use `summary.txt` `host_ram_gb_candidate` as the measured `needs.host_ram_gb` (round up with documented headroom), re-run the gate script with that `NEEDS_HOST_RAM_GB` value so the launch/proof hash is consistent, then copy the shadow recipe/launch/run evidence into the registry PR and run `make && make check`.
+After the builder releases the GPU: build release (`cargo build --release`), verify `target/release/nemochonk`, ensure no other server and sufficient free VRAM/RAM, run `scripts/run-omarchy-gates.sh`. The script passed six gates twice consecutively with `NEEDS_HOST_RAM_GB=10.0`; copy the exact recipe/launch/run evidence from the two final run dirs into the registry PR and run `make && make check`.
+
+
+---
+
+## FINAL QUALIFICATION EVIDENCE — 2/2 Omarchy 6-gate SAFE passes
+
+These are the authoritative final numbers for the exact post-GDP-fix binary (`gdp_delta_h3_gate_norm` single-decay fix; 93/93 workspace tests pass, 36/36 `bench_kernels` pass, memcheck/racecheck clean).
+
+### Final launch defaults
+
+- `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, `CTX=131072`, `SERVE_FLAGS="--mtp"` (no `--prefetch-ahead`, no deprecated flags).
+- Canonical command: `target/release/nemochonk serve --ctx 131072 --model-dir models/nemochonk-nano-siphon-5090-8d90b7b0 --ram-gb 7.5 --mtp --host 127.0.0.1 --port 8080 --profile-path omarchy-hot_profile.bin`.
+- Exact generated launch JSON: `scripts/omarchy-runs/20261218T200243Z/launch.json` (also identical in Pass 2). `needs`: `host_ram_gb: 10.0`, `disk_gb: 59.82`, `fast_storage: "nvme"`. `launch_sha256` (both passes): **`a09d289eb4f0404e9770ebeb10332be558c2183282a8f5c1d05e135ce5326f04`**.
+
+### Pass 1 — `scripts/omarchy-runs/20261218T200243Z`
+
+- Gates: `{'load': True, 'chat': True, 'reasoning': True, 'tools': True, 'context': True, 'speed': True}` — **6/6 PASS**.
+- Context gate: `prompt_tokens=87244`, `seconds=363.3`, content **`"58213"`**.
+- Speed gate: `613 tokens / 30.0s` = **20.4 tok/s**; `tokens_total=6419`, `seconds_total=253.5`; counted=`tokenizer`.
+- Prefill: `87244 / 363.3s` = **240 tok/s**.
+- Headroom: VRAM peak 10358 MiB, **min_free 1469 MiB** (`free_headroom_above_floor=445`); MemAvailable before 16081 MiB, **min 7650 MiB**, drop 8431 MiB = **8.23 GiB** (`host_ram_gb_candidate=8.23`); samples 1203; `watchdog_killed=no`; **`floor_verdict=SAFE`**.
+- Chat/reasoning/tools: `"Red, yellow, blue"` (stop); thinking 103 chars, content `"391"`; tool `get_weather({"city":"Paris"})` then code echoed in content `"8770597f"`, stop, no repeat calls.
+- Recipe (519 bytes, exact):
+```json
+{"model":"nemochonk-nano-siphon-5090","weights":"hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf","engine":"nemochonk-nano-siphon-5090-128k@a389b96f2eac","set":{},"card":"rtx-5070-12gb","proof":[{"at":"2026-12-18","on":"owner","gpu":"RTX 5070","launch_sha256":"a09d289eb4f0404e9770ebeb10332be558c2183282a8f5c1d05e135ce5326f04","gates":"load chat reasoning tools context speed","tps":20.4,"prefill":240,"served":"nemochonk-nano-95b-a7b-siphon-5090","log":"sha256:eb5a63d485dbb075"}]}
+```
+- Run evidence file: `rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261218T201325.json` (also `gates-evidence.json`, `gates.log`, `serve.log`, `memory.csv`, `summary.txt`).
+
+### Pass 2 — `scripts/omarchy-runs/20261218T201339Z`
+
+- Gates: all six `True` — **6/6 PASS**, identical launch SHA-256 `a09d289eb4f0404e9770ebeb10332be558c2183282a8f5c1d05e135ce5326f04`.
+- Context gate: `prompt_tokens=87244`, `seconds=355.1`, content **`"58213"`**.
+- Speed gate: `599 tokens / 30.0s` = **20.0 tok/s**; `tokens_total=7287`, `seconds_total=290.7`; counted=`tokenizer`.
+- Prefill: `87244 / 355.1s` = **246 tok/s**.
+- Headroom: VRAM peak 10328 MiB, **min_free 1499 MiB** (`free_headroom_above_floor=475`); MemAvailable before 15789 MiB, **min 7613 MiB**, drop 8176 MiB = **7.98 GiB** (`host_ram_gb_candidate=7.98`); samples 1253; `watchdog_killed=no`; **`floor_verdict=SAFE`**.
+- Chat/reasoning/tools: same passing behavior; reasoning content `"391"`, tool code echoed correctly.
+- Recipe (519 bytes, exact):
+```json
+{"model":"nemochonk-nano-siphon-5090","weights":"hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf","engine":"nemochonk-nano-siphon-5090-128k@a389b96f2eac","set":{},"card":"rtx-5070-12gb","proof":[{"at":"2026-12-18","on":"owner","gpu":"RTX 5070","launch_sha256":"a09d289eb4f0404e9770ebeb10332be558c2183282a8f5c1d05e135ce5326f04","gates":"load chat reasoning tools context speed","tps":20.0,"prefill":246,"served":"nemochonk-nano-95b-a7b-siphon-5090","log":"sha256:878626342078b49f"}]}
+```
+- Run evidence file: `rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261218T202448.json`.
+
+### Copy into `sybil-solutions/local-ai-registry`
+
+1. Add `models.json` model `nemochonk-nano-siphon-5090` and build key `hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf` (`size_gb: 33.26`, format above; text-only vision false).
+2. Add `registry/launches/nemochonk-nano-siphon-5090-128k.json` from `scripts/omarchy-runs/20261218T200243Z/launch.json` (uses `--ram-gb 7.5 --mtp`, `needs.host_ram_gb: 10.0`, `disk_gb: 59.82`, `fast_storage: "nvme"`). Replace the gated `install`/`source` commit pin `52a4c159a77388c10175d486bfe9fed6b9cc85a1` with the final repo commit hash if publishing from the final commit (keep the launch unchanged after the final registry gating run; if the commit pin changes, re-run `scripts/run-omarchy-gates.sh` so the launch SHA and proof match that commit).
+3. Add `registry/recipes/nvidia/rtx-5070-12gb/nemochonk-nano-siphon-5090.nemochonk.128k.json` using the compact 519-byte recipe above (one proof entry; both pass recipes are 519 B and <=1024 B). Copy the matching run evidence JSON from the shadow `lab/runs/` (same basename and `sha256` prefix as `proof.log`) into `lab/runs/`.
+4. Run `make && make check` in the registry checkout (regenerate `dist/catalog.json`, `plugin/v{2,3}/recipes.json`, etc.), confirm all unit tests and recipe checks pass; host launch appears in catalog/SDK and is excluded from plugin exports as intended.
+
+### Final hill-climb medians (exact post-GDP-fix binary)
+
+| Config | Aggregate decode median | Prompt 1/2 medians | Prefill median | Total median | MTP accept |
+|---|---:|---:|---:|---:|---:|
+| `--ram-gb 10` plain | **42.18 tok/s** | 42.16 / 43.24 | 60.24 | 6.73 s | — |
+| `--ram-gb 10 --mtp` | **49.81 tok/s** | 46.16 / 54.98 | 59.75 | 5.88 s | **56.1%** (148/264) |
+| `--ram-gb auto --mtp` | **54.06 tok/s** | 49.07 / 61.48 median, 63.21 peak | 67.96 | 5.38 s | **56.1%** (148/264) |
+
+Long context (`--ram-gb 10 --mtp --ctx 131072`): 4K prompt prefill 491.54 tok/s / decode 34.67 tok/s / accept 42.3%; 32K (32,556 tokens) prefill 465.91 tok/s / decode 31.74 tok/s / accept 45.7%. Gate speed ~20 tok/s reflects `--ram-gb 7.5` + bumped 1.45 GiB VRAM reserve/less hot cache immediately after 87K context + client-side SSE tokenizer measurement, vs 32.18 tok/s warm stochastic story verify at temp 0.8.

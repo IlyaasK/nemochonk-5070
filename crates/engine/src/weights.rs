@@ -2,7 +2,7 @@
 //! routed-expert arena loader.
 
 use crate::ops::{EResult, Gpu};
-use nemochonk_cuda::{DeviceBuf, Event, PinnedBuf};
+use nemochonk_cuda::{DeviceBuf, Event, PinnedBuf, Stream};
 use nemochonk_model::config::{
     Config, ExpertFormat, FfnKind, MixerKind, MoEBlock,
 };
@@ -153,7 +153,15 @@ pub struct ModelWeights {
     pub mtp: MtpWeights,
     pub output: Int8Linear,
     pub readout: WideNorm,
-    pub tok_embeddings: PinnedBuf,
+    // File-backed mmap owner for tok_embeddings.weight (page-cache reclaimable
+    // instead of a 1.5 GiB permanently pinned host copy). The tensor base
+    // pointer is cached once; rows are copied into a small pinned staging
+    // buffer before async H2D so the DMA engine never reads pageable pages.
+    #[allow(dead_code)]
+    embed_ckpt: Checkpoint,
+    tok_embed_base: usize,
+    embed_stage: PinnedBuf,
+    embed_event: Event,
     pub tok_rows: usize,
     pub tok_dim: usize,
     pub mtp_experts: Option<DeviceBuf>,
@@ -169,7 +177,39 @@ impl ModelWeights {
             return Err(format!("token id {tok} out of embedding range").into());
         }
         let off = t * self.tok_dim * 2;
-        Ok(unsafe { self.tok_embeddings.as_ptr().add(off) })
+        Ok((self.tok_embed_base + off) as *const u8)
+    }
+
+    /// Stage token rows through a reusable pinned buffer, then issue one
+    /// stream-ordered async H2D copy. Waits only on the previous embedding
+    /// staging copy (tiny), never on the full compute stream.
+    pub fn gather_embed(
+        &self,
+        gpu: &Gpu,
+        tokens: &[u32],
+        dst: u64,
+        stream: &Stream,
+    ) -> EResult<()> {
+        let row_bytes = self.tok_row_bytes();
+        let total = tokens.len() * row_bytes;
+        if total > self.embed_stage.len() {
+            return Err("embedding gather exceeds pinned staging buffer".into());
+        }
+        self.embed_event.synchronize()?;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let t = tok as usize;
+            if t >= self.tok_rows {
+                return Err(format!("token id {tok} out of embedding range").into());
+            }
+            let src_ptr = (self.tok_embed_base + t * row_bytes) as *const u8;
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, row_bytes) };
+            self.embed_stage.write_bytes(i * row_bytes, src)?;
+        }
+        if total > 0 {
+            gpu.h2d(dst, &self.embed_stage.as_slice()[..total], stream)?;
+            self.embed_event.record(stream)?;
+        }
+        Ok(())
     }
     pub fn mtp_record_ptr(&self, expert: usize) -> EResult<u64> {
         let buf = self
@@ -384,20 +424,19 @@ impl ModelWeights {
         staging.finish(gpu)?;
         drop(staging);
 
-        // Pinned host token embeddings.
-        let tok_view = ckpt.tensor("tok_embeddings.weight")?;
+        // File-backed token embeddings: keep a private mmap owner instead of a
+        // 1.5 GiB pinned host copy (pages remain reclaimable for desktop SAFE
+        // host-RAM headroom; only touched token rows fault in).
+        let embed_ckpt = Checkpoint::open(&ckpt.root)?;
+        let tok_view = embed_ckpt.tensor("tok_embeddings.weight")?;
         if tok_view.dtype != Dtype::Bf16 || tok_view.shape != [262144, 3072] {
             return Err("unexpected tok_embeddings layout".into());
         }
-        let tok_bytes = tok_view.data.len();
-        let mut tok_embeddings = PinnedBuf::alloc(tok_bytes)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                tok_view.data.as_ptr(),
-                tok_embeddings.as_mut_ptr(),
-                tok_bytes,
-            );
-        }
+        let tok_embed_base = tok_view.data.as_ptr() as usize;
+        // Engine clamps prefill chunk rows to <= 256; m_cap * 3072 * 2 = 1.5 MiB.
+        let embed_stage = PinnedBuf::alloc(256 * 3072 * 2)?;
+        let embed_event = Event::new()?;
+        embed_event.record(&gpu.compute)?;
 
         let tm = TensorMap { map: &tensors };
         let mut blocks = Vec::with_capacity(40);
@@ -548,7 +587,10 @@ impl ModelWeights {
             mtp,
             output,
             readout,
-            tok_embeddings,
+            embed_ckpt,
+            tok_embed_base,
+            embed_stage,
+            embed_event,
             tok_rows: 262144,
             tok_dim: 3072,
             mtp_experts: None,

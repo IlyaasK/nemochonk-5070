@@ -21,7 +21,7 @@
 #   REGISTRY=$HOME/workspace/github.com/sybil-solutions/local-ai-registry
 #   MODEL_DIR=$HOME/models/nemochonk-nano-siphon-5090-8d90b7b0
 #   NEMOCHONK_BIN=$REPO_ROOT/target/release/nemochonk
-#   PORT=8080 HOST=127.0.0.1 CTX=131072 RAM_GB=10 SERVE_FLAGS="--mtp --prefetch-ahead"
+#   PORT=8080 HOST=127.0.0.1 CTX=131072 RAM_GB=7.5 SERVE_FLAGS="--mtp"
 #   OUT_DIR=$REPO_ROOT/scripts/omarchy-runs/<utc timestamp>
 #   MIN_VRAM_FREE_MIB=1024 MIN_MEM_AVAILABLE_MIB=4096
 #   READY_TIMEOUT_S=300 GATES_TIMEOUT_S=5400 DRAIN_TIMEOUT_S=25 WATCHDOG_INTERVAL_S=0.5
@@ -31,7 +31,7 @@
 #   WEIGHTS=hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf
 #   MODEL_REL=models/nemochonk-nano-siphon-5090-8d90b7b0 BIN_REL=target/release/nemochonk
 #   PROFILE_REL=omarchy-hot_profile.bin
-#   NEEDS_HOST_RAM_GB=12.0 NEEDS_DISK_GB=59.82 (update from this script's measured drop/disk before PR)
+#   NEEDS_HOST_RAM_GB=10.0 NEEDS_DISK_GB=59.82 (update from this script's measured drop/disk before PR)
 #   ALLOW_OTHER_GPU_PROCS=0
 #
 # Exit: 0 = all six gates passed and no safety-floor breach; nonzero otherwise (see OUT_DIR/summary.txt).
@@ -48,8 +48,8 @@ PORT="${PORT:-8080}"
 HOST="${HOST:-127.0.0.1}"
 ENDPOINT="${ENDPOINT:-http://127.0.0.1:${PORT}}"
 CTX="${CTX:-131072}"
-RAM_GB="${RAM_GB:-10}"
-SERVE_FLAGS="${SERVE_FLAGS:---mtp --prefetch-ahead}"
+RAM_GB="${RAM_GB:-7.5}"
+SERVE_FLAGS="${SERVE_FLAGS:---mtp}"
 PROFILE_REL="${PROFILE_REL:-omarchy-hot_profile.bin}"
 MODEL_REL="${MODEL_REL:-models/nemochonk-nano-siphon-5090-8d90b7b0}"
 BIN_REL="${BIN_REL:-target/release/nemochonk}"
@@ -70,7 +70,7 @@ GATES_TIMEOUT_S="${GATES_TIMEOUT_S:-5400}"
 DRAIN_TIMEOUT_S="${DRAIN_TIMEOUT_S:-25}"
 ALLOW_OTHER_GPU_PROCS="${ALLOW_OTHER_GPU_PROCS:-0}"
 
-NEEDS_HOST_RAM_GB="${NEEDS_HOST_RAM_GB:-12.0}"
+NEEDS_HOST_RAM_GB="${NEEDS_HOST_RAM_GB:-10.0}"
 NEEDS_DISK_GB="${NEEDS_DISK_GB:-59.82}"
 REPO_COMMIT="${REPO_COMMIT:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
 LAUNCH_INSTALL="${LAUNCH_INSTALL:-git clone https://github.com/IlyaasK/nemochonk-5070 nemochonk-repo && git -C nemochonk-repo checkout ${REPO_COMMIT} && cargo build --release --manifest-path nemochonk-repo/Cargo.toml && mkdir -p target/release && ln -sf ../../nemochonk-repo/target/release/nemochonk target/release/nemochonk}"
@@ -137,6 +137,10 @@ summarize_memory() {
     } | tee "$OUT_DIR/summary.txt"
 }
 
+find_server_pids() {
+    pgrep -f "(^|/)nemochonk serve .*--port ${PORT}( |$)" 2>/dev/null || true
+}
+
 cleanup() {
     [ "${CLEANED:-0}" = 1 ] && return 0
     CLEANED=1
@@ -145,20 +149,37 @@ cleanup() {
         kill "$WD_PID" 2>/dev/null || true
         wait "$WD_PID" 2>/dev/null || true
     fi
-    if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        echo "[omarchy-gates] draining nemochonk serve (pid $SERVER_PID) with SIGTERM..." >&2
-        kill -TERM "$SERVER_PID" 2>/dev/null || true
+    # Always resolve actual /proc pids by command pattern; the shell's `$!` can
+    # be a virtualized job id in some sandboxes and miss the real server.
+    local pids
+    pids="$(find_server_pids)"
+    local uniq
+    uniq="$(printf '%s\n' $pids | sort -u | sed '/^$/d')"
+    if [ -n "$uniq" ]; then
+        echo "[omarchy-gates] draining nemochonk serve (pid(s) $(echo $uniq)) with SIGTERM..." >&2
+        for p in $uniq; do
+            kill -TERM "$p" 2>/dev/null || true
+        done
         local ticks=0
         local max_ticks=$(( ${DRAIN_TIMEOUT_S:-25} * 10 ))
-        while kill -0 "$SERVER_PID" 2>/dev/null && [ "$ticks" -lt "$max_ticks" ]; do
+        while [ "$ticks" -lt "$max_ticks" ]; do
+            local left=""
+            for p in $uniq; do
+                if kill -0 "$p" 2>/dev/null; then left="$left $p"; fi
+            done
+            [ -z "$left" ] && break
             sleep 0.1
             ticks=$((ticks + 1))
         done
-        if kill -0 "$SERVER_PID" 2>/dev/null; then
-            echo "[omarchy-gates] drain timeout (${DRAIN_TIMEOUT_S:-25}s); SIGKILL pid $SERVER_PID" >&2
-            kill -KILL "$SERVER_PID" 2>/dev/null || true
+        for p in $uniq; do
+            if kill -0 "$p" 2>/dev/null; then
+                echo "[omarchy-gates] drain timeout (${DRAIN_TIMEOUT_S:-25}s); SIGKILL pid $p" >&2
+                kill -KILL "$p" 2>/dev/null || true
+            fi
+        done
+        if [ -n "${SERVER_PID:-}" ]; then
+            wait "$SERVER_PID" 2>/dev/null || true
         fi
-        wait "$SERVER_PID" 2>/dev/null || true
         SERVER_PID=""
     fi
     summarize_memory || true
@@ -262,7 +283,7 @@ launch = {
     "id": engine_id,
     "kind": "host",
     "engine": engine_kind,
-    "about": "NemoChonk-Nano-95B-A7B-Siphon-5090 (text-only AbsVQ-4D/8D + INT8 dense base + MXFP4 W1 on blocks 13/14, embedded MTP) on one RTX 5070 12GB: 3-tier VRAM / pinned DDR5 / io_uring O_DIRECT NVMe expert store with a fixed VRAM slot indirection table, layer-ahead prefetch, Rust Tekken/Mistral-5 server.",
+    "about": "NemoChonk-Nano-95B-A7B-Siphon-5090 (text-only AbsVQ-4D/8D + INT8 dense base + MXFP4 W1 on blocks 13/14, embedded MTP) on one RTX 5070 12GB: 3-tier VRAM / pinned DDR5 / io_uring O_DIRECT NVMe expert store with a fixed VRAM slot indirection table, wave-streamed grouped prefill MoE, batched FP8 DSA indexer, split-MQA, embedded MTP, Rust Tekken/Mistral-5 server.",
     "command": cmd,
     "install": install,
     "env": {},
@@ -321,6 +342,16 @@ echo "[omarchy-gates] starting: (cd $WORKDIR && ${CMD[*]})"
     exec "${CMD[@]}"
 ) > "$SERVE_LOG" 2>&1 &
 SERVER_PID=$!
+# Resolve the real listening server pid for watchdog and cleanup (in some
+# sandboxes `$!` is a virtualized job id that does not map to /proc).
+for _i in $(seq 1 50); do
+    real_pid="$(find_server_pids | head -n 1 || true)"
+    if [ -n "$real_pid" ]; then
+        SERVER_PID="$real_pid"
+        break
+    fi
+    sleep 0.1
+done
 echo "[omarchy-gates] server pid $SERVER_PID; log: $SERVE_LOG"
 
 (

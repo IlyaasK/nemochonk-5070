@@ -214,3 +214,220 @@ extern "C" __global__ void gpu_sample_top_p_kernel(
         *out_token = (chosen >= 0) ? (uint32_t)chosen : 0u;
     }
 }
+
+// ---------------------------------------------------------------------------
+// GPU-resident stochastic speculative MTP helpers (lossless)
+// ---------------------------------------------------------------------------
+
+struct SpecResult {
+    int32_t accepted;
+    uint32_t next_tok;
+};
+
+__device__ __forceinline__ void compute_norm_probs_256(
+    const float* __restrict__ logits,
+    float* __restrict__ probs,
+    int n,
+    float temperature,
+    float top_p,
+    ArgMax* sarr,
+    float* red,
+    uint32_t* threshold_sh,
+    float* total_sh) {
+    int tid = threadIdx.x;
+    if (temperature <= 0.0f || top_p <= 0.0f) {
+        ArgMax best = block_argmax_256(logits, n, sarr);
+        for (int i = tid; i < n; i += 256) probs[i] = 0.0f;
+        __syncthreads();
+        if (tid == 0 && best.idx >= 0) probs[best.idx] = 1.0f;
+        __syncthreads();
+        return;
+    }
+    float lmax = -INFINITY;
+    for (int i = tid; i < n; i += 256) lmax = fmaxf(lmax, logits[i]);
+    lmax = block_max_256(lmax, red);
+    float max_scaled = lmax / temperature;
+    float local_sum = 0.0f;
+    for (int i = tid; i < n; i += 256) {
+        float w = expf(logits[i] / temperature - max_scaled);
+        probs[i] = w;
+        local_sum += w;
+    }
+    float S = block_sum_256(local_sum, red);
+    bool use_all = (top_p >= 1.0f);
+    uint32_t lo = 0u, hi = 0xffffffffu;
+    if (!use_all) {
+        float target = top_p * S;
+        while (lo < hi) {
+            uint32_t mid = (uint32_t)(((uint64_t)lo + (uint64_t)hi + 1ull) >> 1);
+            float mass = 0.0f;
+            for (int i = tid; i < n; i += 256) {
+                float w = probs[i];
+                uint32_t bits = __float_as_uint(w);
+                if (bits >= mid) mass += w;
+            }
+            mass = block_sum_256(mass, red);
+            if (mass >= target) lo = mid;
+            else hi = mid - 1u;
+        }
+    }
+    uint32_t threshold = use_all ? 0u : lo;
+    if (tid == 0) {
+        float tm = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            float w = probs[i];
+            if (use_all || __float_as_uint(w) >= threshold) tm += w;
+        }
+        *total_sh = tm;
+    }
+    __syncthreads();
+    float tm = *total_sh;
+    for (int i = tid; i < n; i += 256) {
+        float w = probs[i];
+        probs[i] = (use_all || __float_as_uint(w) >= threshold)
+                       ? (tm > 0.0f ? w / tm : 0.0f)
+                       : 0.0f;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int sample_probs_thread0(
+    const float* __restrict__ probs,
+    int n,
+    uint64_t seed,
+    uint64_t counter) {
+    float total = 0.0f;
+    for (int i = 0; i < n; ++i) total += probs[i];
+    uint4 rnd = philox4x32_10((uint32_t)counter, (uint32_t)(counter >> 32),
+                              (uint32_t)seed, (uint32_t)(seed >> 32));
+    float u = (float)(rnd.x >> 8) * (1.0f / 16777216.0f);
+    float target = u * total;
+    float cum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float w = probs[i];
+        if (w == 0.0f) continue;
+        cum += w;
+        if (cum > target) return i;
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        if (probs[i] > 0.0f) return i;
+    }
+    return 0;
+}
+
+// Normalized distribution matching gpu_sample_top_p_kernel's temperature,
+// top-p threshold (exact float-bit tie semantics), and exp scaling.
+extern "C" __global__ void gpu_logits_to_probs_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ probs,
+    int n,
+    float temperature,
+    float top_p) {
+    __shared__ ArgMax sarr[8];
+    __shared__ float red[8];
+    __shared__ uint32_t threshold_sh;
+    __shared__ float total_sh;
+    compute_norm_probs_256(logits, probs, n, temperature, top_p, sarr, red,
+                           &threshold_sh, &total_sh);
+}
+
+// Sample one token from a normalized distribution using Philox.
+extern "C" __global__ void gpu_sample_from_probs_kernel(
+    const float* __restrict__ probs,
+    int n,
+    uint64_t seed,
+    uint64_t counter,
+    uint32_t* __restrict__ out_token) {
+    if (threadIdx.x == 0) {
+        *out_token = (uint32_t)sample_probs_thread0(probs, n, seed, counter);
+    }
+}
+
+// Lossless speculative verification over k draft distributions:
+// - Each draft token i is accepted with probability min(1, p_i[d_i]/q_i[d_i]).
+// - On first rejection, sample from normalized max(0, p_i - q_i), falling
+//   back to p_i if the residual has zero mass.
+// - If all k are accepted, sample the bonus token from p_k.
+// Independent RNG streams: accept_i uses (seed ^ ACCEPT_TAG, round*4+i),
+// residual uses (seed ^ RESIDUAL_TAG, round), bonus uses (seed ^ BONUS_TAG,
+// round). Draft sampling is caller-keyed with seed ^ DRAFT_TAG and a separate
+// draft counter. No (key, counter) tuple is ever reused.
+extern "C" __global__ void gpu_spec_verify_kernel(
+    const float* __restrict__ logits_rows,
+    const float* __restrict__ draft_probs,
+    int draft0,
+    int draft1,
+    int draft2,
+    int k,
+    int n,
+    float temperature,
+    float top_p,
+    uint64_t seed,
+    uint64_t round_counter,
+    float* __restrict__ probs_ws,
+    SpecResult* __restrict__ out) {
+    __shared__ ArgMax sarr[8];
+    __shared__ float red[8];
+    __shared__ uint32_t threshold_sh;
+    __shared__ float total_sh;
+    __shared__ int accepted_sh;
+    int tid = threadIdx.x;
+    int drafts[3] = {draft0, draft1, draft2};
+    for (int i = 0; i < k; ++i) {
+        compute_norm_probs_256(logits_rows + (size_t)i * n, probs_ws, n,
+                               temperature, top_p, sarr, red, &threshold_sh,
+                               &total_sh);
+        if (tid == 0) {
+            int d = drafts[i];
+            const float* q = draft_probs + (size_t)i * n;
+            float pd = probs_ws[d];
+            float qd = q[d];
+            uint64_t key = seed ^ 0x4143434550543030ULL; // ACCEPT_TAG
+            uint64_t ctr = round_counter * 4ull + (uint64_t)i;
+            uint4 rnd = philox4x32_10((uint32_t)ctr, (uint32_t)(ctr >> 32),
+                                      (uint32_t)key, (uint32_t)(key >> 32));
+            float u = (float)(rnd.x >> 8) * (1.0f / 16777216.0f);
+            if (pd <= 0.0f) {
+                accepted_sh = 0;
+            } else {
+                float ratio = (qd > 0.0f) ? fminf(1.0f, pd / qd) : 1.0f;
+                accepted_sh = (u < ratio) ? 1 : 0;
+            }
+        }
+        __syncthreads();
+        if (!accepted_sh) {
+            const float* q = draft_probs + (size_t)i * n;
+            float local = 0.0f;
+            for (int j = tid; j < n; j += 256) {
+                float r = fmaxf(0.0f, probs_ws[j] - q[j]);
+                local += r;
+            }
+            float rsum = block_sum_256(local, red);
+            if (rsum > 0.0f) {
+                for (int j = tid; j < n; j += 256) {
+                    float r = fmaxf(0.0f, probs_ws[j] - q[j]);
+                    probs_ws[j] = r / rsum;
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                uint64_t key = seed ^ 0x524553494455414CULL; // RESIDUAL_TAG
+                uint32_t tok = (uint32_t)sample_probs_thread0(
+                    probs_ws, n, key, round_counter);
+                out->accepted = i;
+                out->next_tok = tok;
+            }
+            return;
+        }
+    }
+    compute_norm_probs_256(logits_rows + (size_t)k * n, probs_ws, n,
+                           temperature, top_p, sarr, red, &threshold_sh,
+                           &total_sh);
+    if (tid == 0) {
+        uint64_t key = seed ^ 0x424F4E5553544F4BULL; // BONUS_TAG
+        uint32_t tok = (uint32_t)sample_probs_thread0(
+            probs_ws, n, key, round_counter);
+        out->accepted = k;
+        out->next_tok = tok;
+    }
+}

@@ -577,8 +577,9 @@ fn build_generation_plan(
         ));
     }
     let remaining = max_ctx - prompt_len;
-    let default_max = remaining.min(4096);
-    let requested_max = parsed.max_tokens.unwrap_or(default_max);
+    // Match OpenAI/vLLM: an omitted max_tokens may use all remaining context
+    // instead of silently truncating long reasoning at 4096 tokens.
+    let requested_max = parsed.max_tokens.unwrap_or(remaining);
     let effective_max = requested_max.min(remaining).max(1);
     let forwarded_choice = match parsed.tool_choice {
         Some(ToolChoice::None) => Some(ToolChoice::None),
