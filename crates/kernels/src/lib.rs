@@ -756,7 +756,7 @@ impl Kernels {
             &self.m_dense,
             name,
             (ceil_div(n, 32), ceil_div(m, 32), 1),
-            (256, 1, 1),
+            (128, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;
@@ -823,13 +823,12 @@ impl Kernels {
         a.push_i32(m as i32);
         a.push_i32(n as i32);
         a.push_i32(k as i32);
-        self.run(
-            &self.m_dense,
-            name,
-            (ceil_div(n, 32), ceil_div(m, 32), 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
+        let (name, grid, threads) = if name == "bf16_gemm_f32_kernel" && k == 3072 && n <= 96 {
+            ("bf16_gemm_narrow_f32_kernel", (ceil_div(n, 8), ceil_div(m, 16), 1), 256)
+        } else {
+            (name, (ceil_div(n, 32), ceil_div(m, 32), 1), 128)
+        };
+        self.run(&self.m_dense, name, grid, (threads, 1, 1), &mut a)?;
         self.stream.synchronize()?;
         Ok(out)
     }

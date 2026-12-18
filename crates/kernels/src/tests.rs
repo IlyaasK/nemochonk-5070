@@ -680,6 +680,66 @@ fn norm_resid_kernels_match_cpu() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn dense_bf16_prefill_matches_cpu() {
+    let (_g, gpu) = with_gpu();
+    let k = 3072;
+    let w = rand_bf16_vec(810, 512 * k, 0.25);
+    let x = rand_bf16_vec(811, 256 * k, 0.5);
+    // Smaller problems are prefixes of this matrix product, not prefixes
+    // of the flattened output (each has a different leading dimension).
+    let reference = ref_bf16_linear(&w, &x, 256, 512, k);
+    for m in [16, 64, 256] {
+        for n in [4, 24, 72, 128, 512] {
+            let got = gpu.bf16_gemm_f32(&w[..n * k], &x[..m * k], m, n, k).unwrap();
+            let expect: Vec<_> = reference.chunks_exact(512).take(m)
+                .flat_map(|row| row[..n].iter().copied()).collect();
+            assert!(got.iter().all(|v| v.is_finite()));
+            check_close_f32(&format!("bf16_gemm_f32 {m}x{n}"), &got, &expect, 2e-3);
+        }
+    }
+
+    // Exercise partial MMA rows/columns and values outside FP16 range.
+    for (m, n, k) in [(19, 23, 3072), (33, 97, 3072), (17, 15, 64), (31, 9, 67)] {
+        let w = vec![f32_to_bf16_bits(2.0f32.powi(-30)); n * k];
+        let x = vec![f32_to_bf16_bits(2.0f32.powi(30)); m * k];
+        let got = gpu.bf16_gemm_f32(&w, &x, m, n, k).unwrap();
+        assert_eq!(got, vec![k as f32; m * n]);
+    }
+}
+
+#[test]
+fn dense_int8_prefill_tiles_and_four_token_decode() {
+    let (_g, gpu) = with_gpu();
+    let mut rng = Rng::new(812);
+    // 2, 13, 32 and 38 nominal 64x64 tiles cover both sliced-K wave
+    // intervals, half tiles and full tiles, including partial M and N.
+    for (m, n, k) in [
+        (37, 67, 3072), (35, 777, 3072), (65, 963, 3072), (65, 1153, 3072),
+        (33, 71, 768), (19, 17, 12288), (31, 65, 64), (19, 23, 131),
+    ] {
+        let w: Vec<i8> = (0..n * k).map(|_| rng.u8() as i8).collect();
+        let scales = rand_f32_vec(813, n, 0.02);
+        // Integral inputs keep every intermediate exact, even with split K.
+        let x: Vec<_> = (0..m * k).map(|_| f32_to_bf16_bits(rng.range(-4, 5) as f32)).collect();
+        let expect = ref_int8_linear(&w, &scales, &x, m, n, k);
+        let got = gpu.int8_gemm_f32(&w, &scales, &x, m, n, k).unwrap();
+        assert_eq!(got, expect, "INT8 F32 {m}x{n}x{k}");
+        let got = gpu.int8_gemm_bf16(&w, &scales, &x, m, n, k).unwrap();
+        let rounded: Vec<_> = expect.iter().copied().map(f32_to_bf16_bits).collect();
+        assert_eq!(got, rounded, "INT8 BF16 {m}x{n}x{k}");
+        if k == 3072 {
+            for rows in [1, 4] {
+                let xf = &x[..rows * k];
+                let got = gpu.int8_gemv_f32(&w, &scales, xf, rows, n, k).unwrap();
+                let got_bf = gpu.int8_gemv_bf16(&w, &scales, xf, rows, n, k).unwrap();
+                assert_eq!(got, expect[..rows * n]);
+                assert_eq!(got_bf, rounded[..rows * n]);
+            }
+        }
+    }
+}
+
+#[test]
 fn dense_int8_kernels_match_cpu_and_real_lm_head() {
     let (_g, k) = with_gpu();
     let dir = ckpt_dir();

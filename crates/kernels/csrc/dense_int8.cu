@@ -9,7 +9,9 @@ __device__ __forceinline__ void store_output(float* out, float v) {
 }
 
 __device__ __forceinline__ void store_output(uint16_t* out, float v) {
-    *out = f32_to_bf16_bits_dev(v);
+    uint16_t bits;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(v));
+    *out = bits;
 }
 
 __device__ __forceinline__ float as_float(int8_t v) { return float(v); }
@@ -107,19 +109,6 @@ __device__ __forceinline__ void gemv(const W* w, const float* scales, const uint
     }
 }
 
-// Limit register use to allow four 256-thread CTAs per SM.
-extern "C" __global__ void __launch_bounds__(256, 4)
-int8_gemv_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
-                      uint16_t* out, int M, int N, int K) {
-    gemv(w, scales, x, out, M, N, K);
-}
-
-extern "C" __global__ void __launch_bounds__(256, 4)
-int8_gemv_f32_kernel(const int8_t* w, const float* scales, const uint16_t* x,
-                     float* out, int M, int N, int K) {
-    gemv(w, scales, x, out, M, N, K);
-}
-
 extern "C" __global__ void bf16_gemv_bf16_kernel(const uint16_t* w, const uint16_t* x,
                                                  uint16_t* out, int M, int N, int K) {
     gemv(w, nullptr, x, out, M, N, K);
@@ -131,7 +120,7 @@ extern "C" __global__ void bf16_gemv_f32_kernel(const uint16_t* w, const uint16_
 }
 
 // ---------------------------------------------------------------------------
-// INT8 GEMM. Eight warps per CTA with FP32 accumulation.
+// Tensor Core linears. All products accumulate in FP32.
 // ---------------------------------------------------------------------------
 
 // For a two's complement byte b, the desired integer is (b & 127) - (b & 128).
@@ -157,16 +146,94 @@ __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1,
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-struct alignas(16) DenseTile {
-    uint16_t x[64][64];
-    int8_t w[64][64];
-};
+__device__ __forceinline__ bool aligned16(const void* a, const void* b) {
+    return (((uintptr_t)a | (uintptr_t)b) & 15) == 0;
+}
 
-// Skew 16-element chunks so each shared load visits all 32 banks.
-// The 128-byte transactions cover four BF16 rows or eight INT8 rows.
-__device__ __forceinline__ int x_col(int r, int k) { return k ^ ((r & 3) << 4); }
-__device__ __forceinline__ int w_col(int r, int k) {
-    return k ^ ((r & 2) << 4) ^ ((r & 4) << 2);
+// One 16x8 MMA tile per CTA, with eight disjoint K slices. No global partial
+// buffer or atomics. Put the longer output axis on the m16 operand: tokens
+// for BF16 gate/decay and channels for four-token INT8 decode.
+template <class A, class Out>
+__device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
+                                           const float* scales, Out* out, int M, int N) {
+    constexpr bool quant = sizeof(A) == 1;
+    constexpr int K = 3072;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int group = lane / 4, pair = lane % 4;
+    int row = (quant ? blockIdx.x : blockIdx.y) * 16 + group;
+    int col = quant ? group % 4 : blockIdx.x * 8 + group;
+    int rows = quant ? N : M, cols = quant ? M : N;
+    const A* a0 = a + (size_t)min(row, rows - 1) * K + pair * 8;
+    const A* a1 = a + (size_t)min(row + 8, rows - 1) * K + pair * 8;
+    b += (size_t)min(col, cols - 1) * K + pair * 8;
+    float acc[4] = {};
+    #pragma unroll (quant ? 2 : 3)
+    for (int k = warp * 32; k < K; k += 8 * 32) {
+        uint4 v = *reinterpret_cast<const uint4*>(b + k);
+        if constexpr (quant) {
+            uint2 u = *reinterpret_cast<const uint2*>(a0 + k);
+            uint2 w = *reinterpret_cast<const uint2*>(a1 + k);
+            mma_bf16(acc, int8_pair<0>(u.x), int8_pair<0>(w.x),
+                     int8_pair<2>(u.x), int8_pair<2>(w.x), v.x, v.y);
+            mma_bf16(acc, int8_pair<0>(u.y), int8_pair<0>(w.y),
+                     int8_pair<2>(u.y), int8_pair<2>(w.y), v.z, v.w);
+        } else {
+            uint4 u = *reinterpret_cast<const uint4*>(a0 + k);
+            uint4 w = *reinterpret_cast<const uint4*>(a1 + k);
+            mma_bf16(acc, u.x, w.x, u.y, w.y, v.x, v.y);
+            mma_bf16(acc, u.z, w.z, u.w, w.w, v.z, v.w);
+        }
+    }
+    __shared__ float4 partial[8][32];
+    partial[warp][lane] = {acc[0], acc[1], acc[2], acc[3]};
+    __syncthreads();
+    if (warp != 0) return;
+    #pragma unroll
+    for (int s = 1; s < 8; ++s) {
+        float4 v = partial[s][lane];
+        acc[0] += v.x;
+        acc[1] += v.y;
+        acc[2] += v.z;
+        acc[3] += v.w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int r = row + 8 * i;
+        if (r >= rows) continue;
+        float scale = quant ? scales[r] : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int c = (quant ? 0 : blockIdx.x * 8) + pair * 2 + j;
+            if (c < cols) {
+                size_t idx = quant ? (size_t)c * N + r : (size_t)r * N + c;
+                store_output(out + idx, acc[2 * i + j] * scale);
+            }
+        }
+    }
+}
+
+template <class Out>
+__device__ __forceinline__ void int8_gemv(const int8_t* w, const float* scales,
+                                          const uint16_t* x, Out* out, int M, int N, int K) {
+    // Keep the streaming warp-per-channel kernel for the LM head. The legacy
+    // grid has eight channels per CTA, twice as many CTAs as narrow_mma needs.
+    if (M == 4 && K == 3072 && N < 16384 && aligned16(w, x)) {
+        if (blockIdx.x * 16 < N) narrow_mma(w, x, scales, out, M, N);
+    } else {
+        gemv(w, scales, x, out, M, N, K);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+int8_gemv_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                      uint16_t* out, int M, int N, int K) {
+    int8_gemv(w, scales, x, out, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+int8_gemv_f32_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                     float* out, int M, int N, int K) {
+    int8_gemv(w, scales, x, out, M, N, K);
 }
 
 __device__ __forceinline__ void copy_async(void* dst, const void* src) {
@@ -175,106 +242,175 @@ __device__ __forceinline__ void copy_async(void* dst, const void* src) {
                  :: "r"(addr), "l"(src) : "memory");
 }
 
-// Hoist row clamping and address calculations out of the main loop.
-struct TileSource {
-    const int8_t* w;
-    const uint16_t* x0;
-    const uint16_t* x1;
-};
-
-template<bool Aligned>
-__device__ __forceinline__ void stage_tile(DenseTile& tile, TileSource src, int K, int k0) {
-    int tid = threadIdx.x;
-    int n = tid / 4, wk = (tid & 3) * 16;
-    int m = tid / 8, xk = (tid & 7) * 8;
-    if constexpr (Aligned) {
-        copy_async(&tile.w[n][w_col(n, wk)], src.w + k0 + wk);
-        copy_async(&tile.x[m][x_col(m, xk)], src.x0 + k0 + xk);
-        copy_async(&tile.x[m + 32][x_col(m, xk)], src.x1 + k0 + xk);
-    } else {
-        // Match the async mapping, zero-padding the final K tile.
-        #pragma unroll 1
-        for (int k = wk; k < wk + 16; ++k)
-            tile.w[n][w_col(n, k)] = k0 + k < K ? src.w[k0 + k] : 0;
-        #pragma unroll 1
-        for (int k = xk; k < xk + 8; ++k) {
-            tile.x[m][x_col(m, k)] = k0 + k < K ? src.x0[k0 + k] : 0;
-            tile.x[m + 32][x_col(m, k)] = k0 + k < K ? src.x1[k0 + k] : 0;
-        }
-    }
+__device__ __forceinline__ void commit_stage() {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template <class Out, bool Aligned>
-__device__ __forceinline__ void int8_gemm_impl(DenseTile* tiles,
-                                               const int8_t* __restrict__ w,
-                                               const float* __restrict__ scales,
-                                               const uint16_t* __restrict__ x,
-                                               Out* __restrict__ out,
-                                               int M, int N, int K) {
-    // Adjacent M tiles share W in L2. Also accept legacy 32x32 grids.
-    int index = blockIdx.y * gridDim.x + blockIdx.x;
-    int mt = (M + 63) / 64;
-    if (index >= mt * ((N + 63) / 64)) return;
-    int m0 = index % mt * 64, n0 = index / mt * 64;
-    int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-    int wm = (warp / 4) * 32, wn = (warp % 4) * 16;
-    int group = lane / 4, pair = lane & 3;
-    float acc[4][4] = {};
-    int tx = threadIdx.x / 8, tw = threadIdx.x / 4;
-    TileSource src = {
-        w + (size_t)min(n0 + tw, N - 1) * K,
-        x + (size_t)min(m0 + tx, M - 1) * K,
-        x + (size_t)min(m0 + tx + 32, M - 1) * K
-    };
-    if (K > 0) stage_tile<Aligned>(tiles[0], src, K, 0);
-    #pragma unroll (Aligned ? 2 : 1)
-    for (int k0 = 0; k0 < K; k0 += 64) {
-        int stage = (k0 / 64) & 1;
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
-        if (k0 + 64 < K)
-            stage_tile<Aligned>(tiles[stage ^ 1], src, K, k0 + 64);
+template <int Stages>
+__device__ __forceinline__ void await_stage() {
+    asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 2) : "memory");
+    __syncthreads();
+}
 
-        // Use W as the m16 operand and X as n8. Each ldmatrix covers 16
-        // outputs x 32 bytes. Within each row lane t takes bytes 4t..4t+3,
-        // exactly the two BF16 pairs needed for one K=16 step.
+// Each 128-thread copy covers 16 BF16 or 32 INT8 rows. Clamp M/N loads;
+// stores predicate those rows away. Only odd K or unaligned views need the
+// scalar copy, which zero-pads K before using the same MMA loop.
+template <bool Aligned, int XorMask, int Shift, class T, int Rows>
+__device__ __forceinline__ void load_panel(T (&dst)[Rows][64], const T* src,
+                                           int row, int limit, int K, int k) {
+    constexpr int width = 16 / sizeof(T);
+    constexpr int stride = 128 / (64 / width);
+    int p = threadIdx.x % (64 / width) * width;
+    #pragma unroll
+    for (int i = 0; i < Rows; i += stride) {
+        int r = threadIdx.x / (64 / width) + i;
+        int col = p ^ ((r & XorMask) << Shift);
+        const T* input = src + (size_t)min(row + r, limit - 1) * K;
+        if constexpr (Aligned) {
+            copy_async(&dst[r][col], input + k + p);
+        } else {
+            #pragma unroll 1
+            for (int j = 0; j < width; ++j)
+                dst[r][col + j] = k + p + j < K ? input[k + p + j] : 0;
+        }
+    }
+}
+
+template <int BM, int BN>
+struct alignas(16) DenseTile {
+    uint16_t x[BM][64];
+    int8_t w[BN][64];
+};
+
+template <bool Aligned, int BM, int BN>
+__device__ __forceinline__ void stage_int8(DenseTile<BM, BN>& tile, const int8_t* w,
+                                           const uint16_t* x, int m, int n,
+                                           int M, int N, int K, int k) {
+    // Full tiles: each lane reads 16 contiguous weights, and two 8-element
+    // activation vectors. XOR bit 3 on odd X rows to alternate the banks.
+    // For two K slices a lane reads just eight weights and eight activations.
+    if constexpr (BN == 64) {
+        load_panel<Aligned, 0, 0>(tile.w, w, n, N, K, k);
+        load_panel<Aligned, 1, 3>(tile.x, x, m, M, K, k);
+    } else {
+        load_panel<Aligned, 2, 4>(tile.w, w, n, N, K, k);
+        load_panel<Aligned, 1, 5>(tile.x, x, m, M, K, k);
+    }
+}
+
+template <int BM, int BN>
+__device__ __forceinline__ void compute_int8(const DenseTile<BM, BN>& tile,
+                                             float (&acc)[BM / 8][4]) {
+    constexpr bool split = BN == 32;
+    int warp = threadIdx.x / 32, group = threadIdx.x % 32 / 4, pair = threadIdx.x % 4;
+    int row = (split ? warp / 2 : warp) * 16 + group;
+    int k = split ? (warp % 2) * 32 + pair * 8 : pair * 16;
+    uint4 b[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int8_t* p = &tile.w[row + 8 * i][k ^ (split ? (row & 2) * 16 : 0)];
+        if constexpr (split) {
+            auto v = *reinterpret_cast<const uint2*>(p);
+            b[i] = make_uint4(v.x, v.y, 0, 0);
+        } else {
+            b[i] = *reinterpret_cast<const uint4*>(p);
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < (split ? 1 : 2); ++h) {
+        // Pair the same permutation of K on both operands. Each LDS.128
+        // feeds two k16 steps; reuse each converted W fragment across BM.
+        uint4 a[BM / 8];
+        int col = (k + h * 8) ^ ((group & 1) * (split ? 32 : 8));
         #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            int row = wn + (lane & 15);
-            int k = h * 32 + (lane / 16) * 16;
-            uint32_t addr = __cvta_generic_to_shared(&tiles[stage].w[row][w_col(row, k)]);
-            uint32_t b[4];
-            asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
-                : "r"(addr) : "memory");
+        for (int i = 0; i < BM / 8; ++i)
+            a[i] = *reinterpret_cast<const uint4*>(&tile.x[group + i * 8][col]);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint32_t u = h ? (j ? b[0].w : b[0].z) : (j ? b[0].y : b[0].x);
+            uint32_t v = h ? (j ? b[1].w : b[1].z) : (j ? b[1].y : b[1].x);
+            uint32_t a0 = int8_pair<0>(u), a1 = int8_pair<0>(v);
+            uint32_t a2 = int8_pair<2>(u), a3 = int8_pair<2>(v);
             #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                uint32_t a0 = int8_pair<0>(b[2 * j]), a1 = int8_pair<0>(b[2 * j + 1]);
-                uint32_t a2 = int8_pair<2>(b[2 * j]), a3 = int8_pair<2>(b[2 * j + 1]);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    int m = wm + group + i * 8;
-                    int p = x_col(m, h * 32 + j * 16 + pair * 4);
-                    uint2 v = *reinterpret_cast<const uint2*>(&tiles[stage].x[m][p]);
-                    mma_bf16(acc[i], a0, a1, a2, a3, v.x, v.y);
-                }
-            }
+            for (int i = 0; i < BM / 8; ++i)
+                mma_bf16(acc[i], a0, a1, a2, a3, j ? a[i].z : a[i].x, j ? a[i].w : a[i].y);
+        }
+    }
+}
+
+union Int8Storage {
+    DenseTile<64, 64> full[2];
+    DenseTile<32, 64> half[4];
+    DenseTile<32, 32> quarter[4];
+};
+
+template <int Unroll, bool Aligned, int BM, int BN, int Stages, class Out>
+__device__ __forceinline__ void int8_tiles(DenseTile<BM, BN> (&tiles)[Stages],
+                                           const int8_t* __restrict__ w,
+                                           const float* __restrict__ scales,
+                                           const uint16_t* __restrict__ x, Out* __restrict__ out,
+                                           int M, int N, int K) {
+    int index = blockIdx.y * gridDim.x + blockIdx.x;
+    int mt = (M + BM - 1) / BM;
+    if (index >= mt * ((N + BN - 1) / BN)) return;
+    int m0 = index % mt * BM, n0 = index / mt * BN;
+    float acc[BM / 8][4] = {};
+    #pragma unroll
+    for (int i = 0; i < Stages - 1; ++i) {
+        if (i * 64 < K) stage_int8<Aligned>(tiles[i], w, x, m0, n0, M, N, K, i * 64);
+        commit_stage();
+    }
+
+    // Production K is a multiple of 768. Strip-mine explicitly: unrolling
+    // a dynamic remainder loop made ptxas spill the panel pointers.
+    for (int base = 0; base < K; base += 64 * Unroll) {
+        #pragma unroll
+        for (int u = 0; u < Unroll; ++u) {
+            int k = base + u * 64;
+            int s = k / 64 % Stages;
+            await_stage<Stages>();
+            int next = k + (Stages - 1) * 64;
+            if (next < K)
+                stage_int8<Aligned>(tiles[(s + Stages - 1) % Stages], w, x, m0, n0, M, N, K, next);
+            // Empty groups drain the pipeline without an out-of-bounds copy.
+            commit_stage();
+            compute_int8(tiles[s], acc);
         }
     }
 
+    int t = threadIdx.x, warp = t / 32;
+    if constexpr (BN == 32) {
+        // Reuse the drained pipeline to reduce paired warps before scaling.
+        __syncthreads();
+        float4* tmp = reinterpret_cast<float4*>(tiles);
+        if (warp & 1) {
+            #pragma unroll
+            for (int i = 0; i < BM / 8; ++i)
+                tmp[i * 128 + t] = {acc[i][0], acc[i][1], acc[i][2], acc[i][3]};
+        }
+        __syncthreads();
+        if (warp & 1) return;
+        #pragma unroll
+        for (int i = 0; i < BM / 8; ++i) {
+            float4 v = tmp[i * 128 + t + 32];
+            acc[i][0] += v.x;
+            acc[i][1] += v.y;
+            acc[i][2] += v.z;
+            acc[i][3] += v.w;
+        }
+        warp /= 2;
+    }
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
-        int n = n0 + wn + group + j * 8;
+        int n = n0 + warp * 16 + t % 32 / 4 + j * 8;
         if (n >= N) continue;
         float scale = scales[n];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < BM / 8; ++i) {
             #pragma unroll
             for (int d = 0; d < 2; ++d) {
-                int m = m0 + wm + i * 8 + pair * 2 + d;
-                if (m < M)
-                    store_output(out + (size_t)m * N + n, acc[i][2 * j + d] * scale);
+                int m = m0 + i * 8 + t % 4 * 2 + d;
+                if (m < M) store_output(out + (size_t)m * N + n, acc[i][2 * j + d] * scale);
             }
         }
     }
@@ -284,101 +420,139 @@ template <class Out>
 __device__ __forceinline__ void int8_gemm_dispatch(const int8_t* w, const float* scales,
                                                    const uint16_t* x, Out* out,
                                                    int M, int N, int K) {
-    __shared__ DenseTile tiles[2];
-    bool aligned = (((uintptr_t)w | (uintptr_t)x) & 15) == 0;
-    if (aligned && K == 3072)
-        int8_gemm_impl<Out, true>(tiles, w, scales, x, out, M, N, 3072);
-    else if (aligned && (K & 63) == 0)
-        int8_gemm_impl<Out, true>(tiles, w, scales, x, out, M, N, K);
-    else
-        int8_gemm_impl<Out, false>(tiles, w, scales, x, out, M, N, K);
+    // Retain the legacy 32x32 grid and 256-thread raw ABI. Four warps do
+    // the work; typed callers need only launch those four.
+    if (threadIdx.x >= 128) return;
+    __shared__ Int8Storage storage;
+    if (!aligned16(w, x) || K % 64 != 0)
+        return int8_tiles<1, false>(storage.full, w, scales, x, out, M, N, K);
+    if (K == 3072) {
+        int count = ((M + 63) / 64) * ((N + 63) / 64);
+        int tail = count % 48;
+        // Subdivide only if that cuts the last wave. Quarter tiles pay
+        // for a CTA-local K reduction, worth it only on short grids.
+        if (count <= 144 && ((tail > 0 && tail <= 12) || (tail > 24 && tail <= 36)))
+            return int8_tiles<12, true>(storage.quarter, w, scales, x, out, M, N, 3072);
+        // Legacy blocks fit two per SM, so split an odd full wave too.
+        if ((tail > 0 && tail <= 24) || (blockDim.x == 256 && count % 96 == 48))
+            return int8_tiles<12, true>(storage.half, w, scales, x, out, M, N, 3072);
+    }
+    if (K % 768 == 0)
+        return int8_tiles<12, true>(storage.full, w, scales, x, out, M, N, K);
+    int8_tiles<1, true>(storage.full, w, scales, x, out, M, N, K);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 3)
+extern "C" __global__ void __launch_bounds__(256)
 int8_gemm_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
                       uint16_t* out, int M, int N, int K) {
     int8_gemm_dispatch(w, scales, x, out, M, N, K);
 }
 
-extern "C" __global__ void int8_gemm_f32_kernel(const int8_t* w, const float* scales,
-                                                const uint16_t* x, float* out,
-                                                int M, int N, int K) {
+extern "C" __global__ void __launch_bounds__(256)
+int8_gemm_f32_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                     float* out, int M, int N, int K) {
     int8_gemm_dispatch(w, scales, x, out, M, N, K);
 }
 
-// ---------------------------------------------------------------------------
-// BF16 tiled GEMM: BM=32 x BN=32, BK=64, shared BF16 tiles.
-// ---------------------------------------------------------------------------
+struct alignas(16) Bf16Tile {
+    uint16_t x[32][64];
+    uint16_t w[32][64];
+};
 
-template <bool OUT_F32>
-__device__ __forceinline__ void bf16_gemm_impl(const uint16_t* __restrict__ w,
-                                               const uint16_t* __restrict__ x,
-                                               void* __restrict__ out,
-                                               int M, int N, int K) {
-    constexpr int BM = 32, BN = 32, BK = 64;
-    __shared__ uint16_t xs[BM][BK + 1];
-    __shared__ uint16_t ws[BN][BK + 1];
+template <bool Aligned>
+__device__ __forceinline__ void stage_bf16(Bf16Tile& tile, const uint16_t* w,
+                                           const uint16_t* x, int m, int n,
+                                           int M, int N, int K, int k) {
+    load_panel<Aligned, 7, 3>(tile.x, x, m, M, K, k);
+    load_panel<Aligned, 7, 3>(tile.w, w, n, N, K, k);
+}
 
-    int tid = threadIdx.x;
-    int ty = tid >> 3;
-    int cg = tid & 7;
-    int m0 = blockIdx.y * BM;
-    int n0 = blockIdx.x * BN;
-    int row = m0 + ty;
+__device__ __forceinline__ uint4 matrix16(const uint16_t panel[][64], int base, int k) {
+    int lane = threadIdx.x % 32, r = base + lane % 16;
+    int col = (k + lane / 16 * 8) ^ ((r & 7) * 8);
+    uint32_t addr = __cvta_generic_to_shared(&panel[r][col]);
+    uint4 v;
+    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
+    return v;
+}
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        for (int idx = tid; idx < BM * BK; idx += 256) {
-            int r = idx / BK;
-            int k = idx - r * BK;
-            int gm = m0 + r;
-            int gk = k0 + k;
-            xs[r][k] = (gm < M && gk < K) ? x[(size_t)gm * K + gk] : (uint16_t)0;
-        }
-        for (int idx = tid; idx < BN * BK; idx += 256) {
-            int c = idx / BK;
-            int k = idx - c * BK;
-            int gn = n0 + c;
-            int gk = k0 + k;
-            ws[c][k] = (gn < N && gk < K) ? w[(size_t)gn * K + gk] : (uint16_t)0;
-        }
-        __syncthreads();
-
-        int col_base = cg * 4;
-        for (int k = 0; k < BK; ++k) {
-            float xv = bf16_to_f32_dev(xs[ty][k]);
-            acc0 = fmaf(bf16_to_f32_dev(ws[col_base + 0][k]), xv, acc0);
-            acc1 = fmaf(bf16_to_f32_dev(ws[col_base + 1][k]), xv, acc1);
-            acc2 = fmaf(bf16_to_f32_dev(ws[col_base + 2][k]), xv, acc2);
-            acc3 = fmaf(bf16_to_f32_dev(ws[col_base + 3][k]), xv, acc3);
-        }
-        __syncthreads();
+template <int Stages, bool Aligned, class Out>
+__device__ __forceinline__ void bf16_tiles(Bf16Tile* tiles, const uint16_t* __restrict__ w,
+                                           const uint16_t* __restrict__ x, Out* __restrict__ out,
+                                           int M, int N, int K) {
+    if (threadIdx.x >= 128) return;
+    int m0 = blockIdx.y * 32, n0 = blockIdx.x * 32;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int wm = warp / 2 * 16, wn = warp % 2 * 16;
+    float acc[2][4] = {};
+    #pragma unroll
+    for (int i = 0; i < Stages - 1; ++i) {
+        if (i * 64 < K) stage_bf16<Aligned>(tiles[i], w, x, m0, n0, M, N, K, i * 64);
+        commit_stage();
     }
-
-    if (row < M) {
-        int c0 = n0 + cg * 4;
-        float vals[4] = {acc0, acc1, acc2, acc3};
+    #pragma unroll (Aligned ? Stages : 1)
+    for (int k = 0; k < K; k += 64) {
+        int s = k / 64 % Stages;
+        await_stage<Stages>();
+        int next = k + (Stages - 1) * 64;
+        if (next < K)
+            stage_bf16<Aligned>(tiles[(s + Stages - 1) % Stages], w, x, m0, n0, M, N, K, next);
+        commit_stage();
         #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            int col = c0 + q;
-            if (col < N) {
-                if (OUT_F32) {
-                    ((float*)out)[(size_t)row * N + col] = vals[q];
-                } else {
-                    ((uint16_t*)out)[(size_t)row * N + col] = f32_to_bf16_bits_dev(vals[q]);
+        for (int j = 0; j < 64; j += 16) {
+            uint4 a = matrix16(tiles[s].x, wm, j);
+            uint4 b = matrix16(tiles[s].w, wn, j);
+            mma_bf16(acc[0], a.x, a.y, a.z, a.w, b.x, b.z);
+            mma_bf16(acc[1], a.x, a.y, a.z, a.w, b.y, b.w);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int m = m0 + wm + lane / 4 + i * 8;
+        if (m >= M) continue;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int n = n0 + wn + lane % 4 * 2 + j * 8;
+            if constexpr (sizeof(Out) == 4) {
+                if ((N & 1) == 0 && ((uintptr_t)out & 7) == 0) {
+                    if (n < N) *reinterpret_cast<float2*>(out + (size_t)m * N + n) =
+                        make_float2(acc[j][2 * i], acc[j][2 * i + 1]);
+                    continue;
                 }
             }
+            if (n < N) store_output(out + (size_t)m * N + n, acc[j][2 * i]);
+            if (n + 1 < N) store_output(out + (size_t)m * N + n + 1, acc[j][2 * i + 1]);
         }
     }
+}
+
+template <class Out>
+__device__ __forceinline__ void bf16_gemm_dispatch(const uint16_t* w, const uint16_t* x,
+                                                   Out* out, int M, int N, int K) {
+    __shared__ Bf16Tile tiles[4];
+    bool aligned = aligned16(w, x);
+    if (K == 3072 && aligned)
+        bf16_tiles<4, true>(tiles, w, x, out, M, N, 3072);
+    else if (aligned && K % 64 == 0)
+        bf16_tiles<2, true>(tiles, w, x, out, M, N, K);
+    else
+        bf16_tiles<2, false>(tiles, w, x, out, M, N, K);
 }
 
 extern "C" __global__ void bf16_gemm_bf16_kernel(const uint16_t* w, const uint16_t* x,
                                                  uint16_t* out, int M, int N, int K) {
-    bf16_gemm_impl<false>(w, x, out, M, N, K);
+    bf16_gemm_dispatch(w, x, out, M, N, K);
 }
 
 extern "C" __global__ void bf16_gemm_f32_kernel(const uint16_t* w, const uint16_t* x,
                                                 float* out, int M, int N, int K) {
-    bf16_gemm_impl<true>(w, x, out, M, N, K);
+    bf16_gemm_dispatch(w, x, out, M, N, K);
+}
+
+// The narrow launchers select this only for aligned K=3072 projections.
+extern "C" __global__ void __launch_bounds__(256, 4)
+bf16_gemm_narrow_f32_kernel(const uint16_t* w, const uint16_t* x,
+                            float* out, int M, int N, int K) {
+    narrow_mma(x, w, nullptr, out, M, N);
 }

@@ -391,7 +391,7 @@ impl Gpu {
                 &self.m_dense,
                 name,
                 (ceil_div(n, 32), ceil_div(m, 32), 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 &self.compute,
                 &mut a,
             )
@@ -424,6 +424,15 @@ impl Gpu {
                 &self.compute,
                 &mut a,
             )
+        } else if out_f32 && k == 3072 && n <= 96 && (w | x) & 15 == 0 {
+            self.go(
+                &self.m_dense,
+                "bf16_gemm_narrow_f32_kernel",
+                (ceil_div(n, 8), ceil_div(m, 16), 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut a,
+            )
         } else {
             let name = if out_f32 {
                 "bf16_gemm_f32_kernel"
@@ -434,7 +443,7 @@ impl Gpu {
                 &self.m_dense,
                 name,
                 (ceil_div(n, 32), ceil_div(m, 32), 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 &self.compute,
                 &mut a,
             )
