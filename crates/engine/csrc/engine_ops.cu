@@ -56,71 +56,54 @@ extern "C" __global__ void router_select_from_logits_kernel(
     int m = blockIdx.x;
     if (m >= M) return;
     constexpr int N = 512, TOPK = 10;
-    __shared__ float s_val[N];
-    __shared__ float s_key[N];
-    __shared__ uint8_t used[N];
-    __shared__ float red_key[256];
-    __shared__ int32_t red_idx[256];
-    int tid = threadIdx.x;
-    for (int i = tid; i < N; i += 256) {
-        float sig = sigmoid_dev(logits[(size_t)m * N + i]);
-        float bias = biases ? biases[i] : 0.0f;
-        s_val[i] = sig;
-        s_key[i] = sig + bias;
-        used[i] = 0;
+    int lane = threadIdx.x;
+    constexpr unsigned all = 0xffffffffu;
+    uint32_t keys[N / 32];
+    float sig[N / 32];
+    #pragma unroll
+    for (int j = 0; j < N / 32; ++j) {
+        int e = lane + j * 32;
+        sig[j] = sigmoid_dev(logits[(size_t)m * N + e]);
+        float score = sig[j] + (biases ? biases[e] : 0.0f);
+        // Ordered unsigned keys allow native warp REDUX. Both signed zeros
+        // compare equal; even -infinity sorts strictly above the used marker.
+        uint32_t b = score == 0.0f ? 0 : __float_as_uint(score);
+        keys[j] = b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
     }
-    __syncthreads();
-    int32_t ids[TOPK];
-    float top_s[TOPK];
-    float sum = 0.0f;
-    for (int t = 0; t < TOPK; ++t) {
-        // Parallel exact top-1 over unused experts with the original
-        // (key desc, lowest expert index wins ties) total order.
-        int32_t best_i = -1;
-        float best_k = -INFINITY;
-        for (int e = tid; e < N; e += 256) {
-            if (used[e]) continue;
-            float k = s_key[e];
-            if (best_i < 0 || k > best_k || (k == best_k && e < best_i)) {
-                best_k = k;
-                best_i = e;
+
+    int id = 0;
+    float weight = 0, sum = 0;
+    #pragma unroll
+    for (int rank = 0; rank < TOPK; ++rank) {
+        uint32_t best = 0;
+        #pragma unroll
+        for (int j = 0; j < N / 32; ++j) best = max(best, keys[j]);
+        best = __reduce_max_sync(all, best);
+        int candidate = N;
+        float value = 0;
+        #pragma unroll
+        for (int j = N / 32 - 1; j >= 0; --j) {
+            if (keys[j] == best) {
+                candidate = lane + j * 32;
+                value = sig[j];
             }
         }
-        red_key[tid] = best_k;
-        red_idx[tid] = best_i;
-        __syncthreads();
-        for (int stride = 128; stride > 0; stride >>= 1) {
-            if (tid < stride) {
-                float ka = red_key[tid];
-                int32_t ia = red_idx[tid];
-                float kb = red_key[tid + stride];
-                int32_t ib = red_idx[tid + stride];
-                if (ib >= 0 && (ia < 0 || kb > ka || (kb == ka && ib < ia))) {
-                    red_key[tid] = kb;
-                    red_idx[tid] = ib;
-                }
-            }
-            __syncthreads();
+        int winner = __reduce_min_sync(all, candidate);
+        value = __shfl_sync(all, value, winner & 31);
+        #pragma unroll
+        for (int j = 0; j < N / 32; ++j)
+            if (winner == lane + j * 32) keys[j] = 0;
+        if (lane == rank) {
+            id = winner;
+            weight = value;
         }
-        int32_t best = red_idx[0];
-        if (tid == 0) {
-            used[best] = 1;
-            ids[t] = best;
-            top_s[t] = s_val[best];
-            sum += top_s[t];
-        }
-        __syncthreads();
+        sum += value;
     }
-    if (tid == 0) {
-        int32_t* id_out = out_ids + (size_t)m * TOPK;
-        float* w_out = out_weights + (size_t)m * TOPK;
-        for (int t = 0; t < TOPK; ++t) {
-            id_out[t] = ids[t];
-            w_out[t] = (sum != 0.0f) ? (routed_scale * top_s[t] / sum) : 0.0f;
-            if (hit_counters && layer >= 0) {
-                atomicAdd(&hit_counters[(size_t)layer * N + ids[t]], 1u);
-            }
-        }
+    if (lane < TOPK) {
+        out_ids[m * TOPK + lane] = id;
+        out_weights[m * TOPK + lane] = sum != 0 ? routed_scale * weight / sum : 0;
+        if (hit_counters && layer >= 0)
+            atomicAdd(&hit_counters[(size_t)layer * N + id], 1u);
     }
 }
 

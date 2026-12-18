@@ -143,9 +143,13 @@ pub struct MoeBatch<'a> {
     pub num_groups: usize,
 }
 
-// One split per SM across the rows. Match PartialStride in dsa.cu.
+// Match PartialStride in dsa.cu. A batched launch can use four waves of
+// 48 splits (or up to 256 in total), independent of the KV cache length.
 const DSA_SPLITS: u32 = 48;
-const DSA_PARTIAL_BYTES: usize = DSA_SPLITS as usize * 16 * (256 + 4) * size_of::<f32>();
+const DSA_MAX_PARTIALS: usize = 256;
+const DSA_PARTIAL_BYTES: usize = DSA_MAX_PARTIALS * 16 * (256 + 4) * size_of::<f32>();
+// sample.cu Scratch: 4 x 128 argmax IDs, then the maxima and CDF state.
+const SAMPLE_SCRATCH_BYTES: usize = 160 * 1024;
 
 pub struct Kernels {
     m_norm: Module,
@@ -155,6 +159,7 @@ pub struct Kernels {
     m_dsa: Module,
     dsa_partials: DeviceBuf,
     m_sample: Module,
+    sample_scratch: DeviceBuf,
     pub cb4d: DeviceBuf,
     pub cb8d16: DeviceBuf,
     pub cb8d256: DeviceBuf,
@@ -196,6 +201,7 @@ impl Kernels {
             m_dsa,
             dsa_partials: DeviceBuf::alloc(DSA_PARTIAL_BYTES)?,
             m_sample,
+            sample_scratch: DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES)?,
             cb4d,
             cb8d16,
             cb8d256,
@@ -229,6 +235,34 @@ impl Kernels {
         // Keep the original launch ABI for callers. The wide kernels
         // assign eight values per thread at the model width of 3072.
         let (grid, block) = match (module, name, args) {
+            (
+                RawModule::Gdp,
+                "gdp_delta_h3_gate_norm_kernel",
+                [inputs @ .., RawArg::Ptr(norm), RawArg::Ptr(state), RawArg::Ptr(snapshots),
+                 RawArg::Ptr(out), RawArg::I32(rows)],
+            ) if (4..=512).contains(rows) => {
+                // GDP and DSA never overlap on this stream. Reuse the split
+                // buffer for gated FP32 rows instead of rounding to BF16 twice.
+                let gated = self.dsa_partials.ptr();
+                let mut split = KernelArgs::from_raw(inputs);
+                split.push_ptr(*state);
+                split.push_ptr(*snapshots);
+                split.push_ptr(gated);
+                split.push_i32(*rows);
+                self.run(m, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1), &mut split)?;
+                let mut merge = KernelArgs::new();
+                merge.push_ptr(gated);
+                merge.push_ptr(*norm);
+                merge.push_ptr(*out);
+                return self.run(m, "gdp_gate_norm_kernel", (24 * *rows as u32, 1, 1), (32, 1, 1), &mut merge);
+            }
+            (
+                RawModule::Sample,
+                "gpu_argmax_f32_kernel",
+                [RawArg::Ptr(logits), RawArg::I32(n), RawArg::Ptr(id), RawArg::Ptr(mx)],
+            ) if grid == (1, 1, 1) && *n > 2048 => {
+                return self.sample_max(*logits, *n, 1, *id, *mx);
+            }
             (
                 RawModule::Norm,
                 "wide_residual_write_f32_kernel" | "wide_residual_write_kernel",
@@ -1716,26 +1750,16 @@ impl Kernels {
             Some(s) => Some((self.upload(&*s)?, s.len())),
             None => None,
         };
-        let mut a = KernelArgs::new();
-        a.push_ptr(qd.ptr());
-        a.push_ptr(kd.ptr());
-        a.push_ptr(vd.ptr());
-        a.push_ptr(gd.ptr());
-        a.push_ptr(decd.ptr());
-        a.push_ptr(betad.ptr());
-        a.push_ptr(ad.ptr());
-        a.push_ptr(dtd.ptr());
-        a.push_ptr(ond.ptr());
-        a.push_ptr(stated.ptr());
-        a.push_ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr()));
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        self.run(
-            &self.m_gdp,
-            "gdp_delta_h3_gate_norm_kernel",
-            (24, 1, 1),
-            (256, 1, 1),
-            &mut a,
+        use RawArg::*;
+        self.raw_launch(
+            RawModule::Gdp, "gdp_delta_h3_gate_norm_kernel",
+            &[
+                Ptr(qd.ptr()), Ptr(kd.ptr()), Ptr(vd.ptr()), Ptr(gd.ptr()),
+                Ptr(decd.ptr()), Ptr(betad.ptr()), Ptr(ad.ptr()), Ptr(dtd.ptr()),
+                Ptr(ond.ptr()), Ptr(stated.ptr()), Ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr())),
+                Ptr(out.ptr()), I32(rows as i32),
+            ],
+            (24, 1, 1), (256, 1, 1),
         )?;
         self.stream.synchronize()?;
         let new_state: Vec<f32> = self.read(&stated, state.len())?;
@@ -1947,6 +1971,106 @@ impl Kernels {
         self.read(&out, topk)
     }
 
+    /// Select from consecutive causal prefixes of [queries, stride].
+    /// Dense rows have no index list and are represented by -1 in the result.
+    pub fn dsa_indexer_topk2048_batched(
+        &self,
+        scores: &[f32],
+        stride: usize,
+        pos0: usize,
+        queries: usize,
+        topk: usize,
+    ) -> KResult<Vec<i32>> {
+        if !(1..=16).contains(&queries)
+            || !(1..=2048).contains(&topk)
+            || stride > i32::MAX as usize
+            || pos0.checked_add(queries).is_none_or(|end| end > stride)
+            || scores.len() != queries * stride
+        {
+            return Err("dsa_indexer_topk2048_batched: bad shape or position".into());
+        }
+        let sd = self.upload(scores)?;
+        let out = self.upload(&vec![-1i32; queries * topk])?;
+        self.raw_launch(
+            RawModule::Dsa,
+            "dsa_indexer_topk2048_batched_kernel",
+            &[
+                RawArg::Ptr(sd.ptr()), RawArg::I32(stride as i32), RawArg::I32(pos0 as i32),
+                RawArg::I32(queries as i32), RawArg::I32(topk as i32), RawArg::Ptr(out.ptr()),
+            ],
+            (queries as u32, 1, 1),
+            (1024, 1, 1),
+        )?;
+        self.sync_stream()?;
+        self.read(&out, queries * topk)
+    }
+
+    /// [queries, 4096] causal attention. Only rows past the dense boundary
+    /// consume indices. Use min(48, 192 / queries) splits on the 5070.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_attn_nvfp4_batched(
+        &self,
+        q: &[u16],
+        k_q: &[u8],
+        k_s: &[u16],
+        v_q: &[u8],
+        v_s: &[u16],
+        indices: Option<&[i32]>,
+        pos0: usize,
+        splits: usize,
+    ) -> KResult<Vec<u16>> {
+        let rows = q.len() / 4096;
+        let cap = k_q.len() / 128;
+        if !(1..=16).contains(&rows) || q.len() != rows * 4096
+            || !(1..=48).contains(&splits) || rows * splits > DSA_MAX_PARTIALS
+            || cap > i32::MAX as usize / 32
+            || pos0.checked_add(rows).is_none_or(|end| end > cap)
+            || k_q.len() != cap * 128 || v_q.len() != cap * 128
+            || k_s.len() != cap * 16 || v_s.len() != cap * 16
+        {
+            return Err("dsa_mqa_attn_nvfp4_batched: bad shape, splits or position".into());
+        }
+        let idx = if pos0 + rows > 2048 {
+            let list = indices.ok_or("missing sparse indices")?;
+            if list.len() != rows * 2048 || list.chunks_exact(2048).enumerate().any(|(t, row)| {
+                pos0 + t >= 2048 && row.iter().any(|&i| i > (pos0 + t) as i32)
+            }) {
+                return Err("dsa_mqa_attn_nvfp4_batched: invalid causal indices".into());
+            }
+            Some(self.upload(list)?)
+        } else {
+            None
+        };
+        let qd = self.upload(q)?;
+        let kqd = self.upload(k_q)?;
+        let ksd = self.upload(k_s)?;
+        let vqd = self.upload(v_q)?;
+        let vsd = self.upload(v_s)?;
+        let out = DeviceBuf::alloc(q.len() * 2)?;
+        let partials = RawArg::Ptr(self.dsa_partials.ptr());
+        self.raw_launch(
+            RawModule::Dsa,
+            "dsa_mqa_attn_nvfp4_batched_split_kernel",
+            &[
+                RawArg::Ptr(qd.ptr()), RawArg::Ptr(kqd.ptr()), RawArg::Ptr(ksd.ptr()),
+                RawArg::Ptr(vqd.ptr()), RawArg::Ptr(vsd.ptr()),
+                RawArg::Ptr(idx.as_ref().map_or(0, DeviceBuf::ptr)),
+                RawArg::I32(pos0 as i32), partials,
+            ],
+            (splits as u32, rows as u32, 1),
+            (128, 1, 1),
+        )?;
+        self.raw_launch(
+            RawModule::Dsa,
+            "dsa_mqa_attn_nvfp4_batched_merge_kernel",
+            &[partials, RawArg::I32(splits as i32), RawArg::Ptr(out.ptr())],
+            (if splits > 16 { 128 } else { 16 }, rows as u32, 1),
+            (256, 1, 1),
+        )?;
+        self.sync_stream()?;
+        self.read(&out, q.len())
+    }
+
     /// Q and output are [rows, 16, 256]. Each row uses the first n_attend
     /// keys or its own [n_attend] index list. Negative indices are masked.
     pub fn dsa_mqa_attn_nvfp4(
@@ -2012,6 +2136,85 @@ impl Kernels {
     // sample.cu
     // -----------------------------------------------------------------------
 
+    fn sample_max(&self, logits: u64, n: i32, rows: u32, id: u64, mx: u64) -> KResult<()> {
+        use RawArg::*;
+        let s = self.sample_scratch.ptr();
+        self.raw_launch(
+            RawModule::Sample, "gpu_argmax_f32_kernel",
+            &[Ptr(logits), I32(n), Ptr(s), Ptr(s + 4 * 128 * 4)],
+            (128, rows, 1), (256, 1, 1),
+        )?;
+        if id != 0 {
+            self.raw_launch(
+                RawModule::Sample, "gpu_argmax_merge_kernel", &[Ptr(s), Ptr(id), Ptr(mx)],
+                (1, 1, 1), (32, 1, 1),
+            )?;
+        }
+        Ok(())
+    }
+
+    // A null token requests just the denominator, not a random draw.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cdf(
+        &self, probs: u64, n: usize, rows: u32, top_p: f32,
+        seed: u64, counter: u64, token: u64, k: usize,
+    ) -> KResult<()> {
+        use RawArg::*;
+        let s = self.sample_scratch.ptr();
+        let width = n.div_ceil(2048).next_multiple_of(32).max(64);
+        let chunks = ceil_div(n, width);
+        self.raw_launch(
+            RawModule::Sample, "gpu_sample_top_p_kernel",
+            &[Ptr(probs), I32(n as i32), F32(top_p), Ptr(s)],
+            (chunks, rows, 1), (256, 1, 1),
+        )?;
+        self.raw_launch(
+            RawModule::Sample, "gpu_sample_from_probs_kernel",
+            &[Ptr(probs), I32(n as i32), Ptr(s)],
+            (chunks.div_ceil(32), rows, 1), (32, 1, 1),
+        )?;
+        let mut a = KernelArgs::from_raw(&[Ptr(probs), I32(n as i32), Ptr(s)]);
+        a.push_u64(seed);
+        a.push_u64(counter);
+        a.push_ptr(token);
+        a.push_i32(k as i32);
+        self.run(&self.m_sample, "gpu_cdf_finish_kernel", (1, rows, 1), (256, 1, 1), &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_distribution(
+        &self, logits: u64, probs: u64, n: usize, rows: u32, temp: f32, top_p: f32,
+        draw: Option<(u64, u64, u64)>,
+    ) -> KResult<()> {
+        use RawArg::*;
+        let s = self.sample_scratch.ptr();
+        self.sample_max(logits, n as i32, rows, 0, 0)?;
+        self.raw_launch(
+            RawModule::Sample, "gpu_logits_to_probs_kernel",
+            &[Ptr(logits), Ptr(probs), I32(n as i32), F32(temp), F32(top_p), Ptr(s)],
+            (128, rows, 1), (256, 1, 1),
+        )?;
+        let cutoff = if temp <= 0.0 || top_p <= 0.0 { 1.0 } else { top_p };
+        if cutoff < 1.0 {
+            for digit in 0..6 {
+                self.raw_launch(
+                    RawModule::Sample, "gpu_top_p_digit_kernel",
+                    &[Ptr(probs), I32(n as i32), F32(cutoff), Ptr(s), I32(digit)],
+                    (64, rows, 1), (128, 1, 1),
+                )?;
+            }
+        }
+        let (seed, counter, token) = draw.unwrap_or_default();
+        self.sample_cdf(probs, n, rows, cutoff, seed, counter, token, 0)?;
+        if draw.is_none() {
+            self.raw_launch(
+                RawModule::Sample, "gpu_normalize_kernel",
+                &[Ptr(probs), I32(n as i32), Ptr(s)], (128, rows, 1), (256, 1, 1),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn gpu_argmax_f32(&self, logits: &[f32]) -> KResult<(u32, f32)> {
         if logits.is_empty() {
             return Err("gpu_argmax_f32: empty".into());
@@ -2019,17 +2222,11 @@ impl Kernels {
         let ld = self.upload(logits)?;
         let id = DeviceBuf::alloc(4)?;
         let mx = DeviceBuf::alloc(4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(ld.ptr());
-        a.push_i32(logits.len() as i32);
-        a.push_ptr(id.ptr());
-        a.push_ptr(mx.ptr());
-        self.run(
-            &self.m_sample,
-            "gpu_argmax_f32_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &mut a,
+        self.raw_launch(
+            RawModule::Sample, "gpu_argmax_f32_kernel",
+            &[RawArg::Ptr(ld.ptr()), RawArg::I32(logits.len() as i32),
+              RawArg::Ptr(id.ptr()), RawArg::Ptr(mx.ptr())],
+            (1, 1, 1), (256, 1, 1),
         )?;
         self.stream.synchronize()?;
         let ids: Vec<u32> = self.read(&id, 1)?;
@@ -2049,24 +2246,14 @@ impl Kernels {
             return Err("gpu_sample_top_p: empty".into());
         }
         let ld = self.upload(logits)?;
-        let probs = DeviceBuf::alloc(logits.len() * 4)?;
         let tok = DeviceBuf::alloc(4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(ld.ptr());
-        a.push_ptr(probs.ptr());
-        a.push_i32(logits.len() as i32);
-        a.push_f32(temperature);
-        a.push_f32(top_p);
-        a.push_u64(seed);
-        a.push_u64(counter);
-        a.push_ptr(tok.ptr());
-        self.run(
-            &self.m_sample,
-            "gpu_sample_top_p_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
+        if temperature <= 0.0 || top_p <= 0.0 {
+            self.sample_max(ld.ptr(), logits.len() as i32, 1, tok.ptr(), 0)?;
+        } else {
+            let probs = DeviceBuf::alloc(logits.len() * 4)?;
+            self.sample_distribution(ld.ptr(), probs.ptr(), logits.len(), 1, temperature, top_p,
+                                     Some((seed, counter, tok.ptr())))?;
+        }
         self.stream.synchronize()?;
         let ids: Vec<u32> = self.read(&tok, 1)?;
         Ok(ids[0])
@@ -2085,19 +2272,7 @@ impl Kernels {
         }
         let ld = self.upload(logits)?;
         let probs = DeviceBuf::alloc(logits.len() * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(ld.ptr());
-        a.push_ptr(probs.ptr());
-        a.push_i32(logits.len() as i32);
-        a.push_f32(temperature);
-        a.push_f32(top_p);
-        self.run(
-            &self.m_sample,
-            "gpu_logits_to_probs_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
+        self.sample_distribution(ld.ptr(), probs.ptr(), logits.len(), 1, temperature, top_p, None)?;
         self.sync_stream()?;
         self.read(&probs, logits.len())
     }
@@ -2114,19 +2289,7 @@ impl Kernels {
         }
         let pd = self.upload(probs)?;
         let tok = DeviceBuf::alloc(4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(pd.ptr());
-        a.push_i32(probs.len() as i32);
-        a.push_u64(seed);
-        a.push_u64(counter);
-        a.push_ptr(tok.ptr());
-        self.run(
-            &self.m_sample,
-            "gpu_sample_from_probs_kernel",
-            (1, 1, 1),
-            (32, 1, 1),
-            &mut a,
-        )?;
+        self.sample_cdf(pd.ptr(), probs.len(), 1, 1.0, seed, counter, tok.ptr(), 0)?;
         self.sync_stream()?;
         let ids: Vec<u32> = self.read(&tok, 1)?;
         Ok(ids[0])
@@ -2153,36 +2316,42 @@ impl Kernels {
         if n == 0 || logits_rows.len() != (k + 1) * n {
             return Err("gpu_spec_verify: logits/draft probs shape mismatch".into());
         }
+        if drafts.iter().any(|&d| d as usize >= n) {
+            return Err("gpu_spec_verify: draft out of bounds".into());
+        }
         let ld = self.upload(logits_rows)?;
         let qd = self.upload(draft_probs)?;
+        let probs = DeviceBuf::alloc(logits_rows.len() * 4)?;
         let ws = DeviceBuf::alloc(n * 4)?;
-        let res = DeviceBuf::alloc(64)?;
+        let res = DeviceBuf::alloc(8)?;
+        let s = self.sample_scratch.ptr();
+        self.sample_distribution(ld.ptr(), probs.ptr(), n, (k+1) as u32, temperature, top_p, None)?;
         let d = [
             drafts.first().copied().unwrap_or(0),
             drafts.get(1).copied().unwrap_or(0),
             drafts.get(2).copied().unwrap_or(0),
         ];
         let mut a = KernelArgs::new();
-        a.push_ptr(ld.ptr());
+        a.push_ptr(probs.ptr());
         a.push_ptr(qd.ptr());
         a.push_i32(d[0] as i32);
         a.push_i32(d[1] as i32);
         a.push_i32(d[2] as i32);
         a.push_i32(k as i32);
         a.push_i32(n as i32);
-        a.push_f32(temperature);
-        a.push_f32(top_p);
         a.push_u64(seed);
         a.push_u64(round_counter);
-        a.push_ptr(ws.ptr());
+        a.push_ptr(s);
         a.push_ptr(res.ptr());
-        self.run(
-            &self.m_sample,
-            "gpu_spec_verify_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &mut a,
+        self.run(&self.m_sample, "gpu_spec_verify_kernel", (64, 1, 1), (32, 1, 1), &mut a)?;
+        use RawArg::*;
+        self.raw_launch(
+            RawModule::Sample, "gpu_spec_distribution_kernel",
+            &[Ptr(probs.ptr()), Ptr(qd.ptr()), I32(k as i32), I32(n as i32),
+              Ptr(s), Ptr(res.ptr()), Ptr(ws.ptr())],
+            (128, 1, 1), (256, 1, 1),
         )?;
+        self.sample_cdf(ws.ptr(), n, 1, 1.0, seed, round_counter, res.ptr(), k)?;
         self.sync_stream()?;
         let raw: Vec<u32> = self.read(&res, 2)?;
         let accepted = raw[0] as i32;

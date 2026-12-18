@@ -15,6 +15,8 @@ const GDP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp.cubin"));
 const DSA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsa.cubin"));
 const SAMPLE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample.cubin"));
 const OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine_ops.cubin"));
+// sample.cu Scratch plus up to four parallel target distributions for MTP.
+const SAMPLE_SCRATCH_BYTES: usize = 160 * 1024;
 
 fn ceil_div(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
@@ -78,6 +80,7 @@ pub struct Gpu {
     m_gdp: Module,
     m_dsa: Module,
     m_sample: Module,
+    sample_scratch: cuda::DeviceBuf,
     m_ops: Module,
     pub cb4d: cuda::DeviceBuf,
     pub cb8d16: cuda::DeviceBuf,
@@ -115,6 +118,7 @@ impl Gpu {
             m_gdp,
             m_dsa,
             m_sample,
+            sample_scratch: cuda::DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES + 4 * crate::scratch::VOCAB * 4)?,
             m_ops,
             cb4d,
             cb8d16,
@@ -487,7 +491,7 @@ impl Gpu {
             &self.m_ops,
             "router_select_from_logits_kernel",
             (m as u32, 1, 1),
-            (256, 1, 1),
+            (32, 1, 1),
             &self.compute,
             &mut a,
         )
@@ -937,8 +941,18 @@ impl Gpu {
             .p(decay)
             .p(beta)
             .p(a_log)
-            .p(dt_bias)
-            .p(o_norm)
+            .p(dt_bias);
+        if (4..=512).contains(&rows) {
+            // Stream-ordered with sampling. Its target-probability arena
+            // also holds all 512 * 24 * 64 unrounded gated activations.
+            let gated = self.sample_scratch.ptr() + SAMPLE_SCRATCH_BYTES as u64;
+            a.p(state).p(snapshots).p(gated).i(rows as i32);
+            self.go(&self.m_gdp, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1),
+                    &self.compute, &mut a)?;
+            return self.go(&self.m_gdp, "gdp_gate_norm_kernel", (24 * rows as u32, 1, 1),
+                           (32, 1, 1), &self.compute, Args::new().p(gated).p(o_norm).p(out));
+        }
+        a.p(o_norm)
             .p(state)
             .p(snapshots)
             .p(out)
@@ -1086,9 +1100,81 @@ impl Gpu {
             &self.m_dsa,
             "dsa_indexer_topk2048_kernel",
             (1, 1, 1),
-            (256, 1, 1),
+            (if n_keys >= 8192 { 1024 } else { 256 }, 1, 1),
             &self.compute,
             &mut a,
+        )
+    }
+
+    pub fn dsa_indexer_topk2048_batched(
+        &self,
+        scores: u64,
+        stride: usize,
+        pos0: usize,
+        queries: usize,
+        topk: usize,
+        out_indices: u64,
+    ) -> EResult<()> {
+        if !(1..=16).contains(&queries) || !(1..=2048).contains(&topk)
+            || stride > i32::MAX as usize || pos0.checked_add(queries).is_none_or(|n| n > stride)
+        {
+            return Err("invalid DSA top-k batch".into());
+        }
+        let mut a = Args::new();
+        a.p(scores).i(stride as i32).i(pos0 as i32).i(queries as i32)
+            .i(topk as i32).p(out_indices);
+        self.go(
+            &self.m_dsa,
+            "dsa_indexer_topk2048_batched_kernel",
+            (queries as u32, 1, 1),
+            (1024, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Caller supplies [queries, 16, splits * 260] F32 scratch. Prefer
+    /// min(48, 192 / queries) splits; indices are unused for dense rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_attn_nvfp4_batched(
+        &self,
+        q: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_s: u64,
+        indices: u64,
+        pos0: usize,
+        queries: usize,
+        splits: usize,
+        out: u64,
+        partials: u64,
+    ) -> EResult<()> {
+        if !(1..=16).contains(&queries) || !(1..=48).contains(&splits)
+            || queries * splits > 256 || pos0 >= i32::MAX as usize / 32
+            || (pos0 + queries > 2048 && indices == 0)
+        {
+            return Err("invalid DSA MQA batch".into());
+        }
+        let mut a = Args::new();
+        a.p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(indices).i(pos0 as i32).p(partials);
+        self.go(
+            &self.m_dsa,
+            "dsa_mqa_attn_nvfp4_batched_split_kernel",
+            (splits as u32, queries as u32, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )?;
+        let mut m = Args::new();
+        m.p(partials).i(splits as i32).p(out);
+        self.go(
+            &self.m_dsa,
+            "dsa_mqa_attn_nvfp4_batched_merge_kernel",
+            (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut m,
         )
     }
 
@@ -1158,88 +1244,84 @@ impl Gpu {
     // ------------------------------------------------------------------
     // sample
     // ------------------------------------------------------------------
+    fn sample_go(&self, name: &str, blocks: u32, rows: u32, threads: u32, args: &mut Args) -> EResult<()> {
+        self.go(&self.m_sample, name, (blocks, rows, 1), (threads, 1, 1), &self.compute, args)
+    }
+
+    fn sample_max(&self, logits: u64, n: usize, rows: u32) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        self.sample_go("gpu_argmax_f32_kernel", 128, rows, 256,
+                       Args::new().p(logits).i(n as i32).p(s).p(s + 4 * 128 * 4))
+    }
+
     pub fn argmax_f32(&self, logits: u64, n: usize, out_id: u64, out_max: u64) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(logits).i(n as i32).p(out_id).p(out_max);
-        self.go(
-            &self.m_sample,
-            "gpu_argmax_f32_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        self.sample_max(logits, n, 1)?;
+        self.sample_go("gpu_argmax_merge_kernel", 1, 1, 32,
+                       Args::new().p(self.sample_scratch.ptr()).p(out_id).p(out_max))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cdf(
+        &self, probs: u64, n: usize, rows: u32, top_p: f32,
+        seed: u64, counter: u64, token: u64, k: usize,
+    ) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        let width = n.div_ceil(2048).next_multiple_of(32).max(64);
+        let chunks = ceil_div(n, width);
+        self.sample_go("gpu_sample_top_p_kernel", chunks, rows, 256,
+                       Args::new().p(probs).i(n as i32).f(top_p).p(s))?;
+        self.sample_go("gpu_sample_from_probs_kernel", chunks.div_ceil(32), rows, 32,
+                       Args::new().p(probs).i(n as i32).p(s))?;
+        self.sample_go("gpu_cdf_finish_kernel", 1, rows, 256,
+                       Args::new().p(probs).i(n as i32).p(s).p(seed).p(counter).p(token).i(k as i32))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_distribution(
+        &self, logits: u64, probs: u64, n: usize, rows: u32, temp: f32, top_p: f32,
+        draw: Option<(u64, u64, u64)>,
+    ) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        self.sample_max(logits, n, rows)?;
+        self.sample_go("gpu_logits_to_probs_kernel", 128, rows, 256,
+                       Args::new().p(logits).p(probs).i(n as i32).f(temp).f(top_p).p(s))?;
+        let cutoff = if temp <= 0.0 || top_p <= 0.0 { 1.0 } else { top_p };
+        if cutoff < 1.0 {
+            for digit in 0..6 {
+                self.sample_go("gpu_top_p_digit_kernel", 64, rows, 128,
+                               Args::new().p(probs).i(n as i32).f(cutoff).p(s).i(digit))?;
+            }
+        }
+        let (seed, counter, token) = draw.unwrap_or_default();
+        self.sample_cdf(probs, n, rows, cutoff, seed, counter, token, 0)?;
+        if draw.is_none() {
+            self.sample_go("gpu_normalize_kernel", 128, rows, 256,
+                           Args::new().p(probs).i(n as i32).p(s))?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn sample_top_p(
-        &self,
-        logits: u64,
-        probs: u64,
-        n: usize,
-        temperature: f32,
-        top_p: f32,
-        seed: u64,
-        counter: u64,
-        out_tok: u64,
+        &self, logits: u64, probs: u64, n: usize, temperature: f32, top_p: f32,
+        seed: u64, counter: u64, out_tok: u64,
     ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(logits)
-            .p(probs)
-            .i(n as i32)
-            .f(temperature)
-            .f(top_p)
-            .p(seed)
-            .p(counter)
-            .p(out_tok);
-        self.go(
-            &self.m_sample,
-            "gpu_sample_top_p_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        if temperature <= 0.0 || top_p <= 0.0 {
+            return self.argmax_f32(logits, n, out_tok, 0);
+        }
+        self.sample_distribution(logits, probs, n, 1, temperature, top_p, Some((seed, counter, out_tok)))
     }
 
     pub fn normalize_logits(
-        &self,
-        logits: u64,
-        probs: u64,
-        n: usize,
-        temperature: f32,
-        top_p: f32,
+        &self, logits: u64, probs: u64, n: usize, temperature: f32, top_p: f32,
     ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(logits).p(probs).i(n as i32).f(temperature).f(top_p);
-        self.go(
-            &self.m_sample,
-            "gpu_logits_to_probs_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        self.sample_distribution(logits, probs, n, 1, temperature, top_p, None)
     }
 
     pub fn sample_from_probs(
-        &self,
-        probs: u64,
-        n: usize,
-        seed: u64,
-        counter: u64,
-        out_tok: u64,
+        &self, probs: u64, n: usize, seed: u64, counter: u64, out_tok: u64,
     ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(probs).i(n as i32).p(seed).p(counter).p(out_tok);
-        self.go(
-            &self.m_sample,
-            "gpu_sample_from_probs_kernel",
-            (1, 1, 1),
-            (32, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        self.sample_cdf(probs, n, 1, 1.0, seed, counter, out_tok, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1259,28 +1341,20 @@ impl Gpu {
         probs_ws: u64,
         out_result: u64,
     ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(logits_rows)
-            .p(draft_probs)
-            .i(draft0 as i32)
-            .i(draft1 as i32)
-            .i(draft2 as i32)
-            .i(k as i32)
-            .i(n as i32)
-            .f(temperature)
-            .f(top_p)
-            .p(seed)
-            .p(round_counter)
-            .p(probs_ws)
-            .p(out_result);
-        self.go(
-            &self.m_sample,
-            "gpu_spec_verify_kernel",
-            (1, 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        if !(1..=3).contains(&k) || !(1..=crate::scratch::VOCAB).contains(&n)
+            || [draft0, draft1, draft2][..k].iter().any(|&d| d as usize >= n)
+        {
+            return Err("invalid speculative sampling batch".into());
+        }
+        let s = self.sample_scratch.ptr();
+        let target = s + SAMPLE_SCRATCH_BYTES as u64;
+        self.sample_distribution(logits_rows, target, n, (k + 1) as u32, temperature, top_p, None)?;
+        self.sample_go("gpu_spec_verify_kernel", 64, 1, 32,
+            Args::new().p(target).p(draft_probs).i(draft0 as i32).i(draft1 as i32)
+                .i(draft2 as i32).i(k as i32).i(n as i32).p(seed).p(round_counter).p(s).p(out_result))?;
+        self.sample_go("gpu_spec_distribution_kernel", 128, 1, 256,
+            Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).p(s).p(out_result).p(probs_ws))?;
+        self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k)
     }
 
     // ------------------------------------------------------------------

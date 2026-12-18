@@ -1347,6 +1347,61 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn router_select_from_logits_matches_rank_order_and_weights() {
+        let gpu = Gpu::new().unwrap();
+        let upload = |v: &[f32]| {
+            let d = cuda::DeviceBuf::alloc(v.len() * 4).unwrap();
+            d.copy_from_host(unsafe {
+                std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v))
+            }).unwrap();
+            d
+        };
+        let read = |d: &cuda::DeviceBuf| {
+            let mut data = vec![0; d.len()];
+            d.copy_to_host(&mut data).unwrap();
+            data.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>()
+        };
+        let bias: Vec<_> = (0..512).map(|i| (i % 11) as f32 * 0.125 - 1.0).collect();
+        let bd = upload(&bias);
+        for m in [1, 4, 256, 512] {
+            let logits: Vec<_> = (0..m * 512).map(|i| match i / 512 {
+                0 => 0.0,
+                1 => -1000.0,
+                2 => if i % 32 == 27 { 8.0 } else { -8.0 },
+                _ => ((i * 37 + i / 512) % 53) as f32 * 0.25 - 6.5,
+            }).collect();
+            let ld = upload(&logits);
+            let ids = cuda::DeviceBuf::alloc(m * 10 * 4).unwrap();
+            let weights = cuda::DeviceBuf::alloc(m * 10 * 4).unwrap();
+            for biased in [false, true] {
+                let counts = upload(&[0.0; 1024]);
+                gpu.router_select_from_logits(
+                    ld.ptr(), if biased { bd.ptr() } else { 0 }, ids.ptr(), weights.ptr(),
+                    counts.ptr(), m, 1, 3.16,
+                ).unwrap();
+                gpu.compute.synchronize().unwrap();
+                let (ids, weights) = (read(&ids), read(&weights));
+                let mut expected_counts = vec![0; 1024];
+                for (r, row) in logits.chunks_exact(512).enumerate() {
+                    let sig: Vec<_> = row.iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+                    let key = |i: usize| sig[i] + if biased { bias[i] } else { 0.0 };
+                    let mut order: Vec<usize> = (0..512).collect();
+                    order.sort_by(|&i, &j| key(j).total_cmp(&key(i)).then(i.cmp(&j)));
+                    let sum: f32 = order[..10].iter().map(|&i| sig[i]).sum();
+                    for (rank, &i) in order[..10].iter().enumerate() {
+                        let j = r * 10 + rank;
+                        assert_eq!(ids[j], i as u32, "row={r} rank={rank} biased={biased}");
+                        let w = if sum == 0.0 { 0.0 } else { 3.16 * sig[i] / sum };
+                        assert!((f32::from_bits(weights[j]) - w).abs() < 1e-6);
+                        expected_counts[512 + i] += 1;
+                    }
+                }
+                assert_eq!(read(&counts), expected_counts);
+            }
+        }
+    }
+
+    #[test]
     fn combine_slots_kernel_matches_fixed_rank_cpu() {
         let gpu = Gpu::new().expect("gpu");
         let rows = 3usize;

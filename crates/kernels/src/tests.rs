@@ -1383,6 +1383,39 @@ fn gdp_delta_decays_state_exactly_once_per_token() {
     assert!(max_err_g3 > 1e-2, "test must distinguish once from thrice: g3 err {max_err_g3}");
 }
 
+#[test]
+fn gdp_split_matches_single_token_state_and_snapshots() {
+    let (_guard, k) = with_gpu();
+    // Odd length exercises both ping-pong slots and a partially full drain.
+    let rows = 5;
+    let q = rand_bf16_vec(600, rows * 3072, 0.75);
+    let keys = rand_bf16_vec(601, rows * 9216, 0.75);
+    let v = rand_bf16_vec(602, rows * 4608, 0.75);
+    let gate = rand_bf16_vec(603, rows * 1536, 1.0);
+    let decay = rand_f32_vec(604, rows * 24, 1.0);
+    let beta = rand_f32_vec(605, rows * 72, 1.0);
+    let a = rand_bf16_vec(606, 24, 0.2);
+    let dt = rand_bf16_vec(607, 24, 0.2);
+    let norm = rand_bf16_vec(608, 1536, 1.0);
+    let mut state = rand_f32_vec(609, 24 * 64 * 128, 0.5);
+    let mut reference = state.clone();
+    let mut snapshots = vec![0f32; rows * state.len()];
+    let out = k.gdp_delta_h3_gate_norm(
+        &q, &keys, &v, &gate, &decay, &beta, &a, &dt, &norm, &mut state,
+        Some(&mut snapshots), rows,
+    ).unwrap();
+    for (t, snap) in snapshots.chunks_exact(state.len()).enumerate() {
+        let row = |width| t * width..(t + 1) * width;
+        let y = k.gdp_delta_h3_gate_norm(
+            &q[row(3072)], &keys[row(9216)], &v[row(4608)], &gate[row(1536)],
+            &decay[row(24)], &beta[row(72)], &a, &dt, &norm, &mut reference, None, 1,
+        ).unwrap();
+        assert_eq!(out[row(1536)], y, "token {t}");
+        assert!(max_abs_err_f32(snap, &reference) < 1e-6, "snapshot {t}");
+    }
+    assert!(max_abs_err_f32(&state, &reference) < 1e-6);
+}
+
 // ---------------------------------------------------------------------------
 // DSA references + tests
 // ---------------------------------------------------------------------------
@@ -1703,6 +1736,90 @@ fn dsa_mqa_attn_nvfp4_matches_cpu_dense_and_sparse() {
         .unwrap();
     let exp_sparse = ref_attn_nvfp4(&q, &k_q, &k_s, &v_q, &v_s, Some(&indices), indices.len());
     check_close_u16("dsa_mqa_attn_nvfp4_sparse", &got_sparse, &exp_sparse, 0.05);
+}
+
+#[test]
+fn dsa_indexer_topk2048_batched_exact_causal_rows() {
+    let (_guard, k) = with_gpu();
+    const K: usize = 2048;
+    for queries in [4, 16] {
+        for pos0 in [2040, 2046, 32768, 87000] {
+            // Deliberately unaligned rows and future scores tied with self.
+            let stride = pos0 + queries + 3;
+            let mut scores = vec![f32::MAX; queries * stride];
+            let mut rng = Rng::new(610);
+            for (t, row) in scores.chunks_exact_mut(stride).enumerate() {
+                for x in &mut row[..pos0 + t] {
+                    *x = match t % 4 {
+                        0 => rng.f32() * 12.0,
+                        1 => rng.range(-32, 0) as f32,
+                        2 => -1.0,
+                        _ => if rng.u8() & 1 == 0 { -0.0 } else { 0.0 },
+                    };
+                }
+            }
+            let batch = k.dsa_indexer_topk2048_batched(&scores, stride, pos0, queries, K).unwrap();
+            for (t, ids) in batch.chunks_exact(K).enumerate() {
+                let n = pos0 + t + 1;
+                if n <= K {
+                    assert!(ids.iter().all(|&i| i == -1));
+                } else {
+                    let single = k.dsa_indexer_topk2048(&scores[t*stride..t*stride+n], K).unwrap();
+                    assert_eq!(ids, single, "pos0={pos0} row={t}");
+                    assert!(ids.contains(&((n - 1) as i32)));
+                    if t % 4 == 2 {
+                        assert_eq!(ids[0], (n - 1) as i32);
+                        assert!(ids[1..].iter().copied().eq(0..K as i32 - 1));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dsa_mqa_attn_nvfp4_batched_matches_single_rows() {
+    let (_guard, k) = with_gpu();
+    let cap = 87016;
+    let mut rng = Rng::new(611);
+    let kq: Vec<_> = (0..cap * 128).map(|_| rng.u8()).collect();
+    let vq: Vec<_> = (0..cap * 128).map(|_| rng.u8()).collect();
+    let ks: Vec<_> = (0..cap * 16).map(|_| f32_to_f16_bits(0.25 + 0.1 * rng.f32())).collect();
+    let vs: Vec<_> = (0..cap * 16).map(|_| f32_to_f16_bits(0.2 + 0.1 * rng.f32())).collect();
+    let mut worst = 0.0f32;
+    for rows in [4, 16] {
+        let q = rand_bf16_vec(612, rows * 4096, 1.0);
+        for pos0 in [0, 2048 - rows / 2, 32768, 87000] {
+            let n = pos0 + rows;
+            let mut ids = vec![-1; rows * 2048];
+            for (t, row) in ids.chunks_exact_mut(2048).enumerate() {
+                if pos0 + t >= 2048 {
+                    for (i, p) in row.iter_mut().enumerate() {
+                        *p = (pos0 + t - i * (pos0 + t) / 2048) as i32;
+                    }
+                }
+            }
+            let (kq, ks) = (&kq[..n * 128], &ks[..n * 16]);
+            let (vq, vs) = (&vq[..n * 128], &vs[..n * 16]);
+            let list = (n > 2048).then_some(ids.as_slice());
+            let got = k.dsa_mqa_attn_nvfp4_batched(
+                &q, kq, ks, vq, vs, list, pos0, 192 / rows,
+            ).unwrap();
+            for (t, query) in q.chunks_exact(4096).enumerate() {
+                let keys = pos0 + t + 1;
+                let idx = (keys > 2048).then_some(&ids[t*2048..(t+1)*2048]);
+                let single = k.dsa_mqa_attn_nvfp4(
+                    query, kq, ks, vq, vs, idx, keys.min(2048),
+                ).unwrap();
+                let actual = &got[t*4096..(t+1)*4096];
+                assert!(actual.iter().all(|&x| bf16_to_f32(x).is_finite()));
+                let err = max_abs_err_u16(actual, &single);
+                assert!(err < 2e-3, "pos0={pos0} row={t} err={err}");
+                worst = worst.max(err);
+            }
+        }
+    }
+    println!("KERNEL dsa_mqa_attn_nvfp4_batched max_abs_err={worst:e}");
 }
 
 // ---------------------------------------------------------------------------
@@ -2468,6 +2585,43 @@ fn normalized_logits_and_sample_from_probs_match_reference() {
         }
     }
     println!("KERNEL normalized_logits_and_sample_from_probs max_abs_err=0.000000e0");
+}
+
+#[test]
+fn gpu_parallel_sampling_full_vocab_and_rounded_cdf() {
+    let (_guard, k) = with_gpu();
+    let n = 262144;
+    let mut logits = vec![-1000.0f32; n];
+    // Full-vocab ties cross CTA boundaries. The top-p cutoff must preserve
+    // the entire tie, not just enough tokens to reach the requested mass.
+    for i in (13..n).step_by(3) { logits[i] = 0.0; }
+    logits[n - 1] = 0.0;
+    assert_eq!(k.gpu_argmax_f32(&logits).unwrap(), (13, 0.0));
+    let probs = k.gpu_logits_to_probs(&logits, 0.8, 0.45).unwrap();
+    let expected = ref_norm_probs(&logits, 0.8, 0.45);
+    assert!(probs.iter().eq(&expected));
+    let seed = 0x74bc_216b_1a93_c9d3;
+    let counter = 0xb499_1267_0123_4567;
+    // Include exact half-ulp additions and an incomplete final chunk.
+    let mut dense = rand_f32_vec(613, n - 17, 0.000004);
+    for (i, w) in dense.iter_mut().enumerate() {
+        *w = if i % 3 == 0 { 2.0f32.powi(-26) } else { w.abs() };
+    }
+    for p in [&probs, &dense] {
+        for ctr in [counter, counter + 1, counter + 2] {
+            assert_eq!(k.gpu_sample_from_probs(p, seed, ctr).unwrap(), cpu_sample_probs(p, seed, ctr));
+        }
+    }
+    let mut all = logits.repeat(4);
+    // pd = qd = 0 at draft 1 must reject. With p == q the residual
+    // vanishes, so draw from that row's target using the residual key.
+    let q = probs.repeat(3);
+    let result = k.gpu_spec_verify(&all, 3, &q, &[13, 1, 16], 0.8, 0.45, seed, counter).unwrap();
+    assert_eq!(result, (1, cpu_sample_probs(&probs, seed ^ RESIDUAL_TAG, counter)));
+    all[3*n..].fill(0.0);
+    let bonus = vec![1.0 / n as f32; n];
+    let result = k.gpu_spec_verify(&all, 3, &q, &[13, 16, 19], 0.8, 0.45, seed, counter).unwrap();
+    assert_eq!(result, (3, cpu_sample_probs(&bonus, seed ^ BONUS_TAG, counter)));
 }
 
 #[test]

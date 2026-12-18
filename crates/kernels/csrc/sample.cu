@@ -1,433 +1,357 @@
-// Sampling: GPU argmax and temperature/top-p sampling with Philox4x32-10.
+// Deterministic sampling. Temporary storage belongs to the launching stream,
+// not to the module: independent contexts and graph replays never share it.
 #include "common.cuh"
+
+constexpr int Blocks = 128, MaxChunks = 2048;
+constexpr unsigned Full = 0xffffffffu;
 
 struct ArgMax {
     float val;
     int idx;
 };
 
-__device__ __forceinline__ ArgMax argmax_combine(ArgMax a, ArgMax b) {
-    if (b.idx < 0) return a;
-    if (a.idx < 0) return b;
-    if (b.val > a.val || (b.val == a.val && b.idx < a.idx)) return b;
-    return a;
+__device__ __forceinline__ ArgMax better(ArgMax a, ArgMax b) {
+    return b.val > a.val || (b.val == a.val && b.idx < a.idx) ? b : a;
 }
 
-// One block of 256 threads; result valid on thread 0.
-__device__ __forceinline__ ArgMax block_argmax_256(const float* logits, int n, ArgMax* sarr) {
+__device__ __forceinline__ ArgMax warp_best(ArgMax a) {
+    // Normalize signed zero for comparisons but return the original bits.
+    unsigned b = a.val == 0 ? 0 : __float_as_uint(a.val);
+    unsigned key = b ^ ((unsigned)((int)b >> 31) | 0x80000000u);
+    unsigned high = __reduce_max_sync(Full, key);
+    int idx = __reduce_min_sync(Full, key == high ? a.idx : INT_MAX);
+    int src = __ffs(__ballot_sync(Full, a.idx == idx)) - 1;
+    return {__shfl_sync(Full, a.val, src), idx};
+}
+
+// One result per CTA; grid.x=1 preserves the original single-result ABI.
+extern "C" __global__ void gpu_argmax_f32_kernel(
+    const float* __restrict__ logits, int n, uint32_t* out_id, float* out_max) {
+    __shared__ ArgMax warps[8];
     int tid = threadIdx.x;
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    ArgMax best{-INFINITY, -1};
-    for (int i = tid; i < n; i += 256) {
-        ArgMax cand{logits[i], i};
-        best = argmax_combine(best, cand);
+    logits += (size_t)blockIdx.y * n;
+    int step = gridDim.x * 256;
+    ArgMax best = {-INFINITY, INT_MAX};
+    #pragma unroll 8
+    for (int i = blockIdx.x * 256 + tid; i < n; i += step)
+        best = better(best, {logits[i], i});
+    best = warp_best(best);
+    if ((tid & 31) == 0) warps[tid / 32] = best;
+    __syncthreads();
+    if (tid < 32) {
+        best = warp_best(warps[tid & 7]);
+        if (tid == 0) {
+            int j = blockIdx.y * gridDim.x + blockIdx.x;
+            out_id[j] = best.idx;
+            out_max[j] = best.val;
+        }
     }
+}
+
+// Prefix estimates are used solely to predict the exponent of a chunk's
+// incoming FP32 sum. The two deltas below encode its exact rounded effect.
+struct Chunk {
+    unsigned exponent, even, odd;
+    float estimate;
+};
+struct Row {
+    float mass[6][8][32];
+    unsigned prefix[6];
+    float total;
+    Chunk chunks[MaxChunks];
+};
+struct Scratch {
+    unsigned ids[4][Blocks];
+    float maxima[4][Blocks];
+    Row rows[4];
+    float residual[256];
+};
+static_assert(sizeof(Scratch) <= 160 * 1024);
+
+__device__ __forceinline__ ArgMax row_best(const Scratch* s, int row) {
+    int lane = threadIdx.x & 31;
+    ArgMax a = {-INFINITY, INT_MAX};
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_down_sync(0xffffffffu, best.val, off);
-        int oi = __shfl_down_sync(0xffffffffu, best.idx, off);
-        if (lane + off < 32) {
-            best = argmax_combine(best, ArgMax{ov, oi});
-        }
-    }
-    if (lane == 0) sarr[warp] = best;
-    __syncthreads();
-    if (warp == 0) {
-        ArgMax v = (lane < 8) ? sarr[lane] : ArgMax{-INFINITY, -1};
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, v.val, off);
-            int oi = __shfl_down_sync(0xffffffffu, v.idx, off);
-            if (lane + off < 32) {
-                v = argmax_combine(v, ArgMax{ov, oi});
-            }
-        }
-        if (lane == 0) sarr[0] = v;
-    }
-    __syncthreads();
-    ArgMax out = sarr[0];
-    __syncthreads();
-    return out;
+    for (int i = lane; i < Blocks; i += 32)
+        a = better(a, {s->maxima[row][i], (int)s->ids[row][i]});
+    return warp_best(a);
 }
 
-__device__ __forceinline__ float block_sum_256(float v, float* red) {
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    v = warp_sum(v);
-    if (lane == 0) red[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float x = (lane < 8) ? red[lane] : 0.0f;
-        x = warp_sum(x);
-        if (lane == 0) red[0] = x;
-    }
-    __syncthreads();
-    float out = red[0];
-    __syncthreads();
-    return out;
-}
-
-__device__ __forceinline__ float block_max_256(float v, float* red) {
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    v = warp_max(v);
-    if (lane == 0) red[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float x = (lane < 8) ? red[lane] : -INFINITY;
-        x = warp_max(x);
-        if (lane == 0) red[0] = x;
-    }
-    __syncthreads();
-    float out = red[0];
-    __syncthreads();
-    return out;
-}
-
-// gpu_argmax_f32: lowest index wins ties.
-extern "C" __global__ void gpu_argmax_f32_kernel(const float* __restrict__ logits,
-                                                 int n,
-                                                 uint32_t* __restrict__ out_id,
-                                                 float* __restrict__ out_max) {
-    __shared__ ArgMax sarr[8];
-    ArgMax best = block_argmax_256(logits, n, sarr);
-    if (threadIdx.x == 0) {
-        *out_id = (best.idx >= 0) ? (uint32_t)best.idx : 0u;
-        *out_max = best.val;
+extern "C" __global__ void gpu_argmax_merge_kernel(
+    const Scratch* s, uint32_t* out_id, float* out_max) {
+    ArgMax best = row_best(s, 0);
+    if (!threadIdx.x) {
+        *out_id = best.idx;
+        if (out_max) *out_max = best.val;
     }
 }
 
-// Philox4x32-10 (Random123). Counter = (ctr_lo, ctr_hi, 0, 0), key = (seed_lo, seed_hi).
-__device__ __forceinline__ uint4 philox4x32_10(uint32_t c0, uint32_t c1,
-                                               uint32_t k0, uint32_t k1) {
-    constexpr uint32_t M0 = 0xD2511F53u, M1 = 0xCD9E8D57u;
-    constexpr uint32_t W0 = 0x9E3779B9u, W1 = 0xBB67AE85u;
-    uint32_t v0 = c0, v1 = c1, v2 = 0u, v3 = 0u;
+// Random123 Philox4x32-10. Counter = (lo, hi, 0, 0); key = (lo, hi).
+__device__ __forceinline__ float uniform(uint64_t seed, uint64_t counter) {
+    unsigned k0 = seed, k1 = seed >> 32;
+    unsigned x = counter, y = counter >> 32, z = 0, w = 0;
     #pragma unroll
     for (int i = 0; i < 10; ++i) {
-        uint32_t p0_lo = v0 * M0;
-        uint32_t p0_hi = __umulhi(v0, M0);
-        uint32_t p1_lo = v2 * M1;
-        uint32_t p1_hi = __umulhi(v2, M1);
-        uint32_t nv0 = p1_hi ^ v1 ^ k0;
-        uint32_t nv1 = p1_lo;
-        uint32_t nv2 = p0_hi ^ v3 ^ k1;
-        uint32_t nv3 = p0_lo;
-        v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
-        k0 += W0;
-        k1 += W1;
+        unsigned a = __umulhi(z, 0xCD9E8D57u) ^ y ^ k0;
+        unsigned b = __umulhi(x, 0xD2511F53u) ^ w ^ k1;
+        y = z * 0xCD9E8D57u;
+        w = x * 0xD2511F53u;
+        x = a;
+        z = b;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
     }
-    return make_uint4(v0, v1, v2, v3);
+    return (float)(x >> 8) * (1.0f / 16777216.0f);
 }
 
-// Temperature + top-p sampling on GPU. Single block of 256 threads.
-// probs_ws [n] F32 workspace; out_token single u32.
-// temperature <= 0 or top_p <= 0 -> greedy argmax (lowest idx ties).
+extern "C" __global__ void gpu_logits_to_probs_kernel(
+    const float* logits, float* probs, int n, float temperature, float top_p,
+    const Scratch* s) {
+    ArgMax best = row_best(s, blockIdx.y);
+    bool greedy = temperature <= 0 || top_p <= 0;
+    float scaled = greedy ? 0 : best.val / temperature;
+    size_t offset = (size_t)blockIdx.y * n;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += Blocks * 256)
+        probs[offset+i] = greedy ? float(i == best.idx) : expf(logits[offset+i] / temperature - scaled);
+}
+
+// Keep the original 256-lane summation tree for *every* cutoff decision.
+// Evaluate the 31 internal boundaries of a five-bit digit concurrently.
+// Weights are in [0,1], so six such digits cover all their float bits.
+__device__ __forceinline__ float digit_mass(const Row& r, int digit, int lane) {
+    const auto& x = r.mass[digit];
+    return ((x[0][lane] + x[4][lane]) + (x[2][lane] + x[6][lane]))
+         + ((x[1][lane] + x[5][lane]) + (x[3][lane] + x[7][lane]));
+}
+
+__device__ __forceinline__ unsigned cutoff(const Row& r, int digit, float top_p) {
+    int lane = threadIdx.x & 31;
+    float target = top_p * digit_mass(r, 0, 0);
+    unsigned keep = __ballot_sync(Full, lane && digit_mass(r, digit, lane) >= target);
+    return r.prefix[digit] | (__popc(keep) << (25 - digit * 5));
+}
+
+// The first barrier publishes warp subtotals; the second broadcasts the
+// result through separate storage without racing the first warp's reads.
+__device__ __forceinline__ float block_sum(float x) {
+    __shared__ float sums[8];
+    x = warp_sum(x);
+    if (!(threadIdx.x & 31)) sums[threadIdx.x / 32] = x;
+    __syncthreads();
+    __shared__ float total;
+    if (threadIdx.x < 32) {
+        x = warp_sum(threadIdx.x < 8 ? sums[threadIdx.x] : 0.0f);
+        if (!threadIdx.x) total = x;
+    }
+    __syncthreads();
+    return total;
+}
+
+extern "C" __global__ void gpu_top_p_digit_kernel(
+    const float* probs, int n, float top_p, Scratch* s, int digit) {
+    Row& r = s->rows[blockIdx.y];
+    unsigned base = digit ? cutoff(r, digit - 1, top_p) : 0;
+    // Two CTAs per boundary. Store all eight warp sums so the next
+    // digit can combine them in exactly the same order as block_sum.
+    int boundary = blockIdx.x / 2;
+    int tid = (blockIdx.x % 2) * 128 + threadIdx.x;
+    if (!boundary && digit) {
+        if (!tid) r.prefix[digit] = base;
+        return;
+    }
+    unsigned limit = base | (boundary << (25 - digit * 5));
+    probs += (size_t)blockIdx.y * n;
+    float mass = 0;
+    #pragma unroll 16
+    for (int i = tid; i < n; i += 256) {
+        float v = probs[i];
+        if (__float_as_uint(v) >= limit) mass += v;
+    }
+    mass = warp_sum(mass);
+    if (!(tid & 31)) r.mass[digit][tid / 32][boundary] = mass;
+    if (!boundary && !tid) r.prefix[0] = 0;
+}
+
+__device__ __forceinline__ int chunk_width(int n) {
+    return max(64, ((n - 1) / MaxChunks / 32 + 1) * 32);
+}
+
+// Apply the inclusive cutoff (all equal weights survive), then estimate the
+// mass of each contiguous chunk. The non-truncating path is read-only.
 extern "C" __global__ void gpu_sample_top_p_kernel(
-    const float* __restrict__ logits,
-    float* __restrict__ probs_ws,
-    int n,
-    float temperature,
-    float top_p,
-    uint64_t seed,
-    uint64_t counter,
-    uint32_t* __restrict__ out_token) {
-    __shared__ ArgMax sarr[8];
-    __shared__ float red[8];
-    int tid = threadIdx.x;
-
-    if (temperature <= 0.0f || top_p <= 0.0f) {
-        ArgMax best = block_argmax_256(logits, n, sarr);
-        if (tid == 0) *out_token = (best.idx >= 0) ? (uint32_t)best.idx : 0u;
-        return;
+    float* probs, int n, float top_p, Scratch* s) {
+    Row& r = s->rows[blockIdx.y];
+    unsigned threshold = top_p < 1 ? cutoff(r, 5, top_p) : 0;
+    int width = chunk_width(n), start = blockIdx.x * width;
+    probs += (size_t)blockIdx.y * n;
+    float x = 0;
+    for (int i = start + threadIdx.x; i < min(n, start + width); i += 256) {
+        float w = probs[i];
+        if (__float_as_uint(w) < threshold) probs[i] = w = 0;
+        x += w;
     }
-
-    // max logit (raw), then scaled max
-    float lmax = -INFINITY;
-    for (int i = tid; i < n; i += 256) lmax = fmaxf(lmax, logits[i]);
-    lmax = block_max_256(lmax, red);
-    float max_scaled = lmax / temperature;
-
-    // exp((logit/temp) - max_scaled)
-    float local_sum = 0.0f;
-    for (int i = tid; i < n; i += 256) {
-        float w = expf(logits[i] / temperature - max_scaled);
-        probs_ws[i] = w;
-        local_sum += w;
-    }
-    float S = block_sum_256(local_sum, red);
-
-    bool use_all = (top_p >= 1.0f);
-    uint32_t threshold_bits = 0u;
-    if (!use_all) {
-        float target = top_p * S;
-        uint32_t lo = 0u, hi = 0xffffffffu;
-        while (lo < hi) {
-            uint32_t mid = (uint32_t)(((uint64_t)lo + (uint64_t)hi + 1ull) >> 1);
-            float mass = 0.0f;
-            for (int i = tid; i < n; i += 256) {
-                float w = probs_ws[i];
-                uint32_t bits = __float_as_uint(w);
-                if (bits >= mid) mass += w;
-            }
-            mass = block_sum_256(mass, red);
-            if (mass >= target) lo = mid;
-            else hi = mid - 1u;
-        }
-        threshold_bits = lo;
-    }
-
-    if (tid == 0) {
-        float total_mass = 0.0f;
-        for (int i = 0; i < n; ++i) {
-            float w = probs_ws[i];
-            if (use_all || __float_as_uint(w) >= threshold_bits) total_mass += w;
-        }
-        uint32_t seed_lo = (uint32_t)seed;
-        uint32_t seed_hi = (uint32_t)(seed >> 32);
-        uint32_t ctr_lo = (uint32_t)counter;
-        uint32_t ctr_hi = (uint32_t)(counter >> 32);
-        uint4 rnd = philox4x32_10(ctr_lo, ctr_hi, seed_lo, seed_hi);
-        float u = (float)(rnd.x >> 8) * (1.0f / 16777216.0f);
-        float target = u * total_mass;
-        float cum = 0.0f;
-        int chosen = -1;
-        for (int i = 0; i < n; ++i) {
-            float w = probs_ws[i];
-            if (!(use_all || __float_as_uint(w) >= threshold_bits)) continue;
-            cum += w;
-            if (cum > target) {
-                chosen = i;
-                break;
-            }
-        }
-        if (chosen < 0) {
-            for (int i = n - 1; i >= 0; --i) {
-                float w = probs_ws[i];
-                if (use_all || __float_as_uint(w) >= threshold_bits) {
-                    chosen = i;
-                    break;
-                }
-            }
-        }
-        *out_token = (chosen >= 0) ? (uint32_t)chosen : 0u;
-    }
+    x = block_sum(x);
+    if (!threadIdx.x) r.chunks[blockIdx.x].estimate = x;
 }
 
-// ---------------------------------------------------------------------------
-// GPU-resident stochastic speculative MTP helpers (lossless)
-// ---------------------------------------------------------------------------
-
-struct SpecResult {
-    int32_t accepted;
-    uint32_t next_tok;
-};
-
-__device__ __forceinline__ void compute_norm_probs_256(
-    const float* __restrict__ logits,
-    float* __restrict__ probs,
-    int n,
-    float temperature,
-    float top_p,
-    ArgMax* sarr,
-    float* red,
-    uint32_t* threshold_sh,
-    float* total_sh) {
-    int tid = threadIdx.x;
-    if (temperature <= 0.0f || top_p <= 0.0f) {
-        ArgMax best = block_argmax_256(logits, n, sarr);
-        for (int i = tid; i < n; i += 256) probs[i] = 0.0f;
-        __syncthreads();
-        if (tid == 0 && best.idx >= 0) probs[best.idx] = 1.0f;
-        __syncthreads();
-        return;
+// FP32 addition of nonnegative numbers is translation invariant by an even
+// number of ulps within a binade (round-to-nearest-even). Simulate each
+// chunk twice, starting on its predicted exponent's even and odd ulps.
+// The finish pass checks the exponent at BOTH ends before using a delta.
+extern "C" __global__ void gpu_sample_from_probs_kernel(
+    const float* probs, int n, Scratch* s) {
+    int lane = threadIdx.x, c = blockIdx.x * 32 + lane;
+    int width = chunk_width(n), count = (n - 1) / width + 1;
+    Row& r = s->rows[blockIdx.y];
+    float estimate = 0;
+    for (int i = lane; i < int(blockIdx.x) * 32; i += 32) estimate += r.chunks[i].estimate;
+    estimate = warp_sum(estimate);
+    float prefix = c < count ? r.chunks[c].estimate : 0;
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        float prev = __shfl_up_sync(Full, prefix, d);
+        if (lane >= d) prefix += prev;
     }
-    float lmax = -INFINITY;
-    for (int i = tid; i < n; i += 256) lmax = fmaxf(lmax, logits[i]);
-    lmax = block_max_256(lmax, red);
-    float max_scaled = lmax / temperature;
-    float local_sum = 0.0f;
-    for (int i = tid; i < n; i += 256) {
-        float w = expf(logits[i] / temperature - max_scaled);
-        probs[i] = w;
-        local_sum += w;
-    }
-    float S = block_sum_256(local_sum, red);
-    bool use_all = (top_p >= 1.0f);
-    uint32_t lo = 0u, hi = 0xffffffffu;
-    if (!use_all) {
-        float target = top_p * S;
-        while (lo < hi) {
-            uint32_t mid = (uint32_t)(((uint64_t)lo + (uint64_t)hi + 1ull) >> 1);
-            float mass = 0.0f;
-            for (int i = tid; i < n; i += 256) {
-                float w = probs[i];
-                uint32_t bits = __float_as_uint(w);
-                if (bits >= mid) mass += w;
-            }
-            mass = block_sum_256(mass, red);
-            if (mass >= target) lo = mid;
-            else hi = mid - 1u;
-        }
-    }
-    uint32_t threshold = use_all ? 0u : lo;
-    if (tid == 0) {
-        float tm = 0.0f;
-        for (int i = 0; i < n; ++i) {
-            float w = probs[i];
-            if (use_all || __float_as_uint(w) >= threshold) tm += w;
-        }
-        *total_sh = tm;
-    }
-    __syncthreads();
-    float tm = *total_sh;
-    for (int i = tid; i < n; i += 256) {
+    float before = __shfl_up_sync(Full, prefix, 1);
+    estimate = __shfl_sync(Full, estimate, 0) + (lane ? before : 0);
+    if (c >= count) return;
+    unsigned base = __float_as_uint(estimate) & 0x7f800000u;
+    float a = __uint_as_float(base), b = __uint_as_float(base + 1);
+    probs += (size_t)blockIdx.y * n;
+    #pragma unroll 32
+    for (int i = c * width; i < min(n, (c + 1) * width); ++i) {
         float w = probs[i];
-        probs[i] = (use_all || __float_as_uint(w) >= threshold)
-                       ? (tm > 0.0f ? w / tm : 0.0f)
-                       : 0.0f;
+        a += w;
+        b += w;
     }
-    __syncthreads();
+    r.chunks[c].exponent = base;
+    r.chunks[c].even = __float_as_uint(a) - base;
+    r.chunks[c].odd = __float_as_uint(b) - (base + 1);
 }
 
-__device__ __forceinline__ int sample_probs_thread0(
-    const float* __restrict__ probs,
-    int n,
-    uint64_t seed,
-    uint64_t counter) {
-    float total = 0.0f;
-    for (int i = 0; i < n; ++i) total += probs[i];
-    uint4 rnd = philox4x32_10((uint32_t)counter, (uint32_t)(counter >> 32),
-                              (uint32_t)seed, (uint32_t)(seed >> 32));
-    float u = (float)(rnd.x >> 8) * (1.0f / 16777216.0f);
-    float target = u * total;
-    float cum = 0.0f;
-    for (int i = 0; i < n; ++i) {
-        float w = probs[i];
-        if (w == 0.0f) continue;
-        cum += w;
-        if (cum > target) return i;
+struct SpecResult { int32_t accepted; uint32_t next_tok; };
+
+// Compose 32 chunk maps at a time. For instance, the even input to A+B
+// gains A.even ulps, then selects B's delta by the new low bit. Stop at
+// the first incorrect prediction or exponent crossing and replay just that
+// chunk. For sampling, retain the exact prefixes for a binary search.
+extern "C" __global__ void gpu_cdf_finish_kernel(
+    const float* probs, int n, Scratch* s, uint64_t seed, uint64_t counter,
+    uint32_t* token, int k) {
+    Row& r = s->rows[blockIdx.y];
+    int width = chunk_width(n), count = (n - 1) / width + 1;
+    __shared__ float starts[MaxChunks];
+    __shared__ Chunk parts[MaxChunks];
+    for (int c = threadIdx.x; c < count; c += 256) parts[c] = r.chunks[c];
+    __syncthreads();
+    int lane = threadIdx.x;
+    if (lane >= 32) return;
+    probs += (size_t)blockIdx.y * n;
+    float sum = 0;
+    for (int first = 0; first < count;) {
+        int c = first + lane;
+        Chunk a = parts[min(c, count - 1)];
+        unsigned even = min(a.even, 0x800000u), odd = min(a.odd, 0x800000u);
+        #pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+            unsigned e = __shfl_up_sync(Full, even, d), o = __shfl_up_sync(Full, odd, d);
+            unsigned ne = e + (e & 1 ? odd : even);
+            unsigned no = o + (o & 1 ? even : odd);
+            if (lane >= d) { even = ne; odd = no; }
+        }
+        unsigned bits = __float_as_uint(sum);
+        unsigned end = bits + (bits & 1 ? odd : even);
+        bool valid = (bits & 0x7f800000u) == a.exponent && end < a.exponent + 0x800000u;
+        int take = min(count - first, __clz(__brev(__ballot_sync(Full, !valid))));
+        unsigned prev = __shfl_up_sync(Full, end, 1);
+        if (token && lane <= take && c < count) starts[c] = lane ? __uint_as_float(prev) : sum;
+        unsigned last = __shfl_sync(Full, end, max(0, take - 1));
+        if (take) sum = __uint_as_float(last);
+        first += take;
+        if (take < 32 && first < count) {
+            int end_i = min(n, (first + 1) * width);
+            int i = first++ * width;
+            for (; i + 32 <= end_i; i += 32) {
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) sum += probs[i + j];
+            }
+            for (; i < end_i; ++i) sum += probs[i];
+        }
+    }
+    __syncwarp();
+    if (lane) return;
+    if (!token) {
+        r.total = sum;
+        return;
+    }
+    if (k) {
+        auto result = reinterpret_cast<SpecResult*>(token);
+        seed ^= result->accepted == k ? 0x424F4E5553544F4BULL : 0x524553494455414CULL;
+        token = &result->next_tok;
+    }
+    float target = uniform(seed, counter) * sum;
+    int lo = 0, hi = count;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        if (starts[mid] <= target) lo = mid;
+        else hi = mid;
+    }
+    float cum = starts[lo];
+    for (int i = lo * width; i < min(n, (lo + 1) * width); ++i) {
+        cum += probs[i];
+        if (cum > target) { *token = i; return; }
     }
     for (int i = n - 1; i >= 0; --i) {
-        if (probs[i] > 0.0f) return i;
+        if (probs[i] > 0) { *token = i; return; }
     }
-    return 0;
+    *token = 0;
 }
 
-// Normalized distribution matching gpu_sample_top_p_kernel's temperature,
-// top-p threshold (exact float-bit tie semantics), and exp scaling.
-extern "C" __global__ void gpu_logits_to_probs_kernel(
-    const float* __restrict__ logits,
-    float* __restrict__ probs,
-    int n,
-    float temperature,
-    float top_p) {
-    __shared__ ArgMax sarr[8];
-    __shared__ float red[8];
-    __shared__ uint32_t threshold_sh;
-    __shared__ float total_sh;
-    compute_norm_probs_256(logits, probs, n, temperature, top_p, sarr, red,
-                           &threshold_sh, &total_sh);
+extern "C" __global__ void gpu_normalize_kernel(float* probs, int n, const Scratch* s) {
+    float tm = s->rows[blockIdx.y].total;
+    probs += (size_t)blockIdx.y * n;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += Blocks * 256)
+        probs[i] = tm > 0 ? probs[i] / tm : 0;
 }
 
-// Sample one token from a normalized distribution using Philox.
-extern "C" __global__ void gpu_sample_from_probs_kernel(
-    const float* __restrict__ probs,
-    int n,
-    uint64_t seed,
-    uint64_t counter,
-    uint32_t* __restrict__ out_token) {
-    if (threadIdx.x == 0) {
-        *out_token = (uint32_t)sample_probs_thread0(probs, n, seed, counter);
-    }
-}
-
-// Lossless speculative verification over k draft distributions:
-// - Each draft token i is accepted with probability min(1, p_i[d_i]/q_i[d_i]).
-// - On first rejection, sample from normalized max(0, p_i - q_i), falling
-//   back to p_i if the residual has zero mass.
-// - If all k are accepted, sample the bonus token from p_k.
-// Independent RNG streams: accept_i uses (seed ^ ACCEPT_TAG, round*4+i),
-// residual uses (seed ^ RESIDUAL_TAG, round), bonus uses (seed ^ BONUS_TAG,
-// round). Draft sampling is caller-keyed with seed ^ DRAFT_TAG and a separate
-// draft counter. No (key, counter) tuple is ever reused.
+// Each of 64 warps replays four lanes of the original residual tree.
+// The first k lanes test drafts concurrently, with independent Philox keys.
 extern "C" __global__ void gpu_spec_verify_kernel(
-    const float* __restrict__ logits_rows,
-    const float* __restrict__ draft_probs,
-    int draft0,
-    int draft1,
-    int draft2,
-    int k,
-    int n,
-    float temperature,
-    float top_p,
-    uint64_t seed,
-    uint64_t round_counter,
-    float* __restrict__ probs_ws,
-    SpecResult* __restrict__ out) {
-    __shared__ ArgMax sarr[8];
-    __shared__ float red[8];
-    __shared__ uint32_t threshold_sh;
-    __shared__ float total_sh;
-    __shared__ int accepted_sh;
-    int tid = threadIdx.x;
-    int drafts[3] = {draft0, draft1, draft2};
-    for (int i = 0; i < k; ++i) {
-        compute_norm_probs_256(logits_rows + (size_t)i * n, probs_ws, n,
-                               temperature, top_p, sarr, red, &threshold_sh,
-                               &total_sh);
-        if (tid == 0) {
-            int d = drafts[i];
-            const float* q = draft_probs + (size_t)i * n;
-            float pd = probs_ws[d];
-            float qd = q[d];
-            uint64_t key = seed ^ 0x4143434550543030ULL; // ACCEPT_TAG
-            uint64_t ctr = round_counter * 4ull + (uint64_t)i;
-            uint4 rnd = philox4x32_10((uint32_t)ctr, (uint32_t)(ctr >> 32),
-                                      (uint32_t)key, (uint32_t)(key >> 32));
-            float u = (float)(rnd.x >> 8) * (1.0f / 16777216.0f);
-            if (pd <= 0.0f) {
-                accepted_sh = 0;
-            } else {
-                float ratio = (qd > 0.0f) ? fminf(1.0f, pd / qd) : 1.0f;
-                accepted_sh = (u < ratio) ? 1 : 0;
-            }
-        }
-        __syncthreads();
-        if (!accepted_sh) {
-            const float* q = draft_probs + (size_t)i * n;
-            float local = 0.0f;
-            for (int j = tid; j < n; j += 256) {
-                float r = fmaxf(0.0f, probs_ws[j] - q[j]);
-                local += r;
-            }
-            float rsum = block_sum_256(local, red);
-            if (rsum > 0.0f) {
-                for (int j = tid; j < n; j += 256) {
-                    float r = fmaxf(0.0f, probs_ws[j] - q[j]);
-                    probs_ws[j] = r / rsum;
-                }
-                __syncthreads();
-            }
-            if (tid == 0) {
-                uint64_t key = seed ^ 0x524553494455414CULL; // RESIDUAL_TAG
-                uint32_t tok = (uint32_t)sample_probs_thread0(
-                    probs_ws, n, key, round_counter);
-                out->accepted = i;
-                out->next_tok = tok;
-            }
-            return;
+    const float* probs, const float* draft_probs, int draft0, int draft1, int draft2,
+    int k, int n, uint64_t seed, uint64_t round, Scratch* s, SpecResult* out) {
+    int lane = threadIdx.x;
+    bool reject = false;
+    if (lane < k) {
+        int d = lane == 0 ? draft0 : lane == 1 ? draft1 : draft2;
+        float pd = probs[lane * n + d], qd = draft_probs[lane * n + d];
+        float u = uniform(seed ^ 0x4143434550543030ULL, round * 4 + lane);
+        reject = pd <= 0.0f || (qd > 0.0f && u >= fminf(1.0f, pd / qd));
+    }
+    int accepted = __ffs(__ballot_sync(Full, reject) | (1u << k)) - 1;
+    if (!blockIdx.x && !lane) out->accepted = accepted;
+    float residual = 0;
+    if (accepted < k) {
+        int first = blockIdx.x * 4 + (lane & 3);
+        for (int base = 0; base < n; base += 8 * 256) {
+            int j = base + (lane / 4) * 256 + first;
+            int i = accepted * n + j;
+            float v = j < n ? fmaxf(0.0f, probs[i] - draft_probs[i]) : 0;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t)
+                residual += __shfl_sync(Full, v, t * 4 + (lane & 3));
         }
     }
-    compute_norm_probs_256(logits_rows + (size_t)k * n, probs_ws, n,
-                           temperature, top_p, sarr, red, &threshold_sh,
-                           &total_sh);
-    if (tid == 0) {
-        uint64_t key = seed ^ 0x424F4E5553544F4BULL; // BONUS_TAG
-        uint32_t tok = (uint32_t)sample_probs_thread0(
-            probs_ws, n, key, round_counter);
-        out->accepted = k;
-        out->next_tok = tok;
+    if (lane < 4) s->residual[blockIdx.x * 4 + lane] = residual;
+}
+
+extern "C" __global__ void gpu_spec_distribution_kernel(
+    const float* probs, const float* draft_probs, int k, int n, const Scratch* s,
+    const SpecResult* result, float* out) {
+    float sum = block_sum(s->residual[threadIdx.x]);
+    int row = result->accepted;
+    for (int j = blockIdx.x * 256 + threadIdx.x; j < n; j += Blocks * 256) {
+        int i = row * n + j;
+        float p = probs[i];
+        out[j] = row < k && sum > 0 ? fmaxf(0.0f, p - draft_probs[i]) / sum : p;
     }
 }

@@ -386,6 +386,17 @@ extern "C" __global__ void dsa_indexer_topk2048_kernel(
         select_topk<256>(scores, n_keys, topk, out_indices);
 }
 
+// Each CTA selects its own causal prefix, not the padded score stride.
+// Dense rows deliberately leave the corresponding output slice untouched.
+extern "C" __global__ void dsa_indexer_topk2048_batched_kernel(
+    const float* __restrict__ scores_base, int stride, int pos0, int queries,
+    int topk, int32_t* __restrict__ out_indices_base) {
+    int t = blockIdx.x;
+    if (t >= queries || pos0 + t < topk) return;
+    select_topk<1024>(scores_base + (size_t)t * stride, pos0 + t + 1, topk,
+                      out_indices_base + (size_t)t * topk);
+}
+
 // ---------------------------------------------------------------------------
 // DSA MQA NVFP4 attention: 16 Q heads share K and V. Each warp owns one
 // head, each lane owns eight consecutive dimensions. Scale after unpacking
@@ -584,9 +595,132 @@ extern "C" __global__ void dsa_mqa_split_kernel(
     num[1] = make_float4(state.acc[4], state.acc[5], state.acc[6], state.acc[7]);
 }
 
+// Four heads per warp amortize the shared K/V reads. Four warps stage
+// eight cache rows; each lane holds one (token, head) softmax score.
+
+extern "C" __global__ void dsa_mqa_attn_nvfp4_batched_split_kernel(
+    const uint16_t* q, const uint8_t* k_q, const uint16_t* k_s,
+    const uint8_t* v_q, const uint16_t* v_s, const int32_t* topk_base,
+    int pos0, float* partials) {
+    int n = pos0 + blockIdx.y + 1;
+    const int32_t* indices = n > 2048 ? topk_base + blockIdx.y * 2048 : nullptr;
+    constexpr int H = 4, Tile = 8, Warps = 16 / H;
+    __shared__ float4 keys[Tile][2][32], values[Tile][2][32];
+    __shared__ int valid[Tile];
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    int first_head = blockIdx.y * 16 + warp * H;
+    float query[H][8];
+    float acc[H][8] = {};
+    float prev = -FLT_MAX, denom = 0;
+    #pragma unroll
+    for (int h = 0; h < H; ++h)
+        load_query(q + (first_head + h) * 256 + lane * 8, query[h]);
+    int count = min(n, 2048);
+    int start = blockIdx.x * Tile, step = gridDim.x * Tile;
+    // Fetch the indices for sixteen tiles ahead of the dependent KV loads.
+    int positions = 0;
+    for (int base = start, iter = 0; base < count; base += step, ++iter) {
+        if ((iter & 15) == 0) {
+            int j = base + (lane / 2) * step + warp + (lane % 2) * Warps;
+            positions = j < count ? (indices ? indices[j] : j) : -1;
+        }
+        uint32_t pk[Tile / Warps], pv[Tile / Warps];
+        uint16_t sk[Tile / Warps], sv[Tile / Warps];
+        bool ok[Tile / Warps];
+        #pragma unroll
+        for (int i = 0; i < Tile / Warps; ++i) {
+            int pos = __shfl_sync(0xffffffffu, positions, (iter & 15) * 2 + i);
+            ok[i] = pos >= 0;
+            int d = max(0, pos) * 32 + lane;
+            pk[i] = reinterpret_cast<const uint32_t*>(k_q)[d];
+            sk[i] = k_s[d / 2];
+            pv[i] = reinterpret_cast<const uint32_t*>(v_q)[d];
+            sv[i] = v_s[d / 2];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < Tile / Warps; ++i) {
+            int t = warp + i * Warps;
+            if (!lane) valid[t] = ok[i];
+            float key[8], val[8];
+            unpack_nvfp4(pk[i], sk[i], key);
+            unpack_nvfp4(pv[i], sv[i], val);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int d = 4 * j;
+                keys[t][j][lane] = make_float4(key[d], key[d+1], key[d+2], key[d+3]);
+                values[t][j][lane] = make_float4(val[d], val[d+1], val[d+2], val[d+3]);
+            }
+        }
+        __syncthreads();
+        float dots[H][Tile];
+        #pragma unroll
+        for (int t = 0; t < Tile; ++t) {
+            float4 a = keys[t][0][lane], b = keys[t][1][lane];
+            float key[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (int h = 0; h < H; ++h) dots[h][t] = dot8(query[h], key);
+        }
+        // One score per lane. The final two butterfly steps select a head
+        // instead of replicating the sum four times.
+        #pragma unroll
+        for (int n = Tile / 2; n; n /= 2) {
+            #pragma unroll
+            for (int h = 0; h < H; ++h) {
+                #pragma unroll
+                for (int i = 0; i < n; ++i)
+                    dots[h][i] = reduce_pair(dots[h][i], dots[h][i+n], n * H);
+            }
+        }
+        float score = reduce_pair(reduce_pair(dots[0][0], dots[2][0], 2),
+                                  reduce_pair(dots[1][0], dots[3][0], 2), 1);
+        score = valid[lane / H] ? score * 0.0625f : -INFINITY;
+        float next = fmaxf(score, prev);
+        #pragma unroll
+        for (int bit = 16; bit >= H; bit /= 2)
+            next = fmaxf(next, __shfl_xor_sync(0xffffffffu, next, bit));
+        float p = expf(score - next);
+        float alpha = expf(prev - next), sum = p;
+        #pragma unroll
+        for (int bit = 16; bit >= H; bit /= 2)
+            sum += __shfl_xor_sync(0xffffffffu, sum, bit);
+        prev = next;
+        denom = denom * alpha + sum;
+        #pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float a = __shfl_sync(0xffffffffu, alpha, h);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[h][i] *= a;
+        }
+        #pragma unroll
+        for (int t = 0; t < Tile; ++t) {
+            float4 a = values[t][0][lane], b = values[t][1][lane];
+            float value[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (int h = 0; h < H; ++h) {
+                float w = __shfl_sync(0xffffffffu, p, t * H + h);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[h][i] = fmaf(w, value[i], acc[h][i]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < H; ++h) {
+        float* dst = partials + (first_head + h) * gridDim.x * PartialStride;
+        if (lane == h) reinterpret_cast<float2*>(dst + gridDim.x * 256)[blockIdx.x] =
+            make_float2(prev, denom);
+        float4* num = reinterpret_cast<float4*>(dst + blockIdx.x * 256 + lane * 8);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            auto x = acc[h] + 4 * i;
+            num[i] = make_float4(x[0], x[1], x[2], x[3]);
+        }
+    }
+}
+
 // Rescale both numerator and denominator to the same global maximum.
 // Eight warps reduce up to 64 splits for 32 output dimensions per block.
-extern "C" __global__ void dsa_mqa_merge_kernel(
+__device__ __forceinline__ void mqa_merge(
     const float* __restrict__ partials, int splits, uint16_t* __restrict__ out) {
     int head = blockIdx.y * 16 + blockIdx.x / 8;
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -614,4 +748,31 @@ extern "C" __global__ void dsa_mqa_merge_kernel(
         for (int i = 0; i < 8; ++i) total += tile[i][lane];
         out[head * 256 + d] = f32_to_bf16_bits_dev(sum > 0 ? total / sum : 0.0f);
     }
+}
+
+extern "C" __global__ void dsa_mqa_merge_kernel(
+    const float* partials, int splits, uint16_t* out) {
+    mqa_merge(partials, splits, out);
+}
+
+extern "C" __global__ void dsa_mqa_attn_nvfp4_batched_merge_kernel(
+    const float* partials, int splits, uint16_t* out) {
+    if (splits > 16) {
+        mqa_merge(partials, splits, out);
+        return;
+    }
+    int head = blockIdx.y * 16 + blockIdx.x;
+    int d = threadIdx.x, lane = d & 31;
+    const float* src = partials + head * splits * PartialStride;
+    auto stats = reinterpret_cast<const float2*>(src + splits * 256);
+    float2 ml = lane < splits ? stats[lane] : make_float2(-INFINITY, 0.0f);
+    float weight = expf(ml.x - warp_max_all(ml.x));
+    float sum = warp_sum_all(ml.y * weight);
+    float num = 0;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float v = i < splits ? src[i * 256 + d] : 0;
+        num = fmaf(__shfl_sync(0xffffffffu, weight, i), v, num);
+    }
+    out[head * 256 + d] = f32_to_bf16_bits_dev(sum > 0 ? num / sum : 0.0f);
 }
