@@ -36,6 +36,19 @@ struct KernelArgs {
 }
 
 impl KernelArgs {
+    fn from_raw(args: &[RawArg]) -> Self {
+        let mut a = Self::new();
+        for arg in args {
+            match *arg {
+                RawArg::Ptr(p) => a.push_ptr(p),
+                RawArg::I32(v) => a.push_i32(v),
+                RawArg::U32(v) => a.push_u32(v),
+                RawArg::F32(v) => a.push_f32(v),
+            }
+        }
+        a
+    }
+
     fn new() -> Self {
         KernelArgs {
             buf: ArgBuf { bytes: [0u8; 256] },
@@ -119,12 +132,17 @@ pub enum RawModule {
     Sample,
 }
 
+// One split per SM across the rows. Match PartialStride in dsa.cu.
+const DSA_SPLITS: u32 = 48;
+const DSA_PARTIAL_BYTES: usize = DSA_SPLITS as usize * 16 * (256 + 4) * size_of::<f32>();
+
 pub struct Kernels {
     m_norm: Module,
     m_dense: Module,
     m_moe: Module,
     m_gdp: Module,
     m_dsa: Module,
+    dsa_partials: DeviceBuf,
     m_sample: Module,
     pub cb4d: DeviceBuf,
     pub cb8d16: DeviceBuf,
@@ -165,6 +183,7 @@ impl Kernels {
             m_moe,
             m_gdp,
             m_dsa,
+            dsa_partials: DeviceBuf::alloc(DSA_PARTIAL_BYTES)?,
             m_sample,
             cb4d,
             cb8d16,
@@ -178,7 +197,8 @@ impl Kernels {
         &self.stream
     }
 
-    /// Benchmark-oriented raw launch with pre-uploaded device pointers and typed args.
+    /// Launch with pre-uploaded device pointers and typed args. DSA accepts
+    /// the original launch shapes and uses grid.y for the query row count.
     pub fn raw_launch(
         &self,
         module: RawModule,
@@ -195,15 +215,35 @@ impl Kernels {
             RawModule::Dsa => &self.m_dsa,
             RawModule::Sample => &self.m_sample,
         };
-        let mut a = KernelArgs::new();
-        for arg in args {
-            match *arg {
-                RawArg::Ptr(p) => a.push_ptr(p),
-                RawArg::I32(v) => a.push_i32(v),
-                RawArg::U32(v) => a.push_u32(v),
-                RawArg::F32(v) => a.push_f32(v),
+        // Keep the original DSA launch ABI for callers. Both the typed and
+        // raw paths schedule all passes on this instance's stream.
+        let (grid, block) = match (module, name, args) {
+            (RawModule::Dsa, "dsa_indexer_scores_fp8_kernel", [_, _, _, RawArg::I32(n), ..]) => {
+                ((ceil_div(*n as usize, 32), grid.1, 1), (256, 1, 1))
             }
-        }
+            (RawModule::Dsa, "dsa_indexer_topk2048_kernel", [_, RawArg::I32(n), ..]) => {
+                (grid, (if *n >= 8192 { 1024 } else { 256 }, 1, 1))
+            }
+            (
+                RawModule::Dsa,
+                "dsa_mqa_attn_nvfp4_kernel",
+                [inputs @ .., RawArg::I32(n), RawArg::Ptr(out)],
+            ) if *n > 128 && (1..=DSA_SPLITS / 2).contains(&grid.1) => {
+                let rows = grid.1;
+                let splits = (DSA_SPLITS / rows).min(ceil_div(*n as usize, 16));
+                let mut split = KernelArgs::from_raw(inputs);
+                split.push_i32(*n);
+                split.push_ptr(self.dsa_partials.ptr());
+                self.run(m, "dsa_mqa_split_kernel", (splits, rows, 1), (512, 1, 1), &mut split)?;
+                let mut merge = KernelArgs::new();
+                merge.push_ptr(self.dsa_partials.ptr());
+                merge.push_i32(splits as i32);
+                merge.push_ptr(*out);
+                return self.run(m, "dsa_mqa_merge_kernel", (128, rows, 1), (256, 1, 1), &mut merge);
+            }
+            _ => (grid, block),
+        };
+        let mut a = KernelArgs::from_raw(args);
         self.run(m, name, grid, block, &mut a)
     }
 
@@ -1446,19 +1486,15 @@ impl Kernels {
         let wd = self.upload(w_h)?;
         let kd = self.upload(k_cache)?;
         let out = DeviceBuf::alloc(n_keys * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(qd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(kd.ptr());
-        a.push_i32(n_keys as i32);
-        a.push_i32(q_pos as i32);
-        a.push_ptr(out.ptr());
-        self.run(
-            &self.m_dsa,
+        self.raw_launch(
+            RawModule::Dsa,
             "dsa_indexer_scores_fp8_kernel",
-            (ceil_div(n_keys, 8), 1, 1),
+            &[
+                RawArg::Ptr(qd.ptr()), RawArg::Ptr(wd.ptr()), RawArg::Ptr(kd.ptr()),
+                RawArg::I32(n_keys as i32), RawArg::I32(q_pos as i32), RawArg::Ptr(out.ptr()),
+            ],
+            (ceil_div(n_keys, 32), 1, 1),
             (256, 1, 1),
-            &mut a,
         )?;
         self.stream.synchronize()?;
         self.read(&out, n_keys)
@@ -1470,22 +1506,22 @@ impl Kernels {
         }
         let sd = self.upload(scores)?;
         let out = DeviceBuf::alloc(topk * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(sd.ptr());
-        a.push_i32(scores.len() as i32);
-        a.push_i32(topk as i32);
-        a.push_ptr(out.ptr());
-        self.run(
-            &self.m_dsa,
+        self.raw_launch(
+            RawModule::Dsa,
             "dsa_indexer_topk2048_kernel",
+            &[
+                RawArg::Ptr(sd.ptr()), RawArg::I32(scores.len() as i32),
+                RawArg::I32(topk as i32), RawArg::Ptr(out.ptr()),
+            ],
             (1, 1, 1),
             (256, 1, 1),
-            &mut a,
         )?;
         self.stream.synchronize()?;
         self.read(&out, topk)
     }
 
+    /// Q and output are [rows, 16, 256]. Each row uses the first n_attend
+    /// keys or its own [n_attend] index list. Negative indices are masked.
     pub fn dsa_mqa_attn_nvfp4(
         &self,
         q: &[u16],
@@ -1496,7 +1532,8 @@ impl Kernels {
         indices: Option<&[i32]>,
         n_attend: usize,
     ) -> KResult<Vec<u16>> {
-        if q.len() != 16 * 256 {
+        let rows = q.len() / (16 * 256);
+        if rows == 0 || q.len() != rows * 16 * 256 {
             return Err("dsa_mqa_attn_nvfp4: bad q shape".into());
         }
         let cap = k_q.len() / 128;
@@ -1504,7 +1541,7 @@ impl Kernels {
             return Err("dsa_mqa_attn_nvfp4: bad kv cache shape".into());
         }
         if let Some(idx) = indices {
-            if idx.len() != n_attend {
+            if idx.len() != rows * n_attend {
                 return Err("dsa_mqa_attn_nvfp4: indices len".into());
             }
         }
@@ -1517,25 +1554,31 @@ impl Kernels {
             Some(idx) => Some(self.upload(idx)?),
             None => None,
         };
-        let out = DeviceBuf::alloc(16 * 256 * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(qd.ptr());
-        a.push_ptr(kqd.ptr());
-        a.push_ptr(ksd.ptr());
-        a.push_ptr(vqd.ptr());
-        a.push_ptr(vsd.ptr());
-        a.push_ptr(idxd.as_ref().map_or(0, |b| b.ptr()));
-        a.push_i32(n_attend as i32);
-        a.push_ptr(out.ptr());
-        self.run(
-            &self.m_dsa,
-            "dsa_mqa_attn_nvfp4_kernel",
-            (16, 1, 1),
-            (32, 1, 1),
-            &mut a,
-        )?;
+        let out = DeviceBuf::alloc(q.len() * 2)?;
+        // grid.y is limited to 65,535 even for a longer prefill.
+        const MAX_ROWS: usize = u16::MAX as usize;
+        for first in (0..rows).step_by(MAX_ROWS) {
+            let offset = (first * 16 * 256 * 2) as u64;
+            let indices = idxd.as_ref().map_or(0, |b| b.ptr() + (first * n_attend * 4) as u64);
+            self.raw_launch(
+                RawModule::Dsa,
+                "dsa_mqa_attn_nvfp4_kernel",
+                &[
+                    RawArg::Ptr(qd.ptr() + offset),
+                    RawArg::Ptr(kqd.ptr()),
+                    RawArg::Ptr(ksd.ptr()),
+                    RawArg::Ptr(vqd.ptr()),
+                    RawArg::Ptr(vsd.ptr()),
+                    RawArg::Ptr(indices),
+                    RawArg::I32(n_attend as i32),
+                    RawArg::Ptr(out.ptr() + offset),
+                ],
+                (16, (rows - first).min(MAX_ROWS) as u32, 1),
+                (32, 1, 1),
+            )?;
+        }
         self.stream.synchronize()?;
-        self.read(&out, 16 * 256)
+        self.read(&out, q.len())
     }
 
     // -----------------------------------------------------------------------

@@ -121,126 +121,309 @@ extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// DSA indexer scores: 4 x 128 head scores, w_h BF16 [4], k_fp8 [n_keys,128],
-// k_scales [n_keys], self=q_pos -> FLT_MAX, keys > q_pos -> -INFINITY.
-// One warp per key; 8 warps/block.
+// Each cache row is 33 aligned words. A warp reads the 32 data words
+// coalesced, converting E4M3 pairs exactly before reusing them across heads.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float2 unpack_bf16(uint32_t pair) {
+    return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
+}
+
+__device__ __forceinline__ float2 unpack_fp8(uint16_t pair) {
+    uint32_t bits;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(bits) : "h"(pair));
+    return unpack_bf16(bits);
+}
+
+// Sum across the given lane bit and use that bit to select the surviving row.
+// This keeps the same 16,8,4,2,1 summation tree for each of four keys.
+__device__ __forceinline__ float reduce_pair(float a, float b, int bit) {
+    bool upper = threadIdx.x & bit;
+    return (upper ? b : a) + __shfl_xor_sync(0xffffffffu, upper ? a : b, bit);
+}
+
 extern "C" __global__ void dsa_indexer_scores_fp8_kernel(
     const uint16_t* __restrict__ q_idx,     // [4, 128] BF16
     const uint16_t* __restrict__ w_h,       // [4] BF16
     const uint8_t* __restrict__ k_cache,    // [n_keys, 132] bytes (128 FP8 + F32 scale)
     int n_keys, int q_pos, float* __restrict__ scores) {
-    int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int j = blockIdx.x * 8 + warp;
-    if (j >= n_keys) return;
-    if (j == q_pos) {
-        if (lane == 0) scores[j] = 3.402823466e+38f; // FLT_MAX
+    int first = blockIdx.x * 32 + (threadIdx.x >> 5) * 4;
+    if (first >= n_keys) return;
+    // A batched launch shares the cache and advances the causal position.
+    q_idx += blockIdx.y * 512;
+    w_h += blockIdx.y * 4;
+    scores += (size_t)blockIdx.y * n_keys;
+    q_pos += blockIdx.y;
+    int j = first + (lane >> 3);
+    if (first >= q_pos) {
+        if ((lane & 7) == 0 && j < n_keys)
+            scores[j] = j == q_pos ? 3.402823466e+38f : -INFINITY;
         return;
     }
-    if (j > q_pos) {
-        if (lane == 0) scores[j] = -INFINITY;
-        return;
+    int last = min(n_keys, q_pos) - 1;
+    float2 k0[4], k1[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* row = k_cache + min(first + i, last) * 132;
+        uint32_t packed = reinterpret_cast<const uint32_t*>(row)[lane];
+        k0[i] = unpack_fp8(packed);
+        k1[i] = unpack_fp8(packed >> 16);
     }
-    const uint8_t* krow = k_cache + (size_t)j * 132;
     float acc = 0.0f;
     #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        float dot = 0.0f;
+        uint2 q = reinterpret_cast<const uint2*>(q_idx)[h * 32 + lane];
+        float2 q0 = unpack_bf16(q.x);
+        float2 q1 = unpack_bf16(q.y);
+        float dot[4];
         #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            int d = lane * 4 + q;
-            float qv = bf16_to_f32_dev(q_idx[h * 128 + d]);
-            float kv = fp8_e4m3_to_f32_dev(krow[d]);
-            dot = fmaf(qv, kv, dot);
+        for (int i = 0; i < 4; ++i) {
+            dot[i] = q0.x * k0[i].x;
+            dot[i] = fmaf(q0.y, k0[i].y, dot[i]);
+            dot[i] = fmaf(q1.x, k1[i].x, dot[i]);
+            dot[i] = fmaf(q1.y, k1[i].y, dot[i]);
         }
-        float dh = warp_sum(dot);
-        if (lane == 0) {
-            float r = fmaxf(dh, 0.0f);
-            acc = fmaf(bf16_to_f32_dev(w_h[h]), r, acc);
-        }
+        float sum = reduce_pair(reduce_pair(dot[0], dot[2], 16),
+                                reduce_pair(dot[1], dot[3], 16), 8);
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+        acc = fmaf(bf16_to_f32_dev(w_h[h]), fmaxf(sum, 0.0f), acc);
     }
-    if (lane == 0) {
-        constexpr float WEIGHTS_SCALE = 0.044194173824159216f; // 1/sqrt(512)
-        float ksc = *reinterpret_cast<const float*>(krow + 128);
-        scores[j] = acc * WEIGHTS_SCALE * ksc;
+    if ((lane & 7) == 0 && j < n_keys) {
+        float scale = j < q_pos ? *reinterpret_cast<const float*>(k_cache + j * 132 + 128) : 0;
+        scores[j] = j == q_pos ? 3.402823466e+38f : j > q_pos ? -INFINITY
+                                : acc * 0.044194173824159216f * scale;
     }
 }
 
 // ---------------------------------------------------------------------------
-// DSA indexer top-2048: exact binary search on monotonic float->u32 order.
-// One block 256 threads handles all keys. Writes topk indices (unordered).
+// DSA indexer top-k. Rank is one-based within the selected prefix. Each
+// radix pass retains exactly the bin containing that rank, including ties.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     uint32_t b = __float_as_uint(f);
-    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+    return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
 }
 
-__device__ __forceinline__ uint32_t block_sum_u32(uint32_t v, uint32_t* smem) {
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+template<int Width>
+__device__ __forceinline__ int inclusive_scan(int x) {
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, off);
+    for (int d = 1; d < Width; d *= 2) {
+        int y = __shfl_up_sync(0xffffffffu, x, d);
+        if ((threadIdx.x & 31) >= d) x += y;
     }
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        uint32_t x = (lane < 8) ? smem[lane] : 0u;
-        #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            x += __shfl_down_sync(0xffffffffu, x, off);
-        }
-        if (lane == 0) smem[0] = x;
-    }
-    __syncthreads();
-    return smem[0];
+    return x;
 }
 
-extern "C" __global__ void dsa_indexer_topk2048_kernel(
+template<int Threads>
+__device__ __forceinline__ void select_topk(
     const float* __restrict__ scores,
     int n_keys, int topk, int32_t* __restrict__ out_indices) {
     if (n_keys <= topk || topk <= 0) return;
-    int tid = threadIdx.x;
-    __shared__ uint32_t red[8];
-    __shared__ uint32_t out_cnt;
-
-    uint32_t lo = 0u, hi = 0xffffffffu;
-    while (lo < hi) {
-        uint32_t mid = (uint32_t)(((uint64_t)lo + (uint64_t)hi + 1ull) >> 1);
-        uint32_t cnt = 0u;
-        for (int i = tid; i < n_keys; i += blockDim.x) {
-            if (float_to_ordered_u32(scores[i]) >= mid) cnt++;
+    constexpr int Items = 16, Warps = Threads / 32, Bins = 2048 / Threads;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ int hist[2048];
+    __shared__ int totals[Warps], ties[Warps];
+    __shared__ uint32_t chosen;
+    __shared__ int residual;
+    uint32_t prefix = 0, mask = 0;
+    int rank = topk;
+    // Bits 31:21, 20:10, 10:0. The overlap in the last digit is
+    // constant in the surviving prefix, so the last pass refines 10 bits.
+    for (int shift = 21; ; shift = max(0, shift - 11)) {
+        #pragma unroll
+        for (int i = 0; i < Bins; ++i) hist[tid + i * Threads] = 0;
+        __syncthreads();
+        int base = 0;
+        // A batched score row can start between float4 boundaries.
+        int vector_end = ((uintptr_t)scores & 15) == 0 ? n_keys : 0;
+        for (; base + Threads * Items <= vector_end; base += Threads * Items) {
+            float4 v[Items / 4];
+            #pragma unroll
+            for (int i = 0; i < Items / 4; ++i)
+                v[i] = reinterpret_cast<const float4*>(scores + base)[tid + i * Threads];
+            #pragma unroll
+            for (int i = 0; i < Items / 4; ++i) {
+                float data[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t key = float_to_ordered_u32(data[j]);
+                    if ((key & mask) == prefix)
+                        atomicAdd(&hist[(key >> shift) & 2047], 1);
+                }
+            }
         }
-        uint32_t total = block_sum_u32(cnt, red);
-        if (total >= (uint32_t)topk) lo = mid;
-        else hi = mid - 1u;
-    }
-    uint32_t threshold = lo;
-    if (tid == 0) out_cnt = 0u;
-    __syncthreads();
-
-    for (int i = tid; i < n_keys; i += blockDim.x) {
-        if (float_to_ordered_u32(scores[i]) > threshold) {
-            uint32_t pos = atomicAdd(&out_cnt, 1u);
-            if (pos < (uint32_t)topk) out_indices[pos] = i;
+        for (int j = base + tid; j < n_keys; j += Threads) {
+            uint32_t key = float_to_ordered_u32(scores[j]);
+            if ((key & mask) == prefix)
+                atomicAdd(&hist[(key >> shift) & 2047], 1);
         }
+        __syncthreads();
+        int count = 0;
+        int digits[Bins];
+        #pragma unroll
+        for (int i = 0; i < Bins; ++i) {
+            digits[i] = hist[2047 - (tid * Bins + i)];
+            count += digits[i];
+        }
+        int end = inclusive_scan<32>(count);
+        if (lane == 31) totals[warp] = end;
+        __syncthreads();
+        int starts = inclusive_scan<Warps>(totals[lane & (Warps - 1)]);
+        int before = __shfl_sync(0xffffffffu, starts, (warp - 1) & 31);
+        if (warp) end += before;
+        if (end >= rank && end - count < rank) {
+            int r = rank - (end - count);
+            #pragma unroll
+            for (int i = 0; i < Bins; ++i) {
+                if (r > 0 && r <= digits[i]) {
+                    chosen = prefix | ((2047u - (tid * Bins + i)) << shift);
+                    residual = r;
+                }
+                r -= digits[i];
+            }
+        }
+        __syncthreads();
+        prefix = chosen;
+        rank = residual;
+        if (shift == 0) break;
+        mask |= 2047u << shift;
     }
-    __syncthreads();
-    for (int i = tid; i < n_keys; i += blockDim.x) {
-        if (float_to_ordered_u32(scores[i]) == threshold) {
-            uint32_t pos = atomicAdd(&out_cnt, 1u);
-            if (pos < (uint32_t)topk) out_indices[pos] = i;
+
+    // rank is now the exact number of ties needed. Compact two separate
+    // sequences in input order, taking the smallest indices at the cutoff.
+    int next = 0, next_tie = topk - rank;
+    constexpr int Batch = 12;
+    for (int base = 0; base < n_keys; base += Threads * Batch) {
+        int start = base + warp * Batch * 32 + lane;
+        uint32_t gt[Batch], eq[Batch];
+        int ng = 0, ne = 0;
+        #pragma unroll
+        for (int i = 0; i < Batch; ++i) {
+            int j = start + i * 32;
+            uint32_t key = float_to_ordered_u32(scores[min(j, n_keys - 1)]);
+            gt[i] = __ballot_sync(0xffffffffu, j < n_keys && key > prefix);
+            eq[i] = __ballot_sync(0xffffffffu, j < n_keys && key == prefix);
+            ng += __popc(gt[i]);
+            ne += __popc(eq[i]);
+        }
+        if (lane == 0) {
+            totals[warp] = ng;
+            ties[warp] = ne;
+        }
+        __syncthreads();
+        int g = inclusive_scan<Warps>(totals[lane & (Warps - 1)]);
+        int e = inclusive_scan<Warps>(ties[lane & (Warps - 1)]);
+        __syncthreads();
+        int dst = next + __shfl_sync(0xffffffffu, g, warp) - ng;
+        int tie = next_tie + __shfl_sync(0xffffffffu, e, warp) - ne;
+        next += __shfl_sync(0xffffffffu, g, Warps - 1);
+        next_tie += __shfl_sync(0xffffffffu, e, Warps - 1);
+        uint32_t bit = 1u << lane;
+        #pragma unroll
+        for (int i = 0; i < Batch; ++i) {
+            int j = start + i * 32;
+            if (gt[i] & bit) out_indices[dst + __popc(gt[i] & (bit - 1))] = j;
+            int t = tie + __popc(eq[i] & (bit - 1));
+            if ((eq[i] & bit) && t < topk) out_indices[t] = j;
+            dst += __popc(gt[i]);
+            tie += __popc(eq[i]);
         }
     }
 }
 
+extern "C" __global__ void dsa_indexer_topk2048_kernel(
+    const float* __restrict__ scores, int n_keys, int topk, int32_t* __restrict__ out_indices) {
+    scores += (size_t)blockIdx.y * n_keys;
+    out_indices += (size_t)blockIdx.y * topk;
+    if (blockDim.x == 1024)
+        select_topk<1024>(scores, n_keys, topk, out_indices);
+    else  // The engine launches one 256-thread block.
+        select_topk<256>(scores, n_keys, topk, out_indices);
+}
+
 // ---------------------------------------------------------------------------
-// DSA MQA NVFP4 attention: 16 Q heads x 1 KV head x 256 dim, scale 1/16.
-// q [16, 256] BF16; KV caches NVFP4 planar [capacity,128] / scales [capacity,16] F16 bits.
-// indices == nullptr -> dense 0..n_attend-1; else sparse positions indices[0..n_attend-1].
-// out [16, 256] BF16. One warp per head; lane owns 8 dims (lane*8..+7).
+// DSA MQA NVFP4 attention: 16 Q heads share K and V. Each warp owns one
+// head, each lane owns eight consecutive dimensions. Scale after unpacking
+// so the product with the FP16 block scale is never rounded to BF16.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ void unpack_nvfp4(uint32_t packed, uint16_t scale_bits,
+                                             float x[8]) {
+    float scale;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(scale) : "h"(scale_bits));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t pair;
+        asm("{ .reg .b8 a, b; mov.b16 {a, b}, %1; cvt.rn.bf16x2.e2m1x2 %0, a; }"
+            : "=r"(pair) : "h"((uint16_t)(packed >> (8 * i))));
+        float2 v = unpack_bf16(pair);
+        x[2 * i] = v.x * scale;
+        x[2 * i + 1] = v.y * scale;
+    }
+}
+
+__device__ __forceinline__ float dot8(const float q[8], const float k[8]) {
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s = fmaf(q[i], k[i], s);
+    return s;
+}
+
+// A butterfly reduces all Tile dot products concurrently. After each step
+// one more high lane bit selects a key, leaving 32/Tile copies of each sum.
+template<int Tile>
+__device__ __forceinline__ float tile_score(float dots[Tile]) {
+    #pragma unroll
+    for (int n = Tile / 2; n; n /= 2) {
+        #pragma unroll
+        for (int i = 0; i < n; ++i)
+            dots[i] = reduce_pair(dots[i], dots[i + n], n * (32 / Tile));
+    }
+    float dot = dots[0];
+    #pragma unroll
+    for (int bit = 16 / Tile; bit; bit /= 2)
+        dot += __shfl_xor_sync(0xffffffffu, dot, bit);
+    return dot * 0.0625f;
+}
+
+struct Attention {
+    // A finite initial maximum gives an entirely masked tile zero weight
+    // without evaluating exp(-inf - -inf).
+    float maximum = -3.402823466e+38f;
+    float sum = 0.0f;
+    float acc[8] = {};
+
+    template<int Tile>
+    __device__ __forceinline__ float update(float score) {
+        float next = fmaxf(maximum, warp_max_all(score));
+        float alpha = expf(maximum - next);
+        float weight = expf(score - next);
+        sum = sum * alpha + warp_sum_all(weight) * (Tile / 32.0f);
+        maximum = next;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] *= alpha;
+        return weight;
+    }
+
+    __device__ __forceinline__ void add(float weight, const float v[8]) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = fmaf(weight, v[i], acc[i]);
+    }
+};
+
+__device__ __forceinline__ void load_query(const uint16_t* q, float x[8]) {
+    uint4 words = *reinterpret_cast<const uint4*>(q);
+    uint32_t bits[4] = {words.x, words.y, words.z, words.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 pair = unpack_bf16(bits[i]);
+        x[2 * i] = pair.x;
+        x[2 * i + 1] = pair.y;
+    }
+}
+
+// Small queries and the engine's original 16 x 32 launch need no scratch.
+// Pipeline independent K/V loads and update the normalizer once per tile.
 extern "C" __global__ void dsa_mqa_attn_nvfp4_kernel(
     const uint16_t* __restrict__ q,
     const uint8_t* __restrict__ k_q,
@@ -248,64 +431,143 @@ extern "C" __global__ void dsa_mqa_attn_nvfp4_kernel(
     const uint8_t* __restrict__ v_q,
     const uint16_t* __restrict__ v_s,
     const int32_t* __restrict__ indices,
-    int n_attend,
-    uint16_t* __restrict__ out) {
-    int head = blockIdx.x;
-    if (head >= 16) return;
+    int n_attend, uint16_t* __restrict__ out) {
+    constexpr int Tile = 32;
     int lane = threadIdx.x & 31;
-    int dim0 = lane * 8;
-    float qv[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        qv[j] = bf16_to_f32_dev(q[head * 256 + dim0 + j]);
-    }
-
-    float m = -INFINITY;
-    float l = 0.0f;
-    float acc[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-
-    for (int a = 0; a < n_attend; ++a) {
-        int pos = indices ? indices[a] : a;
-        if (pos < 0) continue;
-        // K decode
-        const uint8_t* kq = k_q + (size_t)pos * 128 + lane * 4;
-        float ks = f16_to_f32_dev(k_s[(size_t)pos * 16 + (lane >> 1)]);
-        float dot = 0.0f;
+    int offset = (blockIdx.y * 16 + blockIdx.x) * 256 + lane * 8;
+    if (indices) indices += blockIdx.y * n_attend;
+    float query[8];
+    load_query(q + offset, query);
+    Attention state;
+    for (int base = 0; base < n_attend; base += Tile) {
+        float dots[Tile];
+        uint32_t v[Tile];
+        uint16_t vs[Tile];
+        int a = base + lane;
+        int position = a < n_attend ? (indices ? indices[a] : a) : -1;
+        // Pad invalid lanes with a valid row from this tile. Their weights are zero.
+        uint32_t active = __ballot_sync(0xffffffffu, position >= 0);
+        if (!active) continue;
+        int fallback = __shfl_sync(0xffffffffu, position, __ffs(active) - 1);
+        int source = position >= 0 ? position : fallback;
         #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            uint8_t byte = kq[b];
-            float k0 = e2m1_decode_dev(byte & 0x0fu) * ks;
-            float k1 = e2m1_decode_dev(byte >> 4) * ks;
-            dot = fmaf(qv[2 * b], k0, dot);
-            dot = fmaf(qv[2 * b + 1], k1, dot);
+        for (int i = 0; i < Tile; ++i) {
+            int pos = __shfl_sync(0xffffffffu, source, i);
+            int d = pos * 32 + lane;
+            float key[8];
+            unpack_nvfp4(reinterpret_cast<const uint32_t*>(k_q)[d], k_s[d / 2], key);
+            dots[i] = dot8(query, key);
+            v[i] = reinterpret_cast<const uint32_t*>(v_q)[d];
+            vs[i] = v_s[d / 2];
         }
-        float s = warp_sum_all(dot) * 0.0625f;
-
-        // Online softmax
-        float m_new = fmaxf(m, s);
-        float alpha = expf(m - m_new);
-        float p = expf(s - m_new);
-        l = l * alpha + p;
-
-        // V decode + accumulate
-        const uint8_t* vq = v_q + (size_t)pos * 128 + lane * 4;
-        float vs = f16_to_f32_dev(v_s[(size_t)pos * 16 + (lane >> 1)]);
+        float score = tile_score<Tile>(dots);
+        float p = state.update<Tile>(position >= 0 ? score : -INFINITY);
         #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            uint8_t byte = vq[b];
-            float v0 = e2m1_decode_dev(byte & 0x0fu) * vs;
-            float v1 = e2m1_decode_dev(byte >> 4) * vs;
-            acc[2 * b] = acc[2 * b] * alpha + p * v0;
-            acc[2 * b + 1] = acc[2 * b + 1] * alpha + p * v1;
+        for (int i = 0; i < Tile; ++i) {
+            float value[8];
+            unpack_nvfp4(v[i], vs[i], value);
+            state.add(__shfl_sync(0xffffffffu, p, i), value);
         }
-        m = m_new;
     }
-
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float inv = state.sum > 0 ? 1.0f / state.sum : 0.0f;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        out[head * 256 + dim0 + j] = f32_to_bf16_bits_dev(acc[j] * inv_l);
+    for (int i = 0; i < 8; ++i) out[offset + i] = f32_to_bf16_bits_dev(state.acc[i] * inv);
+}
+
+// Per head, pad (max, sum) to keep the next numerator float4-aligned.
+constexpr int PartialStride = 256 + 4;
+
+// One CTA per split. Warp h loads key h of each tile for all heads, then
+// computes head h. Stride tiles by gridDim.x so the splits differ by at
+// most one tile. Scratch per head: [splits,256] numerator, [splits,2] m,l.
+extern "C" __global__ void dsa_mqa_split_kernel(
+    const uint16_t* __restrict__ q,
+    const uint8_t* __restrict__ k_q,
+    const uint16_t* __restrict__ k_s,
+    const uint8_t* __restrict__ v_q,
+    const uint16_t* __restrict__ v_s,
+    const int32_t* __restrict__ indices,
+    int n_attend, float* __restrict__ partials) {
+    constexpr int Tile = 16;
+    __shared__ float4 keys[Tile][2][32], values[Tile][2][32];
+    __shared__ int valid[Tile];
+    int head = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row_head = blockIdx.y * 16 + head;
+    if (indices) indices += blockIdx.y * n_attend;
+    float query[8];
+    load_query(q + row_head * 256 + lane * 8, query);
+    Attention state;
+    for (int base = blockIdx.x * Tile; base < n_attend; base += gridDim.x * Tile) {
+        int a = base + head;
+        int pos = a < n_attend ? (indices ? indices[a] : a) : -1;
+        float k[8] = {}, v[8] = {};
+        if (pos >= 0) {
+            int d = pos * 32 + lane;
+            unpack_nvfp4(reinterpret_cast<const uint32_t*>(k_q)[d], k_s[d / 2], k);
+            unpack_nvfp4(reinterpret_cast<const uint32_t*>(v_q)[d], v_s[d / 2], v);
+        }
+        __syncthreads();
+        if (lane == 0) valid[head] = pos >= 0;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int j = 4 * i;
+            keys[head][i][lane] = make_float4(k[j], k[j + 1], k[j + 2], k[j + 3]);
+            values[head][i][lane] = make_float4(v[j], v[j + 1], v[j + 2], v[j + 3]);
+        }
+        __syncthreads();
+        float dots[Tile];
+        #pragma unroll
+        for (int t = 0; t < Tile; ++t) {
+            float4 a = keys[t][0][lane], b = keys[t][1][lane];
+            float key[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            dots[t] = dot8(query, key);
+        }
+        float score = tile_score<Tile>(dots);
+        float p = state.update<Tile>(valid[lane / 2] ? score : -INFINITY);
+        #pragma unroll 4
+        for (int t = 0; t < Tile; ++t) {
+            float4 a = values[t][0][lane], b = values[t][1][lane];
+            float value[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            state.add(__shfl_sync(0xffffffffu, p, 2 * t), value);
+        }
+    }
+    float* dst = partials + row_head * gridDim.x * PartialStride;
+    if (lane == 0)
+        reinterpret_cast<float2*>(dst + gridDim.x * 256)[blockIdx.x] =
+            make_float2(state.maximum, state.sum);
+    float4* num = reinterpret_cast<float4*>(dst + blockIdx.x * 256 + lane * 8);
+    num[0] = make_float4(state.acc[0], state.acc[1], state.acc[2], state.acc[3]);
+    num[1] = make_float4(state.acc[4], state.acc[5], state.acc[6], state.acc[7]);
+}
+
+// Rescale both numerator and denominator to the same global maximum.
+// Eight warps reduce up to 64 splits for 32 output dimensions per block.
+extern "C" __global__ void dsa_mqa_merge_kernel(
+    const float* __restrict__ partials, int splits, uint16_t* __restrict__ out) {
+    int head = blockIdx.y * 16 + blockIdx.x / 8;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int d = (blockIdx.x % 8) * 32 + lane;
+    const float* src = partials + head * splits * PartialStride;
+    const float2* stats = reinterpret_cast<const float2*>(src + splits * 256);
+    float2 a = lane < splits ? stats[lane] : make_float2(-INFINITY, 0.0f);
+    float2 b = lane + 32 < splits ? stats[lane + 32] : make_float2(-INFINITY, 0.0f);
+    float m = warp_max_all(fmaxf(a.x, b.x));
+    float wa = expf(a.x - m), wb = expf(b.x - m);
+    float sum = warp_sum_all(wa * a.y + wb * b.y);
+    float num = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 64; i += 8) {
+        int s = warp + i;
+        float v = s < splits ? src[s * 256 + d] : 0.0f;
+        num = fmaf(__shfl_sync(0xffffffffu, i < 32 ? wa : wb, s & 31), v, num);
+    }
+    __shared__ float tile[8][32];
+    tile[warp][lane] = num;
+    __syncthreads();
+    if (warp == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += tile[i][lane];
+        out[head * 256 + d] = f32_to_bf16_bits_dev(sum > 0 ? total / sum : 0.0f);
     }
 }
