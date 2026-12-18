@@ -111,6 +111,7 @@ dependencies = [
  "nemochonk-engine",
  "nemochonk-kernels",
  "nemochonk-model",
+ "nemochonk-server",
 ]
 
 [[package]]

@@ -54,7 +54,9 @@ pub struct ScratchLayout {
     pub moe_record_addrs: u64, // [M,10] u64
     pub moe_h_addrs: u64,      // [M,10] u64
     pub moe_h_rot: u64,        // [M,10,4096] f32
+    pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
     pub moe_counters: u64,     // [28,512] u32
+    pub router_logits: u64,    // [M,512] f32
     pub mtp_concat: u64,       // [M,6144] bf16
     pub mtp_h0: u64,           // [M,3072] bf16
     pub mtp_h1: u64,           // [M,3072] bf16
@@ -130,7 +132,9 @@ impl ScratchLayout {
         let moe_record_addrs = b.a(m * TOPK * 8);
         let moe_h_addrs = b.a(m * TOPK * 8);
         let moe_h_rot = b.a(m * TOPK * HIDDEN * 4);
+        let moe_cpu_out = b.a(m * LATENT * 4);
         let moe_counters = b.a(28 * 512 * 4);
+        let router_logits = b.a(m * 512 * 4);
         let mtp_concat = b.a(m * 6144 * 2);
         let mtp_h0 = b.a(m * DIM * 2);
         let mtp_h1 = b.a(m * DIM * 2);
@@ -188,7 +192,9 @@ impl ScratchLayout {
             moe_record_addrs,
             moe_h_addrs,
             moe_h_rot,
+            moe_cpu_out,
             moe_counters,
+            router_logits,
             mtp_concat,
             mtp_h0,
             mtp_h1,

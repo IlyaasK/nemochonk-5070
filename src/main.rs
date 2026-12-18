@@ -1,4 +1,5 @@
-use nemochonk_engine::tokenizer::{ChatMessage, ReasoningEffort};
+use nemochonk_engine::profiler::{Phase, Stage};
+use nemochonk_engine::tokenizer::{ChatMessage, ReasoningEffort, Tekken as TekkenTokenizer};
 use nemochonk_engine::{
     Engine, EngineConfig, EngineStats, GenFinish, GenOptions, GeneratedToken, Generation,
 };
@@ -8,6 +9,10 @@ use nemochonk_model::pack::{
 };
 use nemochonk_model::safetensors::Checkpoint;
 use nemochonk_model::DEFAULT_CHECKPOINT_DIR;
+use nemochonk_server::{
+    serve, FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, TokenEvent,
+};
+use std::sync::{Arc, Mutex};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,6 +38,7 @@ USAGE:
                      [--prompt TEXT] [--temp 0] [--top-p 1.0] [--seed N]
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
     nemochonk bench  [common flags] [--prompt TEXT]
+    nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
 
     nemochonk inspect [checkpoint_dir]
     nemochonk pack [checkpoint_dir] [out_path]
@@ -62,6 +68,11 @@ struct Common {
     prompt: Option<String>,
     system: Option<String>,
     effort: Option<String>,
+    host: String,
+    port: u16,
+    profile_path: Option<PathBuf>,
+    cpu_lane: bool,
+    prefetch_depth: usize,
 }
 
 impl Default for Common {
@@ -82,6 +93,11 @@ impl Default for Common {
             prompt: None,
             system: None,
             effort: None,
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            profile_path: None,
+            cpu_lane: false,
+            prefetch_depth: 2,
         }
     }
 }
@@ -110,6 +126,11 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--prompt" => c.prompt = Some(take(a)?),
             "--system" => c.system = Some(take(a)?),
             "--effort" => c.effort = Some(take(a)?),
+            "--profile-path" => c.profile_path = Some(PathBuf::from(take(a)?)),
+            "--cpu-lane" => c.cpu_lane = true,
+            "--prefetch-depth" => c.prefetch_depth = take(a)?.parse()?,
+            "--host" => c.host = take(a)?,
+            "--port" => c.port = take(a)?.parse()?,
             "--mtp" => c.mtp = true,
             "--no-mtp" => c.mtp = false,
             "--prefetch-ahead" => c.prefetch_ahead = true,
@@ -131,6 +152,9 @@ fn engine_config(c: &Common) -> EngineConfig {
         prefetch_ahead: c.prefetch_ahead,
         profile: c.profile,
         chunk_size: c.chunk_size,
+        cpu_lane: c.cpu_lane,
+        prefetch_depth: c.prefetch_depth,
+        profile_path: c.profile_path.clone(),
     }
 }
 
@@ -158,10 +182,12 @@ fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
         stats.model_id, stats.revision, init_secs
     );
     println!(
-        "budgets: dense {:.3} GiB, hot VRAM {:.3} GiB / {} slots (budget {:.3} GiB), RAM pinned {:.3} GiB (slots AbsVQ {} + MXFP4 {}), prewarm RAM {} / hot {}, chunk {}",
+        "budgets: dense {:.3} GiB, hot VRAM {:.3} GiB / {} slots (AbsVQ {} + MXFP4 {}, budget {:.3} GiB), RAM pinned {:.3} GiB (slots AbsVQ {} + MXFP4 {}), prewarm RAM {} / hot {}, chunk {}",
         stats.dense_arena_bytes as f64 / (1u64 << 30) as f64,
         stats.hot_vram_bytes as f64 / (1u64 << 30) as f64,
         stats.hot_slots,
+        stats.hot_slots_absvq,
+        stats.hot_slots_mxfp4,
         stats.hot_budget_bytes as f64 / (1u64 << 30) as f64,
         stats.ram_budget_bytes as f64 / (1u64 << 30) as f64,
         stats.ram_slots_absvq,
@@ -169,6 +195,10 @@ fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
         stats.prewarm_ram_experts,
         stats.prewarm_hot_experts,
         stats.effective_chunk_size
+    );
+    println!(
+        "options: cpu_lane={} prefetch_depth={} profile_path={} (nonzero {})",
+        stats.cpu_lane, stats.prefetch_depth, stats.profile_path, stats.profile_nonzero
     );
     println!(
         "memory: KV {:.3} GiB, state {:.3} GiB, snapshots {:.3} GiB, scratch {:.3} GiB, MTP experts {:.3} GiB",
@@ -235,16 +265,21 @@ fn print_run_stats(stats: &EngineStats) {
         );
     }
     if p.enabled {
-        println!(
-            "phase_ms: dense_trunk={:.2} vram_moe={:.2} pcie_dma_wait={:.2} nvme_wait={:.2} router_norm={:.2} mtp_draft={:.2} mtp_verify={:.2}",
-            p.phase_ms(nemochonk_engine::profiler::Phase::DenseTrunk),
-            p.phase_ms(nemochonk_engine::profiler::Phase::VramMoe),
-            p.phase_ms(nemochonk_engine::profiler::Phase::PcieDmaWait),
-            p.phase_ms(nemochonk_engine::profiler::Phase::NvmeWait),
-            p.phase_ms(nemochonk_engine::profiler::Phase::RouterNorm),
-            p.phase_ms(nemochonk_engine::profiler::Phase::MtpDraft),
-            p.phase_ms(nemochonk_engine::profiler::Phase::MtpVerify),
-        );
+        for (label, stage) in [("prefill_phases", Stage::Prefill), ("decode_phases", Stage::Decode)] {
+            println!(
+                "{}: dense_trunk_gpu={:.2} vram_moe_gpu={:.2} pcie_dma_wait={:.2} nvme_wait={:.2} router_norm_gpu={:.2} router_host_wait={:.2} host_prep={:.2} mtp_draft={:.2} mtp_verify={:.2}",
+                label,
+                p.phase_ms(stage, Phase::DenseTrunk),
+                p.phase_ms(stage, Phase::VramMoe),
+                p.phase_ms(stage, Phase::PcieDmaWait),
+                p.phase_ms(stage, Phase::NvmeWait),
+                p.phase_ms(stage, Phase::RouterNorm),
+                p.phase_ms(stage, Phase::RouterHostWait),
+                p.phase_ms(stage, Phase::HostPrep),
+                p.phase_ms(stage, Phase::MtpDraft),
+                p.phase_ms(stage, Phase::MtpVerify),
+            );
+        }
     }
     println!(
         "headroom_min: VRAM free {} ({:.3} GiB), MemAvailable {} ({:.3} GiB)",
@@ -390,6 +425,112 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+
+struct ServeBackend {
+    engine: Mutex<Engine>,
+    tokenizer: Arc<TekkenTokenizer>,
+    model_id: String,
+    max_ctx: usize,
+}
+
+impl ServeBackend {
+    fn new(engine: Engine) -> Self {
+        let tokenizer = engine.tokenizer.clone();
+        let model_id = engine.model_id().to_string();
+        let max_ctx = engine.max_context();
+        ServeBackend {
+            engine: Mutex::new(engine),
+            tokenizer,
+            model_id,
+            max_ctx,
+        }
+    }
+}
+
+impl InferenceBackend for ServeBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn max_context(&self) -> usize {
+        self.max_ctx
+    }
+    fn tokenizer(&self) -> &TekkenTokenizer {
+        self.tokenizer.as_ref()
+    }
+    fn generate(
+        &self,
+        req: GenerateRequest,
+        on_token: &mut dyn FnMut(TokenEvent) -> bool,
+    ) -> Result<GenerateUsage, String> {
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_string())?;
+        let max_tokens = req.max_tokens;
+        let opts = GenOptions {
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed.unwrap_or(0),
+            use_mtp: None,
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+        let mut cb = |ev: &GeneratedToken| -> bool { on_token(TokenEvent::Token(ev.id)) };
+        let g = engine
+            .generate_stream(&req.prompt_tokens, &opts, &mut cb)
+            .map_err(|e| format!("{e}"))?;
+        let last_eos = g.tokens.last().copied()
+            == Some(nemochonk_engine::tokenizer::token_ids::EOS);
+        let finish_reason = if last_eos {
+            Some(FinishReason::Stop)
+        } else if g.tokens.len() >= max_tokens || g.finish == GenFinish::Length {
+            Some(FinishReason::Length)
+        } else if g.finish == GenFinish::Stop {
+            Some(FinishReason::Stop)
+        } else {
+            None
+        };
+        Ok(GenerateUsage {
+            prompt_tokens: g.prompt_tokens,
+            completion_tokens: g.tokens.len(),
+            prefill_secs: g.prefill_secs,
+            decode_secs: g.decode_secs,
+            finish_reason,
+        })
+    }
+}
+
+impl Drop for ServeBackend {
+    fn drop(&mut self) {
+        if let Ok(mut e) = self.engine.lock() {
+            let _ = e.save_profile();
+        }
+    }
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let c = parse_common(args)?;
+    let t_init = Instant::now();
+    let engine = Engine::new(engine_config(&c))?;
+    let init_secs = t_init.elapsed().as_secs_f64();
+    let stats = engine.stats();
+    print_engine_banner(&stats, init_secs);
+    let addr = format!("{}:{}", c.host, c.port);
+    nemochonk_server::install_signal_handlers()?;
+    let backend = Arc::new(ServeBackend::new(engine));
+    let mut handle = serve(backend.clone(), addr.as_str())?;
+    println!("serve: listening on http://{addr} (SIGTERM/SIGINT for graceful shutdown)");
+    while !nemochonk_server::shutdown_requested_by_signal() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("serve: signal received, draining...");
+    let drained = handle.shutdown_and_wait(Duration::from_secs(15));
+    drop(handle);
+    drop(backend);
+    println!("serve: shutdown complete (drained={drained})");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Milestone 1 utilities (inspect / pack / verify-nchk / smoke)
 // ---------------------------------------------------------------------------
@@ -529,6 +670,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "verify" => cmd_engine_verify(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "verify-nchk" => cmd_verify_nchk(&args[1..]),

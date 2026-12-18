@@ -101,6 +101,24 @@ impl KernelArgs {
 // Kernels: loaded modules + codebooks on a dedicated context/priority stream
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+pub enum RawArg {
+    Ptr(u64),
+    I32(i32),
+    U32(u32),
+    F32(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RawModule {
+    Norm,
+    Dense,
+    Moe,
+    Gdp,
+    Dsa,
+    Sample,
+}
+
 pub struct Kernels {
     m_norm: Module,
     m_dense: Module,
@@ -158,6 +176,50 @@ impl Kernels {
 
     pub fn stream(&self) -> &Stream {
         &self.stream
+    }
+
+    /// Benchmark-oriented raw launch with pre-uploaded device pointers and typed args.
+    pub fn raw_launch(
+        &self,
+        module: RawModule,
+        name: &str,
+        args: &[RawArg],
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+    ) -> KResult<()> {
+        let m = match module {
+            RawModule::Norm => &self.m_norm,
+            RawModule::Dense => &self.m_dense,
+            RawModule::Moe => &self.m_moe,
+            RawModule::Gdp => &self.m_gdp,
+            RawModule::Dsa => &self.m_dsa,
+            RawModule::Sample => &self.m_sample,
+        };
+        let mut a = KernelArgs::new();
+        for arg in args {
+            match *arg {
+                RawArg::Ptr(p) => a.push_ptr(p),
+                RawArg::I32(v) => a.push_i32(v),
+                RawArg::U32(v) => a.push_u32(v),
+                RawArg::F32(v) => a.push_f32(v),
+            }
+        }
+        self.run(m, name, grid, block, &mut a)
+    }
+
+    pub fn alloc_device(&self, bytes: usize) -> KResult<DeviceBuf> {
+        Ok(DeviceBuf::alloc(bytes)?)
+    }
+
+    pub fn sync_stream(&self) -> KResult<()> {
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    pub fn read_raw_u8(&self, buf: &DeviceBuf, len: usize) -> KResult<Vec<u8>> {
+        let mut v = vec![0u8; len];
+        buf.copy_to_host(&mut v)?;
+        Ok(v)
     }
 
     pub fn upload<T: Copy>(&self, data: &[T]) -> KResult<DeviceBuf> {
@@ -291,7 +353,7 @@ impl Kernels {
             &self.m_norm,
             "wide_residual_read_norm_f32_kernel",
             (rows as u32, 1, 1),
-            (32, 1, 1),
+            (256, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;
@@ -344,7 +406,7 @@ impl Kernels {
             &self.m_norm,
             "wide_residual_write_f32_kernel",
             (rows as u32, 1, 1),
-            (32, 1, 1),
+            (256, 1, 1),
             &mut a,
         )?;
         self.stream.synchronize()?;

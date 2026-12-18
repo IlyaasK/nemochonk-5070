@@ -88,6 +88,7 @@ pub struct ExpertLedger {
     states: Vec<ExpertState>,
     ram_owner: [Vec<Option<usize>>; NUM_CLASSES],
     ram_free: [Vec<u32>; NUM_CLASSES],
+    ram_pinned: [Vec<bool>; NUM_CLASSES],
     vram_owner: [Vec<Option<usize>>; NUM_CLASSES],
     vram_free: [Vec<u32>; NUM_CLASSES],
     /// Fixed `[28][512] -> i32 slot_id` table (host mirror); `-1` = not VRAM.
@@ -180,6 +181,7 @@ impl ExpertLedger {
     ) -> Self {
         let mut owner_ram = Vec::new();
         let mut free_ram = Vec::new();
+        let mut pinned_ram = Vec::new();
         let mut owner_vram = Vec::new();
         let mut free_vram = Vec::new();
         for c in 0..NUM_CLASSES {
@@ -187,6 +189,7 @@ impl ExpertLedger {
             let mut rfree: Vec<u32> = (0..ram_slots[c]).collect();
             rfree.reverse();
             free_ram.push(rfree);
+            pinned_ram.push(vec![false; ram_slots[c] as usize]);
             owner_vram.push(vec![None; vram_slots[c] as usize]);
             let mut vfree: Vec<u32> = (0..vram_slots[c]).collect();
             vfree.reverse();
@@ -199,6 +202,7 @@ impl ExpertLedger {
             states: vec![ExpertState::NvmeOnly; NUM_EXPERT_IDS],
             ram_owner: owner_ram.try_into().unwrap(),
             ram_free: free_ram.try_into().unwrap(),
+            ram_pinned: pinned_ram.try_into().unwrap(),
             vram_owner: owner_vram.try_into().unwrap(),
             vram_free: free_vram.try_into().unwrap(),
             indirection: vec![-1; NUM_EXPERT_IDS],
@@ -235,6 +239,38 @@ impl ExpertLedger {
 
     pub fn ram_slots(&self, class: usize) -> usize {
         self.ram_owner[class].len()
+    }
+
+    /// Pin a resident RAM slot so eviction cannot overwrite it while a DMA/CPU
+    /// consumer is reading from it. Returns true if the slot is Ram and pinned.
+    pub fn pin_ram_slot(&mut self, class: usize, slot: u32) -> bool {
+        let Some(slot_ref) = self.ram_owner[class].get(slot as usize) else {
+            return false;
+        };
+        let Some(eid) = *slot_ref else {
+            return false;
+        };
+        if !matches!(self.states[eid], ExpertState::Ram(s) if s == slot) {
+            return false;
+        }
+        self.ram_pinned[class][slot as usize] = true;
+        true
+    }
+
+    pub fn unpin_ram_slot(&mut self, class: usize, slot: u32) -> bool {
+        if let Some(p) = self.ram_pinned[class].get_mut(slot as usize) {
+            *p = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_ram_slot_pinned(&self, class: usize, slot: u32) -> bool {
+        self.ram_pinned[class]
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn vram_slots(&self, class: usize) -> usize {
@@ -325,7 +361,7 @@ impl ExpertLedger {
         let mut victim: Option<(usize, u32, f32)> = None;
         for (slot, owner) in self.ram_owner[class].iter().enumerate() {
             let Some(eid) = *owner else { continue };
-            if Some(eid) == protected {
+            if Some(eid) == protected || self.ram_pinned[class][slot] {
                 continue;
             }
             if !matches!(self.states[eid], ExpertState::Ram(s) if s == slot as u32) {
@@ -345,6 +381,7 @@ impl ExpertLedger {
         let (eid, slot, _) = victim?;
         self.states[eid] = ExpertState::NvmeOnly;
         self.ram_owner[class][slot as usize] = None;
+        self.ram_pinned[class][slot as usize] = false;
         self.last_change[eid] = self.tick;
         Some(slot)
     }
@@ -353,6 +390,9 @@ impl ExpertLedger {
     pub fn free_ram_slot(&mut self, class: usize, slot: u32) {
         if let Some(slot_ref) = self.ram_owner[class].get(slot as usize) {
             if slot_ref.is_none() && !self.ram_free[class].contains(&slot) {
+                if let Some(p) = self.ram_pinned[class].get_mut(slot as usize) {
+                    *p = false;
+                }
                 self.ram_free[class].push(slot);
             }
         }

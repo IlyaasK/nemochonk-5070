@@ -38,3 +38,4 @@ path = "src/main.rs"
  nemochonk-model = { path = "crates/model" }
  nemochonk-kernels = { path = "crates/kernels" }
  nemochonk-engine = { path = "crates/engine" }
+nemochonk-server = { path = "crates/server" }

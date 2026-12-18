@@ -82,3 +82,102 @@ chat rendered with default V15 high reasoning effort, Generate ending.
 - Startup: prewarm subphase 1.78s (5,797 RAM experts + 2,227 hot H2D, round-robin across 28 layers); full init 6.1–6.3s warm page cache (dense load ~2.6s cold, store pinned-arena/ring open ~4.1s, states+scratch 0.13s). No per-token `cudaMalloc`/`cudaFree`.
 - MTP greedy draft/verify matches plain greedy token-for-token; stochastic (`temperature > 0`) runs fall back to plain decoding.
 - Prompt 1 hit the 128-token cap inside reasoning (expected model behavior for this prompt); Prompt 2 shows complete `[THINK]...[/THINK]` and exact 493. A 256-token probe of Prompt 1 also remained in reasoning, confirming this is model verbosity rather than tokenizer/forward corruption.
+
+---
+
+## Milestone 4 — Bottleneck elimination, serve wiring, and kernel roofline (2026-12-18)
+
+Host: RTX 5070 (12,227 MiB, ~10.5 GiB free at start), 31 GiB RAM, `MemAvailable` ~16.5–17.4 GiB.
+All commands use `--ctx 32768 --max-tokens 128` unless stated; greedy; profile files under `target/tmp/` so the shared checkpoint directory is untouched.
+`E030` above is the M3 before-baseline; `E040` onward are the M4 after measurements.
+
+### What was changed (root causes)
+
+1. **Router/norm timing anomaly:** profiler now records compute-stream spans with preallocated CUDA events and reports `RouterNorm` (GPU) separately from `RouterHostWait` (host pinned readback / event wait) and `HostPrep`, with separate `prefill_phases` / `decode_phases` lines. Removed unnecessary full-stream synchronizations around router readback where event waits suffice; the GPU timer flush is once per forward. `E032` conflated GPU launch/queue wait with `router_norm`; the split shows the real cost is host-side router readback/wait (~14.9 ms/tok cumulative overlapping decode) plus `router_norm_gpu` (~4.6 ms/tok), not a slow 512x3072 GEMV (`bf16_gemv_f32` ceiling is 5.82 µs at M=1, 541.5 GB/s in the roofline below).
+2. **Two-class exact-slab hot VRAM pool:** `crates/engine/src/cache.rs` now allocates class 0 (26 AbsVQ layers, exact 1,818,624 B/slot) and class 1 (2 MXFP4 layers, exact 2,285,568 B/slot). Hot slots increased from 2,227 uniform slots (4.740 GiB) to 2,688 slots = 2,304 AbsVQ + 384 MXFP4 (4.720 GiB at ram10 fresh; +461 slots, +20.7%) with zero intra-class padding waste.
+3. **Persistent hotness profile:** `crates/engine/src/hot_profile.rs` (57,344 B = 28×512 f32, EMA 0.95 fold of GPU route counters, atomic save) drives `prewarm_store` ranked by actual popularity (VRAM first, then RAM). Default path `<model_dir>/hot_profile.bin`; experiments use explicit `--profile-path`.
+4. **Prefetch / lookahead / CPU lane:** layer+1 and optional layer+2 `gate` lookahead wired (`--prefetch-depth`, default 2), NVMe-only cold prefetch with QD batching, and `--cpu-lane` wired for AVX2 execution of RAM-resident experts instead of H2D DMA. Both are available as flags; measured results below show they are not default-on wins on this workload.
+5. **Serve wiring:** `ServeBackend` implements `nemochonk_server::InferenceBackend` for `Engine`; `nemochonk serve` supports all common flags, graceful SIGTERM drain, and profile save on drop.
+6. **CUDA correctness fix found by the benchmark:** `DeviceBuf::copy_from_host`, `copy_to_host`, and `copy_from_device` used legacy `cuMemcpy*_v2`, which is not ordered with our `CU_STREAM_NON_BLOCKING` priority stream. Under larger uploads (GDP conv M=4: 135–203 KB) this produced nondeterministic stale elements (11–168 bad outputs, BF16 NaN 0x7FFF) and `state` mismatches. Fixed in `crates/cuda/src/lib.rs` by synchronizing the context in the synchronous-copy helpers. Also replaced the untyped `raw_launch` arg packer with typed `RawArg { Ptr, I32, U32, F32 }` so benchmark launches match CUDA kernel ABI exactly. After the fix, the benchmark ran 3/3 times identically PASS, and `cargo test --release -p nemochonk-kernels -- --nocapture` passed **18/18 tests in 3.22 s** (`target/tmp/m5_kernels_tests.log`), including all real-weight numerical oracles.
+
+### Milestone 4 A/B ledger
+
+| ID | Date | Milestone | Hypothesis / config | Command / config | Result | Correctness / floors | Verdict | Notes / artifacts |
+|---|---|---|---|---|---|---|---|---|
+| E040 | 2026-12-18 | M4 | Fresh-profile plain baseline (`--ram-gb 10 --ctx 32768 --max-tokens 128`, profile absent) vs E030 | `nemochonk verify --model-dir … --ram-gb 10 --ctx 32768 --max-tokens 128 --profile-path target/tmp/m5_plain10_fresh.bin` | init 6.775s; prefill **44.58 tok/s** (1.570s, 70 tok); decode **29.30 tok/s** (8.670s, 254 tok); total 10.262s; hot VRAM 4.720 GiB / 2688 slots (2304 AbsVQ + 384 MXFP4); RAM 10.000 GiB (5797 slots), prewarm 5797/2688; VRAM 74.3% / RAM 15.7% / NVMe 10.0% (90,720 req; DMA 42.63 GB, NVMe 16.71 GB); min VRAM free 1.165 GiB; min MemAvail 5.285 GiB; profile nonzero=0 → saved 57 KiB | Prompt1 coherent; Prompt2 contains `493` and clean reasoning; verification OK; no NaN/gibberish | KEEP | `target/tmp/m5_plain10_fresh.log`; **vs E030:** prefill +15.1%, decode +30.0% (22.55→29.30 tok/s), total -21.6% (13.096→10.262s) |
+| E041 | 2026-12-18 | M4 | Warming persistent profile picks actually hot experts | Copy E040 profile → `m5_plain10_warm.bin`; same command/config | init 12.811s; prefill **66.88 tok/s** (1.047s); decode **30.06 tok/s** (8.449s); total 9.515s; NVMe misses **7.4%** (6685) vs 10.0%; RAM hits 17.8% vs 15.7%; DMA 41.78 GB, NVMe 12.29 GB vs 16.71 GB; profile nonzero=8483; min VRAM free 1.165 GiB; min MemAvail 5.348 GiB | Same outputs as E040 (greedy exact); verification OK | KEEP | `target/tmp/m5_plain10_warm.log`; **warm vs fresh:** prefill +50.0% (44.58→66.88), decode +2.6% (29.30→30.06), NVMe bytes -26.4% |
+| E042 | 2026-12-18 | M4 | Plain profiler phase breakdown with warm profile | Copy warm → `m5_plain10_profile.bin`; add `--profile` | aggregate prefill **67.22 tok/s** (1.041s), decode **29.18 tok/s** (8.703s), total 9.763s; `prefill_phases`: dense_trunk_gpu=407.77 vram_moe_gpu=291.98 pcie_dma_wait=43.65 nvme_wait=531.25 router_norm_gpu=34.83 router_host_wait=419.34 host_prep=18.57; `decode_phases`: dense_trunk_gpu=3542.95 vram_moe_gpu=1225.87 pcie_dma_wait=319.91 nvme_wait=3158.94 router_norm_gpu=1167.82 router_host_wait=3788.79 host_prep=142.19; min VRAM 1.135 GiB, min MemAvail 5.312 GiB | Same outputs; verification OK | KEEP | `target/tmp/m5_plain10_profile.log`; phases overlap by design (intra-block shortcut MoE overlap), so phase sum ≠ wall time; compare E032's conflated `router_norm` 9.21 ms/tok |
+| E043 | 2026-12-18 | M4 | MTP depth=3 + `--prefetch-ahead` at ram10 (warm profile) | Copy warm → `m5_mtp10.bin`; add `--mtp --prefetch-ahead` | init 17.837s; prefill 56.22 tok/s (1.245s); decode 20.47 tok/s (12.408s); total 13.676s; MTP rounds=103 drafted=309 accepted=152 **accept_rate=49.2%**; requests 134,960; VRAM 74.2% / RAM 21.5% / NVMe misses 4.3% (5842); DMA 63.66 GB, NVMe 38.38 GB; hot VRAM 3.907 GiB / 2208 slots; min VRAM 1.165 GiB; min MemAvail 5.614 GiB | Outputs byte-identical to plain warm; verification OK | FAIL (not default) | `target/tmp/m5_mtp10.log`; **vs E041 plain:** prefill -15.9%, decode -31.9%; extra 66,890 requests and 3.1× NVMe bytes outweigh 49.2% acceptance |
+| E044 | 2026-12-18 | M4 | MTP + prefetch profiler breakdown | Copy warm → `m5_mtp10_profile.bin`; add `--mtp --prefetch-ahead --profile` | prefill 56.30 tok/s (1.243s), decode 20.36 tok/s (12.476s), total 13.737s; accept 49.2%; `prefill_phases`: dense=407.95 vram=292.28 pcie=33.33 nvme=693.94 router_gpu=76.08 router_host=451.94 host_prep=67.40 draft=3.24 verify=0.00; `decode_phases`: dense=4957.22 vram=1656.50 pcie=195.16 nvme=4970.87 router_gpu=1361.12 router_host=4863.55 host_prep=1042.55 mtp_draft=611.22 mtp_verify=37.85; min VRAM 1.194 GiB; min MemAvail 5.600 GiB | Same outputs; verification OK | FAIL (not default) | `target/tmp/m5_mtp10_profile.log`; MTP draft+verify adds host_prep 1042 ms and nvme_wait 4971 ms vs plain E042 3159 ms |
+| E045 | 2026-12-18 | M4 | `--ram-gb 14` (request exceeds floor available; engine clamps) | Copy warm → `m5_plain14.bin`; `--ram-gb 14` | MemAvailable before=18,189,112 kB (17.35 GiB); requested 14 GiB, **actual pinned budget clamped to 11.101 GiB** (5975 AbsVQ + 460 MXFP4; prewarm 6435 RAM / 2686 hot); init 23.538s; prefill **74.07 tok/s** (0.945s); decode **30.97 tok/s** (8.202s); total 9.173s; VRAM 74.8% / RAM 19.5% / NVMe 5.7% (5202; DMA 41.80 GB, NVMe 9.57 GB); min VRAM 1.165 GiB; **min MemAvail 5.674 GiB** (≥4.5 floor) | Same outputs; verification OK | KEEP (when host has RAM; not 14 GiB honored) | `target/tmp/m5_plain14.log`; **vs ram10 E041:** prefill +10.7% (66.88→74.07), decode +3.0% (30.06→30.97), NVMe misses -1.7 pp, NVMe bytes -22.1%; init slower 23.5s due larger O_DIRECT prewarm |
+| E046 | 2026-12-18 | M4 | `--cpu-lane` AVX2 RAM-hit lane vs PCIe DMA | Copy warm → `m5_cpu_lane10.bin`; add `--cpu-lane` | init 5.222s; prefill 44.44 tok/s (1.575s); decode 26.45 tok/s (9.603s); total 11.208s; DMA 0.00 GB, NVMe 10.46 GB; VRAM 73.5% / RAM 20.0% / NVMe 6.5% (5914); min VRAM 1.165 GiB; min MemAvail 6.361 GiB | Output coherent, prompt2 `493`; greedy text differs slightly from DMA path (AVX2 accumulation order); verification OK | FAIL (not default) | `target/tmp/m5_cpu_lane10.log`; vs plain E041 decode -12.0%, prefill -33.6%; DMA removed but CPU compute slower than Gen5 H2D |
+| E047 | 2026-12-18 | M4 | `--prefetch-ahead` alone (no MTP) | Copy warm → `m5_prefetch10.bin`; add `--prefetch-ahead` | init 5.146s; prefill 58.41 tok/s (1.198s); decode 24.11 tok/s (10.535s); total 11.759s; NVMe misses 5.2% (4706) but NVMe bytes **28.11 GB** vs 12.29 GB; DMA 41.94 GB; min VRAM 1.165 GiB; min MemAvail 6.311 GiB | Same outputs as plain warm; verification OK | FAIL (not default) | `target/tmp/m5_prefetch10.log`; lookahead reduces miss count (-2.2 pp) but over-prefetches wrong experts (+129% NVMe bytes), decode -19.8% vs E041 |
+
+### Server live smoke (Milestone 4 task 3)
+
+Command: `nemochonk serve --model-dir /home/ilyaas/models/nemochonk-nano-siphon-5090-8d90b7b0 --ram-gb 10 --ctx 131072 --mtp --prefetch-ahead --cpu-lane --profile-path target/tmp/m5_serve_profile.bin --host 127.0.0.1 --port 18087`.
+Result: init 5.416s; dense 4.041 GiB; hot VRAM 3.534 GiB / 1988 slots (1604 AbsVQ + 384 MXFP4); RAM 10.000 GiB (5382+415); KV 0.497 GiB; MTP experts 0.680 GiB.
+- `GET /v1/models`: HTTP 200, id `nemochonk-nano-95b-a7b-siphon-5090`, `max_model_len=131072`.
+- `POST /v1/chat/completions` non-stream (`"What is 17 * 29?"`, temp 0, max_tokens 160): finish `stop`, usage 23 prompt / 85 completion; `reasoning_content` clean, `content="17 × 29 = **493**."`; no `[THINK]`/`[/THINK]` leaked.
+- Same request with `stream:true`: 84 SSE chunks, finish `stop`, accumulated `content="17 × 29 = **493**."`, `reasoning_has_493=true`, `content_has_493=true`, `leaked_tags=false`.
+- SIGTERM: `serve: signal received, draining...` then `serve: shutdown complete (drained=true)`; process exited; `nvidia-smi --query-compute-apps` showed only the pre-existing `sunshine` process (168 MiB), zero leftover nemochonk GPU processes.
+Artifacts: `target/tmp/m5_serve.log`, `target/tmp/m5_models.json`, `target/tmp/m5_chat_nonstream.json`, `target/tmp/m5_chat_stream.sse`.
+
+### Kernel roofline oracle — `bench_kernels` (RTX 5070, 10 warmup + 50 timed CUDA-event iterations)
+
+Command: `TMPDIR=$PWD/target/tmp cargo run --release -p nemochonk-kernels --example bench_kernels` (also ran directly as `target/release/examples/bench_kernels`; final log `target/tmp/bench_kernels_final.log`; 3/3 deterministic PASS runs `target/tmp/run_1.log`–`run_3.log`). Every row has a hard numerical assertion against the CPU FP32 reference; median µs; GB/s uses bytes moved per iteration (including input/output as listed in code); % is against the 580 GB/s GDDR7 ceiling.
+
+| Kernel | Shape | Median µs | GB/s | TFLOPS | %580 GB/s | max_abs_err | tol | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| int8_gemv_bf16 | [9216,3072] M=1 | 57.06 | 497.3 | 0.99 | 85.7% | 3.9045e-3 | 2.0e-2 | PASS |
+| int8_gemv_bf16 | [9216,3072] M=4 | 214.72 | 132.5 | 1.05 | 22.8% | 5.0876e-3 | 2.0e-2 | PASS |
+| int8_gemv_bf16 | [12288,3072] M=1 | 75.46 | 501.3 | 1.00 | 86.4% | 3.8970e-3 | 2.0e-2 | PASS |
+| int8_gemv_bf16 | [12288,3072] M=4 | 284.35 | 133.4 | 1.06 | 23.0% | 3.9055e-3 | 2.0e-2 | PASS |
+| int8_gemv_bf16 | [4096,3072] M=1 | 28.35 | 444.9 | 0.89 | 76.7% | 3.8936e-3 | 2.0e-2 | PASS |
+| int8_gemv_f32 | [262144,3072] M=1 | 1546.93 | 521.9 | 1.04 | 90.0% | 2.3842e-7 | 8.0e-2 | PASS |
+| int8_gemv_f32 | [262144,3072] M=4 | 6016.75 | 134.7 | 1.07 | 23.2% | 2.9802e-7 | 8.0e-2 | PASS |
+| int8_gemm_bf16 | [9216,3072] M=64 | 1205.98 | 24.8 | 3.00 | 4.3% | 3.9054e-3 | 3.0e-2 | PASS |
+| int8_gemm_bf16 | [9216,3072] M=128 | 2343.62 | 13.4 | 3.09 | 2.3% | 3.9035e-3 | 3.0e-2 | PASS |
+| bf16_gemv_f32 | [512,3072] M=1 | 5.82 | 541.5 | 0.54 | 93.4% | 9.5367e-7 | 3.0e-2 | PASS |
+| bf16_gemv_f32 | [512,3072] M=4 | 14.02 | 226.8 | 0.90 | 39.1% | 1.4305e-6 | 3.0e-2 | PASS |
+| moe_w1_absvq4d256_multi | E=10 [4096,768] M=1 | 46.78 | 261.0 | 1.34 | 45.0% | 2.3842e-7 | 1.0e-1 | PASS |
+| moe_w1_absvq4d256_multi | E=10 [4096,768] M=4 | 141.02 | 346.3 | 1.78 | 59.7% | 5.7220e-6 | 1.0e-1 | PASS |
+| moe_w2_absvq8d16_accum_multi | E=10 [768,4096] M=1 | 65.25 | 96.7 | 0.96 | 16.7% | 1.3877e-7 | 5.0e-2 | PASS |
+| moe_w2_absvq8d16_accum_multi | E=10 [768,4096] M=4 | 254.02 | 99.4 | 0.99 | 17.1% | 1.3877e-7 | 5.0e-2 | PASS |
+| moe_w1_mxfp4_multi | E=10 [4096,768] M=1 | 245.95 | 68.6 | 0.26 | 11.8% | 0.0000e0 | 1.5e-1 | PASS |
+| moe_w1_mxfp4_omma | E=10 [4096,768] M=1 | 61.09 | 276.2 | 1.03 | 47.6% | 0.0000e0 | 2.0e-1 | PASS |
+| moe_w1_mxfp4_multi | E=10 [4096,768] M=4 | 753.38 | 89.6 | 0.33 | 15.4% | 0.0000e0 | 1.5e-1 | PASS |
+| moe_w1_mxfp4_omma | E=10 [4096,768] M=4 | 70.90 | 245.0 | 3.55 | 42.2% | 0.0000e0 | 2.0e-1 | PASS |
+| moe_w1_absvq8d256_multi | E=10 [4096,768] M=1 | 54.98 | 150.6 | 1.14 | 26.0% | 4.7684e-7 | 1.0e-1 | PASS |
+| gdp_conv1d_silu | C=16896 M=1 | 2.83 | 143.2 | 0.05 | 24.7% | 0.0000e0 | 5.0e-2 | PASS |
+| gdp_conv1d_silu | C=16896 M=4 | 3.70 | 164.6 | 0.15 | 28.4% | 0.0000e0 | 5.0e-2 | PASS |
+| gdp_conv1d_silu | C=16896 M=64 | 14.02 | 332.7 | 0.62 | 57.4% | 2.4414e-4 | 5.0e-2 | PASS |
+| gdp_delta_h3_gate_norm | M=1 | 14.05 | 115.1 | 0.17 | 19.8% | 1.4901e-8 | 5.0e-2 | PASS |
+| gdp_delta_h3_gate_norm | M=4 | 43.76 | 39.5 | 0.22 | 6.8% | 1.4901e-8 | 5.0e-2 | PASS |
+| gdp_delta_h3_gate_norm | M=64 | 634.56 | 6.2 | 0.24 | 1.1% | 2.4414e-4 | 5.0e-2 | PASS |
+| dsa_indexer_scores_fp8 | pos=2048 n_keys=2049 | 6.26 | 44.7 | 0.34 | 7.7% | 4.6566e-10 | 2.0e-2 | PASS |
+| dsa_indexer_topk2048 | pos=2048 n_keys=2049 | 22.06 | 0.7 | 0.00 | 0.1% | 0.0000e0 | 1.0e-6 | PASS |
+| dsa_mqa_attn_nvfp4 | pos=2048 n_keys=2049 | 7491.26 | 0.1 | 0.00 | 0.0% | 3.0518e-5 | 5.0e-2 | PASS |
+| dsa_indexer_scores_fp8 | pos=32768 n_keys=32769 | 41.15 | 108.3 | 0.82 | 18.7% | 6.9849e-10 | 2.0e-2 | PASS |
+| dsa_indexer_topk2048 | pos=32768 n_keys=32769 | 524.48 | 0.3 | 0.00 | 0.0% | 0.0000e0 | 1.0e-6 | PASS |
+| dsa_mqa_attn_nvfp4 | pos=32768 n_keys=32769 | 7495.38 | 0.1 | 0.00 | 0.0% | 6.1035e-5 | 5.0e-2 | PASS |
+| wide_residual_read_norm | dim=3072 M=1 | 7.34 | 6.7 | 0.00 | 1.2% | 3.7253e-9 | 4.0e-2 | PASS |
+| wide_residual_write | dim=3072 M=1 | 5.82 | 14.8 | 0.00 | 2.5% | 5.9605e-8 | 2.0e-2 | PASS |
+| wide_residual_read_norm | dim=3072 M=4 | 7.36 | 24.2 | 0.00 | 4.2% | 3.9062e-3 | 4.0e-2 | PASS |
+| wide_residual_write | dim=3072 M=4 | 5.82 | 59.1 | 0.00 | 10.2% | 5.9605e-8 | 2.0e-2 | PASS |
+
+### Top roofline gaps exposed for follow-up
+
+- **`dsa_mqa_attn_nvfp4`: 7.49 ms per layer-call at 2,048 attended keys (0.1 GB/s)**. One warp per head, sequential `warp_sum_all` + 2 `expf` + dependent K/V decode per key across 16 blocks with only 16 warps total. At 8 DSA layers this can dominate long-context decode if not fixed; it is the single largest kernel gap. In the current 128-token verify windows the attended set is short, so aggregate decode is still 29–30 tok/s; the roofline is the long-context warning.
+- **INT8 M=4 GEMV and GEMM**: M=1 is near-ceiling (444–522 GB/s, 77–90%), but M=4 drops to 132–135 GB/s and M=64/128 GEMM runs at ~3 TFLOPS (13–25 GB/s). Multi-token prefill batching and MTP verification pay this.
+- **`moe_w2_absvq8d16_accum_multi`: ~97–99 GB/s (16.7–17.1%)** despite exact AbsVQ-8D-16; 10-expert W2 is ~65 µs at M=1 and ~254 µs at M=4. `moe_w1_absvq4d256_multi` is 261 GB/s M=1 / 346 GB/s M=4; `moe_w1_mxfp4_multi` scalar path is only 69–90 GB/s while `moe_w1_mxfp4_omma` reaches 245–276 GB/s (M=4 3.55 TFLOPS), confirming the OMMA.SF path is the right MXFP4 kernel.
+- **`moe_w1_absvq8d256_multi` (MTP W1)**: 151 GB/s / 55 µs for 10 experts at M=1 — one more reason MTP is currently net-negative on this workload.
+- **`gdp_delta_h3_gate_norm` at M=64**: 635 µs (6.2 GB/s); per-head blocks loop tokens sequentially and update the 64×128 state three times per token. Prefill chunking at 64 is bounded by this; smaller chunks or cross-token parallelism would help.
+- **`dsa_indexer_topk2048`**: 524 µs at pos 32768 (binary search over 32k floats per layer) and 22 µs at pos 2048; `dsa_indexer_scores_fp8` is only 6/41 µs.
+- **Small kernels / launch overhead**: wide residual read/write 5.8–7.4 µs (1–10% of 580 GB/s) — launch-bound; batch them or fold into adjacent kernels if hot.
+
+### Milestone 4 acceptance notes
+
+- Default recommendation on this host/workload: plain PCIe Gen5 DMA path, ram-gb 10–11.1 (floor-clamped), warm persistent hotness profile, two-class hot VRAM pool. Do **not** default-enable `--mtp`, `--prefetch-ahead`, or `--cpu-lane` until the gaps above are closed; flags remain for A/B testing and future tuning.
+- Floors held in every run: min VRAM free ≥ 1.135 GiB (≥1 GiB), min MemAvailable ≥ 5.285 GiB (≥4.5 GiB). `--ram-gb 14` was clamped by `min(cli, MemAvailable - 4.5 GiB)` to 11.101 GiB pinned; the host did not have 14 GiB + 4.5 GiB free.
+- Re-run correctness gate after final edits: `cargo test --release -p nemochonk-kernels -- --nocapture` → `18 passed; 0 failed` (3.22s); `bench_kernels` → all 36 rows `ALL_KERNELS_PASSED` (3 consecutive runs before final log); live `verify` outputs coherent with exact 493 on prompt 2 across every A/B configuration; live server non-stream + SSE both return clean `reasoning_content`/`content` with no leaked tags and graceful drain on SIGTERM.

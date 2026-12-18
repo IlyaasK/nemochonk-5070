@@ -531,6 +531,27 @@ impl ExpertStore {
         &self.ledger
     }
 
+    pub fn io_queue_depth(&self) -> usize {
+        self.uring.entries() as usize
+    }
+
+    /// Pin a resident RAM slot so new NVMe allocations cannot evict it while
+    /// the engine copies/reads its record.
+    pub fn pin_ram_slot(&mut self, class: usize, slot: u32) -> Result<bool> {
+        Ok(self.ledger.pin_ram_slot(class, slot))
+    }
+
+    pub fn unpin_ram_slot(&mut self, class: usize, slot: u32) -> Result<()> {
+        self.ledger.unpin_ram_slot(class, slot);
+        Ok(())
+    }
+
+    /// Block until at least one NVMe completion arrives (then process all
+    /// ready CQEs). Does not wait for the queue to drain.
+    pub fn wait_completions(&mut self) -> Result<CompletionReport> {
+        self.poll_completions_inner(true)
+    }
+
     pub fn state(&self, layer: usize, expert: usize) -> ExpertState {
         self.ledger.state(layer, expert)
     }

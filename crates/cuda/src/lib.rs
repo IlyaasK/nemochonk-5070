@@ -609,7 +609,10 @@ impl DeviceBuf {
         let d = driver()?;
         check("cuMemcpyHtoD_v2", unsafe {
             (d.cuMemcpyHtoD_v2)(self.ptr, src.as_ptr() as *const c_void, src.len())
-        })
+        })?;
+        // Legacy memcpy is not ordered with non-blocking streams; make the
+        // synchronous contract true before the caller can launch on one.
+        check("cuCtxSynchronize", unsafe { (d.cuCtxSynchronize)() })
     }
 
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
@@ -621,6 +624,8 @@ impl DeviceBuf {
             )));
         }
         let d = driver()?;
+        // Ensure all prior work on non-blocking streams has landed first.
+        check("cuCtxSynchronize", unsafe { (d.cuCtxSynchronize)() })?;
         check("cuMemcpyDtoH_v2", unsafe {
             (d.cuMemcpyDtoH_v2)(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len())
         })
@@ -663,7 +668,8 @@ impl DeviceBuf {
         let d = driver()?;
         check("cuMemcpyDtoD_v2", unsafe {
             (d.cuMemcpyDtoD_v2)(self.ptr, src.ptr, src.len)
-        })
+        })?;
+        check("cuCtxSynchronize", unsafe { (d.cuCtxSynchronize)() })
     }
 
     pub fn copy_from_device_async(&self, src: &DeviceBuf, stream: &Stream) -> Result<()> {

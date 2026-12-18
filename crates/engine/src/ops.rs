@@ -128,6 +128,11 @@ impl Gpu {
         args.launch(&f, grid, block, stream)
     }
 
+    pub fn make_current(&self) -> EResult<()> {
+        self._ctx.set_current()?;
+        Ok(())
+    }
+
     pub fn h2d(&self, dst: u64, src: &[u8], stream: &Stream) -> EResult<()> {
         cuda::memcpy_h2d_async(dst, src.as_ptr(), src.len(), Some(stream))?;
         Ok(())
@@ -230,7 +235,7 @@ impl Gpu {
             &self.m_norm,
             "wide_residual_read_norm_f32_kernel",
             (rows as u32, 1, 1),
-            (32, 1, 1),
+            (256, 1, 1),
             &self.compute,
             &mut a,
         )
@@ -262,7 +267,7 @@ impl Gpu {
             &self.m_norm,
             "wide_residual_write_f32_kernel",
             (rows as u32, 1, 1),
-            (32, 1, 1),
+            (256, 1, 1),
             &self.compute,
             &mut a,
         )
@@ -404,6 +409,62 @@ impl Gpu {
     // ------------------------------------------------------------------
     // moe_absvq
     // ------------------------------------------------------------------
+    pub fn router_select_from_logits(
+        &self,
+        logits: u64,
+        biases: u64,
+        ids_dev: u64,
+        weights_dev: u64,
+        counters: u64,
+        m: usize,
+        layer: i32,
+        routed_scale: f32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(logits)
+            .p(biases)
+            .p(ids_dev)
+            .p(weights_dev)
+            .p(counters)
+            .i(m as i32)
+            .i(layer)
+            .f(routed_scale);
+        self.go(
+            &self.m_ops,
+            "router_select_from_logits_kernel",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn zero_f32(&self, x: u64, n: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).i(n as i32);
+        self.go(
+            &self.m_ops,
+            "zero_f32_kernel",
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn add_f32(&self, a_ptr: u64, b_ptr: u64, out: u64, n: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(a_ptr).p(b_ptr).p(out).i(n as i32);
+        self.go(
+            &self.m_ops,
+            "add_f32_kernel",
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     pub fn router_top10(
         &self,
         gate_w: u64,

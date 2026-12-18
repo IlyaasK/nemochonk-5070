@@ -2,26 +2,29 @@
 
 pub mod cache;
 pub mod forward;
+pub mod hot_profile;
 pub mod ops;
 pub mod profiler;
 pub mod scratch;
 pub mod state;
 pub mod weights;
 
-use crate::cache::{CacheStats, HotCache};
+use crate::cache::{CacheStats, HotCache, RamPins};
 use crate::forward::{ForwardCtx, LogitsMode};
+use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
-use crate::profiler::{Phase, Profiler};
-use crate::scratch::{Scratch, DIM, VOCAB};
+use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
+use crate::scratch::{Scratch, DIM, TOPK, VOCAB};
 use crate::state::StateManager;
 use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
 use nemochonk_cuda as cuda;
-use nemochonk_cuda::Event;
+use nemochonk_cuda::{Event, PinnedBuf};
 use nemochonk_model::config::Config;
 use nemochonk_model::safetensors::Checkpoint;
 use nemochonk_store::{ExpertState, ExpertStore, StoreConfig};
 use nemochonk_tokenizer::{ChatMessage, ReasoningEffort, RenderRequest, Tekken};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub use nemochonk_tokenizer as tokenizer;
@@ -44,6 +47,9 @@ pub struct EngineConfig {
     pub prefetch_ahead: bool,
     pub profile: bool,
     pub chunk_size: usize,
+    pub cpu_lane: bool,
+    pub prefetch_depth: usize,
+    pub profile_path: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -59,6 +65,9 @@ impl Default for EngineConfig {
             prefetch_ahead: false,
             profile: false,
             chunk_size: 64,
+            cpu_lane: false,
+            prefetch_depth: 2,
+            profile_path: None,
         }
     }
 }
@@ -111,8 +120,14 @@ pub struct EngineStats {
     pub mtp_experts_bytes: usize,
     pub hot_vram_bytes: usize,
     pub hot_slots: usize,
+    pub hot_slots_absvq: usize,
+    pub hot_slots_mxfp4: usize,
     pub hot_budget_bytes: usize,
     pub ram_budget_bytes: u64,
+    pub profile_path: String,
+    pub profile_nonzero: usize,
+    pub cpu_lane: bool,
+    pub prefetch_depth: usize,
     pub ram_slots_absvq: usize,
     pub ram_slots_mxfp4: usize,
     pub prewarm_ram_experts: usize,
@@ -231,13 +246,23 @@ fn append_utf8(pending: &mut Vec<u8>) -> String {
 
 pub struct Engine {
     pub config: EngineConfig,
-    pub tokenizer: Tekken,
+    pub tokenizer: Arc<Tekken>,
     pub weights: ModelWeights,
     pub states: StateManager,
     pub scratch: Scratch,
     pub hot: HotCache,
     pub store: ExpertStore,
-    pub dma_event: Event,
+    pub pins: RamPins,
+    pub timers: GpuTimers,
+    pub router_event: Event,
+    pub lookahead_event: Event,
+    pub down_event: Event,
+    pub router_host_ids: PinnedBuf,
+    pub router_host_weights: PinnedBuf,
+    pub look_host_ids: [PinnedBuf; 2],
+    pub look_host_weights: [PinnedBuf; 2],
+    pub hot_profile: HotProfile,
+    profile_saved: bool,
     pub prof: Profiler,
     pub cache_stats: CacheStats,
     pub main_pos: usize,
@@ -254,6 +279,10 @@ pub struct Engine {
     pub gpu: Gpu,
 }
 
+// The engine is moved into a Mutex in the HTTP wrapper; CUDA context binding is
+// restored on every API entry via Gpu::make_current().
+unsafe impl Send for Engine {}
+
 fn distribution(total: usize, n: usize) -> Vec<usize> {
     let mut v = vec![0usize; n];
     if n == 0 {
@@ -269,101 +298,88 @@ fn prewarm_store(
     gpu: &Gpu,
     store: &mut ExpertStore,
     hot: &mut HotCache,
+    profile: &HotProfile,
 ) -> EResult<(usize, usize)> {
-    // Build a uniform round-robin selection of experts per class to fill RAM slots.
     let layers = 28usize;
-    let mut layer_exps: Vec<Vec<usize>> = vec![Vec::new(); layers];
     let mut by_class: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     for l in 0..layers {
         by_class[store.ledger().class_of_layer(l)].push(l);
     }
+    let mut total_ram = 0usize;
+    let mut total_hot = 0usize;
     for class in 0..2 {
-        let slots = store.ledger().ram_slots(class);
         let ls = &by_class[class];
         if ls.is_empty() {
             continue;
         }
-        let counts = distribution(slots, ls.len());
-        for (i, &layer) in ls.iter().enumerate() {
-            let cnt = counts[i].min(512);
-            let mut list = Vec::with_capacity(cnt);
-            for j in 0..cnt {
-                let e = if cnt == 512 {
-                    j
-                } else {
-                    (j * 512 / cnt) % 512
-                };
-                list.push(e);
-            }
-            layer_exps[layer] = list;
+        let ranked = profile.rank_for_layers(ls);
+        let ram_slots = store.ledger().ram_slots(class);
+        let k = ram_slots.min(ranked.len());
+        let selected = &ranked[..k];
+        let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); layers];
+        for &(layer, expert) in selected {
+            by_layer[layer].push(expert);
         }
-    }
-
-    let qd = 32usize;
-    let mut total_prefetched = 0usize;
-    for layer in 0..layers {
-        let exps = layer_exps[layer].clone();
-        let mut pos = 0usize;
-        while pos < exps.len() {
-            let end = (pos + qd).min(exps.len());
-            let chunk: Vec<u32> = exps[pos..end].iter().map(|&e| e as u32).collect();
-            let _ = store.submit_prefetch(layer, &chunk)?;
-            store.drain(1000)?;
-            // Retry any deferred items if the submission hit queue depth.
-            let mut retry: Vec<u32> = chunk
-                .iter()
-                .copied()
-                .filter(|&e| matches!(store.state(layer, e as usize), ExpertState::NvmeOnly))
-                .collect();
-            let mut guard = 0;
-            while !retry.is_empty() && guard < 8 {
-                let _ = store.submit_prefetch(layer, &retry)?;
-                store.drain(1000)?;
-                retry.retain(|&e| {
-                    matches!(store.state(layer, e as usize), ExpertState::NvmeOnly)
-                });
-                guard += 1;
-            }
-            total_prefetched += (end - pos) - retry.len();
-            pos = end;
-        }
-    }
-
-    // Prewarm VRAM hot slots from the RAM-resident set, round-robin across layers.
-    let mut counters = vec![0usize; layers];
-    let mut hot_filled = 0usize;
-    let mut made_progress = true;
-    while hot_filled < hot.slots() && made_progress {
-        made_progress = false;
+        // Fetch the hottest RAM set with continuous QD (no per-32 drain gaps).
         for layer in 0..layers {
-            if hot_filled >= hot.slots() {
-                break;
-            }
-            let list = &layer_exps[layer];
-            if counters[layer] >= list.len() {
+            let exps = &by_layer[layer];
+            if exps.is_empty() {
                 continue;
             }
-            // traverse from end to spread across expert id space
-            let e = list[list.len() - 1 - counters[layer]];
-            counters[layer] += 1;
-            let ram_slot = match store.state(layer, e) {
+            let mut guard = 0usize;
+            loop {
+                let mut not_ram = Vec::new();
+                for &e in exps {
+                    if !matches!(store.state(layer, e), ExpertState::Ram(_)) {
+                        not_ram.push(e as u32);
+                    }
+                }
+                if not_ram.is_empty() {
+                    break;
+                }
+                let _ = store.submit_prefetch(layer, &not_ram)?;
+                if store.pending_nvme() == 0 {
+                    guard += 1;
+                    if guard > 10000 {
+                        return Err("prewarm stalled with zero pending NVMe".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(25));
+                    continue;
+                }
+                let _ = store.wait_completions()?;
+            }
+        }
+        total_ram += selected.len();
+
+        // Copy the hottest experts into exact-class VRAM hot slots (VRAM first priority).
+        let hot_k = hot.slots_class(class).min(selected.len());
+        for &(layer, expert) in &selected[..hot_k] {
+            let ram_slot = match store.state(layer, expert) {
                 ExpertState::Ram(s) => s,
                 _ => continue,
             };
-            let class = store.ledger().class_of_layer(layer);
             let src_addr = store.ram_slot_addr(class, ram_slot)? as u64;
-            let rec_len = store.header().layers[layer].record_size as usize;
-            let slot = hot.reserve(layer, e)?;
-            let dst = hot.slot_ptr(slot);
-            let src =
-                unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
+            let rec_len = HotCache::record_size_for_class(class);
+            let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
+            let slot = hot.reserve(layer, expert)?;
+            let dst = hot.slot_ptr(layer, slot);
             gpu.h2d(dst, src, &gpu.dma)?;
-            hot_filled += 1;
-            made_progress = true;
+            total_hot += 1;
         }
     }
     gpu.dma.synchronize()?;
-    Ok((total_prefetched, hot_filled))
+    Ok((total_ram, total_hot))
+}
+
+fn dist_slots(total: usize, n: usize) -> Vec<usize> {
+    let mut v = vec![0usize; n];
+    if n == 0 {
+        return v;
+    }
+    for i in 0..total {
+        v[i % n] += 1;
+    }
+    v
 }
 
 impl Engine {
@@ -374,9 +390,12 @@ impl Engine {
         if config.chunk_size == 0 {
             config.chunk_size = 64;
         }
+        if config.prefetch_depth > 2 {
+            config.prefetch_depth = 2;
+        }
         let model_dir = config.model_dir.clone();
         let cfg = Config::load(&model_dir)?;
-        let tekken = Tekken::from_file(model_dir.join("tekken.json"))?;
+        let tekken = Arc::new(Tekken::from_file(model_dir.join("tekken.json"))?);
         let gpu = Gpu::new()?;
 
         let ckpt = Checkpoint::open(&model_dir)?;
@@ -386,16 +405,8 @@ impl Engine {
         let scratch_b = scratch::scratch_bytes(m_cap, config.ctx);
         let kv_b = state::kv_bytes(config.ctx, config.mtp);
         let state_b = state::state_bytes();
-        let snap_b = if config.mtp {
-            state::snapshot_bytes()
-        } else {
-            0
-        };
-        let mtp_b = if config.mtp {
-            512 * MTP_RECORD_SIZE
-        } else {
-            0
-        };
+        let snap_b = if config.mtp { state::snapshot_bytes() } else { 0 };
+        let mtp_b = if config.mtp { 512 * MTP_RECORD_SIZE } else { 0 };
         let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
         let reserve = (1.15 * (GIB as f64)) as usize;
         let (free_now, _total) = cuda::mem_get_info()?;
@@ -412,36 +423,10 @@ impl Engine {
 
         let states = StateManager::new(&gpu, config.ctx, config.mtp)?;
         let scratch = Scratch::alloc(m_cap, config.ctx)?;
-        // Explicitly zero router hit counters on the compute stream.
         {
             let zeros = vec![0u8; 28 * 512 * 4];
-            gpu.h2d(
-                scratch.counters(),
-                &zeros,
-                &gpu.compute,
-            )?;
+            gpu.h2d(scratch.counters(), &zeros, &gpu.compute)?;
             gpu.compute.synchronize()?;
-        }
-
-        let (free_now, _total) = cuda::mem_get_info()?;
-        if free_now < reserve {
-            return Err(format!(
-                "VRAM safety floor reserves {reserve} B but only {free_now} B remains"
-            )
-            .into());
-        }
-        let hot_budget = free_now - reserve - (16 * MIB) as usize;
-        let mut hot = HotCache::new(&gpu, hot_budget)?;
-        if hot.slots() < 10 || (config.mtp && hot.slots() < 4 * 10) {
-            return Err(format!(
-                "VRAM hot-expert budget too small: {} slots",
-                hot.slots()
-            )
-            .into());
-        }
-        let effective_chunk = config.chunk_size.min((hot.slots() / 10).max(1));
-        if effective_chunk == 0 {
-            return Err("no VRAM hot slots for MoE staging".into());
         }
 
         // Pinned RAM budget: min(cli_ram_gb, MemAvailable - 4.5 GiB).
@@ -469,7 +454,55 @@ impl Engine {
             )
             .into());
         }
-        let (prewarm_ram, prewarm_hot) = prewarm_store(&gpu, &mut store, &mut hot)?;
+
+        // Two-class exact-slab VRAM hot pool (store layer classes).
+        let mut layer_classes = [0u8; 28];
+        for l in 0..28 {
+            layer_classes[l] = store.ledger().class_of_layer(l) as u8;
+        }
+        let (free_now, _total) = cuda::mem_get_info()?;
+        if free_now < reserve {
+            return Err(format!(
+                "VRAM safety floor reserves {reserve} B but only {free_now} B remains"
+            )
+            .into());
+        }
+        let hot_budget = free_now - reserve - (16 * MIB) as usize;
+        let mut hot = HotCache::new(
+            &gpu,
+            hot_budget,
+            &layer_classes,
+            config.chunk_size,
+            config.mtp,
+        )?;
+        let min_per_class = if config.mtp { 40usize } else { 10usize };
+        if hot.slots_class(0) < min_per_class || hot.slots_class(1) < min_per_class {
+            return Err(format!(
+                "VRAM hot-expert slabs too small: class0={} class1={}",
+                hot.slots_class(0),
+                hot.slots_class(1)
+            )
+            .into());
+        }
+        let ram_slots0 = store.ledger().ram_slots(0);
+        let ram_slots1 = store.ledger().ram_slots(1);
+        let effective_chunk = config
+            .chunk_size
+            .min(hot.slots_class(0) / TOPK)
+            .min(hot.slots_class(1) / TOPK)
+            .min(ram_slots0 / TOPK)
+            .min(ram_slots1 / TOPK);
+        if effective_chunk == 0 {
+            return Err("no co-resident hot/RAM slots for MoE staging".into());
+        }
+
+        let profile_path = config
+            .profile_path
+            .clone()
+            .unwrap_or_else(|| HotProfile::default_path(&model_dir));
+        let hot_profile = HotProfile::load(&profile_path);
+        let (prewarm_ram, prewarm_hot) =
+            prewarm_store(&gpu, &mut store, &mut hot, &hot_profile)?;
         let avail_after_prewarm = cuda::mem_available_bytes()?;
         if avail_after_prewarm < 4 * GIB {
             return Err(format!(
@@ -477,22 +510,21 @@ impl Engine {
             )
             .into());
         }
-        let dma_event = Event::new()?;
+        let pins = RamPins::new()?;
+        let timers = GpuTimers::new(256)?;
+        let router_event = Event::new()?;
+        let lookahead_event = Event::new()?;
+        let down_event = Event::new()?;
+        let rb = m_cap * TOPK * 4;
+        let router_host_ids = PinnedBuf::alloc(rb)?;
+        let router_host_weights = PinnedBuf::alloc(rb)?;
+        let look_host_ids = [PinnedBuf::alloc(rb)?, PinnedBuf::alloc(rb)?];
+        let look_host_weights = [PinnedBuf::alloc(rb)?, PinnedBuf::alloc(rb)?];
         let mut prof = Profiler::new(config.profile);
         prof.sample_headroom();
-        let ram_slots_absvq = store.ledger().ram_slots(0);
-        let ram_slots_mxfp4 = store.ledger().ram_slots(1);
         let revision = store.header().revision_str();
         let model_id = "nemochonk-nano-95b-a7b-siphon-5090".to_string();
-        let _ = (
-            scratch_b,
-            kv_b,
-            state_b,
-            snap_b,
-            mtp_b,
-            ram_slots_absvq,
-            ram_slots_mxfp4,
-        );
+        let _ = dist_slots;
         Ok(Engine {
             config,
             tokenizer: tekken,
@@ -501,7 +533,17 @@ impl Engine {
             scratch,
             hot,
             store,
-            dma_event,
+            pins,
+            timers,
+            router_event,
+            lookahead_event,
+            down_event,
+            router_host_ids,
+            router_host_weights,
+            look_host_ids,
+            look_host_weights,
+            hot_profile,
+            profile_saved: false,
             prof,
             cache_stats: CacheStats::default(),
             main_pos: 0,
@@ -525,9 +567,13 @@ impl Engine {
         self.config.ctx
     }
     pub fn tokenizer(&self) -> &Tekken {
-        &self.tokenizer
+        self.tokenizer.as_ref()
+    }
+    pub fn make_current(&self) -> EResult<()> {
+        self.gpu.make_current()
     }
     pub fn stats(&self) -> EngineStats {
+        let _ = self.gpu.make_current();
         let (vram_free_min, ram_avail_min) = {
             let mut p = self.prof.clone();
             p.sample_headroom();
@@ -547,9 +593,15 @@ impl Engine {
                 .as_ref()
                 .map_or(0, |b| b.len()),
             hot_vram_bytes: self.hot.bytes(),
-            hot_slots: self.hot.slots(),
+            hot_slots: self.hot.slots_total(),
+            hot_slots_absvq: self.hot.slots_class(0),
+            hot_slots_mxfp4: self.hot.slots_class(1),
             hot_budget_bytes: self.hot_budget_bytes,
             ram_budget_bytes: self.ram_budget_bytes,
+            profile_path: self.hot_profile.path.display().to_string(),
+            profile_nonzero: self.hot_profile.nonzero_count(),
+            cpu_lane: self.config.cpu_lane,
+            prefetch_depth: if self.config.prefetch_ahead { self.config.prefetch_depth } else { 0 },
             ram_slots_absvq: self.store.ledger().ram_slots(0),
             ram_slots_mxfp4: self.store.ledger().ram_slots(1),
             prewarm_ram_experts: self.prewarm_ram,
@@ -562,7 +614,23 @@ impl Engine {
         }
     }
 
+    pub fn save_profile(&mut self) -> EResult<()> {
+        if self.profile_saved {
+            return Ok(());
+        }
+        self.gpu.make_current()?;
+        let mut counters = vec![0u8; PROFILE_BYTES];
+        self.gpu.d2h(&mut counters, self.scratch.counters(), &self.gpu.compute)?;
+        self.gpu.compute.synchronize()?;
+        self.hot_profile.fold_counters(&counters);
+        self.hot_profile.save()?;
+        self.profile_saved = true;
+        Ok(())
+    }
+
     fn reset_sequence(&mut self) -> EResult<()> {
+        self.gpu.make_current()?;
+        self.pins.release(&mut self.store, true)?;
         let zeros = vec![0u8; self.states.state_len_bytes()];
         self.gpu.h2d(
             self.states.raw_state().ptr() as u64,
@@ -597,19 +665,35 @@ impl Engine {
         save_snapshots: bool,
         logits_mode: LogitsMode,
     ) -> EResult<()> {
-        let mut ctx = ForwardCtx {
-            gpu: &self.gpu,
-            weights: &self.weights,
-            scratch: &self.scratch,
-            states: &self.states,
-            store: &mut self.store,
-            hot: &mut self.hot,
-            dma_event: &self.dma_event,
-            prof: &mut self.prof,
-            stats: &mut self.cache_stats,
-            prefetch_ahead: self.config.prefetch_ahead,
-        };
-        ctx.forward_main(rows, pos0, save_snapshots, logits_mode)
+        {
+            let mut ctx = ForwardCtx {
+                gpu: &self.gpu,
+                weights: &self.weights,
+                scratch: &self.scratch,
+                states: &self.states,
+                store: &mut self.store,
+                hot: &mut self.hot,
+                pins: &mut self.pins,
+                router_event: &self.router_event,
+                lookahead_event: &self.lookahead_event,
+                down_event: &self.down_event,
+                timers: &mut self.timers,
+                prof: &mut self.prof,
+                stats: &mut self.cache_stats,
+                prefetch_ahead: self.config.prefetch_ahead,
+                prefetch_depth: self.config.prefetch_depth,
+                cpu_lane: self.config.cpu_lane,
+                router_host_ids: &self.router_host_ids,
+                router_host_weights: &self.router_host_weights,
+                look_host_ids: &self.look_host_ids,
+                look_host_weights: &self.look_host_weights,
+            };
+            ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
+        }
+        if self.prof.enabled {
+            self.timers.flush(&self.gpu.compute, &mut self.prof)?;
+        }
+        Ok(())
     }
 
     fn run_mtp_forward(
@@ -627,10 +711,20 @@ impl Engine {
             states: &self.states,
             store: &mut self.store,
             hot: &mut self.hot,
-            dma_event: &self.dma_event,
+            pins: &mut self.pins,
+            router_event: &self.router_event,
+            lookahead_event: &self.lookahead_event,
+            down_event: &self.down_event,
+            timers: &mut self.timers,
             prof: &mut self.prof,
             stats: &mut self.cache_stats,
             prefetch_ahead: self.config.prefetch_ahead,
+            prefetch_depth: self.config.prefetch_depth,
+            cpu_lane: self.config.cpu_lane,
+            router_host_ids: &self.router_host_ids,
+            router_host_weights: &self.router_host_weights,
+            look_host_ids: &self.look_host_ids,
+            look_host_weights: &self.look_host_weights,
         };
         ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits)
     }
@@ -750,6 +844,7 @@ impl Engine {
             });
         }
         self.reset_sequence()?;
+        self.prof.set_stage(Stage::Prefill);
         let n = prompt_ids.len();
         let use_mtp = self.config.mtp
             && self.states.has_mtp
@@ -799,7 +894,7 @@ impl Engine {
         }
         let t0 = self.sample_logits_row(0, opts)?;
         Self::emit_token(
-            &self.tokenizer,
+            self.tokenizer.as_ref(),
             t0,
             &mut emitted,
             &mut text_state,
@@ -834,6 +929,7 @@ impl Engine {
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
 
         // ---------------- Decode ----------------
+        self.prof.set_stage(Stage::Decode);
         let t_decode = Instant::now();
         if !stop {
             if use_mtp {
@@ -895,7 +991,7 @@ impl Engine {
                         }
                         let tok = drafts[i];
                         Self::emit_token(
-                            &self.tokenizer,
+                            self.tokenizer.as_ref(),
                             tok,
                             &mut emitted,
                             &mut text_state,
@@ -913,7 +1009,7 @@ impl Engine {
                     }
                     if !stop && emitted.len() < opts.max_tokens {
                         Self::emit_token(
-                            &self.tokenizer,
+                            self.tokenizer.as_ref(),
                             next_tok,
                             &mut emitted,
                             &mut text_state,
@@ -980,7 +1076,7 @@ impl Engine {
                     self.main_pos += 1;
                     let next = self.sample_logits_row(0, opts)?;
                     Self::emit_token(
-                        &self.tokenizer,
+                        self.tokenizer.as_ref(),
                         next,
                         &mut emitted,
                         &mut text_state,
@@ -1000,6 +1096,7 @@ impl Engine {
             }
         }
         let decode_secs = t_decode.elapsed().as_secs_f64();
+        let _ = self.pins.release(&mut self.store, true);
         let tail = text_state.finish();
         if !tail.is_empty() {
             text_state.text.push_str(&tail);
@@ -1052,5 +1149,11 @@ impl Engine {
         let render = self.render_chat(messages, opts.reasoning_effort)?;
         let ids = render.token_ids;
         self.generate_stream(&ids, opts, on_token)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.save_profile();
     }
 }

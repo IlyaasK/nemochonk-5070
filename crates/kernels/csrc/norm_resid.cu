@@ -133,6 +133,7 @@ extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__
 // Siphon-5090 exact FP32-stream wide residual read:
 // alpha_i = sigmoid(read_logit_i) F32 (not rounded); mix = sum alpha_i*S_i F32;
 // o = bf16(mix); RMSNorm over o with norm_w, eps=1e-5.
+// Multi-warp block (256 threads) per row; BF16 o cached in shared memory.
 extern "C" __global__ void wide_residual_read_norm_f32_kernel(
     const float* __restrict__ streams,
     const uint16_t* __restrict__ read_logit,
@@ -141,28 +142,48 @@ extern "C" __global__ void wide_residual_read_norm_f32_kernel(
     int rows, int dim, float eps) {
     int row = blockIdx.x;
     if (row >= rows) return;
-    int lane = threadIdx.x & 31;
-    float alpha[3];
-    for (int i = 0; i < 3; ++i) {
-        alpha[i] = sigmoid_dev(bf16_to_f32_dev(read_logit[i]));
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int nwarps = (blockDim.x + 31) >> 5;
+    __shared__ float s_alpha[3];
+    __shared__ float s_part[32];
+    __shared__ float s_inv;
+    __shared__ float s_o[3072];
+    if (tid == 0) {
+        for (int i = 0; i < 3; ++i) {
+            s_alpha[i] = sigmoid_dev(bf16_to_f32_dev(read_logit[i]));
+        }
     }
+    __syncthreads();
+    float a0 = s_alpha[0], a1 = s_alpha[1], a2 = s_alpha[2];
     const float* base = streams + (size_t)row * 3 * dim;
     float ss = 0.0f;
-    for (int j = lane; j < dim; j += 32) {
-        float mix = alpha[0] * base[j]
-                  + alpha[1] * base[dim + j]
-                  + alpha[2] * base[2 * dim + j];
+    for (int j = tid; j < dim; j += blockDim.x) {
+        float mix = a0 * base[j] + a1 * base[dim + j] + a2 * base[2 * dim + j];
         float o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
+        if (dim <= 3072) s_o[j] = o;
         ss += o * o;
     }
     ss = warp_sum_xor(ss);
-    float inv = 1.0f / sqrtf(ss / (float)dim + eps);
+    if (lane == 0) s_part[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarps) ? s_part[lane] : 0.0f;
+        v = warp_sum_xor(v);
+        if (lane == 0) s_inv = 1.0f / sqrtf(v / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
     uint16_t* orow = out + (size_t)row * dim;
-    for (int j = lane; j < dim; j += 32) {
-        float mix = alpha[0] * base[j]
-                  + alpha[1] * base[dim + j]
-                  + alpha[2] * base[2 * dim + j];
-        float o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
+    for (int j = tid; j < dim; j += blockDim.x) {
+        float o;
+        if (dim <= 3072) {
+            o = s_o[j];
+        } else {
+            float mix = a0 * base[j] + a1 * base[dim + j] + a2 * base[2 * dim + j];
+            o = bf16_to_f32_dev(f32_to_bf16_bits_dev(mix));
+        }
         orow[j] = f32_to_bf16_bits_dev((o * inv) * bf16_to_f32_dev(norm_w[j]));
     }
 }
@@ -180,23 +201,28 @@ extern "C" __global__ void wide_residual_write_f32_kernel(
     int rows, int dim, float max_forget) {
     int row = blockIdx.x;
     if (row >= rows) return;
-    int lane = threadIdx.x & 31;
-    float beta[3], rho[3];
-    for (int i = 0; i < 3; ++i) {
-        beta[i] = 2.0f * sigmoid_dev(bf16_to_f32_dev(write_logit[i]));
-        rho[i] = 1.0f - max_forget * sigmoid_dev(-bf16_to_f32_dev(retention_logit[i]));
+    int tid = threadIdx.x;
+    __shared__ float s_beta[3];
+    __shared__ float s_rho[3];
+    if (tid == 0) {
+        for (int i = 0; i < 3; ++i) {
+            s_beta[i] = 2.0f * sigmoid_dev(bf16_to_f32_dev(write_logit[i]));
+            s_rho[i] = 1.0f - max_forget * sigmoid_dev(-bf16_to_f32_dev(retention_logit[i]));
+        }
     }
+    __syncthreads();
+    float beta0 = s_beta[0], beta1 = s_beta[1], beta2 = s_beta[2];
+    float rho0 = s_rho[0], rho1 = s_rho[1], rho2 = s_rho[2];
     const float* sin = streams_in + (size_t)row * 3 * dim;
     float* sout = streams_out + (size_t)row * 3 * dim;
     const uint16_t* drow = delta + (size_t)row * dim;
     const uint16_t* erow = extra ? (extra + (size_t)row * dim) : nullptr;
-    for (int j = lane; j < dim; j += 32) {
+    for (int j = tid; j < dim; j += blockDim.x) {
         float upd = bf16_to_f32_dev(drow[j]);
         if (erow) upd += bf16_to_f32_dev(erow[j]);
-        for (int i = 0; i < 3; ++i) {
-            float s = sin[i * dim + j];
-            sout[i * dim + j] = fmaf(upd, beta[i], s * rho[i]);
-        }
+        sout[j] = fmaf(upd, beta0, sin[j] * rho0);
+        sout[dim + j] = fmaf(upd, beta1, sin[dim + j] * rho1);
+        sout[2 * dim + j] = fmaf(upd, beta2, sin[2 * dim + j] * rho2);
     }
 }
 
