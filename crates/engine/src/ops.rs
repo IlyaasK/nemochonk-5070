@@ -771,6 +771,44 @@ impl Gpu {
         )
     }
 
+    /// AbsVQ-4D-256 batched W1: F32 rotated input, BF16 h_slots output.
+    pub fn w1_batched_absvq4d_bf16(
+        &self,
+        z_rot: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots_bf16: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_bf16_kernel",
+            z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots_bf16,
+        )
+    }
+
+    /// MXFP4 batched W1: BF16 input and BF16 h_slots output.
+    pub fn w1_batched_mxfp4_bf16(
+        &self,
+        z_bf16: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots_bf16: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            "moe_w1_mxfp4_batched_bf16_kernel",
+            z_bf16,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots_bf16,
+        )
+    }
+
     fn batched_w1(
         &self,
         name: &str,
@@ -829,6 +867,40 @@ impl Gpu {
         self.go(
             &self.m_moe,
             "moe_w2_absvq8d16_batched_slots_kernel",
+            (6, batch.num_groups as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// AbsVQ-8D-16 batched W2 reading BF16 h_slots; writes F32 z_slots.
+    pub fn w2_batched_absvq8d16_slots_bf16(
+        &self,
+        h_slots_bf16: u64,
+        weights: u64,
+        batch: &MoeBatch,
+        weight_off: u64,
+        scale_off: u64,
+        z_slots: u64,
+    ) -> EResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(h_slots_bf16)
+            .p(batch.slot_ids)
+            .p(weights)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(weight_off)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(z_slots);
+        self.go(
+            &self.m_moe,
+            "moe_w2_absvq8d16_batched_slots_bf16_kernel",
             (6, batch.num_groups as u32, 1),
             (256, 1, 1),
             &self.compute,

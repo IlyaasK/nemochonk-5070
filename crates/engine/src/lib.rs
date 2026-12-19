@@ -59,6 +59,7 @@ pub struct EngineConfig {
     pub prefetch_cap: usize,
     pub ram_gb_auto: bool,
     pub cuda_graphs: bool,
+    pub imma_prefill: bool,
     pub profile_path: Option<PathBuf>,
 }
 
@@ -80,6 +81,7 @@ impl Default for EngineConfig {
             prefetch_cap: 3,
             ram_gb_auto: false,
             cuda_graphs: false,
+            imma_prefill: false,
             profile_path: None,
         }
     }
@@ -778,6 +780,8 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
+                imma_prefill: self.config.imma_prefill,
+                imma_cache: std::cell::Cell::new(None),
             };
             ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
         }
@@ -825,6 +829,8 @@ impl Engine {
             look_host_weights: &self.look_host_weights,
             graphs: &self.graphs,
             mtp_argmax_done: &mut self.mtp_argmax_done,
+            imma_prefill: self.config.imma_prefill,
+            imma_cache: std::cell::Cell::new(None),
         };
         ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only)
     }
@@ -1535,6 +1541,31 @@ mod tests {
         assert!(s1.used_mtp, "stochastic MTP must stay enabled");
         assert_eq!(s1.tokens, s2.tokens, "stochastic MTP deterministic per seed");
         assert_eq!(s1.tokens.first().is_some(), true);
+
+        // Exercise the W8A8 IMMA prefill path (rows >= 32, K % 128 == 0) on a
+        // multi-chunk prompt and verify it runs cleanly and deterministically.
+        eng.config.imma_prefill = true;
+        let mut long_prompt = Vec::new();
+        for _ in 0..4 {
+            long_prompt.extend_from_slice(&prompt);
+        }
+        let imma_opts = GenOptions {
+            max_tokens: 4,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            use_mtp: Some(false),
+            reasoning_effort: None,
+        };
+        let ia = eng
+            .generate_stream(&long_prompt, &imma_opts, &mut sink)
+            .expect("imma prefill run 1");
+        let ib = eng
+            .generate_stream(&long_prompt, &imma_opts, &mut sink)
+            .expect("imma prefill run 2");
+        assert_eq!(ia.tokens.len(), 4);
+        assert_eq!(ia.tokens, ib.tokens, "imma prefill deterministic");
+        eng.config.imma_prefill = false;
         let _ = std::fs::remove_file(&profile);
     }
 }

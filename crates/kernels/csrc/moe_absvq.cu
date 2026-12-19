@@ -736,308 +736,245 @@ __device__ __forceinline__ uint32_t round_pair(float a, float b) {
     return v;
 }
 
-__device__ __forceinline__ uint32_t mx_pair(unsigned bits, uint32_t scale) {
-    uint32_t pair;
-    asm("{ .reg .b8 a,b; mov.b16 {a,b}, %1; cvt.rn.bf16x2.e2m1x2 %0, a; }"
-        : "=r"(pair) : "h"((uint16_t)bits));
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(scale));
-    return pair;
-}
-
-// Keep the FP16 row scales outside the MMA: the unsigned centroid itself
-// is exact in BF16, whereas its product with a row scale generally is not.
-enum class Projection { VQ4, MX, VQ8 };
-
-template<Projection P>
-struct WeightPanel {
-    uint4 frag[8][2];
+// Each iteration consumes one 256-column scale block. Decode just the
+// current two rows x eight columns per lane, not a 64-register weight panel.
+template<bool Down, int Tiles, int Parts>
+__device__ __forceinline__ void vq_chunk(
+    const uint8_t* bytes, const uint8_t* scales, const uint2* table,
+    int row, int c, const uint4 (*stage)[32], float (&acc)[Tiles][4]) {
+    constexpr int Stride = Down ? 48 : 96, Chunks = Down ? 16 : 3;
+    int q = threadIdx.x % 32 / 4, pair = threadIdx.x % 4;
+    uint4 codes[2];
+    uint2 signs[2];
     float sc[2];
-
-    __device__ __forceinline__ void decode(const uint8_t* bytes, const uint8_t* scales,
-                                             const uint2* table, int row, int c) {
-        constexpr bool Down = P == Projection::VQ8, MX = P == Projection::MX;
-        constexpr int Chunks = Down ? 16 : 3, Stride = Down ? 48 : MX ? 128 : 96;
-        int pair = threadIdx.x % 4;
-        uint4 codes[2];
-        uint2 signs[2];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        int index = (row + r * 8) * Chunks + c;
+        const uint8_t* w = bytes + index * Stride;
+        sc[r] = half_scale(scales + index * 2);
+        signs[r] = reinterpret_cast<const uint2*>(w + (Down ? 16 : 64))[pair];
+        if constexpr (Down) codes[r].x = reinterpret_cast<const uint32_t*>(w)[pair];
+        else codes[r] = reinterpret_cast<const uint4*>(w)[pair];
+    }
+    float partial[Tiles][4] = {};
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint4 a[2];
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            int index = (row + r * 8) * Chunks + c;
-            const uint8_t* w = bytes + index * Stride;
-            if constexpr (MX) {
-                signs[r].x = reinterpret_cast<const uint16_t*>(scales + index * 8)[pair];
+            unsigned s = ((k < 4 ? signs[r].x : signs[r].y) >> (8 * (k % 4))) & 255;
+            uint2 lo, hi;
+            if constexpr (Down) {
+                int idx = (codes[r].x >> (k * 4)) & 15;
+                lo = table[idx];
+                hi = table[16 + idx];
             } else {
-                sc[r] = half_scale(scales + index * 2);
-                signs[r] = reinterpret_cast<const uint2*>(w + (Down ? 16 : 64))[pair];
-                if constexpr (Down) codes[r].x = reinterpret_cast<const uint32_t*>(w)[pair];
-                else codes[r] = reinterpret_cast<const uint4*>(w)[pair];
+                unsigned code = reinterpret_cast<const uint32_t*>(&codes[r])[k / 2] >> (16 * (k % 2));
+                lo = table[code & 255];
+                hi = table[(code >> 8) & 255];
             }
+            a[r] = make_uint4(apply_pair_signs<0>(lo.x, s), apply_pair_signs<1>(lo.y, s),
+                              apply_pair_signs<2>(hi.x, s), apply_pair_signs<3>(hi.y, s));
         }
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            auto& a = frag[k];
+        for (int i = 0; i < Tiles; ++i) {
             #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                if constexpr (MX) {
-                    int index = (row + r * 8) * Chunks + c;
-                    unsigned bits = reinterpret_cast<const uint32_t*>(bytes + index * Stride)[pair * 8 + k];
-                    unsigned s = ((signs[r].x >> (8 * (k / 4))) & 255) * 0x00800080u;
-                    a[r] = make_uint4(mx_pair(bits, s), mx_pair(bits >> 8, s),
-                                      mx_pair(bits >> 16, s), mx_pair(bits >> 24, s));
-                } else {
-                    unsigned s = ((k < 4 ? signs[r].x : signs[r].y) >> (8 * (k % 4))) & 255;
-                    uint2 lo, hi;
-                    if constexpr (Down) {
-                        int idx = (codes[r].x >> (k * 4)) & 15;
-                        lo = table[idx];
-                        hi = table[16 + idx];
-                    } else {
-                        unsigned code = reinterpret_cast<const uint32_t*>(&codes[r])[k / 2] >> (16 * (k % 2));
-                        lo = table[code & 255];
-                        hi = table[(code >> 8) & 255];
-                    }
-                    a[r] = make_uint4(apply_pair_signs<0>(lo.x, s), apply_pair_signs<1>(lo.y, s),
-                                      apply_pair_signs<2>(hi.x, s), apply_pair_signs<3>(hi.y, s));
-                }
+            for (int p = 0; p < Parts; ++p) {
+                uint4 b = stage[(p * Tiles + i) * 8 + q][stage_col(q, pair * 8 + k)];
+                grouped_mma(partial[i], a[0].x, a[1].x, a[0].y, a[1].y, b.x, b.y);
+                grouped_mma(partial[i], a[0].z, a[1].z, a[0].w, a[1].w, b.z, b.w);
             }
         }
     }
-
-    template<int Tiles, int Parts>
-    __device__ __forceinline__ void apply(uint4 (*stage)[32], float (&acc)[Tiles][4]) const {
-        constexpr bool MX = P == Projection::MX;
-        constexpr int Tokens = Tiles * 8;
-        int q = threadIdx.x % 32 / 4, pair = threadIdx.x % 4;
-        float partial[Tiles][4] = {};
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const auto& a = frag[k];
-            #pragma unroll
-            for (int i = 0; i < Tiles; ++i) {
-                #pragma unroll
-                for (int part = 0; part < Parts; ++part) {
-                    uint4 b = stage[part * Tokens + i * 8 + q][stage_col(q, pair * 8 + k)];
-                    auto& sum = MX ? acc[i] : partial[i];
-                    grouped_mma(sum, a[0].x, a[1].x, a[0].y, a[1].y, b.x, b.y);
-                    grouped_mma(sum, a[0].z, a[1].z, a[0].w, a[1].w, b.z, b.w);
-                }
-            }
-        }
-        if constexpr (!MX) {
-            #pragma unroll
-            for (int i = 0; i < Tiles; ++i) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] = fmaf(partial[i][j], sc[j / 2], acc[i][j]);
-            }
-        }
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = fmaf(partial[i][j], sc[j / 2], acc[i][j]);
     }
-};
+}
 
-template<int Chunks, int Tiles, class Input>
-__device__ __forceinline__ void stage_inputs(const Input* x, const int32_t* ids,
-    int base, int count, int c, uint4 (*stage)[32]) {
-    constexpr int Rows = Chunks == 3 ? 256 : 128;
-    constexpr int Parts = Chunks == 3 && sizeof(Input) == 4 ? 2 : 1;
-    constexpr int Tokens = Tiles * 8;
+template<bool Down>
+__device__ __forceinline__ void init_batched_table(uint2* table) {
+    int tid = threadIdx.x;
+    if (tid < (Down ? 32 : 256)) {
+        const uint8_t* cb = (Down ? batched_cb8d : batched_cb4d) + tid * 4;
+        int idx = Down ? tid / 2 + (tid % 2) * 16 : tid;
+        table[idx] = make_uint2(packed_pair(cb[0] / 64.f, cb[1] / 64.f),
+                                packed_pair(cb[2] / 64.f, cb[3] / 64.f));
+    }
+}
+
+template<int Tiles, class Input>
+__device__ __forceinline__ void stage_down(const Input* h, const int (&slot)[Tiles],
+                                           int c, uint4 (*stage)[32]) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     #pragma unroll
-    for (int t = warp; t < Tokens; t += Rows / 16) {
-        if (base + t < count) {
-            int id = ids[base + t];
-            const Input* p = x + (size_t)id * Chunks * 256 + c * 256 + lane * 8;
+    for (int i = 0; i < Tiles; ++i) {
+        const Input* p = h + (size_t)slot[i] * 4096 + c * 256 + lane * 8;
+        uint4* dst = &stage[i * 8 + warp][stage_col(warp, lane)];
+        if constexpr (sizeof(Input) == 2) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(p) : "memory");
+        } else {
+            float4 a, b;
+            load_eight(p, a, b);
+            *dst = make_uint4(round_pair(a.x, a.y), round_pair(a.z, a.w),
+                              round_pair(b.x, b.y), round_pair(b.z, b.w));
+        }
+    }
+    if constexpr (sizeof(Input) == 2) asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template<int Tiles, class Input>
+__device__ __forceinline__ void down_panel(
+    const Input* h, const int* slots, const float* weights, const uint8_t* bytes,
+    const uint8_t* scales, const uint2* table, uint4 (*stage)[32], int count, float* out) {
+    int warp = threadIdx.x / 32, pair = threadIdx.x % 4;
+    int row = blockIdx.x * 128 + warp * 16 + threadIdx.x % 32 / 4;
+    // Tail lanes may duplicate the first slot: no MMA mixes token columns.
+    int slot[Tiles];
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) slot[i] = slots[min(i * 8 + warp, count - 1)];
+    float acc[Tiles][4] = {};
+    stage_down(h, slot, 0, stage);
+    #pragma unroll 1
+    for (int c = 0; c < 16; ++c) {
+        if constexpr (sizeof(Input) == 2) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (c != 15) stage_down(h, slot, c + 1, stage + ((c + 1) & 1) * 32);
+        vq_chunk<true, Tiles, 1>(bytes, scales, table, row, c, stage + (c & 1) * 32, acc);
+    }
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int t = i * 8 + 2 * pair + j;
+            if (t < count) {
+                float* dst = out + (size_t)slots[t] * 768 + row;
+                dst[0] = weights[t] * acc[i][j];
+                dst[8] = weights[t] * acc[i][j + 2];
+            }
+        }
+    }
+}
+
+template<class Input>
+__device__ __forceinline__ void down_batch(
+    const Input* h, const int* slots, const float* weights, const uint64_t* records,
+    const int* offsets, const int* lengths, uint64_t wo, uint64_t so, int groups, float* out) {
+    int g = blockIdx.y;
+    if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
+    __shared__ uint2 table[32];
+    __shared__ uint4 stage[64][32];
+    init_batched_table<true>(table);
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
+    for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
+        int off = offsets[g] + t, count = min(32, lengths[g] - t);
+        if (count <= 8)
+            down_panel<1>(h, slots + off, weights + off, rec + wo, rec + so, table, stage, count, out);
+        else if (count <= 16)
+            down_panel<2>(h, slots + off, weights + off, rec + wo, rec + so, table, stage, count, out);
+        else
+            down_panel<4>(h, slots + off, weights + off, rec + wo, rec + so, table, stage, count, out);
+    }
+}
+
+// Reuse the input tile for the 16-warp to 16-token transpose. The XOR
+// distributes both the quad stores and stride-eight butterfly loads.
+__device__ __forceinline__ int dot_col(int row) {
+    return row ^ (row >> 5);
+}
+
+template<int Tiles, class Output>
+__device__ __forceinline__ void finish_w1(
+    float (&acc)[Tiles][4], uint4 (*stage)[32], const int* slots, int count, Output* out) {
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int row = warp * 16 + lane / 4;
+    auto dots = reinterpret_cast<float (*)[264]>(stage);
+    #pragma unroll
+    for (int i = 0; i < Tiles; i += 2) {
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < (Tiles == 1 ? 1 : 2); ++k) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                dots[k * 8 + 2 * (lane % 4) + j % 2][dot_col(row + 8 * (j / 2))] =
+                    moe_activate(acc[i + k][j]);
+        }
+        __syncthreads();
+        int t = i * 8 + warp;
+        if (t < count) {
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = dots[warp][dot_col(lane * 8 + j)];
+            warp_fwht_256(v, lane);
+            Output* dst = out + (size_t)slots[t] * 4096 + blockIdx.x * 256 + lane * 8;
+            if constexpr (sizeof(Output) == 2) {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(round_pair(v[0], v[1]), round_pair(v[2], v[3]),
+                                                            round_pair(v[4], v[5]), round_pair(v[6], v[7]));
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[j] = v[j];
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template<int Tiles, class Input, class Output>
+__device__ __forceinline__ void up_panel(
+    const Input* x, const int* ids, const int* slots, const uint8_t* bytes, const uint8_t* scales,
+    const uint2* table, uint4 (*stage)[32], int count, Output* out) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int row = blockIdx.x * 256 + warp * 16 + lane / 4;
+    float acc[Tiles][4] = {};
+    #pragma unroll 1
+    for (int c = 0; c < 3; ++c) {
+        #pragma unroll
+        for (int t = warp; t < Tiles * 8; t += 16) {
+            const Input* p = x + (size_t)ids[min(t, count - 1)] * 768 + c * 256 + lane * 8;
             int col = stage_col(t, lane);
             if constexpr (sizeof(Input) == 2) {
                 stage[t][col] = *reinterpret_cast<const uint4*>(p);
             } else {
-                // Round F32 slots once on the way into W2's shared tile.
-                // For W1, retain the residual too: the activation rounds
-                // twice and amplifies errors near a BF16 boundary.
+                // Preserve the residual before the two BF16 activation rounding points.
                 float4 a, b;
                 load_eight(p, a, b);
                 uint4 hi = make_uint4(round_pair(a.x, a.y), round_pair(a.z, a.w),
                                       round_pair(b.x, b.y), round_pair(b.z, b.w));
                 stage[t][col] = hi;
-                if constexpr (Parts == 2) {
-                    float4 u = unpack_four(hi.x, hi.y), v = unpack_four(hi.z, hi.w);
-                    stage[Tokens + t][col] = make_uint4(
-                        round_pair(a.x - u.x, a.y - u.y), round_pair(a.z - u.z, a.w - u.w),
-                        round_pair(b.x - v.x, b.y - v.y), round_pair(b.z - v.z, b.w - v.w));
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int part = 0; part < Parts; ++part)
-                stage[part * Tokens + t][stage_col(t, lane)] = {};
-        }
-    }
-    __syncthreads();
-}
-
-template<bool Down, int Tiles>
-__device__ __forceinline__ void finish_panel(float (&acc)[Tiles][4], uint4 (*stage)[32],
-    const int32_t* slots, const float* weights, int base, int count, float* out) {
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int first = blockIdx.x * (Down ? 128 : 256), row = warp * 16 + lane / 4, pair = lane % 4;
-    #pragma unroll
-    for (int i = 0; i < Tiles; ++i) {
-        int t = base + i * 8;
-        if (t >= count) break;
-        if constexpr (Down) {
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                int ix = t + 2 * pair + j;
-                if (ix < count) {
-                    float* dst = out + (size_t)slots[ix] * 768 + first + row;
-                    dst[0] = weights[ix] * acc[i][j];
-                    dst[8] = weights[ix] * acc[i][j + 2];
-                }
-            }
-        } else {
-            // Reuse the K stage to transpose fragments for H_256.
-            auto dots = reinterpret_cast<float (*)[264]>(stage);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                dots[2 * pair + j % 2][row + 8 * (j / 2)] = moe_activate(acc[i][j]);
-            __syncthreads();
-            if (warp < 8 && t + warp < count) {
-                float v[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) v[j] = dots[warp][lane * 8 + j];
-                warp_fwht_256(v, lane);
-                float* dst = out + (size_t)slots[t + warp] * 4096 + first + lane * 8;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) dst[j] = v[j];
-            }
-            __syncthreads();
-        }
-    }
-}
-
-// Small lists need just one token panel. For longer W2 lists, keep up to
-// 256 tokens' partial sums in registers while rotating the activation stage.
-template<Projection P, class Input, int Tiles, int Batches = 1>
-__device__ __forceinline__ void expert_tile(
-    const Input* x, const int32_t* ids, const int32_t* slots, const float* weights,
-    const uint8_t* bytes, const uint8_t* scales, const uint2* table,
-    uint4 (*stage)[32], int count, float* out) {
-    constexpr bool Down = P == Projection::VQ8;
-    constexpr int Chunks = Down ? 16 : 3, Parts = !Down && sizeof(Input) == 4 ? 2 : 1;
-    int row = blockIdx.x * (Down ? 128 : 256) + threadIdx.x / 32 * 16 + threadIdx.x % 32 / 4;
-    float acc[Batches][Tiles][4] = {};
-    #pragma unroll 1
-    for (int c = 0; c < Chunks; ++c) {
-        WeightPanel<P> panel;
-        if constexpr (Batches > 1) panel.decode(bytes, scales, table, row, c);
-        #pragma unroll
-        for (int b = 0; b < Batches; ++b) {
-            int base = b * Tiles * 8;
-            if (base >= count) break;
-            stage_inputs<Chunks, Tiles>(x, ids, base, count, c, stage);
-            if constexpr (Batches == 1) panel.decode(bytes, scales, table, row, c);
-            panel.template apply<Tiles, Parts>(stage, acc[b]);
-            __syncthreads();
-        }
-    }
-    #pragma unroll
-    for (int b = 0; b < Batches; ++b) {
-        int base = b * Tiles * 8;
-        if (base >= count) break;
-        finish_panel<Down>(acc[b], stage, slots, weights, base, count, out);
-    }
-}
-
-// A 256-row W1 CTA cannot also keep 256 tokens of FP32 sums in registers.
-// Reuse each uniquely owned output slot for the first two K reductions;
-// the same thread reads its own partials before the final CTA-wide H_256.
-template<Projection P, class Input, int Tiles>
-__device__ __forceinline__ void stream_w1(
-    const Input* x, const int32_t* ids, const int32_t* slots,
-    const uint8_t* bytes, const uint8_t* scales, const uint2* table,
-    uint4 (*stage)[32], int count, float* out) {
-    int row = blockIdx.x * 256 + threadIdx.x / 32 * 16 + threadIdx.x % 32 / 4;
-    int pair = threadIdx.x % 4;
-    #pragma unroll 1
-    for (int c = 0; c < 3; ++c) {
-        WeightPanel<P> panel;
-        panel.decode(bytes, scales, table, row, c);
-        for (int base = 0; base < count; base += Tiles * 8) {
-            stage_inputs<3, Tiles>(x, ids, base, count, c, stage);
-            float acc[Tiles][4] = {};
-            if (c) {
-                #pragma unroll
-                for (int i = 0; i < Tiles; ++i) {
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        int ix = base + i * 8 + 2 * pair + j;
-                        if (ix < count) {
-                            const float* src = out + (size_t)slots[ix] * 4096 + row;
-                            acc[i][j] = src[0];
-                            acc[i][j + 2] = src[8];
-                        }
-                    }
-                }
-            }
-            panel.template apply<Tiles, sizeof(Input) == 4 ? 2 : 1>(stage, acc);
-            __syncthreads();
-            if (c == 2) {
-                finish_panel<false>(acc, stage, slots, nullptr, base, count, out);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < Tiles; ++i) {
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        int ix = base + i * 8 + 2 * pair + j;
-                        if (ix < count) {
-                            float* dst = out + (size_t)slots[ix] * 4096 + row;
-                            dst[0] = acc[i][j];
-                            dst[8] = acc[i][j + 2];
-                        }
-                    }
-                }
+                float4 u = unpack_four(hi.x, hi.y), v = unpack_four(hi.z, hi.w);
+                stage[Tiles * 8 + t][col] = make_uint4(
+                    round_pair(a.x - u.x, a.y - u.y), round_pair(a.z - u.z, a.w - u.w),
+                    round_pair(b.x - v.x, b.y - v.y), round_pair(b.z - v.z, b.w - v.w));
             }
         }
+        __syncthreads();
+        vq_chunk<false, Tiles, sizeof(Input) == 4 ? 2 : 1>(bytes, scales, table, row, c, stage, acc);
+        __syncthreads();
     }
+    finish_w1(acc, stage, slots, count, out);
 }
 
-template<Projection P, class Input>
-__device__ __forceinline__ void expert_batch(
-    const Input* x, const int32_t* ids, const int32_t* slots, const float* weights,
-    const uint64_t* records, const int32_t* offsets, const int32_t* lengths,
-    uint64_t weight_off, uint64_t scale_off, int groups, float* out) {
+template<class Input, class Output>
+__device__ __forceinline__ void up_batch(
+    const Input* x, const int* ids, const int* slots, const uint64_t* records,
+    const int* offsets, const int* lengths, uint64_t so, int groups, Output* out) {
     int g = blockIdx.y;
-    if (g >= groups || lengths[g] == 0) return;
-    int off = offsets[g], count = lengths[g];
-    const uint8_t* record = reinterpret_cast<const uint8_t*>(records[g]);
-    __shared__ uint2 table[P == Projection::VQ4 ? 256 : 32];
-    __shared__ uint4 stage[P == Projection::VQ4 && sizeof(Input) == 4 ? 64 : 32][32];
-    int tid = threadIdx.x;
-    if constexpr (P != Projection::MX) {
-        if (tid < (P == Projection::VQ4 ? 256 : 32)) {
-            const uint8_t* cb = (P == Projection::VQ4 ? batched_cb4d : batched_cb8d) + tid * 4;
-            int idx = P == Projection::VQ8 ? tid / 2 + (tid % 2) * 16 : tid;
-            table[idx] = make_uint2(packed_pair(cb[0] / 64.f, cb[1] / 64.f),
-                                    packed_pair(cb[2] / 64.f, cb[3] / 64.f));
-        }
-    }
-    __syncthreads();
-    const float* w = weights ? weights + off : nullptr;
-    if (count <= 8)
-        expert_tile<P, Input, 1>(x, ids + off, slots + off, w, record + weight_off,
-                                 record + scale_off, table, stage, count, out);
-    else if (count <= 16)
-        expert_tile<P, Input, 2>(x, ids + off, slots + off, w, record + weight_off,
-                                 record + scale_off, table, stage, count, out);
-    else if (count <= 32)
-        expert_tile<P, Input, 4>(x, ids + off, slots + off, w, record + weight_off,
-                                 record + scale_off, table, stage, count, out);
-    else if constexpr (P == Projection::VQ8) {
-        for (int t = 0; t < count; t += 256)
-            expert_tile<P, Input, 4, 8>(x, ids + off + t, slots + off + t, w + t,
-                record + weight_off, record + scale_off, table, stage, min(256, count - t), out);
-    } else {
-        stream_w1<P, Input, 2>(x, ids + off, slots + off, record + weight_off,
-                                   record + scale_off, table, stage, count, out);
+    if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
+    __shared__ uint2 table[256];
+    __shared__ uint4 stage[64][32];
+    init_batched_table<false>(table);
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
+    for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
+        int off = offsets[g] + t, count = min(32, lengths[g] - t);
+        if (count <= 8)
+            up_panel<1>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
+        else if (count <= 16)
+            up_panel<2>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
+        else
+            up_panel<4>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
     }
 }
 
@@ -1045,8 +982,8 @@ extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_kern
     const uint16_t* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
-    expert_batch<Projection::VQ4>(z_rot_all, tok_ids, slot_ids, nullptr, rec_ptrs,
-        group_offs, group_lens, 0, w1_scale_off, num_groups, h_slots_out);
+    up_batch(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
 }
 
 // Direct path for ScratchLayout::moe_z_rot, which is F32, not BF16.
@@ -1054,24 +991,168 @@ extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_f32_
     const float* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
-    expert_batch<Projection::VQ4>(z_rot_all, tok_ids, slot_ids, nullptr, rec_ptrs,
-        group_offs, group_lens, 0, w1_scale_off, num_groups, h_slots_out);
+    up_batch(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_bf16_kernel(
+    const float* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out) {
+    up_batch(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
+}
+
+// Native m16n8k64 accepts packed E2M1 on both sides. Four residual digits
+// cost four MMAs but avoid both padding the weights and quantizing the
+// activations to the precision of a single FP4 (or FP8) value.
+__device__ __forceinline__ uint32_t mx_pack(uint4& x, bool residual) {
+    uint32_t bits;
+    asm("{ .reg .b8 a,b,c,d;"
+        "cvt.rn.satfinite.e2m1x2.bf16x2 a, %1;"
+        "cvt.rn.satfinite.e2m1x2.bf16x2 b, %2;"
+        "cvt.rn.satfinite.e2m1x2.bf16x2 c, %3;"
+        "cvt.rn.satfinite.e2m1x2.bf16x2 d, %4;"
+        "mov.b32 %0, {a,b,c,d}; }"
+        : "=r"(bits) : "r"(x.x), "r"(x.y), "r"(x.z), "r"(x.w));
+    if (residual) {
+        uint4 w;
+        asm("{ .reg .b8 a,b,c,d; mov.b32 {a,b,c,d}, %4;"
+            "cvt.rn.bf16x2.e2m1x2 %0, a; cvt.rn.bf16x2.e2m1x2 %1, b;"
+            "cvt.rn.bf16x2.e2m1x2 %2, c; cvt.rn.bf16x2.e2m1x2 %3, d; }"
+            : "=r"(w.x), "=r"(w.y), "=r"(w.z), "=r"(w.w) : "r"(bits));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t& v = reinterpret_cast<uint32_t*>(&x)[i];
+            asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(v) : "r"(reinterpret_cast<uint32_t*>(&w)[i]));
+            asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(v) : "r"(0x41004100u));
+        }
+    }
+    return bits;
+}
+
+__device__ __forceinline__ uint4 mx_input(uint4 x, uint32_t& scale) {
+    uint32_t peak2 = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        asm("max.bf16x2 %0, %0, %1;" : "+r"(peak2)
+            : "r"(reinterpret_cast<uint32_t*>(&x)[j] & 0x7fff7fffu));
+    unsigned peak = max(peak2 >> 16, peak2 & 0xffffu);
+    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+    // Normalize to [2,4): max rounding error is 1/2. Each residual
+    // consequently fits in [-4,4] after shifting the exponent by three.
+    scale = max(10, int(peak >> 7) - 1);
+    uint32_t inv = (254u - scale) * 0x00800080u;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t& v = reinterpret_cast<uint32_t*>(&x)[j];
+        asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(v) : "r"(inv));
+    }
+    uint4 b;
+    b.x = mx_pack(x, true);
+    b.y = mx_pack(x, true);
+    b.z = mx_pack(x, true);
+    b.w = mx_pack(x, false);
+    return b;
+}
+
+template<int Tiles, class Output>
+__device__ __forceinline__ void mx_panel(
+    const uint16_t* z, const int* ids, const int* slots, const uint8_t* bytes,
+    const uint8_t* scales, uint4 (*stage)[32], uint32_t (*bs)[8], int count, Output* out) {
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int q = lane / 4, pair = lane % 4;
+    int row = blockIdx.x * 256 + warp * 16 + q;
+    float acc[Tiles][4] = {};
+    #pragma unroll 1
+    for (int c = 0; c < 3; ++c) {
+        #pragma unroll
+        for (int t = warp; t < Tiles * 8; t += 16) {
+            int id = ids[min(t, count - 1)];
+            uint4 x = reinterpret_cast<const uint4*>(z + (size_t)id * 768 + c * 256)[lane];
+            uint32_t scale;
+            stage[t][lane ^ ((t & 1) * 4)] = mx_input(x, scale);
+            if (!pair) bs[t][q] = scale;
+        }
+        // Lanes 0 and 1 supply the scales for the two rows of their quad.
+        uint2 sa = *reinterpret_cast<const uint2*>(scales + (row + 8 * (pair & 1)) * 24 + c * 8);
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int col = c * 32 + k * 8 + pair;
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(bytes) + row * 96 + col;
+            uint32_t a[4] = {w[0], w[8 * 96], w[4], w[8 * 96 + 4]};
+            uint32_t as = (k < 2 ? sa.x : sa.y) >> (16 * (k % 2));
+            #pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                int t = i * 8 + q;
+                int j = (k * 8 + pair) ^ ((q & 1) * 4);
+                uint4 lo = stage[t][j], hi = stage[t][j ^ 4];
+                uint32_t sb = bs[t][2 * k] | (bs[t][2 * k + 1] << 8);
+                mma_mxf4_dev(acc[i], a, lo.x, hi.x, as, sb);
+                mma_mxf4_dev(acc[i], a, lo.y, hi.y, as, sb - 0x0303);
+                mma_mxf4_dev(acc[i], a, lo.z, hi.z, as, sb - 0x0606);
+                mma_mxf4_dev(acc[i], a, lo.w, hi.w, as, sb - 0x0909);
+            }
+        }
+        __syncthreads();
+    }
+    finish_w1(acc, stage, slots, count, out);
+}
+
+template<class Output>
+__device__ __forceinline__ void mx_batch(
+    const uint16_t* x, const int* ids, const int* slots, const uint64_t* records,
+    const int* offsets, const int* lengths, uint64_t so, int groups, Output* out) {
+    int g = blockIdx.y;
+    if (g >= groups || lengths[g] <= blockIdx.z * 64) return;
+    __shared__ uint4 stage[64][32];
+    __shared__ uint32_t bs[64][8];
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
+    for (int t = blockIdx.z * 64; t < lengths[g]; t += gridDim.z * 64) {
+        int off = offsets[g] + t, count = min(64, lengths[g] - t);
+        if (count <= 8)
+            mx_panel<1>(x, ids + off, slots + off, rec, rec + so, stage, bs, count, out);
+        else if (count <= 16)
+            mx_panel<2>(x, ids + off, slots + off, rec, rec + so, stage, bs, count, out);
+        else if (count <= 32)
+            mx_panel<4>(x, ids + off, slots + off, rec, rec + so, stage, bs, count, out);
+        else
+            mx_panel<8>(x, ids + off, slots + off, rec, rec + so, stage, bs, count, out);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_mxfp4_batched_bf16_kernel(
+    const uint16_t* z_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out) {
+    mx_batch(z_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
 }
 
 extern "C" __global__ void __launch_bounds__(512) moe_w1_mxfp4_batched_kernel(
     const uint16_t* z_all, const int32_t* tok_ids, const int32_t* slot_ids,
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
-    expert_batch<Projection::MX>(z_all, tok_ids, slot_ids, nullptr, rec_ptrs,
-        group_offs, group_lens, 0, w1_scale_off, num_groups, h_slots_out);
+    mx_batch(z_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
 }
 
-extern "C" __global__ void __launch_bounds__(256) moe_w2_absvq8d16_batched_slots_kernel(
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_slots_bf16_kernel(
+    const uint16_t* h_slots, const int32_t* slot_ids, const float* weights,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups, float* z_slots_out) {
+    down_batch(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
+               w2_weight_off, w2_scale_off, num_groups, z_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_slots_kernel(
     const float* h_slots, const int32_t* slot_ids, const float* weights,
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups, float* z_slots_out) {
-    expert_batch<Projection::VQ8>(h_slots, slot_ids, slot_ids, weights, rec_ptrs,
-        group_offs, group_lens, w2_weight_off, w2_scale_off, num_groups, z_slots_out);
+    down_batch(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
+               w2_weight_off, w2_scale_off, num_groups, z_slots_out);
 }
 
 // Each warp computes 16 output rows. MXFP4 uses BF16 inputs directly.

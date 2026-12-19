@@ -51,6 +51,8 @@ pub struct ScratchLayout {
     pub dsa_partials: u64,     // Split-MQA scratch: 16 heads x 48 splits x 260 f32
     pub dsa_partials_b: u64,   // [DSA_BATCH, 16, max(splits*260)] fits 16x12 and 4x48
     pub dense_h: u64,          // [M,12288] bf16
+    pub imma_x_q: u64,         // [M,12288] i8 quantized activation workspace
+    pub imma_x_scale: u64,     // [M,12288/128] f32 group scales
     pub moe_z: u64,            // [M,768] bf16
     pub moe_z_rot: u64,        // [M,768] f32
     pub moe_z_out: u64,        // [M,768] f32
@@ -70,7 +72,7 @@ pub struct ScratchLayout {
     pub pf_slot_ids: u64,      // [M*10] i32 routed slot (m*10+rank)
     pub pf_weights: u64,       // [M*10] f32 compact grouped weights
     pub pf_stage: u64,         // 2 x PREFILL_WAVE_SLOTS ping-pong staged expert records
-    pub moe_h_rot: u64,        // [M,10,4096] f32 (hot W1 compact output)
+    pub moe_h_rot: u64,        // [M,10,4096] bf16 prefill W1 output (F32 decode fits first 2.6 MiB)
     pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
     pub moe_counters: u64,     // [28,512] u32
@@ -144,6 +146,8 @@ impl ScratchLayout {
         let dsa_partials = b.a(48 * 16 * 260 * 4);
         let dsa_partials_b = b.a(DSA_BATCH * 16 * 12 * 260 * 4);
         let dense_h = b.a(m * 12288 * 2);
+        let imma_x_q = b.a(m * 12288);
+        let imma_x_scale = b.a(m * (12288 / 128) * 4);
         let moe_z = b.a(m * LATENT * 2);
         let moe_z_rot = b.a(m * LATENT * 4);
         let moe_z_out = b.a(m * LATENT * 4);
@@ -163,7 +167,10 @@ impl ScratchLayout {
         let pf_slot_ids = b.a(m * TOPK * 4);
         let pf_weights = b.a(m * TOPK * 4);
         let pf_stage = b.a(PREFILL_STAGE_BYTES);
-        let moe_h_rot = b.a(m * TOPK * HIDDEN * 4);
+        // BF16 h_slots for batched prefill W1/W2 saves 40 MiB at m=512.
+        // Decode/small-batch F32 h_rot uses the same base (rows*10*4096*4 <=
+        // m*10*4096*2 for all rows <= m/2; decode rows <= 8, hybrid <= legacy).
+        let moe_h_rot = b.a(m * TOPK * HIDDEN * 2);
         // Only the <=8-row decode/small-batch path uses the cold compact buffer.
         let moe_h_cold = b.a(m.min(8) * TOPK * HIDDEN * 4);
         let moe_cpu_out = b.a(m * LATENT * 4);
@@ -220,6 +227,8 @@ impl ScratchLayout {
             dsa_partials,
             dsa_partials_b,
             dense_h,
+            imma_x_q,
+            imma_x_scale,
             moe_z,
             moe_z_rot,
             moe_z_out,

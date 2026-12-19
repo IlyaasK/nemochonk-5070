@@ -81,6 +81,7 @@ struct Common {
     prefetch_cap: usize,
     ram_gb_auto: bool,
     cuda_graphs: bool,
+    imma_prefill: bool,
     prompt_file: Option<PathBuf>,
 }
 
@@ -110,6 +111,7 @@ impl Default for Common {
             prefetch_cap: 3,
             ram_gb_auto: false,
             cuda_graphs: false,
+            imma_prefill: false,
             prompt_file: None,
         }
     }
@@ -155,6 +157,7 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--prefetch-cap" => c.prefetch_cap = take(a)?.parse()?,
             "--no-cuda-graphs" => c.cuda_graphs = false,
             "--cuda-graphs" => c.cuda_graphs = true,
+            "--imma-prefill" => c.imma_prefill = true,
             "--host" => c.host = take(a)?,
             "--port" => c.port = take(a)?.parse()?,
             "--mtp" => c.mtp = true,
@@ -183,6 +186,7 @@ fn engine_config(c: &Common) -> EngineConfig {
         prefetch_cap: c.prefetch_cap,
         ram_gb_auto: c.ram_gb_auto,
         cuda_graphs: c.cuda_graphs,
+        imma_prefill: c.imma_prefill,
         profile_path: c.profile_path.clone(),
     }
 }

@@ -3030,3 +3030,339 @@ fn dsa_large_context_kernels_match_reference() {
     assert!(min_selected >= threshold, "topk threshold failed {min_selected} < {threshold}");
     println!("KERNEL dsa_large_context split2048/batched70000/topk70000 max_abs_err=0.000000e0");
 }
+
+fn rel_l2_err_f32(got: &[f32], expect: &[f32]) -> f32 {
+    assert_eq!(got.len(), expect.len());
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (&a, &b) in got.iter().zip(expect) {
+        let d = (a as f64) - (b as f64);
+        num += d * d;
+        den += (b as f64) * (b as f64);
+    }
+    (num.sqrt() / den.sqrt().max(1e-30)) as f32
+}
+
+#[test]
+fn moe_batched_bf16_hrot_kernels_match_cpu() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    const TOKENS: usize = 4;
+    const SHAPES: &[&[i32]] = &[
+        &[0],
+        &[1],
+        &[3],
+        &[1, 17, 64, 130],
+        &[32, 48, 64, 80, 96, 128],
+    ];
+
+    let z = rand_bf16_vec(6201, TOKENS * 768, 0.4);
+    let rotated = ref_fwht_vec(&z, TOKENS, 768);
+    let zd = k.upload(&z).unwrap();
+    let rd = k.upload(&rotated).unwrap();
+    let zf32: Vec<Vec<f32>> = (0..TOKENS)
+        .map(|t| bf16_to_f32_vec(&z[t * 768..(t + 1) * 768]))
+        .collect();
+
+    // Slots are disjoint and cover [0, n); sentinel rows n and n+1 stay intact.
+    let mut max_pair_absvq = 0.0f32;
+    let mut max_pair_mxfp4 = 0.0f32;
+    let mut max_mxfp4_f32 = 0.0f32;
+    let mut max_w2_bf16 = 0.0f32;
+
+    // --- AbsVQ BF16 W1 + BF16 W2 pair vs CPU exact reference ---
+    let abs_recs = [3usize, 7].map(|e| load_expert_record(&ckpt, "layers.5.experts", e));
+    let abs_dev: Vec<DeviceBuf> = abs_recs
+        .iter()
+        .map(|r| k.upload_u8(&r.bytes).unwrap())
+        .collect();
+    let abs_ref: Vec<Vec<Vec<f32>>> = abs_recs
+        .iter()
+        .map(|r| {
+            (0..TOKENS)
+                .map(|t| ref_w1_absvq4d(&z[t * 768..(t + 1) * 768], &r.bytes))
+                .collect()
+        })
+        .collect();
+    for lens in SHAPES {
+        let groups = lens.len();
+        let n = lens.iter().sum::<i32>() as usize;
+        let mut off = 0i32;
+        let offs: Vec<i32> = lens
+            .iter()
+            .map(|&len| {
+                let cur = off;
+                off += len;
+                cur
+            })
+            .collect();
+        let addrs: Vec<u64> = (0..groups).map(|g| abs_dev[g % 2].ptr()).collect();
+        let ids: Vec<i32> = (0..n).map(|i| ((i * 3 + 1) % TOKENS) as i32).collect();
+        let slots: Vec<i32> = (0..n).map(|i| (n - 1 - i) as i32).collect();
+        let weights = rand_f32_vec(6202, n, 0.8);
+        let batch = MoeBatch {
+            rec_ptrs: &k.upload(&addrs).unwrap(),
+            group_lens: &k.upload(lens).unwrap(),
+            group_offs: &k.upload(&offs).unwrap(),
+            slot_ids: &k.upload(&slots).unwrap(),
+            num_groups: groups,
+        };
+        let td = k.upload(&ids).unwrap();
+        let wd = k.upload(&weights).unwrap();
+        // BF16 h_slots buffer: [n+2, 4096] u16.
+        let hd = k.upload(&vec![0u16; (n + 2) * 4096]).unwrap();
+        let yd = k.upload(&vec![-12f32; (n + 2) * 768]).unwrap();
+        k.moe_w1_absvq4d256_batched_bf16(
+            &rd, &td, &batch, abs_recs[0].w1_weight_len as u64, &hd,
+        )
+        .unwrap();
+        k.moe_w2_absvq8d16_batched_slots_bf16(
+            &hd,
+            &wd,
+            &batch,
+            abs_recs[0].w2_weight_off() as u64,
+            abs_recs[0].w2_scale_off() as u64,
+            &yd,
+        )
+        .unwrap();
+        k.sync_stream().unwrap();
+        let h = k.read::<u16>(&hd, (n + 2) * 4096).unwrap();
+        let y = k.read::<f32>(&yd, (n + 2) * 768).unwrap();
+        assert!(y.iter().all(|v| v.is_finite()));
+        if n == 0 {
+            assert!(h.iter().all(|&v| v == 0));
+            assert!(y.iter().all(|&v| v == -12.0));
+            continue;
+        }
+        for slot in [n, n + 1] {
+            assert!(h[slot * 4096..][..4096].iter().all(|&v| v == 0));
+            assert!(y[slot * 768..][..768].iter().all(|&v| v == -12.0));
+        }
+        let mut got_h_all = Vec::with_capacity(n * 4096);
+        let mut exp_h_all = Vec::with_capacity(n * 4096);
+        let mut got_y_all = Vec::with_capacity(n * 768);
+        let mut exp_y_all = Vec::with_capacity(n * 768);
+        for g in 0..groups {
+            for t in 0..lens[g] as usize {
+                let i = (offs[g] as usize) + t;
+                let slot = slots[i] as usize;
+                let tok = ids[i] as usize;
+                let h_got: Vec<f32> = h[slot * 4096..][..4096]
+                    .iter()
+                    .map(|&v| bf16_to_f32(v))
+                    .collect();
+                let h_ref = &abs_ref[g % 2][tok];
+                got_h_all.extend_from_slice(&h_got);
+                exp_h_all.extend_from_slice(h_ref);
+                let y_ref =
+                    ref_w2_absvq8d16(h_ref, &abs_recs[g % 2], weights[i]);
+                got_y_all.extend_from_slice(&y[slot * 768..][..768]);
+                exp_y_all.extend_from_slice(&y_ref);
+            }
+        }
+        let rel_h = rel_l2_err_f32(&got_h_all, &exp_h_all);
+        let rel_y = rel_l2_err_f32(&got_y_all, &exp_y_all);
+        let abs_y = max_abs_err_f32(&got_y_all, &exp_y_all);
+        max_pair_absvq = max_pair_absvq.max(rel_y);
+        println!(
+            "KERNEL absvq bf16 pair lens={lens:?} T={n} rel_h={rel_h:.6} rel_y={rel_y:.6} max_abs_y={abs_y:.6e}"
+        );
+        assert!(rel_h < 0.005, "absvq bf16 W1 rel L2 {rel_h}");
+        assert!(rel_y < 0.005, "absvq bf16 pair rel L2 {rel_y}");
+    }
+
+    // --- MXFP4 BF16 W1 (and existing F32 W1) + BF16 W2 pair vs CPU reference ---
+    let mx_recs = [3usize, 7].map(|e| load_expert_record(&ckpt, "layers.23.experts", e));
+    let mx_dev: Vec<DeviceBuf> = mx_recs
+        .iter()
+        .map(|r| k.upload_u8(&r.bytes).unwrap())
+        .collect();
+    let mx_ref: Vec<Vec<Vec<f32>>> = mx_recs
+        .iter()
+        .map(|r| {
+            (0..TOKENS)
+                .map(|t| ref_w1_mxfp4(&zf32[t], &r.bytes))
+                .collect()
+        })
+        .collect();
+    for lens in SHAPES {
+        let groups = lens.len();
+        let n = lens.iter().sum::<i32>() as usize;
+        let mut off = 0i32;
+        let offs: Vec<i32> = lens
+            .iter()
+            .map(|&len| {
+                let cur = off;
+                off += len;
+                cur
+            })
+            .collect();
+        let addrs: Vec<u64> = (0..groups).map(|g| mx_dev[g % 2].ptr()).collect();
+        let ids: Vec<i32> = (0..n).map(|i| ((i * 5 + 2) % TOKENS) as i32).collect();
+        let slots: Vec<i32> = (0..n).map(|i| (n - 1 - i) as i32).collect();
+        let weights = rand_f32_vec(6203, n, 0.8);
+        let batch = MoeBatch {
+            rec_ptrs: &k.upload(&addrs).unwrap(),
+            group_lens: &k.upload(lens).unwrap(),
+            group_offs: &k.upload(&offs).unwrap(),
+            slot_ids: &k.upload(&slots).unwrap(),
+            num_groups: groups,
+        };
+        let td = k.upload(&ids).unwrap();
+        let wd = k.upload(&weights).unwrap();
+        let hb = k.upload(&vec![0u16; (n + 2) * 4096]).unwrap();
+        let hf = k.upload(&vec![-11f32; (n + 2) * 4096]).unwrap();
+        let yd = k.upload(&vec![-12f32; (n + 2) * 768]).unwrap();
+        k.moe_w1_mxfp4_batched_bf16(
+            &zd, &td, &batch, mx_recs[0].w1_weight_len as u64, &hb,
+        )
+        .unwrap();
+        k.moe_w1_mxfp4_batched(&zd, &td, &batch, mx_recs[0].w1_weight_len as u64, &hf)
+            .unwrap();
+        k.moe_w2_absvq8d16_batched_slots_bf16(
+            &hb,
+            &wd,
+            &batch,
+            mx_recs[0].w2_weight_off() as u64,
+            mx_recs[0].w2_scale_off() as u64,
+            &yd,
+        )
+        .unwrap();
+        k.sync_stream().unwrap();
+        let h_bf = k.read::<u16>(&hb, (n + 2) * 4096).unwrap();
+        let h_f32_out = k.read::<f32>(&hf, (n + 2) * 4096).unwrap();
+        let y = k.read::<f32>(&yd, (n + 2) * 768).unwrap();
+        assert!(h_f32_out.iter().all(|v| v.is_finite()));
+        if n == 0 {
+            assert!(h_f32_out.iter().all(|&v| v == -11.0));
+            assert!(y.iter().all(|&v| v == -12.0));
+            continue;
+        }
+        for slot in [n, n + 1] {
+            assert!(h_bf[slot * 4096..][..4096].iter().all(|&v| v == 0));
+            assert!(h_f32_out[slot * 4096..][..4096].iter().all(|&v| v == -11.0));
+            assert!(y[slot * 768..][..768].iter().all(|&v| v == -12.0));
+        }
+        let mut got_hb = Vec::with_capacity(n * 4096);
+        let mut got_hf = Vec::with_capacity(n * 4096);
+        let mut exp_h = Vec::with_capacity(n * 4096);
+        let mut got_y = Vec::with_capacity(n * 768);
+        let mut exp_y = Vec::with_capacity(n * 768);
+        for g in 0..groups {
+            for t in 0..lens[g] as usize {
+                let i = (offs[g] as usize) + t;
+                let slot = slots[i] as usize;
+                let tok = ids[i] as usize;
+                got_hb.extend(
+                    h_bf[slot * 4096..][..4096]
+                        .iter()
+                        .map(|&v| bf16_to_f32(v)),
+                );
+                got_hf.extend_from_slice(&h_f32_out[slot * 4096..][..4096]);
+                let h_ref = &mx_ref[g % 2][tok];
+                exp_h.extend_from_slice(h_ref);
+                let y_ref = ref_w2_absvq8d16(h_ref, &mx_recs[g % 2], weights[i]);
+                got_y.extend_from_slice(&y[slot * 768..][..768]);
+                exp_y.extend_from_slice(&y_ref);
+            }
+        }
+        let rel_hb = rel_l2_err_f32(&got_hb, &exp_h);
+        let rel_hf = rel_l2_err_f32(&got_hf, &exp_h);
+        let rel_y = rel_l2_err_f32(&got_y, &exp_y);
+        max_pair_mxfp4 = max_pair_mxfp4.max(rel_y);
+        max_mxfp4_f32 = max_mxfp4_f32.max(rel_hf);
+        println!(
+            "KERNEL mxfp4 lens={lens:?} T={n} rel_h_bf16={rel_hb:.6} rel_h_f32={rel_hf:.6} rel_y={rel_y:.6}"
+        );
+        assert!(rel_hb < 0.005, "mxfp4 bf16 W1 rel L2 {rel_hb}");
+        assert!(rel_hf < 0.005, "mxfp4 f32 W1 rel L2 {rel_hf}");
+        assert!(rel_y < 0.005, "mxfp4 bf16 pair rel L2 {rel_y}");
+    }
+
+    // --- Standalone BF16 W2 on arbitrary BF16-representable inputs ---
+    let w2_rec = load_expert_record(&ckpt, "layers.5.experts", 7);
+    let w2_dev = k.upload_u8(&w2_rec.bytes).unwrap();
+    let h_seed = rand_bf16_vec(6204, TOKENS * 4096, 0.5);
+    let h_seed_f32: Vec<Vec<f32>> = (0..TOKENS)
+        .map(|t| bf16_to_f32_vec(&h_seed[t * 4096..(t + 1) * 4096]))
+        .collect();
+    let w2_ref: Vec<Vec<f32>> = (0..TOKENS)
+        .map(|t| ref_w2_absvq8d16(&h_seed_f32[t], &w2_rec, 1.0))
+        .collect();
+    for lens in SHAPES {
+        let groups = lens.len();
+        let n = lens.iter().sum::<i32>() as usize;
+        let mut off = 0i32;
+        let offs: Vec<i32> = lens
+            .iter()
+            .map(|&len| {
+                let cur = off;
+                off += len;
+                cur
+            })
+            .collect();
+        let ids: Vec<i32> = (0..n).map(|i| ((i * 7 + 3) % TOKENS) as i32).collect();
+        let slots: Vec<i32> = (0..n).map(|i| (n - 1 - i) as i32).collect();
+        let weights = rand_f32_vec(6205, n, 0.8);
+        let batch = MoeBatch {
+            rec_ptrs: &k.upload(&vec![w2_dev.ptr(); groups]).unwrap(),
+            group_lens: &k.upload(lens).unwrap(),
+            group_offs: &k.upload(&offs).unwrap(),
+            slot_ids: &k.upload(&slots).unwrap(),
+            num_groups: groups,
+        };
+        let wd = k.upload(&weights).unwrap();
+        let mut h_host = vec![0x7fc0u16; (n + 2) * 4096]; // NaN sentinel
+        for i in 0..n {
+            let tok = ids[i] as usize;
+            let slot = slots[i] as usize;
+            h_host[slot * 4096..(slot + 1) * 4096]
+                .copy_from_slice(&h_seed[tok * 4096..(tok + 1) * 4096]);
+        }
+        let hd = k.upload(&h_host).unwrap();
+        let yd = k.upload(&vec![-13f32; (n + 2) * 768]).unwrap();
+        k.moe_w2_absvq8d16_batched_slots_bf16(
+            &hd,
+            &wd,
+            &batch,
+            w2_rec.w2_weight_off() as u64,
+            w2_rec.w2_scale_off() as u64,
+            &yd,
+        )
+        .unwrap();
+        k.sync_stream().unwrap();
+        let y = k.read::<f32>(&yd, (n + 2) * 768).unwrap();
+        if n == 0 {
+            assert!(y.iter().all(|&v| v == -13.0));
+            continue;
+        }
+        for slot in [n, n + 1] {
+            assert!(y[slot * 768..][..768].iter().all(|&v| v == -13.0));
+        }
+        let mut got = Vec::with_capacity(n * 768);
+        let mut exp = Vec::with_capacity(n * 768);
+        for i in 0..n {
+            let slot = slots[i] as usize;
+            let mut row: Vec<f32> = w2_ref[ids[i] as usize]
+                .iter()
+                .map(|&v| v * weights[i])
+                .collect();
+            // ref_w2_absvq8d16 already includes weight=1.0; scale by weight.
+            let _ = &mut row;
+            got.extend_from_slice(&y[slot * 768..][..768]);
+            exp.extend_from_slice(&row);
+        }
+        let rel = rel_l2_err_f32(&got, &exp);
+        max_w2_bf16 = max_w2_bf16.max(rel);
+        println!("KERNEL w2 bf16 standalone lens={lens:?} T={n} rel_l2={rel:.6}");
+        assert!(rel < 0.005, "w2 bf16 standalone rel L2 {rel}");
+    }
+
+    assert!(max_pair_absvq < 0.005);
+    assert!(max_pair_mxfp4 < 0.005);
+    assert!(max_mxfp4_f32 < 0.005);
+    assert!(max_w2_bf16 < 0.005);
+    println!(
+        "KERNEL batched_bf16_hrot_all PASS max_pair_absvq={max_pair_absvq:.6} max_pair_mxfp4={max_pair_mxfp4:.6} max_mxfp4_f32={max_mxfp4_f32:.6} max_w2={max_w2_bf16:.6}"
+    );
+}

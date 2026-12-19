@@ -1068,6 +1068,25 @@ impl Kernels {
         )
     }
 
+    /// AbsVQ-4D-256 batched W1: F32 rotated input, BF16 h_slots output.
+    pub fn moe_w1_absvq4d256_batched_bf16(
+        &self,
+        z_rot: &DeviceBuf,
+        tok_ids: &DeviceBuf,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots_bf16: &DeviceBuf,
+    ) -> KResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_bf16_kernel",
+            z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots_bf16,
+        )
+    }
+
     /// Enqueue MXFP4 W1 on unrotated BF16 tokens.
     pub fn moe_w1_mxfp4_batched(
         &self,
@@ -1084,6 +1103,25 @@ impl Kernels {
             batch,
             scale_off,
             h_slots,
+        )
+    }
+
+    /// MXFP4 batched W1: BF16 unrotated input and BF16 h_slots output.
+    pub fn moe_w1_mxfp4_batched_bf16(
+        &self,
+        z: &DeviceBuf,
+        tok_ids: &DeviceBuf,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots_bf16: &DeviceBuf,
+    ) -> KResult<()> {
+        self.batched_w1(
+            "moe_w1_mxfp4_batched_bf16_kernel",
+            z,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots_bf16,
         )
     }
 
@@ -1153,6 +1191,43 @@ impl Kernels {
         self.run(
             &self.m_moe,
             "moe_w2_absvq8d16_batched_slots_kernel",
+            (6, batch.num_groups as u32, 1),
+            (256, 1, 1),
+            &mut a,
+        )
+    }
+
+    /// AbsVQ-8D-16 batched W2 reading BF16 h_slots; writes F32 z_slots.
+    pub fn moe_w2_absvq8d16_batched_slots_bf16(
+        &self,
+        h_slots_bf16: &DeviceBuf,
+        weights: &DeviceBuf,
+        batch: &MoeBatch,
+        weight_off: u64,
+        scale_off: u64,
+        z_slots: &DeviceBuf,
+    ) -> KResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::new();
+        for buf in [
+            h_slots_bf16,
+            batch.slot_ids,
+            weights,
+            batch.rec_ptrs,
+            batch.group_offs,
+            batch.group_lens,
+        ] {
+            a.push_ptr(buf.ptr());
+        }
+        a.push_u64(weight_off);
+        a.push_u64(scale_off);
+        a.push_i32(batch.num_groups as i32);
+        a.push_ptr(z_slots.ptr());
+        self.run(
+            &self.m_moe,
+            "moe_w2_absvq8d16_batched_slots_bf16_kernel",
             (6, batch.num_groups as u32, 1),
             (256, 1, 1),
             &mut a,
