@@ -176,6 +176,8 @@ pub struct ForwardCtx<'a> {
     pub prefetch_depth: usize,
     pub prefetch_cap: usize,
     pub cpu_lane: bool,
+    pub ram_only: bool,
+    pub expert_masks: u64,
     pub router_host_ids: &'a PinnedBuf,
     pub router_host_weights: &'a PinnedBuf,
     pub look_host_ids: &'a [PinnedBuf; 2],
@@ -348,7 +350,14 @@ impl<'a> ForwardCtx<'a> {
                     .get(moe_idx, e)
                     .ok_or("staged expert missing hot slot")?;
                 let dest = self.hot.slot_ptr(moe_idx, slot);
-                match self.store.state(moe_idx, e) {
+                let st = self.store.state(moe_idx, e);
+                if self.ram_only && !matches!(st, ExpertState::Ram(_)) {
+                    return Err(format!(
+                        "ram-only mode: staged expert layer {moe_idx} expert {e} is not RAM-resident (state {st:?})"
+                    )
+                    .into());
+                }
+                match st {
                     ExpertState::Ram(_) => self.stats.ram_hits += 1,
                     _ => self.stats.nvme_misses += 1,
                 }
@@ -374,8 +383,15 @@ impl<'a> ForwardCtx<'a> {
                 hot_rec.push(dest);
                 continue;
             }
+            let st = self.store.state(moe_idx, e);
+            if self.ram_only && !matches!(st, ExpertState::Ram(_)) {
+                return Err(format!(
+                    "ram-only mode: routed expert layer {moe_idx} expert {e} is missing from HotCache/RAM (state {st:?}); refusing NVMe fetch"
+                )
+                .into());
+            }
             staged_experts.insert(e);
-            match self.store.state(moe_idx, e) {
+            match st {
                 ExpertState::Ram(ram_slot) => {
                     let slot = self.hot.reserve(moe_idx, e)?;
                     if !self.store.pin_ram_slot(class, ram_slot)? {
@@ -491,7 +507,14 @@ impl<'a> ForwardCtx<'a> {
                 continue;
             }
             self.stats.cpu_lane_experts += 1;
-            match self.store.state(moe_idx, e) {
+            let st = self.store.state(moe_idx, e);
+            if self.ram_only && !matches!(st, ExpertState::Ram(_)) {
+                return Err(format!(
+                    "ram-only mode: routed expert layer {moe_idx} expert {e} is missing from HotCache/RAM (state {st:?}); refusing NVMe fetch"
+                )
+                .into());
+            }
+            match st {
                 ExpertState::Ram(ram_slot) => {
                     if self.store.pin_ram_slot(class, ram_slot)? {
                         if pinned_seen.insert((class as u8, ram_slot)) {
@@ -571,6 +594,10 @@ impl<'a> ForwardCtx<'a> {
     }
 
     fn pump_store(&mut self, pending: &mut PendingMoe, remaining: &[(u32, Option<u64>)]) -> EResult<()> {
+        if self.ram_only {
+            // Hard zero-NVMe guard: never submit a read in --ram-only mode.
+            return Ok(());
+        }
         let qd = self.store.io_queue_depth();
         if self.store.pending_nvme() < qd {
             let to_resubmit: Vec<u32> = remaining
@@ -591,6 +618,14 @@ impl<'a> ForwardCtx<'a> {
     }
 
     fn finish_moe(&mut self, pending: &mut PendingMoe, _rows: usize) -> EResult<()> {
+        if self.ram_only && !pending.cold.is_empty() {
+            return Err(format!(
+                "ram-only mode: refusing NVMe cold fetch for layer {} ({} missing experts)",
+                pending.layer,
+                pending.cold.len()
+            )
+            .into());
+        }
         let rec_len = self.store.header().layers[pending.layer].record_size as usize;
         let class = self.store.ledger().class_of_layer(pending.layer);
         let mut remaining = std::mem::take(&mut pending.cold);
@@ -625,7 +660,16 @@ impl<'a> ForwardCtx<'a> {
                             }
                         }
                     },
-                    _ => next.push((e, dest)),
+                    other => {
+                        if self.ram_only {
+                            return Err(format!(
+                                "ram-only mode: cold expert layer {} expert {e} is not RAM-resident (state {other:?})",
+                                pending.layer
+                            )
+                            .into());
+                        }
+                        next.push((e, dest));
+                    }
                 }
             }
             remaining = next;
@@ -662,6 +706,10 @@ impl<'a> ForwardCtx<'a> {
     }
 
     fn submit_lookahead(&mut self, pending: &mut PendingMoe) -> EResult<()> {
+        if self.ram_only {
+            pending.look_targets.clear();
+            return Ok(());
+        }
         if !self.prefetch_ahead || self.prefetch_cap == 0 || pending.look_targets.is_empty() {
             pending.look_targets.clear();
             return Ok(());
@@ -728,6 +776,13 @@ impl<'a> ForwardCtx<'a> {
             None
         };
         let mut pending = self.prepare_moe(rows, moe_idx, ids_h, weights_h)?;
+        if self.ram_only && !pending.cold.is_empty() {
+            return Err(format!(
+                "ram-only mode: layer {moe_idx} has {} experts missing from HotCache/RAM",
+                pending.cold.len()
+            )
+            .into());
+        }
         // IMMEDIATELY submit the current layer's unique cold experts as one
         // QD-batched io_uring wave BEFORE any attention/shared work is queued
         // and before RAM DMA/array uploads happen.
@@ -1202,6 +1257,13 @@ impl<'a> ForwardCtx<'a> {
         wave: &[PrefillGroup],
         seen: &mut HashSet<u32>,
     ) -> EResult<()> {
+        if self.ram_only {
+            return Err(format!(
+                "ram-only mode: refusing NVMe prefill wave submission for layer {moe_idx} ({} experts)",
+                wave.len()
+            )
+            .into());
+        }
         let mut to_submit = Vec::new();
         for g in wave {
             match self.store.state(moe_idx, g.expert as usize) {
@@ -1297,6 +1359,13 @@ impl<'a> ForwardCtx<'a> {
                         seen.insert(g.expert);
                     }
                     ExpertState::NvmeOnly => {
+                        if self.ram_only {
+                            return Err(format!(
+                                "ram-only mode: prefill expert layer {moe_idx} expert {} is missing from HotCache/RAM; refusing NVMe fetch",
+                                g.expert
+                            )
+                            .into());
+                        }
                         all_ram = false;
                         pending_submit.push(g.expert);
                     }
@@ -1513,6 +1582,13 @@ impl<'a> ForwardCtx<'a> {
         if nvme_waves.is_empty() {
             return Ok(());
         }
+        if self.ram_only {
+            return Err(format!(
+                "ram-only mode: refusing {} NVMe prefill wave(s) for layer {moe_idx}",
+                nvme_waves.len()
+            )
+            .into());
+        }
         // Pre-submit first two NVMe waves only when there are enough unpinned
         // RAM slots (>= PREFILL_PIN_RESERVE) for in-flight reads.
         for wave in nvme_waves.iter().take(2) {
@@ -1677,6 +1753,12 @@ impl<'a> ForwardCtx<'a> {
                         ram_cold.push(group);
                     }
                     ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
+                        if self.ram_only {
+                            return Err(format!(
+                                "ram-only mode: routed expert layer {moe_idx} expert {e} is missing from HotCache/RAM; refusing NVMe fetch"
+                            )
+                            .into());
+                        }
                         self.stats.nvme_misses += len as u64;
                         nvme_cold.push(group);
                     }
@@ -1701,6 +1783,13 @@ impl<'a> ForwardCtx<'a> {
             .chunks(crate::scratch::PREFILL_WAVE_SLOTS)
             .map(|s| s.to_vec())
             .collect();
+        if self.ram_only && !nvme_waves.is_empty() {
+            return Err(format!(
+                "ram-only mode: layer {moe_idx} has {} experts missing from HotCache/RAM (refusing NVMe waves)",
+                nvme_cold.len()
+            )
+            .into());
+        }
         // RAM-resident cold groups are processed first and NVMe groups only
         // after; this prevents NVMe slot allocation from evicting RAM experts
         // queued in later waves of the same layer (self-eviction).
@@ -1712,6 +1801,7 @@ impl<'a> ForwardCtx<'a> {
         self.upload_i32s(self.p(lay.pf_tok_ids), &flat_ids)?;
         self.upload_i32s(self.p(lay.pf_slot_ids), &flat_slots)?;
         self.upload_f32s(self.p(lay.pf_weights), &flat_weights)?;
+        self.upload_i32s(self.p(lay.pf_expert_ids), ids_h)?;
         let tok_ids_dev = self.p(lay.pf_tok_ids);
         let slot_ids_dev = self.p(lay.pf_slot_ids);
         let weights_dev = self.p(lay.pf_weights);
@@ -1782,6 +1872,18 @@ impl<'a> ForwardCtx<'a> {
             )?;
         }
 
+        if self.prof.enabled {
+            // Prefill profiling also accumulates REAP saliency (g_e * f_e per
+            // routed slot is already in moe_z_slots before combine).
+            self.gpu.reap_saliency_accum(
+                self.p(lay.moe_z_slots),
+                self.p(lay.pf_expert_ids),
+                rows * TOPK,
+                moe_idx as i32,
+                self.p(lay.reap_saliency),
+                LATENT,
+            )?;
+        }
         self.gpu.combine_slots(
             self.p(lay.moe_z_slots), self.p(lay.moe_z_out), rows, LATENT, TOPK,
         )?;
@@ -1880,7 +1982,7 @@ impl<'a> ForwardCtx<'a> {
                         rows, 512, DIM, true,
                     )?;
                     self.gpu.router_select_from_logits(
-                        self.p(lay.router_logits), moe.router_biases,
+                        self.p(lay.router_logits), moe.router_biases, self.expert_masks,
                         router_ids_dev, router_w_dev, self.scratch.counters(),
                         rows, moe_idx as i32, 3.16,
                     )?;
@@ -1921,7 +2023,7 @@ impl<'a> ForwardCtx<'a> {
                         rows, 512, DIM, true,
                     )?;
                     self.gpu.router_select_from_logits(
-                        self.p(lay.router_logits), t.biases,
+                        self.p(lay.router_logits), t.biases, self.expert_masks,
                         look_ids_dev[d], look_w_dev[d], 0,
                         rows, t.moe_idx as i32, 3.16,
                     )?;
@@ -2180,7 +2282,7 @@ impl<'a> ForwardCtx<'a> {
             moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits), rows, 512, DIM, true,
         )?;
         self.gpu.router_select_from_logits(
-            self.p(lay.router_logits), moe.router_biases,
+            self.p(lay.router_logits), moe.router_biases, self.expert_masks,
             router_ids_dev, router_w_dev, 0, rows, -1, 3.16,
         )?;
         self.router_event.record(&self.gpu.compute)?;

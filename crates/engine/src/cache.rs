@@ -37,6 +37,9 @@ pub struct HotCache {
     layer_class: [u8; 28],
     map: HashMap<u64, u32>,
     slot_tick: [Vec<u64>; 2],
+    /// `ram_only` protection: experts loaded into VRAM at prewarm without a
+    /// backing RAM copy must never be evicted by runtime RAM->VRAM staging.
+    protected: [Vec<bool>; 2],
     free: [Vec<usize>; 2],
     lru: [VecDeque<(u64, u64)>; 2],
     tick: u64,
@@ -89,6 +92,7 @@ impl HotCache {
             layer_class: *layer_classes,
             map: HashMap::with_capacity((c0 + c1) * 2),
             slot_tick: [vec![0; c0], vec![0; c1]],
+            protected: [vec![false; c0], vec![false; c1]],
             free,
             lru: [
                 VecDeque::with_capacity(c0 * 4),
@@ -125,6 +129,31 @@ impl HotCache {
         self.map.get(&key_of(layer, expert)).map(|&s| s as usize)
     }
 
+    /// Mark a resident hot expert as non-evictable (used by `--ram-only`
+    /// prewarm for experts whose RAM slot was released after H2D).
+    pub fn protect(&mut self, layer: usize, expert: usize) -> bool {
+        let class = self.class_of_layer(layer);
+        let Some(&slot) = self.map.get(&key_of(layer, expert)) else {
+            return false;
+        };
+        let slot = slot as usize;
+        if let Some(p) = self.protected[class].get_mut(slot) {
+            *p = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_protected(&self, layer: usize, expert: usize) -> bool {
+        let class = self.class_of_layer(layer);
+        self.map
+            .get(&key_of(layer, expert))
+            .and_then(|&s| self.protected[class].get(s as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn touch(&mut self, class: usize, key: u64, slot: usize) {
         self.tick += 1;
         self.slot_tick[class][slot] = self.tick;
@@ -150,6 +179,9 @@ impl HotCache {
                 if let Some(&old_slot) = self.map.get(&old_key) {
                     let old_slot = old_slot as usize;
                     if self.slot_tick[class][old_slot] == t {
+                        if self.protected[class][old_slot] {
+                            continue;
+                        }
                         self.map.remove(&old_key);
                         break old_slot;
                     }

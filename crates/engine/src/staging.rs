@@ -160,6 +160,7 @@ impl UploadStaging {
         add(lay.pf_tok_ids, 4)?;
         add(lay.pf_slot_ids, 4)?;
         add(lay.pf_weights, 4)?;
+        add(lay.pf_expert_ids, 4)?;
         add(lay.moe_weights_dev, 4)?;
         add(lay.moe_cpu_out, 4)?;
         add(lay.moe_record_addrs, 8)?;

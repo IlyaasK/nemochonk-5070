@@ -71,11 +71,13 @@ pub struct ScratchLayout {
     pub pf_tok_ids: u64,       // [M*10] i32 compact grouped routing
     pub pf_slot_ids: u64,      // [M*10] i32 routed slot (m*10+rank)
     pub pf_weights: u64,       // [M*10] f32 compact grouped weights
+    pub pf_expert_ids: u64,    // [M*10] i32 routed slot -> logical expert id
     pub pf_stage: u64,         // 2 x PREFILL_WAVE_SLOTS ping-pong staged expert records
     pub moe_h_rot: u64,        // [M,10,4096] bf16 prefill W1 output (F32 decode fits first 2.6 MiB)
     pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
     pub moe_counters: u64,     // [28,512] u32
+    pub reap_saliency: u64,    // [28,512] f32 REAP saliency accumulator
     pub router_logits: u64,    // [M,512] f32
     pub mtp_concat: u64,       // [M,6144] bf16
     pub mtp_h0: u64,           // [M,3072] bf16
@@ -166,6 +168,7 @@ impl ScratchLayout {
         let pf_tok_ids = b.a(m * TOPK * 4);
         let pf_slot_ids = b.a(m * TOPK * 4);
         let pf_weights = b.a(m * TOPK * 4);
+        let pf_expert_ids = b.a(m * TOPK * 4);
         let pf_stage = b.a(PREFILL_STAGE_BYTES);
         // BF16 h_slots for batched prefill W1/W2 saves 40 MiB at m=512.
         // Decode/small-batch F32 h_rot uses the same base (rows*10*4096*4 <=
@@ -175,6 +178,7 @@ impl ScratchLayout {
         let moe_h_cold = b.a(m.min(8) * TOPK * HIDDEN * 4);
         let moe_cpu_out = b.a(m * LATENT * 4);
         let moe_counters = b.a(28 * 512 * 4);
+        let reap_saliency = b.a(28 * 512 * 4);
         let router_logits = b.a(m * 512 * 4);
         let mtp_concat = b.a(m * 6144 * 2);
         let mtp_h0 = b.a(m * DIM * 2);
@@ -247,11 +251,13 @@ impl ScratchLayout {
             pf_tok_ids,
             pf_slot_ids,
             pf_weights,
+            pf_expert_ids,
             pf_stage,
             moe_h_rot,
             moe_h_cold,
             moe_cpu_out,
             moe_counters,
+            reap_saliency,
             router_logits,
             mtp_concat,
             mtp_h0,
@@ -305,6 +311,9 @@ impl Scratch {
     }
     pub fn counters(&self) -> u64 {
         self.p(self.layout.moe_counters)
+    }
+    pub fn reap_saliency(&self) -> u64 {
+        self.p(self.layout.reap_saliency)
     }
 }
 

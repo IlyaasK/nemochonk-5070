@@ -237,7 +237,8 @@ fn derive_layer_layout(header: &NchkHeader) -> Result<([usize; NUM_CLASSES], [us
         )));
     }
     let mut record_sizes = [0usize; NUM_CLASSES];
-    let mut layer_counts = [0usize; NUM_CLASSES];
+    // Actual kept experts per slab class (REAP subset files carry fewer than 512).
+    let mut kept_class = [0usize; NUM_CLASSES];
     for (i, layer) in header.layers.iter().enumerate() {
         if layer.num_experts as usize != NUM_EXPERTS {
             return Err(StoreError::Invalid("layer num_experts != 512".into()));
@@ -260,52 +261,72 @@ fn derive_layer_layout(header: &NchkHeader) -> Result<([usize; NUM_CLASSES], [us
             )));
         }
         record_sizes[class] = rs;
-        layer_counts[class] += 1;
+        let kept = if header.flags & FLAG_REAP_SUBSET != 0 {
+            layer.kept_experts()
+        } else {
+            layer.num_experts as usize
+        };
+        if kept == 0 {
+            return Err(StoreError::Invalid(format!(
+                "layer {i} keeps zero experts"
+            )));
+        }
+        kept_class[class] += kept;
     }
     if record_sizes.iter().any(|&r| r == 0) {
         return Err(StoreError::Invalid("missing slab class in header".into()));
     }
-    Ok((record_sizes, layer_counts))
+    Ok((record_sizes, kept_class))
 }
 
 fn slots_for_budget(
     budget: u64,
     record_sizes: [usize; NUM_CLASSES],
-    layer_counts: [usize; NUM_CLASSES],
+    traffic_units: [usize; NUM_CLASSES],
+    caps: [usize; NUM_CLASSES],
 ) -> [u32; NUM_CLASSES] {
     let mut slots = [0u32; NUM_CLASSES];
     if budget == 0 {
         return slots;
     }
-    let mut remaining = budget;
-    // Guarantee one slot per class when the budget allows it.
-    let min_total = record_sizes[0] as u64 + record_sizes[1] as u64;
-    if remaining >= min_total {
-        slots = [1, 1];
-        remaining -= min_total;
+    let caps = [caps[0], caps[1]];
+    // Guarantee one slot per class when the budget and cap allow it.
+    let mut spent = 0u64;
+    for c in 0..NUM_CLASSES {
+        if caps[c] > 0 && spent + record_sizes[c] as u64 <= budget {
+            slots[c] = 1;
+            spent += record_sizes[c] as u64;
+        }
     }
-    // Distribute remaining bytes proportionally to traffic weight (layers x record size).
+    // Distribute remaining bytes proportionally to traffic weight
+    // (kept experts x record size), never exceeding the class cap.
     let w = [
-        layer_counts[0] as u64 * record_sizes[0] as u64,
-        layer_counts[1] as u64 * record_sizes[1] as u64,
+        traffic_units[0] as u64 * record_sizes[0] as u64,
+        traffic_units[1] as u64 * record_sizes[1] as u64,
     ];
     let wsum = w[0].saturating_add(w[1]);
-    if wsum > 0 && remaining > 0 {
-        let add0 = (remaining as u128 * w[0] as u128 / wsum as u128) as u64 / record_sizes[0] as u64;
+    if wsum > 0 && budget > spent {
+        let remaining = budget - spent;
+        let cap_room0 = caps[0].saturating_sub(slots[0] as usize) as u64;
+        let add0 = ((remaining as u128 * w[0] as u128 / wsum as u128) as u64
+            / record_sizes[0] as u64)
+            .min(cap_room0);
         slots[0] += add0 as u32;
-        let spent = slots[0] as u64 * record_sizes[0] as u64 + slots[1] as u64 * record_sizes[1] as u64;
-        remaining = budget.saturating_sub(spent);
-        let add1 = remaining / record_sizes[1] as u64;
+        spent += add0 * record_sizes[0] as u64;
+        let cap_room1 = caps[1].saturating_sub(slots[1] as usize) as u64;
+        let add1 = ((budget - spent) / record_sizes[1] as u64).min(cap_room1);
         slots[1] += add1 as u32;
+        spent += add1 * record_sizes[1] as u64;
     }
-    // Fill any small remainder into class 0, then class 1.
+    // Fill any small remainder into class 0, then class 1, respecting caps.
     loop {
-        let spent = slots[0] as u64 * record_sizes[0] as u64 + slots[1] as u64 * record_sizes[1] as u64;
         let left = budget.saturating_sub(spent);
-        if left >= record_sizes[0] as u64 {
+        if (slots[0] as usize) < caps[0] && left >= record_sizes[0] as u64 {
             slots[0] += 1;
-        } else if left >= record_sizes[1] as u64 {
+            spent += record_sizes[0] as u64;
+        } else if (slots[1] as usize) < caps[1] && left >= record_sizes[1] as u64 {
             slots[1] += 1;
+            spent += record_sizes[1] as u64;
         } else {
             break;
         }
@@ -383,11 +404,16 @@ impl ExpertStore {
     pub fn open(config: StoreConfig) -> Result<Self> {
         cuda::init()?;
         let header = read_header(&config.nchk_path)?;
-        let (record_sizes, layer_counts) = derive_layer_layout(&header)?;
+        let (record_sizes, kept_class) = derive_layer_layout(&header)?;
 
         let ram_slots = match config.ram_slots {
             Some(s) => s,
-            None => slots_for_budget(config.ram_budget_bytes, record_sizes, layer_counts),
+            None => slots_for_budget(
+                config.ram_budget_bytes,
+                record_sizes,
+                kept_class,
+                kept_class,
+            ),
         };
         if ram_slots.iter().any(|&s| s == 0) {
             return Err(StoreError::Invalid(format!(
@@ -406,7 +432,12 @@ impl ExpertStore {
         }
 
         let vram_slots = config.vram_slots.unwrap_or_else(|| {
-            slots_for_budget(config.vram_budget_bytes, record_sizes, [10, 1])
+            slots_for_budget(
+                config.vram_budget_bytes,
+                record_sizes,
+                [10, 1],
+                [usize::MAX, usize::MAX],
+            )
         });
         let vram_enabled = vram_slots.iter().any(|&s| s > 0) || config.vram_budget_bytes > 0;
         let mut vram_actual: u64 = 0;
@@ -544,6 +575,20 @@ impl ExpertStore {
     pub fn unpin_ram_slot(&mut self, class: usize, slot: u32) -> Result<()> {
         self.ledger.unpin_ram_slot(class, slot);
         Ok(())
+    }
+
+    /// Release a resident, unpinned RAM expert back to `NvmeOnly`, returning
+    /// its slot to the free list and dropping any stale queued DMA copy.
+    /// Returns true iff the expert was released.
+    pub fn release_ram_expert(&mut self, layer: usize, expert: usize) -> bool {
+        if layer >= NUM_LAYERS || expert >= NUM_EXPERTS {
+            return false;
+        }
+        if !self.ledger.release_ram_expert(layer, expert) {
+            return false;
+        }
+        self.dma_queue.retain(|&(l, e)| !(l == layer && e == expert));
+        true
     }
 
     /// Block until at least one NVMe completion arrives (then process all
@@ -1893,5 +1938,138 @@ mod tests {
         }
         assert_eq!(fetched, NUM_EXPERTS - ram_slots);
         assert!(pinned.is_empty());
+    }
+
+    #[test]
+    fn ledger_release_ram_expert_frees_slot_for_reuse_and_accounts() {
+        let header = dummy_header();
+        let mut ledger =
+            ExpertLedger::from_header(&header, [2, 1], [0, 0], LedgerSettings::default()).unwrap();
+        // Fill both class-0 slots.
+        for e in 0..2usize {
+            let s = ledger.alloc_ram_slot(0, None).unwrap();
+            assert!(ledger.begin_nvme_read(0, e, s));
+            assert!(ledger.complete_nvme_read(0, e, s));
+        }
+        assert_eq!(ledger.resident_counts().ram, 2);
+        // Release expert 0; its slot returns to the free pool.
+        assert!(ledger.release_ram_expert(0, 0));
+        assert_eq!(ledger.state(0, 0), ExpertState::NvmeOnly);
+        assert_eq!(ledger.resident_counts().ram, 1);
+        // Double release is a clean no-op.
+        assert!(!ledger.release_ram_expert(0, 0));
+        // Pinned slots cannot be released.
+        let pinned_slot = match ledger.state(0, 1) {
+            ExpertState::Ram(s) => s,
+            other => panic!("expert 1 not Ram: {other:?}"),
+        };
+        assert!(ledger.pin_ram_slot(0, pinned_slot));
+        assert!(!ledger.release_ram_expert(0, 1));
+        assert_eq!(ledger.state(0, 1), ExpertState::Ram(pinned_slot));
+        assert!(ledger.unpin_ram_slot(0, pinned_slot));
+        assert!(ledger.release_ram_expert(0, 1));
+        assert_eq!(ledger.resident_counts().ram, 0);
+        // Slot accounting: no owners, both slots reused by fresh experts.
+        for s in 0..2u32 {
+            assert_eq!(ledger.ram_owner_of_slot(0, s), None);
+            assert!(!ledger.is_ram_slot_pinned(0, s));
+        }
+        let mut reused = Vec::new();
+        for e in 10..12usize {
+            let s = ledger.alloc_ram_slot(0, None).unwrap();
+            assert!(ledger.begin_nvme_read(0, e, s));
+            assert!(ledger.complete_nvme_read(0, e, s));
+            reused.push(s);
+        }
+        reused.sort_unstable();
+        assert_eq!(reused, vec![0, 1]);
+        assert_eq!(ledger.resident_counts().ram, 2);
+        // Invalid layer/expert are rejected cleanly.
+        assert!(!ledger.release_ram_expert(NUM_LAYERS, 0));
+        assert!(!ledger.release_ram_expert(0, NUM_EXPERTS));
+    }
+
+    #[test]
+    fn store_release_ram_expert_frees_slot_and_reuses_it() {
+        let Some(path) = test_support::experts_path() else {
+            eprintln!("skipping: experts.nchk not found");
+            return;
+        };
+        test_support::with_cuda(|| {
+            let cfg = tiny_store_config(&path, None);
+            let mut store = ExpertStore::open(cfg).unwrap();
+            store.submit_prefetch(0, &[10, 11]).unwrap();
+            store.drain(10_000).unwrap();
+            let slot10 = match store.state(0, 10) {
+                ExpertState::Ram(s) => s,
+                other => panic!("expert 10 not Ram: {other:?}"),
+            };
+            assert!(store.release_ram_expert(0, 10));
+            assert_eq!(store.state(0, 10), ExpertState::NvmeOnly);
+            assert_eq!(store.ledger().ram_owner_of_slot(CLASS_ABSVQ, slot10), None);
+            assert_eq!(store.resident_counts().ram, 1);
+            // Pinned resident is refused.
+            let slot11 = match store.state(0, 11) {
+                ExpertState::Ram(s) => s,
+                other => panic!("expert 11 not Ram: {other:?}"),
+            };
+            assert!(store.pin_ram_slot(CLASS_ABSVQ, slot11).unwrap());
+            assert!(!store.release_ram_expert(0, 11));
+            assert!(matches!(store.state(0, 11), ExpertState::Ram(_)));
+            store.unpin_ram_slot(CLASS_ABSVQ, slot11).unwrap();
+            // Prefetching a fresh expert reuses the freed slot without evicting 11.
+            let rep = store.submit_prefetch(0, &[12]).unwrap();
+            assert_eq!(rep.nvme_submitted, 1);
+            store.drain(10_000).unwrap();
+            match store.state(0, 12) {
+                ExpertState::Ram(s) => assert_eq!(s, slot10, "freed slot must be reused"),
+                other => panic!("expert 12 not Ram: {other:?}"),
+            }
+            assert!(matches!(store.state(0, 11), ExpertState::Ram(_)));
+            assert_eq!(store.resident_counts().ram, 2);
+            // Released expert bytes are no longer considered resident.
+            assert!(store.release_ram_expert(0, 12));
+            assert_eq!(store.state(0, 12), ExpertState::NvmeOnly);
+            assert_eq!(store.resident_counts().ram, 1);
+        });
+    }
+
+    #[test]
+    fn slots_for_budget_uses_kept_counts_and_caps_slots() {
+        let rs = [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4];
+        // REAP keep=100/layer: class0 = 26*100, class1 = 2*100.
+        let kept = [2600usize, 100usize];
+        let budget = 4u64 << 30;
+        let slots = slots_for_budget(budget, rs, kept, kept);
+        assert!(slots[0] > 0 && slots[1] > 0);
+        assert!(slots[0] as usize <= kept[0]);
+        assert!(slots[1] as usize <= kept[1]);
+        let spent = slots[0] as u64 * rs[0] as u64 + slots[1] as u64 * rs[1] as u64;
+        assert!(spent <= budget);
+        // Huge budget never allocates beyond kept experts.
+        let huge = 100u64 << 30;
+        assert_eq!(slots_for_budget(huge, rs, kept, kept), [2600, 100]);
+        // Byte-weighted distribution over kept experts yields per-class slot
+        // counts proportional to kept experts (2600:100 = 26:1 here).
+        let slots_big = slots_for_budget(4u64 << 30, rs, [2600, 100], [usize::MAX, usize::MAX]);
+        let ratio = slots_big[0] as f64 / slots_big[1] as f64;
+        let expected = 2600.0 / 100.0;
+        assert!(
+            (ratio - expected).abs() / expected < 0.05,
+            "ratio {ratio} vs expected {expected}"
+        );
+        // derive_layer_layout aggregates per-class kept experts from REAP masks.
+        let mut header = dummy_header();
+        header.flags = FLAG_REAP_SUBSET;
+        for layer in &mut header.layers {
+            let mut mask = [0u8; 64];
+            for e in 0..320u32 {
+                mask[(e >> 3) as usize] |= 1 << (e & 7);
+            }
+            layer.subset_mask = mask;
+        }
+        let (sizes, kept_class) = derive_layer_layout(&header).unwrap();
+        assert_eq!(sizes, rs);
+        assert_eq!(kept_class, [26 * 320, 2 * 320]);
     }
 }

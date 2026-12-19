@@ -160,6 +160,7 @@ fn capture_block(
     moe_w1_fmt: Option<ExpertFormat>,
     router_ids_dev: u64,
     router_w_dev: u64,
+    expert_masks: u64,
     rows: usize,
     save_snapshots: bool,
 ) -> EResult<BlockGraph> {
@@ -178,8 +179,8 @@ fn capture_block(
             )?;
             gpu.bf16_linear(moe_c.gate.w, p(lay.x_sc), p(lay.router_logits), rows, 512, DIM, true)?;
             gpu.router_select_from_logits(
-                p(lay.router_logits), moe_c.router_biases, router_ids_dev, router_w_dev,
-                scratch.counters(), rows, moe_idx, 3.16,
+                p(lay.router_logits), moe_c.router_biases, expert_masks, router_ids_dev,
+                router_w_dev, scratch.counters(), rows, moe_idx, 3.16,
             )
         })?);
         let fmt = moe_w1_fmt.ok_or("missing w1 format")?;
@@ -232,6 +233,7 @@ fn capture_mtp(
     weights: &ModelWeights,
     router_ids_dev: u64,
     router_w_dev: u64,
+    expert_masks: u64,
 ) -> EResult<MtpGraphs> {
     let lay = scratch.layout;
     let p = |off: u64| scratch.p(off);
@@ -250,8 +252,8 @@ fn capture_mtp(
         gpu.rms_norm_bf16(p(lay.mtp_h0), mtp.shortcut_pre_norm, p(lay.x_sc), 1, DIM, 1e-5)?;
         gpu.bf16_linear(moe.gate.w, p(lay.x_sc), p(lay.router_logits), 1, 512, DIM, true)?;
         gpu.router_select_from_logits(
-            p(lay.router_logits), moe.router_biases, router_ids_dev, router_w_dev,
-            0, 1, -1, 3.16,
+            p(lay.router_logits), moe.router_biases, expert_masks, router_ids_dev,
+            router_w_dev, 0, 1, -1, 3.16,
         )
     })?;
     let mid = capture(gpu, || {
@@ -334,6 +336,7 @@ pub fn capture_engine_graphs(
     store: &nemochonk_store::ExpertStore,
     router_host_ids: &nemochonk_cuda::PinnedBuf,
     router_host_weights: &nemochonk_cuda::PinnedBuf,
+    expert_masks: u64,
     with_mtp: bool,
 ) -> EResult<EngineGraphs> {
     let r_ids = mapped_dev(router_host_ids)?;
@@ -345,12 +348,15 @@ pub fn capture_engine_graphs(
             .moe_index
             .map(|m| ExpertFormat::from_u32(store.header().layers[m].format_w1))
             .transpose()?;
-        let rows1 = capture_block(gpu, scratch, states, block, fmt, r_ids, r_w, 1, false)?;
+        let rows1 =
+            capture_block(gpu, scratch, states, block, fmt, r_ids, r_w, expert_masks, 1, false)?;
         count += rows1.router_front.is_some() as usize
             + rows1.router_post.is_some() as usize
             + rows1.core.is_some() as usize;
         let rows4 = if with_mtp {
-            Some(capture_block(gpu, scratch, states, block, fmt, r_ids, r_w, 4, true)?)
+            Some(capture_block(
+                gpu, scratch, states, block, fmt, r_ids, r_w, expert_masks, 4, true,
+            )?)
         } else {
             None
         };
@@ -363,7 +369,7 @@ pub fn capture_engine_graphs(
     }
     let mtp = if with_mtp {
         count += 5;
-        Some(capture_mtp(gpu, scratch, weights, r_ids, r_w)?)
+        Some(capture_mtp(gpu, scratch, weights, r_ids, r_w, expert_masks)?)
     } else {
         None
     };

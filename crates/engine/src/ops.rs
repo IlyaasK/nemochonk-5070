@@ -514,10 +514,12 @@ impl Gpu {
     // ------------------------------------------------------------------
     // moe_absvq
     // ------------------------------------------------------------------
+    #[allow(clippy::too_many_arguments)]
     pub fn router_select_from_logits(
         &self,
         logits: u64,
         biases: u64,
+        expert_masks: u64,
         ids_dev: u64,
         weights_dev: u64,
         counters: u64,
@@ -528,6 +530,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(logits)
             .p(biases)
+            .p(expert_masks)
             .p(ids_dev)
             .p(weights_dev)
             .p(counters)
@@ -1493,6 +1496,39 @@ impl Gpu {
             &self.m_ops,
             "embed_to_streams_f32_kernel",
             (ceil_div(total, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reap_saliency_accum(
+        &self,
+        z_slots: u64,
+        slot_expert_ids: u64,
+        num_slots: usize,
+        layer: i32,
+        saliency: u64,
+        dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        if dim == 0 || dim > 4096 {
+            return Err("reap_saliency_accum: invalid dim".into());
+        }
+        let mut a = Args::new();
+        a.p(z_slots)
+            .p(slot_expert_ids)
+            .i(num_slots as i32)
+            .i(layer)
+            .p(saliency)
+            .i(dim as i32);
+        self.go(
+            &self.m_ops,
+            "reap_saliency_accum_kernel",
+            (num_slots as u32, 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,

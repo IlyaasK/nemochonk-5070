@@ -431,6 +431,44 @@ impl ExpertLedger {
         }
     }
 
+    /// Release a resident, unpinned `Ram` expert back to `NvmeOnly` and return
+    /// its slot to the class free list. Refuses pinned slots or non-Ram states.
+    /// Returns true iff the expert was released.
+    pub fn release_ram_expert(&mut self, layer: usize, expert: usize) -> bool {
+        if layer >= NUM_LAYERS || expert >= NUM_EXPERTS {
+            return false;
+        }
+        let eid = expert_eid(layer, expert);
+        let ExpertState::Ram(slot) = self.states[eid] else {
+            return false;
+        };
+        let class = self.layer_class[layer] as usize;
+        let slot_idx = slot as usize;
+        if self.ram_owner[class]
+            .get(slot_idx)
+            .copied()
+            .flatten()
+            != Some(eid)
+        {
+            return false;
+        }
+        if self.ram_pinned[class]
+            .get(slot_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        self.states[eid] = ExpertState::NvmeOnly;
+        self.ram_owner[class][slot_idx] = None;
+        self.ram_pinned[class][slot_idx] = false;
+        if !self.ram_free[class].contains(&slot) {
+            self.ram_free[class].push(slot);
+        }
+        self.last_change[eid] = self.tick;
+        true
+    }
+
     /// Allocate a free VRAM slot for `class`. If none is free, evict a `Vram`
     /// resident (lowest EMA), honoring cooldown and optional hysteresis.
     pub fn alloc_vram_slot(

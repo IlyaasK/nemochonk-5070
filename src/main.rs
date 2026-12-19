@@ -5,7 +5,8 @@ use nemochonk_engine::{
 };
 use nemochonk_model::config::{Config, FfnKind, MixerKind};
 use nemochonk_model::pack::{
-    build_header, pack_experts, verify_experts, NCHK_HEADER_BYTES, PackOptions, VerifyMode,
+    build_header, masks_from_scores_file, pack_experts, parse_nivvis_reap_json,
+    repack_experts_subset, verify_experts, NCHK_HEADER_BYTES, PackOptions, VerifyMode,
 };
 use nemochonk_model::safetensors::Checkpoint;
 use nemochonk_model::DEFAULT_CHECKPOINT_DIR;
@@ -36,6 +37,7 @@ USAGE:
     nemochonk verify [--model-dir DIR] [--ram-gb 10|auto] [--ctx 32768]
                      [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
                      [--cuda-graphs] [--chunk-size 256] [--profile]
+                     [--ram-only] [--imma-prefill]
                      [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
                      [--temp 0] [--top-p 1.0] [--seed N]
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
@@ -45,6 +47,11 @@ USAGE:
     nemochonk inspect [checkpoint_dir]
     nemochonk pack [checkpoint_dir] [out_path]
     nemochonk verify-nchk [checkpoint_dir] <experts.nchk> [--all]
+    nemochonk reap-pack --checkpoint-dir <dir>
+                        (--reap-json <path> | --scores <path> --keep <K>)
+                        --out <experts_reap.nchk> [--experts-in <experts.nchk>]
+    nemochonk reap-profile --model-dir <dir> --prompt-file <txt>
+                           --scores-out <reap_scores.bin> [--ram-gb ...]
     nemochonk smoke
 
 Defaults:
@@ -82,6 +89,7 @@ struct Common {
     ram_gb_auto: bool,
     cuda_graphs: bool,
     imma_prefill: bool,
+    ram_only: bool,
     prompt_file: Option<PathBuf>,
 }
 
@@ -112,6 +120,7 @@ impl Default for Common {
             ram_gb_auto: false,
             cuda_graphs: false,
             imma_prefill: false,
+            ram_only: false,
             prompt_file: None,
         }
     }
@@ -158,6 +167,7 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--no-cuda-graphs" => c.cuda_graphs = false,
             "--cuda-graphs" => c.cuda_graphs = true,
             "--imma-prefill" => c.imma_prefill = true,
+            "--ram-only" => c.ram_only = true,
             "--host" => c.host = take(a)?,
             "--port" => c.port = take(a)?.parse()?,
             "--mtp" => c.mtp = true,
@@ -187,6 +197,7 @@ fn engine_config(c: &Common) -> EngineConfig {
         ram_gb_auto: c.ram_gb_auto,
         cuda_graphs: c.cuda_graphs,
         imma_prefill: c.imma_prefill,
+        ram_only: c.ram_only,
         profile_path: c.profile_path.clone(),
     }
 }
@@ -230,8 +241,8 @@ fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
         stats.effective_chunk_size
     );
     println!(
-        "options: cpu_lane={} prefetch_depth={} prefetch_cap={} ram_auto={} cuda_graphs={} graphs={} profile_path={} (nonzero {})",
-        stats.cpu_lane, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
+        "options: cpu_lane={} ram_only={} prefetch_depth={} prefetch_cap={} ram_auto={} cuda_graphs={} graphs={} profile_path={} (nonzero {})",
+        stats.cpu_lane, stats.ram_only, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
         stats.cuda_graphs, stats.graph_count, stats.profile_path, stats.profile_nonzero
     );
     println!(
@@ -723,6 +734,260 @@ fn cmd_smoke() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn cmd_reap_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut checkpoint_dir = PathBuf::from(DEFAULT_CHECKPOINT_DIR);
+    let mut reap_json: Option<PathBuf> = None;
+    let mut scores: Option<PathBuf> = None;
+    let mut keep: Option<usize> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut experts_in: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut take = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}").into())
+        };
+        match a {
+            "--checkpoint-dir" => checkpoint_dir = PathBuf::from(take(a)?),
+            "--reap-json" => reap_json = Some(PathBuf::from(take(a)?)),
+            "--scores" => scores = Some(PathBuf::from(take(a)?)),
+            "--keep" => keep = Some(take(a)?.parse()?),
+            "--out" => out = Some(PathBuf::from(take(a)?)),
+            "--experts-in" => experts_in = Some(PathBuf::from(take(a)?)),
+            _ => return Err(format!("unknown option {a:?} for reap-pack").into()),
+        }
+        i += 1;
+    }
+    let out = out.ok_or("reap-pack: missing --out <experts_reap.nchk>")?;
+    match (&reap_json, &scores) {
+        (Some(_), Some(_)) => {
+            return Err("reap-pack: --reap-json and --scores are mutually exclusive".into())
+        }
+        (None, None) => {
+            return Err("reap-pack: provide --reap-json <path> or --scores <path> --keep <K>".into())
+        }
+        (Some(_), None) => {
+            if keep.is_some() {
+                return Err("reap-pack: --keep is only valid with --scores".into());
+            }
+        }
+        (None, Some(_)) => {
+            if keep.is_none() {
+                return Err("reap-pack: --scores requires --keep <K> (10..=512)".into());
+            }
+        }
+    }
+    let cfg = Config::load(&checkpoint_dir)?;
+    let masks = if let Some(path) = &reap_json {
+        let text = std::fs::read_to_string(path)?;
+        println!("reap-pack: parsing nivvis REAP json {}", path.display());
+        parse_nivvis_reap_json(&text, &cfg)?
+    } else {
+        let path = scores.as_ref().unwrap();
+        let k = keep.unwrap();
+        println!(
+            "reap-pack: reading saliency scores {} (keep top-{k}/layer)",
+            path.display()
+        );
+        masks_from_scores_file(path, k)?
+    };
+    let counts: Vec<usize> = masks
+        .iter()
+        .map(|m| m.iter().map(|b| b.count_ones() as usize).sum())
+        .collect();
+    let min_k = *counts.iter().min().unwrap_or(&0);
+    let max_k = *counts.iter().max().unwrap_or(&0);
+    println!(
+        "reap-pack: {} MoE layers, kept/layer {}..{} (per-layer kept: {:?})",
+        masks.len(),
+        min_k,
+        max_k,
+        counts
+    );
+    let stats = if let Some(existing) = &experts_in {
+        println!(
+            "reap-pack: fast subset repack {} -> {}",
+            existing.display(),
+            out.display()
+        );
+        repack_experts_subset(&checkpoint_dir, existing, &out, &masks)?
+    } else {
+        println!(
+            "reap-pack: packing from checkpoint {} -> {}",
+            checkpoint_dir.display(),
+            out.display()
+        );
+        let options = PackOptions {
+            subset_masks: Some(masks.clone()),
+            ..PackOptions::default()
+        };
+        pack_experts(&checkpoint_dir, &out, &options)?
+    };
+    println!(
+        "reap-pack: wrote {} experts across {} layers = {} bytes ({}) in {} (write {}, sync {})",
+        stats.experts,
+        stats.layers,
+        stats.total_bytes,
+        fmt_gib(stats.total_bytes),
+        fmt_duration(stats.total_elapsed),
+        fmt_duration(stats.write_elapsed),
+        fmt_duration(stats.sync_elapsed),
+    );
+    let file_len = std::fs::metadata(&out)?.len();
+    if file_len != stats.total_bytes {
+        return Err(format!(
+            "reap-pack: output file size {file_len} != expected {}",
+            stats.total_bytes
+        )
+        .into());
+    }
+    let vstats = verify_experts(&checkpoint_dir, &out, VerifyMode::Spot)?;
+    println!(
+        "reap-pack: verify OK (spot): {} layers, {} experts, {} bytes verified in {}, file {} bytes ({}) flags={:#x}",
+        vstats.num_layers,
+        vstats.experts_checked,
+        vstats.bytes_verified,
+        fmt_duration(vstats.elapsed),
+        vstats.file_bytes,
+        fmt_gib(vstats.file_bytes),
+        vstats.flags,
+    );
+    println!(
+        "reap-pack: exact file size {} bytes ({})",
+        file_len,
+        fmt_gib(file_len)
+    );
+    Ok(())
+}
+
+fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut model_dir = PathBuf::from(DEFAULT_CHECKPOINT_DIR);
+    let mut nchk_path: Option<PathBuf> = None;
+    let mut prompt_file: Option<PathBuf> = None;
+    let mut scores_out: Option<PathBuf> = None;
+    let mut ram_gb = 10.0f64;
+    let mut ram_gb_auto = false;
+    let mut ctx = 32768usize;
+    let mut chunk_size = 512usize;
+    let mut cpu_lane = false;
+    let mut ram_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut take = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}").into())
+        };
+        match a {
+            "--model-dir" => model_dir = PathBuf::from(take(a)?),
+            "--nchk" => nchk_path = Some(PathBuf::from(take(a)?)),
+            "--prompt-file" => prompt_file = Some(PathBuf::from(take(a)?)),
+            "--scores-out" => scores_out = Some(PathBuf::from(take(a)?)),
+            "--ram-gb" => {
+                let v = take(a)?;
+                if v.eq_ignore_ascii_case("auto") {
+                    ram_gb_auto = true;
+                    ram_gb = 0.0;
+                } else {
+                    ram_gb_auto = false;
+                    ram_gb = v.parse()?;
+                }
+            }
+            "--ctx" => ctx = take(a)?.parse()?,
+            "--chunk-size" => chunk_size = take(a)?.parse()?,
+            "--cpu-lane" => cpu_lane = true,
+            "--ram-only" => ram_only = true,
+            _ => return Err(format!("unknown option {a:?} for reap-profile").into()),
+        }
+        i += 1;
+    }
+    let prompt_file = prompt_file.ok_or("reap-profile: missing --prompt-file <txt>")?;
+    let scores_out = scores_out.ok_or("reap-profile: missing --scores-out <reap_scores.bin>")?;
+    let prompt = std::fs::read_to_string(&prompt_file)?;
+    if prompt.trim().is_empty() {
+        return Err("reap-profile: prompt file is empty".into());
+    }
+    // Never touch the model's persistent hot_profile.bin from calibration.
+    let tmp_dir = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/tmp"));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let profile_path = tmp_dir.join(format!("reap_profile_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&profile_path);
+    let config = EngineConfig {
+        model_dir,
+        nchk_path,
+        ram_gb,
+        ctx: ctx.max(2048),
+        mtp: false,
+        prefetch_ahead: false,
+        profile: true,
+        chunk_size,
+        cpu_lane,
+        prefetch_depth: 1,
+        prefetch_cap: 3,
+        ram_gb_auto,
+        cuda_graphs: false,
+        imma_prefill: false,
+        ram_only,
+        profile_path: Some(profile_path.clone()),
+    };
+    let t_init = Instant::now();
+    let mut engine = Engine::new(config)?;
+    let init_secs = t_init.elapsed().as_secs_f64();
+    engine.suppress_profile_save();
+    print_engine_banner(&engine.stats(), init_secs);
+    let ids = engine.tokenizer().encode_ordinary(&prompt);
+    if ids.is_empty() {
+        return Err("reap-profile: tokenizer produced zero tokens".into());
+    }
+    if ids.len() > engine.max_context() {
+        return Err(format!(
+            "reap-profile: prompt is {} tokens but ctx is {}; pass a larger --ctx",
+            ids.len(),
+            engine.max_context()
+        )
+        .into());
+    }
+    let t0 = Instant::now();
+    let n = engine.prefill_tokens(&ids)?;
+    let cal_secs = t0.elapsed().as_secs_f64();
+    let saliency = engine.read_reap_saliency()?;
+    if saliency.len() != 28 * 512 {
+        return Err("reap-profile: unexpected saliency buffer length".into());
+    }
+    let mut bytes = Vec::with_capacity(saliency.len() * 4);
+    for v in &saliency {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(parent) = scores_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&scores_out, &bytes)?;
+    let nonzero = saliency.iter().filter(|&&v| v > 0.0).count();
+    let sum: f64 = saliency.iter().map(|&v| v as f64).sum();
+    println!(
+        "reap-profile: prefilled {} tokens in {:.3}s ({:.1} tok/s), wrote {} bytes ({} f32 scores, {} nonzero, sum {:.4}) to {}",
+        n,
+        cal_secs,
+        n as f64 / cal_secs.max(1e-9),
+        bytes.len(),
+        saliency.len(),
+        nonzero,
+        sum,
+        scores_out.display()
+    );
+    let _ = std::fs::remove_file(&profile_path);
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
@@ -737,6 +1002,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "inspect" => cmd_inspect(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "verify-nchk" => cmd_verify_nchk(&args[1..]),
+        "reap-pack" => cmd_reap_pack(&args[1..]),
+        "reap-profile" => cmd_reap_profile(&args[1..]),
         "smoke" => cmd_smoke(),
         "help" | "-h" | "--help" => {
             usage();

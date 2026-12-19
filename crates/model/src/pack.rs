@@ -4,11 +4,12 @@ use crate::config::{Config, ExpertFormat, MoEBlock};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::sha256::{sha256, to_hex};
 use crate::{ModelError, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const NCHK_MAGIC: [u8; 8] = *b"NCHKEXPT";
@@ -303,6 +304,192 @@ pub fn expert_offset(layer: &LayerMeta, expert: u32, flags: u32) -> Option<u64> 
     } else {
         None
     }
+}
+
+/// Convert a byte-bitmask `[u8; 64]` into the 16 little-endian `u32` words used
+/// by the GPU router mask (`bit e` of word `e >> 5` corresponds to expert `e`).
+pub fn subset_mask_to_u32(mask: &[u8; 64]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    for e in 0..NCHK_NUM_EXPERTS as u32 {
+        if mask_contains(mask, e) {
+            out[(e >> 5) as usize] |= 1u32 << (e & 31);
+        }
+    }
+    out
+}
+
+/// Parse `nivvis`'s `reap_pruning_info.json` format against the ordered list of
+/// MoE raw layer indices (`layers.<raw_layer>`). `mtp_layers.*` entries are
+/// ignored; all other layer keys must match `raw_layers` exactly. Returns masks
+/// in `raw_layers` order and rejects layers keeping fewer than 10 experts.
+pub fn parse_nivvis_reap_json_layers(
+    json: &str,
+    raw_layers: &[u32],
+) -> Result<Vec<[u8; 64]>> {
+    let root: serde_json::Value = serde_json::from_str(json)?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| ModelError::Invalid("reap json root must be an object".into()))?;
+    if let Some(orig) = obj.get("orig_num_experts").and_then(|v| v.as_u64()) {
+        if orig != NCHK_NUM_EXPERTS as u64 {
+            return Err(ModelError::Invalid(format!(
+                "reap json orig_num_experts {orig} != {NCHK_NUM_EXPERTS}"
+            )));
+        }
+    }
+    let kept_declared = obj.get("kept_num_experts").and_then(|v| v.as_u64());
+    if let Some(k) = kept_declared {
+        if !(10..=NCHK_NUM_EXPERTS as u64).contains(&k) {
+            return Err(ModelError::Invalid(format!(
+                "reap json kept_num_experts {k} outside 10..={NCHK_NUM_EXPERTS}"
+            )));
+        }
+    }
+    let per_layer = obj
+        .get("kept_experts_per_layer")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            ModelError::Invalid("reap json missing kept_experts_per_layer object".into())
+        })?;
+
+    let mut expected_raw: BTreeSet<u32> = BTreeSet::new();
+    for &r in raw_layers {
+        if !expected_raw.insert(r) {
+            return Err(ModelError::Invalid(format!(
+                "duplicate raw layer {r} in config MoE list"
+            )));
+        }
+    }
+    let mut masks: Vec<Option<[u8; 64]>> = vec![None; raw_layers.len()];
+    let mut seen: BTreeMap<u32, ()> = BTreeMap::new();
+    for (key, value) in per_layer {
+        if key.starts_with("mtp_layers.") {
+            // MTP expert weights are dense-load VRAM weights, not part of the
+            // 28 main MoE layers; ignore as specified.
+            continue;
+        }
+        let Some(rest) = key.strip_prefix("layers.") else {
+            return Err(ModelError::Invalid(format!(
+                "unexpected reap json layer key {key:?}"
+            )));
+        };
+        let raw: u32 = rest
+            .parse()
+            .map_err(|_| ModelError::Invalid(format!("bad reap json layer key {key:?}")))?;
+        if !expected_raw.contains(&raw) {
+            return Err(ModelError::Invalid(format!(
+                "reap json layer {key:?} is not a MoE layer in config ({raw_layers:?})"
+            )));
+        }
+        let idx = raw_layers
+            .iter()
+            .position(|&r| r == raw)
+            .ok_or_else(|| ModelError::Invalid(format!("missing raw layer {raw}")))?;
+        if seen.insert(raw, ()).is_some() {
+            return Err(ModelError::Invalid(format!("duplicate reap layer {key:?}")));
+        }
+        let arr = value
+            .as_array()
+            .ok_or_else(|| ModelError::Invalid(format!("{key}: kept list is not an array")))?;
+        let kept = arr.len();
+        if kept < 10 {
+            return Err(ModelError::Invalid(format!(
+                "reap json {key} keeps {kept} experts (< 10 required for top-10 routing)"
+            )));
+        }
+        if kept > NCHK_NUM_EXPERTS {
+            return Err(ModelError::Invalid(format!(
+                "reap json {key} keeps {kept} > {NCHK_NUM_EXPERTS}"
+            )));
+        }
+        if let Some(k) = kept_declared {
+            if k as usize != kept {
+                return Err(ModelError::Invalid(format!(
+                    "reap json {key} has {kept} kept experts but kept_num_experts={k}"
+                )));
+            }
+        }
+        let mut mask = [0u8; 64];
+        for v in arr {
+            let e = v.as_u64().ok_or_else(|| {
+                ModelError::Invalid(format!("{key}: non-integer expert id {v}"))
+            })?;
+            if e >= NCHK_NUM_EXPERTS as u64 {
+                return Err(ModelError::Invalid(format!(
+                    "reap json {key}: expert id {e} out of range 0..{NCHK_NUM_EXPERTS}"
+                )));
+            }
+            let e = e as u32;
+            let byte = (e >> 3) as usize;
+            let bit = 1u8 << (e & 7);
+            if mask[byte] & bit != 0 {
+                return Err(ModelError::Invalid(format!(
+                    "reap json {key}: duplicate expert id {e}"
+                )));
+            }
+            mask[byte] |= bit;
+        }
+        masks[idx] = Some(mask);
+    }
+    let mut out = Vec::with_capacity(raw_layers.len());
+    for (i, &raw) in raw_layers.iter().enumerate() {
+        let mask = masks[i].ok_or_else(|| {
+            ModelError::Invalid(format!(
+                "reap json missing kept_experts_per_layer[\"layers.{raw}\"]"
+            ))
+        })?;
+        out.push(mask);
+    }
+    let _ = seen;
+    Ok(out)
+}
+
+/// Parse a nivvis-style REAP JSON file mapped through `cfg.moe_blocks`.
+pub fn parse_nivvis_reap_json(json: &str, cfg: &Config) -> Result<Vec<[u8; 64]>> {
+    let raw_layers: Vec<u32> = cfg.moe_blocks.iter().map(|m| m.raw_layer).collect();
+    parse_nivvis_reap_json_layers(json, &raw_layers)
+}
+
+/// Build 28 REAP `[u8; 64]` masks from `28 * 512` little-endian f32 saliency
+/// scores by keeping the top `keep` experts per layer (tie-break lower id).
+pub fn masks_from_scores_bytes(bytes: &[u8], keep: usize) -> Result<Vec<[u8; 64]>> {
+    if !(10..=NCHK_NUM_EXPERTS).contains(&keep) {
+        return Err(ModelError::Invalid(format!(
+            "keep {keep} outside allowed range 10..={NCHK_NUM_EXPERTS}"
+        )));
+    }
+    let expected = NCHK_NUM_LAYERS * NCHK_NUM_EXPERTS * 4;
+    if bytes.len() != expected {
+        return Err(ModelError::Invalid(format!(
+            "scores file length {} != expected {expected} (28*512*4)",
+            bytes.len()
+        )));
+    }
+    let mut masks = Vec::with_capacity(NCHK_NUM_LAYERS);
+    for l in 0..NCHK_NUM_LAYERS {
+        let base = l * NCHK_NUM_EXPERTS * 4;
+        let mut scores: Vec<(f32, u32)> = Vec::with_capacity(NCHK_NUM_EXPERTS);
+        for e in 0..NCHK_NUM_EXPERTS {
+            let o = base + e * 4;
+            let v = f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            // NaNs/non-finite scores never outrank finite ones.
+            let s = if v.is_finite() { v } else { f32::NEG_INFINITY };
+            scores.push((s, e as u32));
+        }
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut mask = [0u8; 64];
+        for &(_, e) in scores.iter().take(keep) {
+            mask[(e >> 3) as usize] |= 1u8 << (e & 7);
+        }
+        masks.push(mask);
+    }
+    Ok(masks)
+}
+
+/// Read a `reap_scores.bin` file (`28 * 512` LE f32, 57,344 bytes) and build masks.
+pub fn masks_from_scores_file(path: &Path, keep: usize) -> Result<Vec<[u8; 64]>> {
+    let bytes = std::fs::read(path)?;
+    masks_from_scores_bytes(&bytes, keep)
 }
 
 #[derive(Debug, Clone)]
@@ -658,6 +845,277 @@ pub fn pack_experts(
     })
 }
 
+#[derive(Clone, Copy)]
+struct CloneRun {
+    src: u64,
+    dst: u64,
+    len: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn clone_runs_reflink(src: &File, dst: &File, runs: &[CloneRun]) -> bool {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct FileCloneRange {
+        src_fd: i64,
+        src_offset: u64,
+        src_length: u64,
+        dest_offset: u64,
+    }
+    // _IOW(0x94, 13, struct file_clone_range) with a 32-byte payload.
+    const FICLONERANGE: libc::c_ulong = 0x4020_940d;
+    for run in runs {
+        let range = FileCloneRange {
+            src_fd: src.as_raw_fd() as i64,
+            src_offset: run.src,
+            src_length: run.len,
+            dest_offset: run.dst,
+        };
+        let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONERANGE as _, &range) };
+        if rc != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clone_runs_reflink(_src: &File, _dst: &File, _runs: &[CloneRun]) -> bool {
+    false
+}
+
+fn copy_runs_buffered(src: &File, dst: &File, runs: &[CloneRun]) -> Result<()> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6)
+        .min(runs.len());
+    let next = AtomicUsize::new(0);
+    let mut first_err: Option<std::io::Error> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            handles.push(scope.spawn(|| -> std::io::Result<()> {
+                let mut buf = vec![0u8; 4 << 20];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= runs.len() {
+                        break;
+                    }
+                    let run = &runs[i];
+                    let mut src_off = run.src;
+                    let mut dst_off = run.dst;
+                    let mut remaining = run.len;
+                    while remaining > 0 {
+                        let n = remaining.min(buf.len() as u64) as usize;
+                        src.read_exact_at(&mut buf[..n], src_off)?;
+                        dst.write_all_at(&buf[..n], dst_off)?;
+                        src_off += n as u64;
+                        dst_off += n as u64;
+                        remaining -= n as u64;
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "repack copy thread panicked",
+                        ));
+                    }
+                }
+            }
+        }
+    });
+    match first_err {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
+/// Fast REAP subset repack: copy only kept expert records directly from an
+/// existing unpruned `experts.nchk` into `out_path`, building a new header with
+/// `subset_masks`. Uses Btrfs/XFS range reflinks when available (near-instant,
+/// zero extra blocks) and falls back to parallel buffered record copies.
+pub fn repack_experts_subset(
+    checkpoint_dir: &Path,
+    experts_in: &Path,
+    out_path: &Path,
+    subset_masks: &[[u8; 64]],
+) -> Result<PackStats> {
+    check_mem_available_floor()?;
+    let cfg = Config::load(checkpoint_dir)?;
+    let ckpt = Checkpoint::open(checkpoint_dir)?;
+    let index_bytes = std::fs::read(checkpoint_dir.join("model.safetensors.index.json"))?;
+    let index_sha = sha256(&index_bytes);
+
+    let mut in_file = File::open(experts_in)?;
+    let in_len = in_file.metadata()?.len();
+    if in_len < NCHK_HEADER_BYTES as u64 {
+        return Err(ModelError::Invalid(format!(
+            "input nchk too short: {in_len} bytes"
+        )));
+    }
+    let mut hbuf = [0u8; NCHK_HEADER_BYTES];
+    in_file.read_exact(&mut hbuf)?;
+    let in_header = NchkHeader::decode(&hbuf)?;
+    if in_header.flags & FLAG_REAP_SUBSET != 0 {
+        return Err(ModelError::Invalid(
+            "--experts-in must be an unpruned nchk file (flags has REAP_SUBSET)".into(),
+        ));
+    }
+    if in_header.index_sha256 != index_sha {
+        return Err(ModelError::Invalid(format!(
+            "input nchk index_sha256 {} != current checkpoint index sha256 {}",
+            to_hex(&in_header.index_sha256),
+            to_hex(&index_sha)
+        )));
+    }
+    if in_header.total_size != ckpt.metadata_total_size {
+        return Err(ModelError::Invalid(format!(
+            "input nchk checkpoint total_size {} != {}",
+            in_header.total_size, ckpt.metadata_total_size
+        )));
+    }
+    if in_header.layers.len() != cfg.moe_blocks.len() {
+        return Err(ModelError::Invalid(format!(
+            "input nchk layer count {} != config {}",
+            in_header.layers.len(),
+            cfg.moe_blocks.len()
+        )));
+    }
+    let mut expected_in_len = NCHK_HEADER_BYTES as u64;
+    for (layer, moe) in in_header.layers.iter().zip(cfg.moe_blocks.iter()) {
+        if layer.block_index != moe.block_index || layer.raw_layer != moe.raw_layer {
+            return Err(ModelError::Invalid(format!(
+                "input nchk layer block/raw mismatch: header block {} raw {}, config block {} raw {}",
+                layer.block_index, layer.raw_layer, moe.block_index, moe.raw_layer
+            )));
+        }
+        let record = moe.w1.main_record_size(moe.w2)?;
+        if layer.record_size as usize != record
+            || layer.num_experts as usize != NCHK_NUM_EXPERTS
+        {
+            return Err(ModelError::Invalid(format!(
+                "input nchk block {} layout mismatch (record {} vs {record})",
+                layer.block_index, layer.record_size
+            )));
+        }
+        if layer.offset != expected_in_len {
+            return Err(ModelError::Invalid(format!(
+                "input nchk block {} offset {} != expected {expected_in_len}",
+                layer.block_index, layer.offset
+            )));
+        }
+        expected_in_len = expected_in_len
+            .checked_add(layer.record_size as u64 * layer.num_experts as u64)
+            .ok_or_else(|| ModelError::Invalid("input nchk size overflow".into()))?;
+    }
+    if in_len != expected_in_len {
+        return Err(ModelError::Invalid(format!(
+            "input nchk file size {in_len} != expected {expected_in_len}"
+        )));
+    }
+
+    let revision = in_header.revision_str();
+    let (out_header, expected_size) = build_header(
+        &cfg,
+        index_sha,
+        in_header.total_size,
+        &revision,
+        Some(subset_masks),
+    )?;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(out_path)?;
+    out.write_all(&out_header.encode())?;
+    out.set_len(expected_size)?;
+
+    // Coalesce consecutive kept logical experts into contiguous input+output runs.
+    let mut runs: Vec<CloneRun> = Vec::new();
+    let mut experts: u64 = 0;
+    for (out_layer, in_layer) in out_header.layers.iter().zip(in_header.layers.iter()) {
+        let rec = out_layer.record_size as u64;
+        let mask = out_layer.subset_mask;
+        let mut e = 0u32;
+        while e < NCHK_NUM_EXPERTS as u32 {
+            if !mask_contains(&mask, e) {
+                e += 1;
+                continue;
+            }
+            let src = in_layer.offset + e as u64 * rec;
+            let out_idx = popcount_mask_below(&mask, e);
+            let dst = out_layer.offset + out_idx * rec;
+            let mut len = rec;
+            experts += 1;
+            e += 1;
+            while e < NCHK_NUM_EXPERTS as u32 && mask_contains(&mask, e) {
+                len += rec;
+                experts += 1;
+                e += 1;
+            }
+            runs.push(CloneRun { src, dst, len });
+        }
+    }
+
+    let write_start = Instant::now();
+    let cloned = clone_runs_reflink(&in_file, &out, &runs);
+    if !cloned {
+        copy_runs_buffered(&in_file, &out, &runs)?;
+    }
+    let write_elapsed = write_start.elapsed();
+    out.flush()?;
+    let sync_start = Instant::now();
+    out.sync_all()?;
+    let sync_elapsed = sync_start.elapsed();
+
+    let out_len = out.metadata()?.len();
+    if out_len != expected_size {
+        return Err(ModelError::Invalid(format!(
+            "repacked file size {out_len} != expected {expected_size}"
+        )));
+    }
+    let expected_experts: u64 = subset_masks
+        .iter()
+        .map(|m| m.iter().map(|b| b.count_ones() as u64).sum::<u64>())
+        .sum();
+    if experts != expected_experts {
+        return Err(ModelError::Invalid(format!(
+            "repacked expert count {experts} != expected {expected_experts}"
+        )));
+    }
+    Ok(PackStats {
+        path: out_path.to_path_buf(),
+        layers: cfg.moe_blocks.len(),
+        experts,
+        total_bytes: expected_size,
+        write_elapsed,
+        sync_elapsed,
+        total_elapsed: write_elapsed + sync_elapsed,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyMode {
     Spot,
@@ -1007,5 +1465,159 @@ mod tests {
         let bytes = header.encode();
         let decoded = NchkHeader::decode(&bytes).expect("decode");
         assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn subset_mask_to_u32_matches_membership_bits() {
+        let mut mask = [0u8; 64];
+        for e in [0u32, 1, 31, 32, 33, 63, 64, 511] {
+            mask[(e >> 3) as usize] |= 1u8 << (e & 7);
+        }
+        let words = subset_mask_to_u32(&mask);
+        for e in 0..512u32 {
+            let bit = (words[(e >> 5) as usize] >> (e & 31)) & 1 != 0;
+            assert_eq!(bit, mask_contains(&mask, e), "expert {e}");
+        }
+        assert_eq!(subset_mask_to_u32(&FULL_MASK), [0xffff_ffffu32; 16]);
+    }
+
+    #[test]
+    fn reap_json_parsing_maps_and_validates_layers() {
+        let mut kept_a = Vec::new();
+        for e in 0..12u32 {
+            kept_a.push(e);
+        }
+        let mut kept_b = Vec::new();
+        for e in 500..512u32 {
+            kept_b.push(e);
+        }
+        let mut kept_c = Vec::new();
+        for e in 100..112u32 {
+            kept_c.push(e);
+        }
+        let json_body = |ka: &Vec<u32>, kb: &Vec<u32>, kc: &Vec<u32>| {
+            format!(
+                r#"{{
+                    "orig_num_experts": 512,
+                    "kept_num_experts": 12,
+                    "kept_experts_per_layer": {{
+                        "layers.5": {ka:?},
+                        "layers.7": {kb:?},
+                        "layers.9": {kc:?},
+                        "mtp_layers.0": [0,1,2,3,4,5,6,7,8,9,10,11]
+                    }}
+                }}"#
+            )
+        };
+        let json = json_body(&kept_a, &kept_b, &kept_c);
+        let masks = parse_nivvis_reap_json_layers(&json, &[5, 7, 9]).expect("parse");
+        assert_eq!(masks.len(), 3);
+        for (mask, expect) in masks.iter().zip([&kept_a, &kept_b, &kept_c]) {
+            assert_eq!(mask.iter().map(|b| b.count_ones() as usize).sum::<usize>(), 12);
+            for e in expect {
+                assert!(mask_contains(mask, *e), "expert {e}");
+            }
+        }
+        // Mapping follows raw_layers order, not JSON key order.
+        let masks_reordered =
+            parse_nivvis_reap_json_layers(&json, &[9, 5, 7]).expect("reordered parse");
+        assert!(mask_contains(&masks_reordered[0], 100));
+        assert!(mask_contains(&masks_reordered[1], 0));
+        assert!(mask_contains(&masks_reordered[2], 500));
+
+        // < 10 kept experts must fail.
+        let short: Vec<u32> = (0..9).collect();
+        let json_short = json_body(&short, &kept_b, &kept_c);
+        assert!(parse_nivvis_reap_json_layers(&json_short, &[5, 7, 9]).is_err());
+        // Missing layer must fail.
+        let json_missing = r#"{"kept_experts_per_layer":{"layers.5":[0,1,2,3,4,5,6,7,8,9]}}"#;
+        assert!(parse_nivvis_reap_json_layers(json_missing, &[5, 7]).is_err());
+        // Extra `layers.*` not in config must fail (mtp_layers.* ignored).
+        let json_extra = r#"{"kept_experts_per_layer":{
+            "layers.5":[0,1,2,3,4,5,6,7,8,9],
+            "layers.6":[0,1,2,3,4,5,6,7,8,9],
+            "mtp_layers.0":[0]}}"#;
+        assert!(parse_nivvis_reap_json_layers(json_extra, &[5]).is_err());
+        // Out-of-range expert id and duplicate id must fail.
+        let mut bad = kept_a.clone();
+        bad[0] = 512;
+        let json_bad = json_body(&bad, &kept_b, &kept_c);
+        assert!(parse_nivvis_reap_json_layers(&json_bad, &[5, 7, 9]).is_err());
+        let mut dup = kept_a.clone();
+        dup[1] = dup[0];
+        let json_dup = json_body(&dup, &kept_b, &kept_c);
+        assert!(parse_nivvis_reap_json_layers(&json_dup, &[5, 7, 9]).is_err());
+    }
+
+    #[test]
+    fn reap_scores_topk_tie_break_and_validation() {
+        let mut scores = vec![0f32; NCHK_NUM_LAYERS * NCHK_NUM_EXPERTS];
+        // Layer 0: experts 3, 5, 100 tie at 7.0; expert 11 is NaN.
+        for e in [3usize, 5, 100] {
+            scores[e] = 7.0;
+        }
+        scores[11] = f32::NAN;
+        // Layer 1: strictly increasing with expert id -> top 10 are 502..=511.
+        for e in 0..NCHK_NUM_EXPERTS {
+            scores[NCHK_NUM_EXPERTS + e] = e as f32;
+        }
+        let mut bytes = Vec::with_capacity(scores.len() * 4);
+        for v in &scores {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let masks = masks_from_scores_bytes(&bytes, 10).expect("masks");
+        assert_eq!(masks.len(), NCHK_NUM_LAYERS);
+        for e in [3u32, 5, 100, 0, 1, 2, 4, 6, 7, 8] {
+            assert!(mask_contains(&masks[0], e), "layer0 expected expert {e}");
+        }
+        for e in [9u32, 11, 10, 12] {
+            assert!(!mask_contains(&masks[0], e), "layer0 unexpected expert {e}");
+        }
+        for e in 502u32..512 {
+            assert!(mask_contains(&masks[1], e), "layer1 expected expert {e}");
+        }
+        assert!(!mask_contains(&masks[1], 501));
+        // Validation errors.
+        assert!(masks_from_scores_bytes(&bytes, 9).is_err());
+        assert!(masks_from_scores_bytes(&bytes, 513).is_err());
+        assert!(masks_from_scores_bytes(&bytes[..bytes.len() - 4], 10).is_err());
+    }
+
+    #[test]
+    fn reap_json_real_nivvis_384_matches_checkpoint_layers() {
+        let dir: PathBuf = std::env::var("NEMOCHONK_MODEL_DIR")
+            .unwrap_or_else(|_| crate::DEFAULT_CHECKPOINT_DIR.to_string())
+            .into();
+        let json_path = dir.join("nivvis_reap_384.json");
+        if !dir.join("params.json").exists() || !json_path.exists() {
+            eprintln!("skipping (checkpoint/reap json not at {})", dir.display());
+            return;
+        }
+        let cfg = Config::load(&dir).expect("config");
+        let json = std::fs::read_to_string(&json_path).expect("read json");
+        let masks = parse_nivvis_reap_json(&json, &cfg).expect("parse real json");
+        assert_eq!(masks.len(), cfg.moe_blocks.len());
+        let expected_raw = [
+            5u32, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50,
+            52, 54, 57, 59, 61, 64, 66,
+        ];
+        let raw: Vec<u32> = cfg.moe_blocks.iter().map(|m| m.raw_layer).collect();
+        assert_eq!(raw, expected_raw);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let per = parsed["kept_experts_per_layer"].as_object().unwrap();
+        for (i, &raw) in expected_raw.iter().enumerate() {
+            let mask = masks[i];
+            assert_eq!(
+                mask.iter().map(|b| b.count_ones() as usize).sum::<usize>(),
+                384,
+                "raw layer {raw}"
+            );
+            let key = format!("layers.{raw}");
+            let list = per.get(key.as_str()).unwrap().as_array().unwrap();
+            for v in list {
+                let e = v.as_u64().unwrap() as u32;
+                assert!(mask_contains(&mask, e), "raw layer {raw} expert {e}");
+            }
+        }
     }
 }

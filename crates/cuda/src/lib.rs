@@ -44,6 +44,35 @@ pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_uint = 0;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
 pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 2;
 
+/// `CUlaunchAttributeID` values (CUDA 13.5 `cuda.h`).
+pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
+
+/// `CUlaunchAttribute` (72 bytes: 4-byte id, 4-byte pad, 64-byte value union).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUlaunchAttribute {
+    pub id: u32,
+    pub _pad: u32,
+    pub value: [u8; 64],
+}
+
+/// `CUlaunchConfig` (56 bytes: 7 u32 fields, natural 4-byte pad before the
+/// `CUstream` pointer, attrs pointer, numAttrs, trailing 4-byte pad).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUlaunchConfig {
+    pub grid_dim_x: u32,
+    pub grid_dim_y: u32,
+    pub grid_dim_z: u32,
+    pub block_dim_x: u32,
+    pub block_dim_y: u32,
+    pub block_dim_z: u32,
+    pub shared_mem_bytes: u32,
+    pub h_stream: CUstream,
+    pub attrs: *mut CUlaunchAttribute,
+    pub num_attrs: u32,
+}
+
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
@@ -143,6 +172,12 @@ type FnLaunchKernel = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> CUresult;
+type FnLaunchKernelEx = unsafe extern "C" fn(
+    *const CUlaunchConfig,
+    CUfunction,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> CUresult;
 type FnMemAlloc = unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult;
 type FnMemFree = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
 type FnMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult;
@@ -197,6 +232,7 @@ struct Driver {
     cuFuncSetAttribute: FnFuncSetAttr,
     cuFuncGetAttribute: FnFuncGetAttr,
     cuLaunchKernel: FnLaunchKernel,
+    cuLaunchKernelEx: FnLaunchKernelEx,
     cuMemAlloc_v2: FnMemAlloc,
     cuMemFree_v2: FnMemFree,
     cuMemGetInfo_v2: FnMemGetInfo,
@@ -288,6 +324,7 @@ impl Driver {
             cuFuncSetAttribute: sym!("cuFuncSetAttribute"),
             cuFuncGetAttribute: sym!("cuFuncGetAttribute"),
             cuLaunchKernel: sym!("cuLaunchKernel"),
+            cuLaunchKernelEx: sym!("cuLaunchKernelEx"),
             cuMemAlloc_v2: sym!("cuMemAlloc_v2"),
             cuMemFree_v2: sym!("cuMemFree_v2"),
             cuMemGetInfo_v2: sym!("cuMemGetInfo_v2"),
@@ -1205,6 +1242,69 @@ impl Function {
             )
         })
     }
+
+    /// Extended launch (`cuLaunchKernelEx`) with an explicit attribute list.
+    pub fn launch_ex(
+        &self,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: u32,
+        stream: Option<&Stream>,
+        attrs: &mut [CUlaunchAttribute],
+        params: &mut [*mut c_void],
+    ) -> Result<()> {
+        let d = driver()?;
+        let params_ptr = if params.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            params.as_mut_ptr()
+        };
+        let cfg = CUlaunchConfig {
+            grid_dim_x: grid.0,
+            grid_dim_y: grid.1,
+            grid_dim_z: grid.2,
+            block_dim_x: block.0,
+            block_dim_y: block.1,
+            block_dim_z: block.2,
+            shared_mem_bytes: shared_bytes,
+            h_stream: stream.map_or(std::ptr::null_mut(), |s| s.raw),
+            attrs: if attrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                attrs.as_mut_ptr()
+            },
+            num_attrs: attrs.len() as u32,
+        };
+        check("cuLaunchKernelEx", unsafe {
+            (d.cuLaunchKernelEx)(&cfg, self.raw, params_ptr, std::ptr::null_mut())
+        })
+    }
+
+    /// Launch with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1`
+    /// (Blackwell Programmatic Dependent Launch).
+    pub fn launch_pdl(
+        &self,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: u32,
+        stream: Option<&Stream>,
+        params: &mut [*mut c_void],
+    ) -> Result<()> {
+        let mut attr = CUlaunchAttribute {
+            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            _pad: 0,
+            value: [0u8; 64],
+        };
+        attr.value[0..4].copy_from_slice(&1i32.to_le_bytes());
+        self.launch_ex(
+            grid,
+            block,
+            shared_bytes,
+            stream,
+            std::slice::from_mut(&mut attr),
+            params,
+        )
+    }
 }
 
 // Raw copy helpers (for mapped pointers / arbitrary device addresses).
@@ -1263,9 +1363,98 @@ pub fn memcpy_d2d_async(
 mod tests {
     use super::*;
 
+    const PDL_TEST_CUBIN: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/pdl_test.cubin"));
+
     #[test]
     fn meminfo_is_parseable() {
         let avail = mem_available_bytes().expect("MemAvailable");
         assert!(avail > 0);
+    }
+
+    #[test]
+    fn cuda_launch_kernel_ex_pdl_trivial_kernel() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<CUlaunchAttribute>(), 72);
+        assert_eq!(size_of::<CUlaunchConfig>(), 56);
+        assert_eq!(offset_of!(CUlaunchConfig, h_stream), 32);
+        assert_eq!(offset_of!(CUlaunchConfig, attrs), 40);
+        assert_eq!(offset_of!(CUlaunchConfig, num_attrs), 48);
+
+        init().expect("cuda init");
+        let dev = Device::get(0).expect("device 0");
+        let _ctx = Context::primary(&dev).expect("primary context");
+        let module = Module::load_data(PDL_TEST_CUBIN).expect("load pdl_test.cubin");
+        let producer = module
+            .function("pdl_producer_kernel")
+            .expect("pdl_producer_kernel");
+        let consumer = module
+            .function("pdl_consumer_kernel")
+            .expect("pdl_consumer_kernel");
+
+        let out = DeviceBuf::alloc(4).expect("out buffer");
+        out.copy_from_host(&[0u8; 4]).expect("zero out");
+        let stream = Stream::non_blocking().expect("stream");
+        let value: u32 = 12345;
+
+        let mut out_arg: CUdeviceptr = out.ptr();
+        let mut val_arg: u32 = value;
+        let mut prod_params = [
+            (&mut out_arg as *mut CUdeviceptr) as *mut c_void,
+            (&mut val_arg as *mut u32) as *mut c_void,
+        ];
+        producer
+            .launch_pdl(
+                (1, 1, 1),
+                (32, 1, 1),
+                0,
+                Some(&stream),
+                &mut prod_params,
+            )
+            .expect("cuLaunchKernelEx PDL producer");
+
+        let mut out_arg2: CUdeviceptr = out.ptr();
+        let mut cons_params = [(&mut out_arg2 as *mut CUdeviceptr) as *mut c_void];
+        consumer
+            .launch_pdl(
+                (1, 1, 1),
+                (32, 1, 1),
+                0,
+                Some(&stream),
+                &mut cons_params,
+            )
+            .expect("cuLaunchKernelEx PDL consumer");
+        stream.synchronize().expect("stream synchronize");
+
+        let mut got = [0u8; 4];
+        out.copy_to_host(&mut got).expect("read out");
+        assert_eq!(u32::from_le_bytes(got), value + 1);
+
+        // Direct launch_ex with the serialization attribute set to 1.
+        let mut attr = CUlaunchAttribute {
+            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            _pad: 0,
+            value: [0u8; 64],
+        };
+        attr.value[0..4].copy_from_slice(&1i32.to_le_bytes());
+        let mut out_arg3: CUdeviceptr = out.ptr();
+        let mut val2: u32 = 777;
+        let mut params = [
+            (&mut out_arg3 as *mut CUdeviceptr) as *mut c_void,
+            (&mut val2 as *mut u32) as *mut c_void,
+        ];
+        producer
+            .launch_ex(
+                (1, 1, 1),
+                (32, 1, 1),
+                0,
+                Some(&stream),
+                std::slice::from_mut(&mut attr),
+                &mut params,
+            )
+            .expect("cuLaunchKernelEx direct");
+        stream.synchronize().expect("stream sync 2");
+        out.copy_to_host(&mut got).expect("read out 2");
+        assert_eq!(u32::from_le_bytes(got), 777);
     }
 }

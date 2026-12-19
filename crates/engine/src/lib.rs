@@ -24,6 +24,7 @@ use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{Event, PinnedBuf};
 use nemochonk_model::config::Config;
+use nemochonk_model::pack::{mask_contains, subset_mask_to_u32, FLAG_REAP_SUBSET, FULL_MASK};
 use nemochonk_model::safetensors::Checkpoint;
 use nemochonk_store::{ExpertState, ExpertStore, StoreConfig};
 use nemochonk_tokenizer::{ChatMessage, ReasoningEffort, RenderRequest, Tekken};
@@ -60,6 +61,7 @@ pub struct EngineConfig {
     pub ram_gb_auto: bool,
     pub cuda_graphs: bool,
     pub imma_prefill: bool,
+    pub ram_only: bool,
     pub profile_path: Option<PathBuf>,
 }
 
@@ -82,6 +84,7 @@ impl Default for EngineConfig {
             ram_gb_auto: false,
             cuda_graphs: false,
             imma_prefill: false,
+            ram_only: false,
             profile_path: None,
         }
     }
@@ -148,6 +151,7 @@ pub struct EngineStats {
     pub prewarm_ram_experts: usize,
     pub prewarm_hot_experts: usize,
     pub effective_chunk_size: usize,
+    pub ram_only: bool,
     pub cache: CacheStats,
     pub profiler: Profiler,
     pub vram_free_min: usize,
@@ -271,6 +275,7 @@ pub struct Engine {
     pub scratch: Scratch,
     pub hot: HotCache,
     pub store: ExpertStore,
+    pub expert_masks_dev: cuda::DeviceBuf,
     pub pins: RamPins,
     pub timers: GpuTimers,
     pub router_event: Event,
@@ -309,91 +314,224 @@ pub struct Engine {
 // restored on every API entry via Gpu::make_current().
 unsafe impl Send for Engine {}
 
+/// Kept experts per slab class from the `.nchk` header (REAP subset aware).
+fn kept_class_counts(store: &ExpertStore) -> [usize; 2] {
+    let layers = store.header().layers.len().min(28);
+    let mut kept = [0usize; 2];
+    for l in 0..layers {
+        let class = store.ledger().class_of_layer(l);
+        let meta = &store.header().layers[l];
+        kept[class] += meta.kept_experts().min(meta.num_experts as usize);
+    }
+    kept
+}
+
+/// Fetch a bounded batch of experts into RAM slots (batch must fit the class
+/// free slots; caller releases/reuses slots between batches). Reads are sorted
+/// per layer so O_DIRECT walks each packed slab ascending.
+fn fetch_experts_to_ram(store: &mut ExpertStore, batch: &[(usize, usize)]) -> EResult<()> {
+    const LAYERS: usize = 28;
+    let mut by_layer: Vec<Vec<u32>> = vec![Vec::new(); LAYERS];
+    for &(layer, expert) in batch {
+        if layer >= LAYERS || expert >= 512 {
+            return Err(format!("prewarm bad expert ({layer}, {expert})").into());
+        }
+        by_layer[layer].push(expert as u32);
+    }
+    for (layer, exps) in by_layer.iter_mut().enumerate() {
+        if exps.is_empty() {
+            continue;
+        }
+        exps.sort_unstable();
+        exps.dedup();
+        let mut guard = 0usize;
+        loop {
+            let mut not_ram = Vec::new();
+            for &e in exps.iter() {
+                if !matches!(store.state(layer, e as usize), ExpertState::Ram(_)) {
+                    not_ram.push(e);
+                }
+            }
+            if not_ram.is_empty() {
+                break;
+            }
+            guard += 1;
+            if guard > 1_000_000 {
+                return Err("prewarm stalled".into());
+            }
+            if store.pending_nvme() == 0 {
+                let rep = store.submit_prefetch(layer, &not_ram)?;
+                if store.pending_nvme() == 0
+                    && rep.nvme_deferred == 0
+                    && rep.nvme_submitted == 0
+                {
+                    if rep.skipped_missing > 0 {
+                        return Err(format!(
+                            "prewarm selected a pruned/missing expert in layer {layer}"
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(25));
+                    continue;
+                }
+                if store.pending_nvme() > 0 {
+                    let _ = store.drain(100_000)?;
+                }
+            } else {
+                let _ = store.wait_completions()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prewarm_store(
     gpu: &Gpu,
     store: &mut ExpertStore,
     hot: &mut HotCache,
     profile: &HotProfile,
+    ram_only: bool,
 ) -> EResult<(usize, usize)> {
     let layers = 28usize;
     let mut by_class: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     for l in 0..layers {
         by_class[store.ledger().class_of_layer(l)].push(l);
     }
-    let mut total_ram = 0usize;
-    let mut total_hot = 0usize;
+    // Rank kept experts only (REAP-masked experts are never queued).
+    let mut ranked_by_class: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
     for class in 0..2 {
-        let ls = &by_class[class];
-        if ls.is_empty() {
+        if by_class[class].is_empty() {
             continue;
         }
-        let ranked = profile.rank_for_layers(ls);
+        let ranked = profile.rank_for_layers(&by_class[class]);
+        let header = store.header();
+        ranked_by_class[class] = ranked
+            .into_iter()
+            .filter(|&(layer, expert)| {
+                mask_contains(&header.layers[layer].subset_mask, expert as u32)
+            })
+            .collect();
+    }
+    let mut total_ram = 0usize;
+    let mut total_hot = 0usize;
+    let mut hot_counts = [0usize; 2];
+
+    // Phase A: load the hot set into VRAM in RAM-sized batches, synchronize the
+    // H2D copies, then release each RAM slot so the same pinned memory is
+    // available for distinct non-hot experts in Phase B.
+    for class in 0..2 {
+        let ranked = &ranked_by_class[class];
+        if ranked.is_empty() {
+            continue;
+        }
+        let hot_slots = hot.slots_class(class);
         let ram_slots = store.ledger().ram_slots(class);
-        let k = ram_slots.min(ranked.len());
-        let selected = &ranked[..k];
+        let kept = ranked.len();
+        let hot_count = if ram_only {
+            // Keep one working hot slot for runtime RAM->VRAM staging so
+            // protected (RAM-released) hot experts never need a swap.
+            if kept <= hot_slots {
+                kept
+            } else {
+                hot_slots.saturating_sub(1)
+            }
+        } else {
+            hot_slots.min(kept)
+        };
+        hot_counts[class] = hot_count;
+        if hot_count == 0 {
+            continue;
+        }
+        let batch_cap = ram_slots.max(1);
+        for batch in ranked[..hot_count].chunks(batch_cap) {
+            fetch_experts_to_ram(store, batch)?;
+            for &(layer, expert) in batch {
+                let class_of = store.ledger().class_of_layer(layer);
+                let ram_slot = match store.state(layer, expert) {
+                    ExpertState::Ram(s) => s,
+                    other => {
+                        return Err(format!(
+                            "prewarm hot expert layer {layer} expert {expert} not Ram: {other:?}"
+                        )
+                        .into())
+                    }
+                };
+                let src_addr = store.ram_slot_addr(class_of, ram_slot)? as u64;
+                let rec_len = HotCache::record_size_for_class(class_of);
+                let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
+                let slot = hot.reserve(layer, expert)?;
+                let dst = hot.slot_ptr(layer, slot);
+                gpu.h2d(dst, src, &gpu.dma)?;
+                if ram_only && !hot.protect(layer, expert) {
+                    return Err("failed to protect ram-only hot expert".into());
+                }
+            }
+            // Wait for H2D copies before freeing/reusing their RAM sources.
+            gpu.dma.synchronize()?;
+            for &(layer, expert) in batch {
+                if !store.release_ram_expert(layer, expert) {
+                    return Err(format!(
+                        "failed to release prewarmed hot expert layer {layer} expert {expert}"
+                    )
+                    .into());
+                }
+            }
+            total_hot += batch.len();
+        }
+    }
+
+    // Phase B: fill available RAM slots with the next distinct non-hot kept
+    // experts (all remaining kept experts in --ram-only mode).
+    for class in 0..2 {
+        let ranked = &ranked_by_class[class];
+        if ranked.is_empty() {
+            continue;
+        }
+        let ram_slots = store.ledger().ram_slots(class);
+        let hot_count = hot_counts[class];
+        let rest = &ranked[hot_count..];
+        let ram_count = if ram_only {
+            rest.len()
+        } else {
+            ram_slots.min(rest.len())
+        };
+        if ram_only && ram_count > ram_slots {
+            return Err(format!(
+                "--ram-only prewarm: class {class} needs {ram_count} RAM experts but only {ram_slots} RAM slots"
+            )
+            .into());
+        }
+        if ram_count == 0 {
+            continue;
+        }
         // Flat-EMA winner (Variant A): prewarmed residents start at EMA 0;
-        // selecting the top-RAM set by profile is sufficient, and avoiding
+        // selecting the top set by profile is sufficient, and avoiding
         // seeded/undecayed-EMA lock-in preserves cross-layer reuse during
         // long prefill (121 GB NVMe vs 242 GB with seeded weighted EMA).
-        let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); layers];
-        for &(layer, expert) in selected {
-            by_layer[layer].push(expert);
+        let batch_cap = ram_slots.max(1);
+        for batch in rest[..ram_count].chunks(batch_cap) {
+            fetch_experts_to_ram(store, batch)?;
+            total_ram += batch.len();
         }
-        // Fetch the hottest RAM set in QD=32 waves. Sort expert ids within a
-        // layer so O_DIRECT reads walk the packed .nchk slab ascending instead
-        // of random score order.
-        for layer in 0..layers {
-            let exps = &mut by_layer[layer];
-            if exps.is_empty() {
-                continue;
-            }
-            exps.sort_unstable();
-            let mut guard = 0usize;
-            loop {
-                let mut not_ram = Vec::new();
-                for &e in exps.iter() {
-                    if !matches!(store.state(layer, e), ExpertState::Ram(_)) {
-                        not_ram.push(e as u32);
-                    }
-                }
-                if not_ram.is_empty() {
-                    break;
-                }
-                guard += 1;
-                if guard > 100000 {
-                    return Err("prewarm stalled".into());
-                }
-                if store.pending_nvme() == 0 {
-                    let rep = store.submit_prefetch(layer, &not_ram)?;
-                    if store.pending_nvme() == 0 && rep.nvme_deferred == 0 && rep.nvme_submitted == 0 {
-                        std::thread::sleep(std::time::Duration::from_micros(25));
-                        continue;
-                    }
-                    if store.pending_nvme() > 0 {
-                        let _ = store.drain(100000)?;
-                    }
-                } else {
-                    let _ = store.wait_completions()?;
+        if ram_only {
+            for &(layer, expert) in ranked {
+                if hot.get(layer, expert).is_none()
+                    && !matches!(store.state(layer, expert), ExpertState::Ram(_))
+                {
+                    return Err(format!(
+                        "--ram-only prewarm invariant failed: layer {layer} expert {expert} is in neither HotCache nor RAM"
+                    )
+                    .into());
                 }
             }
         }
-        total_ram += selected.len();
-
-        // Copy the hottest experts into exact-class VRAM hot slots (VRAM first priority).
-        let hot_k = hot.slots_class(class).min(selected.len());
-        for &(layer, expert) in &selected[..hot_k] {
-            let ram_slot = match store.state(layer, expert) {
-                ExpertState::Ram(s) => s,
-                _ => continue,
-            };
-            let src_addr = store.ram_slot_addr(class, ram_slot)? as u64;
-            let rec_len = HotCache::record_size_for_class(class);
-            let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
-            let slot = hot.reserve(layer, expert)?;
-            let dst = hot.slot_ptr(layer, slot);
-            gpu.h2d(dst, src, &gpu.dma)?;
-            total_hot += 1;
-        }
+    }
+    if store.pending_nvme() != 0 {
+        return Err(format!(
+            "prewarm left {} pending NVMe reads",
+            store.pending_nvme()
+        )
+        .into());
     }
     gpu.dma.synchronize()?;
     Ok((total_ram, total_hot))
@@ -439,6 +577,12 @@ impl Engine {
         if config.prefetch_depth > 1 {
             config.prefetch_depth = 1;
         }
+        if config.ram_only {
+            // Zero-NVMe mode: no prefetch/lookahead reads are ever issued.
+            config.prefetch_ahead = false;
+            config.prefetch_depth = 0;
+            config.prefetch_cap = 0;
+        }
         let model_dir = config.model_dir.clone();
         let cfg = Config::load(&model_dir)?;
         let tekken = Arc::new(Tekken::from_file(model_dir.join("tekken.json"))?);
@@ -474,6 +618,7 @@ impl Engine {
         {
             let zeros = vec![0u8; 28 * 512 * 4];
             gpu.h2d(scratch.counters(), &zeros, &gpu.compute)?;
+            gpu.h2d(scratch.reap_saliency(), &zeros, &gpu.compute)?;
             gpu.compute.synchronize()?;
         }
 
@@ -537,6 +682,59 @@ impl Engine {
             )
             .into());
         }
+
+        // GPU router masks: 28 × 16 u32 (1,792 B) uploaded once. Unpruned
+        // headers upload all-ones; REAP subset files carry per-layer masks.
+        let mut mask_bytes = Vec::with_capacity(28 * 16 * 4);
+        let unpruned = store.header().flags & FLAG_REAP_SUBSET == 0;
+        for l in 0..28 {
+            let mask = if unpruned {
+                FULL_MASK
+            } else {
+                store.header().layers[l].subset_mask
+            };
+            for word in subset_mask_to_u32(&mask) {
+                mask_bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        let expert_masks_dev = cuda::DeviceBuf::alloc(mask_bytes.len())?;
+        expert_masks_dev.copy_from_host(&mask_bytes)?;
+
+        if config.ram_only {
+            let kept_class = kept_class_counts(&store);
+            let mut issues: Vec<String> = Vec::new();
+            for class in 0..2 {
+                let kept = kept_class[class];
+                let have_hot = hot.slots_class(class);
+                let have_ram = store.ledger().ram_slots(class);
+                let have = have_hot + have_ram;
+                // Require one working slot beyond the kept set so runtime
+                // RAM->VRAM staging can always evict a duplicated RAM-backed
+                // hot expert without losing a RAM-released hot expert.
+                if have < kept + 1 {
+                    let rec = store.ledger().record_size(class) as u64;
+                    let need_gib = (kept as u64 * rec) as f64 / GIB as f64;
+                    let have_gib = (have as u64 * rec) as f64 / GIB as f64;
+                    let short_gib = (kept.saturating_sub(have) as u64 * rec) as f64 / GIB as f64;
+                    let need_ram = kept.saturating_sub(have_hot);
+                    let need_ram_gib = (need_ram as u64 * rec) as f64 / GIB as f64;
+                    let have_ram_gib = (have_ram as u64 * rec) as f64 / GIB as f64;
+                    issues.push(format!(
+                        "class {class}: kept {kept} experts = {need_gib:.3} GiB needed but hot({have_hot})+RAM({have_ram})={have} slots = {have_gib:.3} GiB available ({short_gib:.3} GiB short; RAM needs {need_ram} slots = {need_ram_gib:.3} GiB, have {have_ram_gib:.3} GiB)"
+                    ));
+                }
+            }
+            if !issues.is_empty() {
+                return Err(format!(
+                    "--ram-only capacity insufficient: {} [host MemAvailable before pinning {:.3} GiB; the 4.5 GiB desktop safety floor caps pinned RAM at {:.3} GiB, current pinned RAM budget {:.3} GiB; use a smaller REAP keep set or raise --ram-gb within the floor]",
+                    issues.join("; "),
+                    avail as f64 / GIB as f64,
+                    ram_room as f64 / GIB as f64,
+                    ram_budget as f64 / GIB as f64,
+                )
+                .into());
+            }
+        }
         let ram_slots0 = store.ledger().ram_slots(0);
         let ram_slots1 = store.ledger().ram_slots(1);
         // GPU prefill now uses wave-streamed grouped MoE staging, so the prompt
@@ -563,7 +761,7 @@ impl Engine {
             .unwrap_or_else(|| HotProfile::default_path(&model_dir));
         let hot_profile = HotProfile::load(&profile_path);
         let (prewarm_ram, prewarm_hot) =
-            prewarm_store(&gpu, &mut store, &mut hot, &hot_profile)?;
+            prewarm_store(&gpu, &mut store, &mut hot, &hot_profile, config.ram_only)?;
         let avail_after_prewarm = cuda::mem_available_bytes()?;
         if avail_after_prewarm < 4 * GIB {
             return Err(format!(
@@ -602,6 +800,7 @@ impl Engine {
             scratch,
             hot,
             store,
+            expert_masks_dev,
             pins,
             timers,
             router_event,
@@ -643,6 +842,7 @@ impl Engine {
                 &engine.store,
                 &engine.router_host_ids,
                 &engine.router_host_weights,
+                engine.expert_masks_dev.ptr() as u64,
                 engine.config.mtp,
             )?;
             engine.graphs = gs;
@@ -697,6 +897,7 @@ impl Engine {
             prewarm_ram_experts: self.prewarm_ram,
             prewarm_hot_experts: self.prewarm_hot,
             effective_chunk_size: self.chunk_size,
+            ram_only: self.config.ram_only,
             cache: self.cache_stats.clone(),
             profiler: self.prof.clone(),
             vram_free_min,
@@ -720,6 +921,55 @@ impl Engine {
         self.hot_profile.save()?;
         self.profile_saved = true;
         Ok(())
+    }
+
+    /// Prevent `Drop` from folding/saving route counters (used by calibration
+    /// commands that enable profiling for saliency without touching hot_profile).
+    pub fn suppress_profile_save(&mut self) {
+        self.profile_saved = true;
+    }
+
+    /// Read the `28 * 512` f32 REAP saliency accumulator from device.
+    pub fn read_reap_saliency(&mut self) -> EResult<Vec<f32>> {
+        self.gpu.make_current()?;
+        let n = 28 * 512;
+        let mut bytes = vec![0u8; n * 4];
+        self.gpu.d2h(
+            &mut bytes,
+            self.scratch.reap_saliency(),
+            &self.gpu.compute,
+        )?;
+        self.gpu.compute.synchronize()?;
+        let mut out = Vec::with_capacity(n);
+        for c in bytes.chunks_exact(4) {
+            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        Ok(out)
+    }
+
+    /// Prefill a token sequence without sampling or decoding. Used by
+    /// `reap-profile` to accumulate expert saliency over calibration text.
+    pub fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> EResult<usize> {
+        if prompt_ids.is_empty() {
+            return Err("prefill prompt is empty".into());
+        }
+        if prompt_ids.len() > self.config.ctx {
+            return Err("prefill prompt exceeds context capacity".into());
+        }
+        self.reset_sequence()?;
+        self.prof.set_stage(Stage::Prefill);
+        let lay = self.scratch.layout;
+        let chunk = self.chunk_size.max(1);
+        let mut start = 0usize;
+        while start < prompt_ids.len() {
+            let m = chunk.min(prompt_ids.len() - start);
+            self.gather_embed(&prompt_ids[start..start + m], self.scratch.p(lay.embed))?;
+            self.run_main_forward(m, start, false, LogitsMode::None)?;
+            self.main_pos = start + m;
+            start += m;
+        }
+        self.gpu.compute.synchronize()?;
+        Ok(prompt_ids.len())
     }
 
     fn reset_sequence(&mut self) -> EResult<()> {
@@ -774,6 +1024,8 @@ impl Engine {
                 prefetch_depth: self.config.prefetch_depth,
                 prefetch_cap: self.config.prefetch_cap,
                 cpu_lane: self.config.cpu_lane,
+                ram_only: self.config.ram_only,
+                expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
                 look_host_ids: &self.look_host_ids,
@@ -823,6 +1075,8 @@ impl Engine {
             prefetch_depth: self.config.prefetch_depth,
             prefetch_cap: self.config.prefetch_cap,
             cpu_lane: self.config.cpu_lane,
+            ram_only: self.config.ram_only,
+            expert_masks: self.expert_masks_dev.ptr() as u64,
             router_host_ids: &self.router_host_ids,
             router_host_weights: &self.router_host_weights,
             look_host_ids: &self.look_host_ids,
@@ -1393,6 +1647,9 @@ mod tests {
         };
         let bias: Vec<_> = (0..512).map(|i| (i % 11) as f32 * 0.125 - 1.0).collect();
         let bd = upload(&bias);
+        let full_mask_bytes = vec![0xffu8; 28 * 16 * 4];
+        let masks_d = cuda::DeviceBuf::alloc(full_mask_bytes.len()).unwrap();
+        masks_d.copy_from_host(&full_mask_bytes).unwrap();
         for m in [1, 4, 256, 512] {
             let logits: Vec<_> = (0..m * 512).map(|i| match i / 512 {
                 0 => 0.0,
@@ -1406,8 +1663,8 @@ mod tests {
             for biased in [false, true] {
                 let counts = upload(&[0.0; 1024]);
                 gpu.router_select_from_logits(
-                    ld.ptr(), if biased { bd.ptr() } else { 0 }, ids.ptr(), weights.ptr(),
-                    counts.ptr(), m, 1, 3.16,
+                    ld.ptr(), if biased { bd.ptr() } else { 0 }, masks_d.ptr(),
+                    ids.ptr(), weights.ptr(), counts.ptr(), m, 1, 3.16,
                 ).unwrap();
                 gpu.compute.synchronize().unwrap();
                 let (ids, weights) = (read(&ids), read(&weights));
@@ -1428,6 +1685,177 @@ mod tests {
                 }
                 assert_eq!(read(&counts), expected_counts);
             }
+        }
+    }
+
+    #[test]
+    fn router_select_mask_pruned_experts_and_renormalizes_weights() {
+        let gpu = Gpu::new().unwrap();
+        let upload = |v: &[f32]| {
+            let d = cuda::DeviceBuf::alloc(v.len() * 4).unwrap();
+            d.copy_from_host(unsafe {
+                std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v))
+            }).unwrap();
+            d
+        };
+        let read = |d: &cuda::DeviceBuf| {
+            let mut data = vec![0; d.len()];
+            d.copy_to_host(&mut data).unwrap();
+            data.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>()
+        };
+        let read_f32 = |d: &cuda::DeviceBuf| {
+            let mut data = vec![0; d.len()];
+            d.copy_to_host(&mut data).unwrap();
+            data.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>()
+        };
+        let kept = [0usize, 5, 51, 63, 64, 100, 200, 255, 300, 400, 500, 511];
+        let layer = 3usize;
+        let mut words = vec![0xffff_ffffu32; 28 * 16];
+        for j in 0..16 {
+            words[layer * 16 + j] = 0;
+        }
+        for &e in &kept {
+            words[layer * 16 + (e >> 5)] |= 1u32 << (e & 31);
+        }
+        let mut mask_bytes = Vec::with_capacity(words.len() * 4);
+        for w in &words {
+            mask_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let masks = cuda::DeviceBuf::alloc(mask_bytes.len()).unwrap();
+        masks.copy_from_host(&mask_bytes).unwrap();
+
+        let bias: Vec<f32> = (0..512).map(|i| (i % 9) as f32 * 0.1 - 0.4).collect();
+        let bd = upload(&bias);
+        let m = 2usize;
+        // Pruned experts get huge logits; they must never be selected.
+        let logits: Vec<f32> = (0..m * 512)
+            .map(|i| {
+                let e = i % 512;
+                let r = i / 512;
+                if kept.contains(&e) {
+                    ((e * 7 + r * 13) % 17) as f32 * 0.5 - 4.0
+                } else {
+                    20.0 + e as f32 * 0.001
+                }
+            })
+            .collect();
+        let ld = upload(&logits);
+        let ids = cuda::DeviceBuf::alloc(m * 10 * 4).unwrap();
+        let weights = cuda::DeviceBuf::alloc(m * 10 * 4).unwrap();
+        gpu.router_select_from_logits(
+            ld.ptr(),
+            bd.ptr(),
+            masks.ptr(),
+            ids.ptr(),
+            weights.ptr(),
+            0,
+            m,
+            layer as i32,
+            3.16,
+        )
+        .unwrap();
+        gpu.compute.synchronize().unwrap();
+        let (got_ids, got_w) = (read(&ids), read_f32(&weights));
+        for r in 0..m {
+            let sig: Vec<f32> = logits[r * 512..(r + 1) * 512]
+                .iter()
+                .map(|&x| 1.0 / (1.0 + (-x).exp()))
+                .collect();
+            let key = |i: usize| sig[i] + bias[i];
+            let mut order: Vec<usize> = kept.to_vec();
+            order.sort_by(|&i, &j| key(j).total_cmp(&key(i)).then(i.cmp(&j)));
+            let sum: f32 = order[..10].iter().map(|&i| sig[i]).sum();
+            let mut wsum = 0f32;
+            for (rank, &i) in order[..10].iter().enumerate() {
+                let j = r * 10 + rank;
+                assert_eq!(got_ids[j], i as u32, "row={r} rank={rank}");
+                assert!(kept.contains(&(got_ids[j] as usize)), "pruned expert selected");
+                let w = 3.16 * sig[i] / sum;
+                assert!((got_w[j] - w).abs() < 1e-6);
+                wsum += got_w[j];
+            }
+            assert!((wsum - 3.16).abs() < 1e-4, "weights must renormalize to 3.16, got {wsum}");
+        }
+        // MTP (layer < 0) ignores the mask: pruned huge-logit experts are selectable.
+        gpu.router_select_from_logits(
+            ld.ptr(), bd.ptr(), masks.ptr(), ids.ptr(), weights.ptr(), 0, m, -1, 3.16,
+        )
+        .unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mtp_ids = read(&ids);
+        for r in 0..m {
+            let sig: Vec<f32> = logits[r * 512..(r + 1) * 512]
+                .iter()
+                .map(|&x| 1.0 / (1.0 + (-x).exp()))
+                .collect();
+            let key = |i: usize| sig[i] + bias[i];
+            let mut order: Vec<usize> = (0..512).collect();
+            order.sort_by(|&i, &j| key(j).total_cmp(&key(i)).then(i.cmp(&j)));
+            for rank in 0..10 {
+                assert_eq!(mtp_ids[r * 10 + rank], order[rank] as u32, "MTP row={r} rank={rank}");
+            }
+            assert!(order[..10].iter().any(|e| !kept.contains(e)));
+        }
+    }
+
+    #[test]
+    fn reap_saliency_accum_matches_cpu_l2_sum() {
+        let gpu = Gpu::new().unwrap();
+        let num_slots = 24usize;
+        let dim = 64usize;
+        let layer = 5usize;
+        let z: Vec<f32> = (0..num_slots * dim)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.03)
+            .collect();
+        let ids: Vec<i32> = (0..num_slots)
+            .map(|s| [7i32, 7, 13, 511, 0, 100, 7, 255][s % 8])
+            .collect();
+        let zd = cuda::DeviceBuf::alloc(z.len() * 4).unwrap();
+        zd.copy_from_host(unsafe {
+            std::slice::from_raw_parts(z.as_ptr().cast::<u8>(), z.len() * 4)
+        })
+        .unwrap();
+        let idd = cuda::DeviceBuf::alloc(ids.len() * 4).unwrap();
+        idd.copy_from_host(unsafe {
+            std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), ids.len() * 4)
+        })
+        .unwrap();
+        let zero = vec![0u8; 28 * 512 * 4];
+        let sal = cuda::DeviceBuf::alloc(zero.len()).unwrap();
+        sal.copy_from_host(&zero).unwrap();
+        gpu.reap_saliency_accum(
+            zd.ptr(),
+            idd.ptr(),
+            num_slots,
+            layer as i32,
+            sal.ptr(),
+            dim,
+        )
+        .unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mut got_bytes = vec![0u8; 28 * 512 * 4];
+        sal.copy_to_host(&mut got_bytes).unwrap();
+        let got: Vec<f32> = got_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let mut expected = vec![0f32; 28 * 512];
+        for s in 0..num_slots {
+            let norm = z[s * dim..(s + 1) * dim]
+                .iter()
+                .map(|&v| v * v)
+                .sum::<f32>()
+                .sqrt();
+            expected[layer * 512 + ids[s] as usize] += norm;
+        }
+        for i in 0..28 * 512 {
+            let tol = 1e-4 * (1.0 + expected[i].abs());
+            assert!(
+                (got[i] - expected[i]).abs() <= tol,
+                "saliency[{i}] got {} expected {}",
+                got[i],
+                expected[i]
+            );
         }
     }
 

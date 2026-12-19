@@ -49,6 +49,7 @@ extern "C" __global__ void vec_add3_bf16_kernel(const uint16_t* __restrict__ a,
 extern "C" __global__ void router_select_from_logits_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ biases,
+    const uint32_t* __restrict__ expert_masks,
     int32_t* __restrict__ out_ids,
     float* __restrict__ out_weights,
     uint32_t* __restrict__ hit_counters,
@@ -64,11 +65,21 @@ extern "C" __global__ void router_select_from_logits_kernel(
     for (int j = 0; j < N / 32; ++j) {
         int e = lane + j * 32;
         sig[j] = sigmoid_dev(logits[(size_t)m * N + e]);
-        float score = sig[j] + (biases ? biases[e] : 0.0f);
-        // Ordered unsigned keys allow native warp REDUX. Both signed zeros
-        // compare equal; even -infinity sorts strictly above the used marker.
-        uint32_t b = score == 0.0f ? 0 : __float_as_uint(score);
-        keys[j] = b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
+        bool masked = false;
+        if (expert_masks != nullptr && layer >= 0) {
+            uint32_t word = expert_masks[(size_t)layer * 16 + (e >> 5)];
+            masked = ((word >> (e & 31)) & 1u) == 0u;
+        }
+        if (masked) {
+            // Pruned REAP experts use the unused sentinel key 0.
+            keys[j] = 0;
+        } else {
+            float score = sig[j] + (biases ? biases[e] : 0.0f);
+            // Ordered unsigned keys allow native warp REDUX. Both signed zeros
+            // compare equal; even -infinity sorts strictly above the used marker.
+            uint32_t b = score == 0.0f ? 0 : __float_as_uint(score);
+            keys[j] = b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
+        }
     }
 
     int id = 0;
@@ -127,6 +138,37 @@ extern "C" __global__ void moe_combine_slots_kernel(const float* __restrict__ sl
         acc += slots[((size_t)row * topk + rank) * dim + j];
     }
     out[i] = acc;
+}
+
+// REAP saliency accumulation: for each prefill MoE slot s, accumulate
+// ||z_slots[s, :]||_2 into saliency[layer * 512 + expert_id(s)]. z_slots is
+// already g_e(t) * f_e(x_t), so sqrt(sum z^2) equals the REAP contribution.
+extern "C" __global__ void reap_saliency_accum_kernel(
+    const float* __restrict__ z_slots,
+    const int32_t* __restrict__ slot_expert_ids,
+    int num_slots, int layer, float* __restrict__ saliency_28x512, int dim) {
+    int s = blockIdx.x;
+    if (s >= num_slots) return;
+    const float* z = z_slots + (size_t)s * dim;
+    float acc = 0.0f;
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        float v = z[j];
+        acc += v * v;
+    }
+    __shared__ float sh[256];
+    if (threadIdx.x < 256) sh[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) sh[threadIdx.x] += sh[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        int e = slot_expert_ids[s];
+        if (e >= 0 && e < 512 && layer >= 0 && layer < 28) {
+            atomicAdd(&saliency_28x512[(size_t)layer * 512 + e],
+                      sqrtf(fmaxf(sh[0], 0.0f)));
+        }
+    }
 }
 
 extern "C" __global__ void add_f32_kernel(const float* __restrict__ a,
