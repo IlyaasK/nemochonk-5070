@@ -17,6 +17,7 @@ const SAMPLE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample.cub
 const OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine_ops.cubin"));
 // sample.cu Scratch plus up to four parallel target distributions for MTP.
 const SAMPLE_SCRATCH_BYTES: usize = 160 * 1024;
+const ARGMAX_BLOCKS: u32 = 96;
 
 fn ceil_div(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
@@ -368,6 +369,16 @@ impl Gpu {
     // ------------------------------------------------------------------
     // dense_int8
     // ------------------------------------------------------------------
+    pub(crate) fn verify_linear(
+        &self, w: u64, scale: u64, x: u64, out: u64, rows: usize, n: usize,
+    ) -> EResult<()> {
+        self.go(
+            &self.m_dense, "int8_verify_bf16_kernel", (ceil_div(n, 16), 1, 1),
+            (256, 1, 1), &self.compute,
+            Args::new().p(w).p(scale).p(x).p(out).i(rows as i32).i(n as i32),
+        )
+    }
+
     pub fn int8_linear(
         &self,
         w: u64,
@@ -1431,8 +1442,17 @@ impl Gpu {
 
     fn sample_max(&self, logits: u64, n: usize, rows: u32) -> EResult<()> {
         let s = self.sample_scratch.ptr();
-        self.sample_go("gpu_argmax_f32_kernel", 128, rows, 256,
-                       Args::new().p(logits).i(n as i32).p(s).p(s + 4 * 128 * 4))
+        let blocks = ARGMAX_BLOCKS;
+        self.sample_go("gpu_argmax_f32_kernel", blocks, rows, 256,
+                       Args::new().p(logits).i(n as i32).p(s).p(s + 16 * u64::from(blocks)))
+    }
+
+    pub fn argmax_margin(&self, logits: u64, n: usize, out: u64) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        self.sample_go("gpu_argmax_margin_f32_kernel", ARGMAX_BLOCKS, 1, 256,
+                       Args::new().p(logits).i(n as i32).p(s))?;
+        self.sample_go("gpu_argmax_margin_merge_kernel", 1, 1, 32,
+                       Args::new().p(s).p(out))
     }
 
     pub fn argmax_f32(&self, logits: u64, n: usize, out_id: u64, out_max: u64) -> EResult<()> {

@@ -27,7 +27,7 @@ use std::time::Instant;
 pub enum LogitsMode {
     None,
     LastRow,
-    AllRows,
+    AllRows { greedy: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -306,6 +306,9 @@ pub struct ForwardCtx<'a> {
     /// Multi-chunk prefill uses Q39.24 fixed-point combine in the chunk-major
     /// path too, making G=1 and grouped G>1 bit-identical.
     pub prefill_q39_combine: bool,
+    // Match the four-row greedy verifier's projection and attention reductions
+    // even when only the committed token survives the draft gate.
+    pub(crate) short_verify: bool,
     pub(crate) imma_cache: Cell<Option<(u64, usize, usize)>>,
 }
 
@@ -376,6 +379,9 @@ impl<'a> ForwardCtx<'a> {
         k: usize,
         out_f32: bool,
     ) -> EResult<()> {
+        if self.short_verify && k == DIM && n < 16384 && !out_f32 && (w | x) & 15 == 0 {
+            return self.gpu.verify_linear(w, scale, x, out, rows, n);
+        }
         if self.imma_prefill && rows >= 32 && k % 128 == 0 && (x & 15) == 0 {
             let lay = self.scratch.layout;
             let key = (x, rows, k);
@@ -1079,7 +1085,7 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.dsa_indexer_k_append(
             self.p(lay.dsa_kw), dsa.k_norm_w, dsa.k_norm_b, cp.idx, pos0, rows,
         )?;
-        if rows <= 1 {
+        if rows <= 1 && !self.short_verify {
             for i in 0..rows {
                 let pos = pos0 + i;
                 let n_keys = pos + 1;
@@ -1233,7 +1239,7 @@ impl<'a> ForwardCtx<'a> {
                     out.w, out.scale, h_ptr, self.p(lay.logits), 1, VOCAB, DIM, true,
                 )
             }
-            LogitsMode::AllRows => {
+            LogitsMode::AllRows { .. } => {
                 if rows > LOGIT_ROWS {
                     return Err("LogitsMode::AllRows exceeds LOGIT_ROWS".into());
                 }
@@ -3091,7 +3097,7 @@ impl<'a> ForwardCtx<'a> {
             // same written buffer (GDP/DSA input tiles).
             self.imma_cache.set(None);
             let block_graph = if self.graphs.enabled && !self.cpu_lane {
-                if rows == 1 && !save_gdp_snapshots {
+                if rows == 1 && !save_gdp_snapshots && !self.short_verify {
                     self.graphs.blocks.get(bi).map(|b| &b.rows1)
                 } else if rows == 4 && save_gdp_snapshots {
                     self.graphs.blocks.get(bi).and_then(|b| b.rows4.as_ref())

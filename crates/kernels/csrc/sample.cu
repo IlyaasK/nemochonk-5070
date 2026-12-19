@@ -2,7 +2,7 @@
 // not to the module: independent contexts and graph replays never share it.
 #include "common.cuh"
 
-constexpr int Blocks = 128, MaxChunks = 2048;
+constexpr int Blocks = 96, MaxChunks = 2048;
 constexpr unsigned Full = 0xffffffffu;
 
 struct ArgMax {
@@ -24,28 +24,82 @@ __device__ __forceinline__ ArgMax warp_best(ArgMax a) {
     return {__shfl_sync(Full, a.val, src), idx};
 }
 
+struct TopTwo {
+    ArgMax first;
+    float second;
+};
+
+template<bool Margin>
+__device__ __forceinline__ void consider(TopTwo& a, float v, int i) {
+    if constexpr (Margin)
+        a.second = fmaxf(a.second, fminf(a.first.val, v));
+    a.first = better(a.first, {v, i});
+}
+
+template<bool Margin>
+__device__ __forceinline__ TopTwo reduce_warp(TopTwo a) {
+    ArgMax best = warp_best(a.first);
+    if constexpr (Margin) {
+        float other = a.first.idx == best.idx ? a.second : a.first.val;
+        a.second = warp_best({other, int(threadIdx.x & 31)}).val;
+    }
+    return {best, a.second};
+}
+
+template<bool Margin>
+__device__ __forceinline__ TopTwo scan(const float* logits, int n) {
+    __shared__ TopTwo warps[8];
+    int tid = threadIdx.x, start = blockIdx.x * 256 + tid, step = gridDim.x * 256;
+    TopTwo a = {{-INFINITY, INT_MAX}, -INFINITY};
+    // Odd row strides can leave subsequent rows unaligned.
+    int vectors = (uintptr_t(logits) & 15) ? 0 : n / 4;
+    for (int j = start; j < vectors; j += step) {
+        float4 v;
+        asm("ld.global.L1::no_allocate.v4.f32 {%0,%1,%2,%3}, [%4];"
+            : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(logits + 4*j));
+        consider<Margin>(a, v.x, 4*j);
+        consider<Margin>(a, v.y, 4*j+1);
+        consider<Margin>(a, v.z, 4*j+2);
+        consider<Margin>(a, v.w, 4*j+3);
+    }
+    for (int i = 4*vectors + start; i < n; i += step)
+        consider<Margin>(a, logits[i], i);
+    a = reduce_warp<Margin>(a);
+    if (!(tid & 31)) warps[tid / 32] = a;
+    __syncthreads();
+    if (tid < 32) a = reduce_warp<Margin>(warps[tid & 7]);
+    return a;
+}
+
 // One result per CTA; grid.x=1 preserves the original single-result ABI.
 extern "C" __global__ void gpu_argmax_f32_kernel(
     const float* __restrict__ logits, int n, uint32_t* out_id, float* out_max) {
-    __shared__ ArgMax warps[8];
-    int tid = threadIdx.x;
-    logits += (size_t)blockIdx.y * n;
-    int step = gridDim.x * 256;
-    ArgMax best = {-INFINITY, INT_MAX};
-    #pragma unroll 8
-    for (int i = blockIdx.x * 256 + tid; i < n; i += step)
-        best = better(best, {logits[i], i});
-    best = warp_best(best);
-    if ((tid & 31) == 0) warps[tid / 32] = best;
-    __syncthreads();
-    if (tid < 32) {
-        best = warp_best(warps[tid & 7]);
-        if (tid == 0) {
-            int j = blockIdx.y * gridDim.x + blockIdx.x;
-            out_id[j] = best.idx;
-            out_max[j] = best.val;
-        }
+    ArgMax best = scan<false>(logits + (size_t)blockIdx.y * n, n).first;
+    if (!threadIdx.x) {
+        int j = blockIdx.y * gridDim.x + blockIdx.x;
+        out_id[j] = best.idx;
+        out_max[j] = best.val;
     }
+}
+
+extern "C" __global__ void gpu_argmax_margin_f32_kernel(
+    const float* logits, int n, TopTwo* partials) {
+    TopTwo a = scan<true>(logits, n);
+    if (!threadIdx.x) partials[blockIdx.x] = a;
+}
+
+struct Draft { unsigned id; float margin; };
+
+extern "C" __global__ void gpu_argmax_margin_merge_kernel(
+    const TopTwo* partials, Draft* out) {
+    TopTwo a = {{-INFINITY, INT_MAX}, -INFINITY};
+    for (int i = threadIdx.x; i < Blocks; i += 32) {
+        TopTwo b = partials[i];
+        consider<true>(a, b.first.val, b.first.idx);
+        a.second = fmaxf(a.second, b.second);
+    }
+    a = reduce_warp<true>(a);
+    if (!threadIdx.x) *out = {unsigned(a.first.idx), a.first.val - a.second};
 }
 
 // Prefix estimates are used solely to predict the exponent of a chunk's
@@ -111,7 +165,7 @@ extern "C" __global__ void gpu_logits_to_probs_kernel(
     bool greedy = temperature <= 0 || top_p <= 0;
     float scaled = greedy ? 0 : best.val / temperature;
     size_t offset = (size_t)blockIdx.y * n;
-    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += Blocks * 256)
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
         probs[offset+i] = greedy ? float(i == best.idx) : expf(logits[offset+i] / temperature - scaled);
 }
 
@@ -310,7 +364,7 @@ extern "C" __global__ void gpu_cdf_finish_kernel(
 extern "C" __global__ void gpu_normalize_kernel(float* probs, int n, const Scratch* s) {
     float tm = s->rows[blockIdx.y].total;
     probs += (size_t)blockIdx.y * n;
-    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += Blocks * 256)
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
         probs[i] = tm > 0 ? probs[i] / tm : 0;
 }
 
@@ -349,7 +403,7 @@ extern "C" __global__ void gpu_spec_distribution_kernel(
     const SpecResult* result, float* out) {
     float sum = block_sum(s->residual[threadIdx.x]);
     int row = result->accepted;
-    for (int j = blockIdx.x * 256 + threadIdx.x; j < n; j += Blocks * 256) {
+    for (int j = blockIdx.x * 256 + threadIdx.x; j < n; j += gridDim.x * 256) {
         int i = row * n + j;
         float p = probs[i];
         out[j] = row < k && sum > 0 ? fmaxf(0.0f, p - draft_probs[i]) / sum : p;

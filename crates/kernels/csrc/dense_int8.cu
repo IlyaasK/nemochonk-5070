@@ -223,6 +223,13 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
     }
 }
 
+// Preserve the four-row verifier's MMA reduction order at shorter depths.
+// narrow_mma clamps unused input columns and predicates the output stores.
+extern "C" __global__ void int8_verify_bf16_kernel(
+    const int8_t* w, const float* scales, const uint16_t* x, uint16_t* out, int M, int N) {
+    narrow_mma(w, x, scales, out, M, N);
+}
+
 template <class Out>
 __device__ __forceinline__ void int8_gemv(const int8_t* w, const float* scales,
                                           const uint16_t* x, Out* out, int M, int N, int K) {

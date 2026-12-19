@@ -2259,6 +2259,40 @@ fn gpu_argmax_f32_matches_cpu_and_ties() {
 }
 
 #[test]
+fn gpu_argmax_margin_matches_greedy_and_runner_up() {
+    use RawArg::*;
+    let (_guard, k) = with_gpu();
+    let result = DeviceBuf::alloc(8).unwrap();
+    let scratch = k.sample_scratch.ptr();
+    for (n, a, b, second) in [
+        (2, 1, 0, -4.0),
+        (1027, 1026, 1025, 6.0),
+        (262144, 1, 3, 7.0),
+        (262144, 1024, 0, 8.0),
+        (262144, 262143, 31, 7.999),
+    ] {
+        let mut logits = vec![-9.0f32; n];
+        logits[a] = 8.0;
+        logits[b] = second;
+        let (id, max) = k.gpu_argmax_f32(&logits).unwrap();
+        let dev = k.upload(&logits).unwrap();
+        k.raw_launch(
+            RawModule::Sample, "gpu_argmax_margin_f32_kernel",
+            &[Ptr(dev.ptr()), I32(n as i32), Ptr(scratch)],
+            (ARGMAX_BLOCKS, 1, 1), (256, 1, 1),
+        ).unwrap();
+        k.raw_launch(
+            RawModule::Sample, "gpu_argmax_margin_merge_kernel",
+            &[Ptr(scratch), Ptr(result.ptr())], (1, 1, 1), (32, 1, 1),
+        ).unwrap();
+        k.stream.synchronize().unwrap();
+        let pair = k.read::<u32>(&result, 2).unwrap();
+        assert_eq!(id as usize, if second == 8.0 { a.min(b) } else { a });
+        assert_eq!(pair, [id, (max - second).to_bits()]);
+    }
+}
+
+#[test]
 fn gpu_sample_top_p_matches_cpu_reference() {
     let (_g, k) = with_gpu();
     let n = 262144usize;

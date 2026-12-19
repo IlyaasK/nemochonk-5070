@@ -309,7 +309,7 @@ fn capture_mtp(
                     1, VOCAB, DIM, true,
                 )?;
                 if argmax {
-                    gpu.argmax_f32(p(lay.logits), VOCAB, p(lay.sample_id), p(lay.sample_max))?;
+                    gpu.argmax_margin(p(lay.logits), VOCAB, p(lay.sample_id))?;
                 }
             }
             Ok(())

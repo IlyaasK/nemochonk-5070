@@ -19,7 +19,7 @@ use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
 use crate::pld::SuffixDrafter;
 use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
-use crate::scratch::{Scratch, DIM, TOPK, VOCAB};
+use crate::scratch::{Scratch, DIM, LOGIT_ROWS, TOPK, VOCAB};
 use crate::staging::PrefillStaging;
 use crate::state::StateManager;
 use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
@@ -1211,6 +1211,8 @@ impl Engine {
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
                 prefill_q39_combine,
+                short_verify: matches!(logits_mode, LogitsMode::AllRows { greedy: true })
+                    && rows < LOGIT_ROWS,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
@@ -1284,6 +1286,7 @@ impl Engine {
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
                 prefill_q39_combine: true,
+                short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.forward_main_group(specs, prompt_ids)?;
@@ -1342,6 +1345,7 @@ impl Engine {
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
                 prefill_q39_combine: false,
+                short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.finalize_group_chunk(tok_off, rows, logits_mode)?;
@@ -1443,6 +1447,7 @@ impl Engine {
             mtp_argmax_done: &mut self.mtp_argmax_done,
             imma_prefill: self.config.imma_prefill,
             prefill_q39_combine: false,
+            short_verify: false,
             imma_cache: std::cell::Cell::new(None),
         };
         ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only)
@@ -1525,15 +1530,33 @@ impl Engine {
         }
     }
 
-    fn draft_chain(
-        &mut self,
-        first: u32,
-        depth: usize,
-    ) -> EResult<Vec<u32>> {
+    /// Prime/catch-up already produced the first logits. Reject a weak draft
+    /// before paying for its expert routes, or keep it but skip the next head.
+    fn draft_chain(&mut self, depth: usize) -> EResult<Vec<u32>> {
+        let (keep_margin, continue_margin) = if self.ram_budget_bytes <= 10 * GIB {
+            (1.5, 4.0)
+        } else {
+            (0.5, 2.0)
+        };
         let lay = self.scratch.layout;
-        let mut drafts = vec![first];
-        for _ in 1..depth {
-            let tok = *drafts.last().unwrap();
+        let result = self.scratch.p(lay.sample_id);
+        let mut drafts = Vec::with_capacity(depth);
+        while drafts.len() < depth {
+            if !self.mtp_argmax_done {
+                self.gpu.argmax_margin(self.scratch.p(lay.logits), VOCAB, result)?;
+            }
+            let mut bytes = [0; 8];
+            self.gpu.d2h(&mut bytes, result, &self.gpu.compute)?;
+            self.gpu.compute.synchronize()?;
+            let tok = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let margin = f32::from_le_bytes(bytes[4..].try_into().unwrap());
+            if margin < keep_margin {
+                break;
+            }
+            drafts.push(tok);
+            if drafts.len() == depth || margin < continue_margin {
+                break;
+            }
             let pos = self.mtp_pos;
             let h_in = self.scratch.p(lay.mtp_h_in);
             self.run_mtp_forward(1, pos, &[tok], h_in, true, false)?;
@@ -1544,12 +1567,6 @@ impl Engine {
                 &self.gpu.compute,
             )?;
             self.mtp_pos += 1;
-            let next = if self.mtp_argmax_done {
-                self.read_u32_device(self.scratch.p(lay.sample_id))?
-            } else {
-                self.argmax_logits_row(0)?
-            };
-            drafts.push(next);
         }
         Ok(drafts)
     }
@@ -1773,14 +1790,15 @@ impl Engine {
                 let mut last_tok = t0;
                 while emitted.len() < opts.max_tokens {
                     let base_pos = self.main_pos;
-                    if base_pos + 1 > self.config.ctx {
+                    let max_drafts = self.config.ctx.saturating_sub(base_pos + 1).min(3);
+                    if max_drafts == 0 {
                         break;
                     }
                     let pld_active = self.config.pld && greedy;
                     let mut used_pld = false;
                     let mut drafts = if greedy {
                         let pld_props = if pld_active {
-                            self.pld_drafter.propose(3)
+                            self.pld_drafter.propose(max_drafts)
                         } else {
                             Vec::new()
                         };
@@ -1790,9 +1808,8 @@ impl Engine {
                             self.pld_proposed += pld_props.len() as u64;
                             pld_props
                         } else {
-                            let d1 = self.argmax_logits_row(0)?;
                             let t_draft = Instant::now();
-                            let drafts = self.draft_chain(d1, 3)?;
+                            let drafts = self.draft_chain(max_drafts)?;
                             self.prof.add(Phase::MtpDraft, t_draft.elapsed());
                             drafts
                         }
@@ -1803,43 +1820,31 @@ impl Engine {
                         self.prof.add(Phase::MtpDraft, t_draft.elapsed());
                         drafts
                     };
-                    let max_drafts = self.config.ctx.saturating_sub(base_pos + 1);
-                    if max_drafts == 0 {
-                        break;
-                    }
-                    if drafts.len() > max_drafts {
-                        drafts.truncate(max_drafts);
-                    }
+                    drafts.truncate(max_drafts);
                     let k = drafts.len();
-                    let mut verify_toks = Vec::with_capacity(1 + k);
-                    verify_toks.push(last_tok);
-                    verify_toks.extend_from_slice(&drafts);
-                    let mv = verify_toks.len();
+                    let mv = k + 1;
+                    let mut verify_toks = [last_tok; LOGIT_ROWS];
+                    verify_toks[1..mv].copy_from_slice(&drafts);
                     self.gather_embed(
-                        &verify_toks,
+                        &verify_toks[..mv],
                         self.scratch.p(lay.embed),
                     )?;
                     self.run_main_forward(
                         mv,
                         base_pos,
-                        true,
-                        LogitsMode::AllRows,
+                        k != 0,
+                        LogitsMode::AllRows { greedy },
                         false,
                     )?;
                     let t_verify = Instant::now();
                     let (r, next_tok) = if greedy {
-                        let mut target_arg = vec![0u32; mv];
-                        for i in 0..mv {
-                            target_arg[i] = self.argmax_logits_row(i)?;
-                        }
-                        let mut r = 0usize;
-                        while r < k && drafts[r] == target_arg[r] {
+                        let mut r = 0;
+                        let next_tok = loop {
+                            let token = self.argmax_logits_row(r)?;
+                            if r == k || drafts[r] != token {
+                                break token;
+                            }
                             r += 1;
-                        }
-                        let next_tok = if r < k {
-                            target_arg[r]
-                        } else {
-                            target_arg[k]
                         };
                         (r, next_tok)
                     } else {
@@ -1928,7 +1933,9 @@ impl Engine {
                     // Roll back main state to snapshot row r, and MTP cache to base_pos.
                     let t_catch = Instant::now();
                     let (new_pos, catch_toks) = spec_rollback_plan(base_pos, r, &drafts, next_tok);
-                    self.states.restore_gdp_snapshot(&self.gpu, r)?;
+                    if k != 0 {
+                        self.states.restore_gdp_snapshot(&self.gpu, r)?;
+                    }
                     self.main_pos = new_pos;
                     let h_in = self.scratch.p(lay.h_final);
                     self.run_mtp_forward(
