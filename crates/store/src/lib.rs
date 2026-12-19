@@ -684,6 +684,10 @@ impl ExpertStore {
         self.ledger.set_decoding(decoding);
     }
 
+    pub fn promote_scan(&mut self, layer: usize, expert: usize, victim: usize) {
+        self.ledger.promote_scan(layer, expert, victim);
+    }
+
     pub fn note_decode(&mut self, layer: usize, expert: usize) {
         self.ledger.note_decode(layer, expert);
     }
@@ -1959,6 +1963,38 @@ mod tests {
         // Frequency-weighted access bumps by token count, not flat +1.
         ledger.record_access_weighted(0, 0, 2.5);
         assert!((ledger.ema_score(0, 0) - 5.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prefill_swaps_scan_role_without_moving_or_unpinning_data() {
+        for tail in [false, true] {
+            let mut ledger = ExpertLedger::new(
+                [0; NUM_LAYERS], [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+                [2, 0], [0; 2], LedgerSettings::default(),
+            );
+            let fetch = |l: &mut ExpertLedger, expert| {
+                let slot = l.alloc_stream_slot(0).unwrap();
+                assert!(l.begin_nvme_read(0, expert, slot));
+                assert!(l.complete_nvme_read(0, expert, slot));
+                slot
+            };
+            let old = fetch(&mut ledger, 0);
+            ledger.reserve_streaming(0, if tail { &[(0, 0)] } else { &[] });
+            let new = fetch(&mut ledger, 1);
+            assert!(ledger.pin_ram_slot(0, old));
+            ledger.promote_scan(0, 1, 0);
+            assert!(!ledger.is_prefill_resident(0, 1));
+            assert!(ledger.unpin_ram_slot(0, old));
+            assert!(ledger.pin_ram_slot(0, new));
+            ledger.promote_scan(0, 1, 0);
+            assert!(ledger.is_prefill_resident(0, 1));
+            assert!(ledger.is_ram_slot_pinned(0, new));
+            assert_eq!(ledger.state(0, 0), ExpertState::Ram(old));
+            assert_eq!(ledger.state(0, 1), ExpertState::Ram(new));
+            assert_eq!(fetch(&mut ledger, 2), old);
+            assert!(ledger.unpin_ram_slot(0, new));
+            assert_eq!(fetch(&mut ledger, 3), old);
+        }
     }
 
     #[test]

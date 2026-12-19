@@ -2514,6 +2514,8 @@ impl Kernels {
         a.push_i32(d[2] as i32);
         a.push_i32(k as i32);
         a.push_i32(n as i32);
+        a.push_i32(n as i32); // Full proposal vocabulary.
+        a.push_ptr(0);
         a.push_u64(seed);
         a.push_u64(round_counter);
         a.push_ptr(s);
@@ -2522,7 +2524,7 @@ impl Kernels {
         use RawArg::*;
         self.raw_launch(
             RawModule::Sample, "gpu_spec_distribution_kernel",
-            &[Ptr(probs.ptr()), Ptr(qd.ptr()), I32(k as i32), I32(n as i32),
+            &[Ptr(probs.ptr()), Ptr(qd.ptr()), I32(k as i32), I32(n as i32), I32(n as i32), Ptr(0),
               Ptr(s), Ptr(res.ptr()), Ptr(ws.ptr())],
             (128, 1, 1), (256, 1, 1),
         )?;

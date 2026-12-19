@@ -1699,7 +1699,8 @@ impl<'a> ForwardCtx<'a> {
             let src = unsafe {
                 std::slice::from_raw_parts(src_addr as *const u8, rec_len)
             };
-            let dst = stage_base + (slot * RECORD_SIZE_MXFP4) as u64;
+            let dst = self.hot.prefill_destination(self.store, moe_idx, g.expert as usize)
+                .unwrap_or(stage_base + (slot * RECORD_SIZE_MXFP4) as u64);
             self.gpu.h2d(dst, src, &self.gpu.dma)?;
             self.stats.dma_bytes += rec_len as u64;
             rec_ptrs.push(dst);
@@ -1940,6 +1941,7 @@ impl<'a> ForwardCtx<'a> {
             }
         }
         let mut unique_ids = Vec::new();
+        self.hot.plan_prefill(self.store.ledger(), moe_idx, &buckets);
         for (e, b) in buckets.iter().enumerate() {
             if !b.is_empty() {
                 unique_ids.push(e as u32);
@@ -2324,7 +2326,8 @@ impl<'a> ForwardCtx<'a> {
             }
             let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
             let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
-            let dst = stage_base + (slot * RECORD_SIZE_MXFP4) as u64;
+            let dst = self.hot.prefill_destination(self.store, moe_idx, g.expert as usize)
+                .unwrap_or(stage_base + (slot * RECORD_SIZE_MXFP4) as u64);
             self.gpu.h2d(dst, src, &self.gpu.dma)?;
             self.stats.dma_bytes += rec_len as u64;
             rec_ptrs.push(dst);
@@ -2569,6 +2572,7 @@ impl<'a> ForwardCtx<'a> {
             }
         }
         let mut unique_ids = Vec::new();
+        self.hot.plan_prefill(self.store.ledger(), moe_idx, &buckets);
         for (e, b) in buckets.iter().enumerate() {
             if !b.is_empty() {
                 unique_ids.push(e as u32);
@@ -3365,7 +3369,7 @@ impl<'a> ForwardCtx<'a> {
     }
 
     /// MTP single-layer forward over `rows` tokens paired with `h_in`.
-    pub fn forward_mtp(
+    pub(crate) fn forward_mtp(
         &mut self,
         rows: usize,
         mtp_pos0: usize,
@@ -3373,6 +3377,7 @@ impl<'a> ForwardCtx<'a> {
         h_in: u64,
         compute_logits: bool,
         logits_only: bool,
+        shortlist: Option<&crate::DraftShortlist>,
     ) -> EResult<()> {
         if rows == 0 || rows > self.scratch.m_cap || tokens.len() != rows {
             return Err("forward_mtp bad rows/tokens".into());
@@ -3385,6 +3390,7 @@ impl<'a> ForwardCtx<'a> {
             && rows == 1
             && h_in == self.p(lay.mtp_h_in)
             && !self.cpu_lane
+            && shortlist.is_none()
             && self.graphs.mtp.is_some();
         if use_graph {
             let g = self.graphs.mtp.as_ref().unwrap();
@@ -3535,6 +3541,12 @@ impl<'a> ForwardCtx<'a> {
         )?;
         if compute_logits {
             let h_last = self.p(lay.mtp_h_out) + ((rows - 1) * DIM * 2) as u64;
+            if let Some(short) = shortlist {
+                return self.gpu.indexed_head(
+                    self.weights.output.w, self.weights.output.scale, h_last,
+                    self.p(lay.logits), short.ids.len(), short.device_ids.ptr(),
+                );
+            }
             self.gpu.int8_linear(
                 self.weights.output.w, self.weights.output.scale, h_last,
                 self.p(lay.logits), 1, VOCAB, DIM, true,

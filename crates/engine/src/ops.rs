@@ -379,6 +379,17 @@ impl Gpu {
         )
     }
 
+    pub(crate) fn indexed_head(
+        &self, w: u64, scale: u64, x: u64, out: u64, n: usize, ids: u64,
+    ) -> EResult<()> {
+        self.go(
+            &self.m_dense, "int8_gemv_f32_indexed_kernel", (ceil_div(n, 8), 1, 1),
+            (256, 1, 1), &self.compute,
+            Args::new().p(w).p(scale).p(x).p(out).i(n as i32)
+                .i(crate::scratch::DIM as i32).p(ids),
+        )
+    }
+
     pub fn int8_linear(
         &self,
         w: u64,
@@ -1546,6 +1557,8 @@ impl Gpu {
         draft2: u32,
         k: usize,
         n: usize,
+        draft_vocab: usize,
+        reverse: u64,
         temperature: f32,
         top_p: f32,
         seed: u64,
@@ -1554,6 +1567,8 @@ impl Gpu {
         out_result: u64,
     ) -> EResult<()> {
         if !(1..=3).contains(&k) || !(1..=crate::scratch::VOCAB).contains(&n)
+            || !(1..=n).contains(&draft_vocab)
+            || (reverse == 0 && draft_vocab != n)
             || [draft0, draft1, draft2][..k].iter().any(|&d| d as usize >= n)
         {
             return Err("invalid speculative sampling batch".into());
@@ -1563,9 +1578,11 @@ impl Gpu {
         self.sample_distribution(logits_rows, target, n, (k + 1) as u32, temperature, top_p, None)?;
         self.sample_go("gpu_spec_verify_kernel", 64, 1, 32,
             Args::new().p(target).p(draft_probs).i(draft0 as i32).i(draft1 as i32)
-                .i(draft2 as i32).i(k as i32).i(n as i32).p(seed).p(round_counter).p(s).p(out_result))?;
+                .i(draft2 as i32).i(k as i32).i(n as i32).i(draft_vocab as i32)
+                .p(reverse).p(seed).p(round_counter).p(s).p(out_result))?;
         self.sample_go("gpu_spec_distribution_kernel", 128, 1, 256,
-            Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).p(s).p(out_result).p(probs_ws))?;
+            Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).i(draft_vocab as i32)
+                .p(reverse).p(s).p(out_result).p(probs_ws))?;
         self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k as i32)
     }
 

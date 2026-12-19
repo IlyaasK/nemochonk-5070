@@ -44,12 +44,14 @@ template <int ROWS, bool Stream = false, class W, class Out>
 __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
                                           const float* __restrict__ scales,
                                           const uint16_t* __restrict__ x,
-                                          Out* __restrict__ out, int M, int N, int K) {
+                                          Out* __restrict__ out, int M, int N, int K,
+                                          const uint32_t* ids = nullptr) {
     constexpr int width = 16 / sizeof(W);
     int lane = threadIdx.x & 31;
     int n = blockIdx.x * 8 + threadIdx.x / 32;
     if (n >= N) return;
-    const W* weights = w + (size_t)n * K;
+    const int row = ids ? ids[n] : n;
+    const W* weights = w + (size_t)row * K;
     float acc[ROWS] = {};
     const bool aligned = (((uintptr_t)weights | (uintptr_t)x | (K * sizeof(*x))) & 15) == 0;
     const int end = aligned ? K / width * width : 0;
@@ -99,7 +101,7 @@ __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
                 acc[m] = fmaf(wf, bf16_to_f32_dev(x[(size_t)m * K + k]), acc[m]);
         }
     }
-    float scale = sizeof(W) == 1 ? scales[n] : 1.0f;
+    float scale = sizeof(W) == 1 ? scales[row] : 1.0f;
     #pragma unroll
     for (int m = 0; m < ROWS; ++m) {
         if (ROWS == 8 && m >= M) continue;
@@ -257,6 +259,12 @@ int8_gemv_f32_kernel(const int8_t* w, const float* scales, const uint16_t* x,
     } else {
         int8_gemv(w, scales, x, out, M, N, K);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+int8_gemv_f32_indexed_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                            float* out, int N, int K, const uint32_t* ids) {
+    gemv_rows<1, true>(w, scales, x, out, 1, N, K, ids);
 }
 
 __device__ __forceinline__ void copy_async(void* dst, const void* src) {

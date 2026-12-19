@@ -327,6 +327,34 @@ fn append_utf8(pending: &mut Vec<u8>) -> String {
     out
 }
 
+struct DraftShortlist {
+    ids: Vec<u32>,
+    reverse: Vec<i32>,
+    device_ids: cuda::DeviceBuf,
+    device_reverse: cuda::DeviceBuf,
+}
+
+impl DraftShortlist {
+    fn new(tokenizer: &Tekken, cap: usize) -> EResult<Self> {
+        let mut ids = Vec::with_capacity(cap / 2);
+        let mut reverse = vec![-1; VOCAB];
+        for (id, col) in reverse.iter_mut().take(cap).enumerate() {
+            if id < tokenizer.num_special_tokens() || tokenizer.token_bytes(id as u32)?.is_ascii() {
+                *col = ids.len() as i32;
+                ids.push(id as u32);
+            }
+        }
+        let device_ids = cuda::DeviceBuf::alloc(ids.len() * 4)?;
+        let device_reverse = cuda::DeviceBuf::alloc(reverse.len() * 4)?;
+        // Both maps consist of initialized, padding-free 32-bit integers.
+        unsafe {
+            device_ids.copy_from_host(std::slice::from_raw_parts(ids.as_ptr().cast(), ids.len() * 4))?;
+            device_reverse.copy_from_host(std::slice::from_raw_parts(reverse.as_ptr().cast(), reverse.len() * 4))?;
+        }
+        Ok(Self { ids, reverse, device_ids, device_reverse })
+    }
+}
+
 pub struct Engine {
     pub config: EngineConfig,
     pub tokenizer: Arc<Tekken>,
@@ -366,6 +394,8 @@ pub struct Engine {
     pub prewarm_hot: usize,
     rng_counter: u64,
     draft_rng_counter: u64,
+    draft_vocab: usize,
+    shortlist: Option<DraftShortlist>,
     decode_step_counter: u64,
     graphs: EngineGraphs,
     mtp_argmax_done: bool,
@@ -467,6 +497,10 @@ fn prewarm_store(
     ram_only: bool,
     max_routed_rows: usize,
 ) -> EResult<(usize, usize)> {
+    let cold = !ram_only && profile.nonzero_count() == 0;
+    if cold {
+        hot.begin_cold_prefill();
+    }
     let layers = 28usize;
     let mut by_class: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     for l in 0..layers {
@@ -535,7 +569,9 @@ fn prewarm_store(
                 let rec_len = HotCache::record_size_for_class(class_of);
                 let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
                 let slot = hot.reserve(layer, expert)?;
-                hot.seed_lfu_profile(layer, expert, profile.score(layer, expert));
+                if !cold {
+                    hot.seed_lfu_profile(layer, expert, profile.score(layer, expert));
+                }
                 let dst = hot.slot_ptr(layer, slot);
                 gpu.h2d(dst, src, &gpu.dma)?;
                 if ram_only && !hot.protect(layer, expert) {
@@ -680,6 +716,13 @@ impl Engine {
         let tekken = Arc::new(Tekken::from_file(model_dir.join("tekken.json"))?);
         let gpu = Gpu::new()?;
 
+        // Allocate before sizing the hot slabs so the maps count against VRAM.
+        let cap = std::env::var("NEMOCHONK_DRAFT_CAP").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= tekken.num_special_tokens() && n <= VOCAB)
+            .unwrap_or(98_304);
+        let shortlist = (config.mtp && cap < VOCAB)
+            .then(|| DraftShortlist::new(&tekken, cap)).transpose()?;
         let ckpt = Checkpoint::open(&model_dir)?;
         let m_cap = config.chunk_size.max(8);
         let host_group_chunks = if config.cpu_lane || config.prefill_group_chunks <= 1 {
@@ -946,6 +989,8 @@ impl Engine {
             prewarm_hot,
             rng_counter: 0,
             draft_rng_counter: 0,
+            draft_vocab: VOCAB,
+            shortlist,
             decode_step_counter: 0,
             gpu,
             graphs: EngineGraphs::disabled(),
@@ -1153,6 +1198,7 @@ impl Engine {
             start += m;
         }
         self.gpu.compute.synchronize()?;
+        self.hot.finish_prefill(n);
         Ok(n)
     }
 
@@ -1461,7 +1507,8 @@ impl Engine {
             short_verify: false,
             imma_cache: std::cell::Cell::new(None),
         };
-        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only)
+        let short = self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB);
+        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only, short)
     }
 
     fn read_u32_device(&self, ptr: u64) -> EResult<u32> {
@@ -1547,10 +1594,10 @@ impl Engine {
         let result = self.scratch.p(self.scratch.layout.sample_id);
         self.gpu.d2h(&mut bytes, result, &self.gpu.compute)?;
         self.gpu.compute.synchronize()?;
-        Ok((
-            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-            f32::from_le_bytes(bytes[4..].try_into().unwrap()),
-        ))
+        let col = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let token = self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB)
+            .map_or(col, |s| s.ids[col as usize]);
+        Ok((token, f32::from_le_bytes(bytes[4..].try_into().unwrap())))
     }
 
     /// Prime/catch-up already produced the first logits. Reject a weak draft
@@ -1566,7 +1613,7 @@ impl Engine {
         let mut drafts = Vec::with_capacity(depth);
         while drafts.len() < depth {
             if !self.mtp_argmax_done {
-                self.gpu.argmax_margin(self.scratch.p(lay.logits), VOCAB, result)?;
+                self.gpu.argmax_margin(self.scratch.p(lay.logits), self.draft_vocab, result)?;
             }
             let (tok, margin) = self.read_draft()?;
             if margin < keep_margin {
@@ -1595,12 +1642,12 @@ impl Engine {
     /// Return the token and the peak probability of the whole proposal.
     fn sample_draft_from_logits(&mut self, slot: usize, opts: &GenOptions) -> EResult<(u32, f32)> {
         let lay = self.scratch.layout;
-        let probs = self.scratch.p(lay.mtp_draft_probs) + (slot * VOCAB * 4) as u64;
+        let probs = self.scratch.p(lay.mtp_draft_probs) + (slot * self.draft_vocab * 4) as u64;
         self.draft_rng_counter = self.draft_rng_counter.wrapping_add(1);
         self.gpu.sample_draft_with_peak(
             self.scratch.p(lay.logits),
             probs,
-            VOCAB,
+            self.draft_vocab,
             opts.temperature,
             opts.top_p,
             opts.seed ^ DRAFT_TAG,
@@ -1766,6 +1813,21 @@ impl Engine {
             self.last_prefill_logits = self.read_logits_row0()?;
         }
         let t0 = self.sample_logits_row(0, opts)?;
+        self.draft_vocab = VOCAB;
+        let mut recent_oov = 0u32;
+        if let Some(short) = self.shortlist.as_ref().filter(|_| use_mtp) {
+            let non_ascii = prompt_ids
+                .iter()
+                .filter(|&&id| {
+                    self.tokenizer.special_token(id).is_none()
+                        && !self.tokenizer.token_bytes(id).is_ok_and(<[u8]>::is_ascii)
+                })
+                .count();
+            if non_ascii * 8 <= prompt_ids.len() {
+                self.draft_vocab = short.ids.len();
+                recent_oov = u32::from(short.reverse[t0 as usize] < 0);
+            }
+        }
         self.pld_drafter.push(t0);
         Self::emit_token(
             self.tokenizer.as_ref(),
@@ -1804,6 +1866,7 @@ impl Engine {
 
         // ---------------- Decode ----------------
         self.prof.set_stage(Stage::Decode);
+        self.hot.finish_prefill(n);
         self.store.set_decoding(true);
         let t_decode = Instant::now();
         if !stop {
@@ -1884,6 +1947,9 @@ impl Engine {
                             dargs[2],
                             k,
                             VOCAB,
+                            self.draft_vocab,
+                            self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB)
+                                .map_or(0, |s| s.device_reverse.ptr()),
                             opts.temperature,
                             opts.top_p,
                             opts.seed,
@@ -1952,6 +2018,17 @@ impl Engine {
                         break;
                     }
 
+                    // Widen only between rounds. The verifier must use the same
+                    // support as the proposal that produced every row.
+                    if let Some(short) = self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB) {
+                        for &token in &emitted[emitted.len() - r - 1..] {
+                            recent_oov = (recent_oov << 1) | u32::from(short.reverse[token as usize] < 0);
+                            if recent_oov.count_ones() >= 8 {
+                                self.draft_vocab = VOCAB;
+                                break;
+                            }
+                        }
+                    }
                     // Roll back main state to snapshot row r, and MTP cache to base_pos.
                     let t_catch = Instant::now();
                     let (new_pos, catch_toks) = spec_rollback_plan(base_pos, r, &drafts, next_tok);
@@ -2478,7 +2555,7 @@ mod tests {
             let peak = f32::from_bits(bits);
             assert!((peak - 0.8).abs() < 1e-5);
             assert_eq!(stochastic_draft_gate(peak, 8 * GIB), (true, false));
-            gpu.spec_verify(target.ptr(), probs.ptr(), draft, 0, 0, 1, 2, 1.0, 0.95,
+            gpu.spec_verify(target.ptr(), probs.ptr(), draft, 0, 0, 1, 2, 2, 0, 1.0, 0.95,
                             42, counter, workspace.ptr(), result.ptr()).unwrap();
             let (accepted, correction) = read();
             (draft, if accepted == 1 { draft } else { correction })
@@ -2494,6 +2571,78 @@ mod tests {
         let output_zeros = draws.iter().filter(|d| d.1 == 0).count();
         assert!((1540..1740).contains(&draft_zeros), "{draft_zeros}");
         assert!((924..1124).contains(&output_zeros), "{output_zeros}");
+    }
+
+    #[test]
+    fn indexed_head_matches_noncontiguous_full_rows() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new().unwrap();
+        let upload = |data: &[u8]| {
+            let buf = cuda::DeviceBuf::alloc(data.len()).unwrap();
+            buf.copy_from_host(data).unwrap();
+            buf
+        };
+        let w = upload(&(0..17 * DIM).map(|i| ((i * 13) % 251) as u8).collect::<Vec<_>>());
+        let scales = upload(&(1..=17).flat_map(|i| (i as f32).to_le_bytes()).collect::<Vec<_>>());
+        let x = upload(&[0u8, 0x3f].repeat(DIM));
+        let ids = [0u32, 3, 4, 6, 9, 10, 12, 13, 16];
+        let map = upload(&ids.map(u32::to_le_bytes).concat());
+        let full = cuda::DeviceBuf::alloc(17 * 4).unwrap();
+        let short = cuda::DeviceBuf::alloc(ids.len() * 4).unwrap();
+        gpu.int8_linear(w.ptr(), scales.ptr(), x.ptr(), full.ptr(), 1, 17, DIM, true).unwrap();
+        gpu.indexed_head(w.ptr(), scales.ptr(), x.ptr(), short.ptr(), ids.len(), map.ptr()).unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mut expected = [0; 17 * 4];
+        let mut actual = [0; 9 * 4];
+        full.copy_to_host(&mut expected).unwrap();
+        short.copy_to_host(&mut actual).unwrap();
+        for (value, id) in actual.chunks_exact(4).zip(ids) {
+            let offset = id as usize * 4;
+            assert_eq!(value, &expected[offset..offset + 4]);
+        }
+    }
+
+    #[test]
+    fn shortlisted_mtp_preserves_target_inside_and_outside_support() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new().unwrap();
+        let alloc = |bytes| cuda::DeviceBuf::alloc(bytes).unwrap();
+        // The first proposal is certain. The second uses compact row one,
+        // q=(0, .8, 0, .2), against a uniform four-token target.
+        let target = alloc(48);
+        let mut rows = [0u8; 48];
+        rows[4..8].copy_from_slice(&100f32.to_le_bytes());
+        target.copy_from_host(&rows).unwrap();
+        let reverse = alloc(16);
+        reverse.copy_from_host(&[-1i32, 0, -1, 1].map(i32::to_le_bytes).concat()).unwrap();
+        let logits = alloc(8);
+        logits.copy_from_host(&[4f32.ln(), 0.].map(f32::to_le_bytes).concat()).unwrap();
+        let probs = alloc(16);
+        probs.copy_from_host(&[1f32, 0., 0., 0.].map(f32::to_le_bytes).concat()).unwrap();
+        let workspace = alloc(16);
+        let result = alloc(8);
+        let read = || {
+            gpu.compute.synchronize().unwrap();
+            let mut bytes = [0; 8];
+            result.copy_to_host(&mut bytes).unwrap();
+            (u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+             u32::from_le_bytes(bytes[4..].try_into().unwrap()))
+        };
+        let mut counts = [0; 4];
+        for counter in 1..=2048 {
+            gpu.sample_draft_with_peak(logits.ptr(), probs.ptr() + 8, 2, 1., 1.,
+                42 ^ DRAFT_TAG, counter, result.ptr()).unwrap();
+            let draft = [1, 3][read().0 as usize];
+            gpu.spec_verify(target.ptr(), probs.ptr(), 1, draft, 0, 2, 4, 2, reverse.ptr(),
+                1., 1., 42, counter, workspace.ptr(), result.ptr()).unwrap();
+            let (accepted, correction) = read();
+            assert!(accepted == 1 || accepted == 2);
+            let token = if accepted == 2 { draft } else { correction };
+            counts[token as usize] += 1;
+        }
+        for count in counts {
+            assert!((425..600).contains(&count), "{counts:?}");
+        }
     }
 
     #[test]

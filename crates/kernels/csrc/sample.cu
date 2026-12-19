@@ -371,16 +371,24 @@ extern "C" __global__ void gpu_normalize_kernel(float* probs, int n, const Scrat
         probs[i] = tm > 0 ? probs[i] / tm : 0;
 }
 
+__device__ __forceinline__ float proposal(const float* q, int row, int token,
+                                           int stride, const int* reverse) {
+    int col = reverse ? reverse[token] : token;
+    return col < 0 ? 0.0f : q[row * stride + col];
+}
+
 // Each of 64 warps replays four lanes of the original residual tree.
 // The first k lanes test drafts concurrently, with independent Philox keys.
 extern "C" __global__ void gpu_spec_verify_kernel(
     const float* probs, const float* draft_probs, int draft0, int draft1, int draft2,
-    int k, int n, uint64_t seed, uint64_t round, Scratch* s, SpecResult* out) {
+    int k, int n, int draft_vocab, const int* reverse, uint64_t seed, uint64_t round,
+    Scratch* s, SpecResult* out) {
     int lane = threadIdx.x;
     bool reject = false;
     if (lane < k) {
         int d = lane == 0 ? draft0 : lane == 1 ? draft1 : draft2;
-        float pd = probs[lane * n + d], qd = draft_probs[lane * n + d];
+        float pd = probs[lane * n + d];
+        float qd = proposal(draft_probs, lane, d, draft_vocab, reverse);
         float u = uniform(seed ^ 0x4143434550543030ULL, round * 4 + lane);
         reject = pd <= 0.0f || (qd > 0.0f && u >= fminf(1.0f, pd / qd));
     }
@@ -392,7 +400,8 @@ extern "C" __global__ void gpu_spec_verify_kernel(
         for (int base = 0; base < n; base += 8 * 256) {
             int j = base + (lane / 4) * 256 + first;
             int i = accepted * n + j;
-            float v = j < n ? fmaxf(0.0f, probs[i] - draft_probs[i]) : 0;
+            float v = j < n ? fmaxf(0.0f, probs[i] -
+                proposal(draft_probs, accepted, j, draft_vocab, reverse)) : 0;
             #pragma unroll
             for (int t = 0; t < 8; ++t)
                 residual += __shfl_sync(Full, v, t * 4 + (lane & 3));
@@ -402,13 +411,15 @@ extern "C" __global__ void gpu_spec_verify_kernel(
 }
 
 extern "C" __global__ void gpu_spec_distribution_kernel(
-    const float* probs, const float* draft_probs, int k, int n, const Scratch* s,
+    const float* probs, const float* draft_probs, int k, int n, int draft_vocab,
+    const int* reverse, const Scratch* s,
     const SpecResult* result, float* out) {
     float sum = block_sum(s->residual[threadIdx.x]);
     int row = result->accepted;
     for (int j = blockIdx.x * 256 + threadIdx.x; j < n; j += gridDim.x * 256) {
         int i = row * n + j;
         float p = probs[i];
-        out[j] = row < k && sum > 0 ? fmaxf(0.0f, p - draft_probs[i]) / sum : p;
+        out[j] = row < k && sum > 0 ? fmaxf(0.0f, p -
+            proposal(draft_probs, row, j, draft_vocab, reverse)) / sum : p;
     }
 }

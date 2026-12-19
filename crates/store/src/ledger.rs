@@ -470,6 +470,33 @@ impl ExpertLedger {
         }
     }
 
+    /// Includes the prewarm tail that becomes probationary only in decode.
+    pub fn is_prefill_resident(&self, layer: usize, expert: usize) -> bool {
+        let class = self.class_of_layer(layer);
+        let ExpertState::Ram(slot) = self.state(layer, expert) else { return false };
+        !self.probation[class].is_empty()
+            && self.probation_index[class][slot as usize] >= self.scan_slots[class]
+    }
+
+    pub(crate) fn promote_scan(&mut self, layer: usize, expert: usize, victim: usize) {
+        let class = self.class_of_layer(layer);
+        if self.decoding || !self.is_prefill_resident(layer, victim) {
+            return;
+        }
+        let ExpertState::Ram(slot) = self.state(layer, expert) else { return };
+        let ExpertState::Ram(other) = self.state(layer, victim) else { return };
+        let i = self.probation_index[class][slot as usize];
+        if i >= self.scan_slots[class] || self.ram_pinned[class][other as usize] {
+            return;
+        }
+        let j = self.probation_index[class][other as usize];
+        self.probation[class][i] = other;
+        if j != usize::MAX {
+            self.probation[class][j] = slot;
+        }
+        self.probation_index[class].swap(slot as usize, other as usize);
+    }
+
     pub(crate) fn alloc_stream_slot(&mut self, class: usize) -> Option<u32> {
         if self.decoding {
             return self.alloc_ram_slot(class, None);
