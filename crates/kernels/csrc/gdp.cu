@@ -291,6 +291,215 @@ extern "C" __global__ void gdp_delta_h3_split_kernel(
     }
 }
 
+namespace {
+// Keep K and Q in their original (exact) BF16 representation. Pull their
+// normalization factors outside all contractions. For the other operand
+// retain the rounding residual in a second BF16 product.
+__device__ __forceinline__ unsigned wy_pack(float x, float y) {
+    unsigned p;
+    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(p) : "f"(y), "f"(x));
+    return p;
+}
+
+__device__ __forceinline__ void wy_mma(float4& d, unsigned a0, unsigned a1,
+                                      unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+struct WyTile {
+    unsigned x[64][68]; // 48 raw keys followed by 16 queries
+    float coeff[48][64]; // transposed -M and causal QK
+    union {
+        unsigned s[2][32][68];
+        float rhs[32][66];
+        unsigned u[2][32][28];
+    };
+    float inv[64], log_g[16], gain[48], scale[64], tail[48];
+};
+
+__device__ __forceinline__ void wy_split(float x, float y, unsigned& hi, unsigned& lo) {
+    hi = wy_pack(x, y);
+    lo = wy_pack(x - bf16_to_f32_dev(hi), y - bf16_to_f32_dev(hi >> 16));
+}
+} // namespace
+
+// 16 tokens, 48 micro-steps. Each CTA retains 32 x 128 state elements
+// across all chunks. Solve (I+M)U = beta*(V - exp(g)*K*S') directly:
+// applying the triangular factor to the RHS avoids materializing T or W.
+extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v, const uint16_t* __restrict__ gate_raw,
+    const float* __restrict__ decay, const float* __restrict__ beta,
+    const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias,
+    float* __restrict__ state, float*, float* __restrict__ gated, int M) {
+    __shared__ WyTile t;
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    int h = blockIdx.x % HEADS, base = blockIdx.x / HEADS * 32;
+    int r = lane / 4, p = lane % 4;
+    int sr = warp / 8 * 16 + r, sc = warp % 8 * 8 + p;
+    float2* S = reinterpret_cast<float2*>(state + h * SDIM + base * DQK);
+    float2 s[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            s[i][j] = S[(sr + i*8)*64 + sc + j*4];
+    float a = -expf(bf16_to_f32_dev(a_log[h]));
+    float bias = bf16_to_f32_dev(dt_bias[h]);
+    for (int start = 0; start < M; start += 16) {
+        int count = min(16, M - start);
+        if (warp == 0) {
+            float g = lane < count ? a * softplus_dev(decay[(start+lane)*HEADS+h] + bias) : 0;
+            #pragma unroll
+            for (int d = 1; d < 16; d *= 2) {
+                float prev = __shfl_up_sync(0xffffffff, g, d);
+                if (lane >= d) g += prev;
+            }
+            if (lane < 16) t.log_g[lane] = g;
+        }
+        if (tid < 48)
+            t.gain[tid] = tid/3 < count ? sigmoid_dev(beta[((start+tid/3)*HEADS+h)*3+tid%3]) : 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int row = warp + 16*i;
+            int token = i == 3 ? warp : row/3;
+            int head = (start+token)*HEADS+h;
+            const uint16_t* src = i == 3 ? q + head*128 : k + (head*3+row%3)*128;
+            uint2 raw = token < count ? reinterpret_cast<const uint2*>(src)[lane] : make_uint2(0,0);
+            reinterpret_cast<uint2*>(t.x[row])[lane] = raw;
+            float x = bf16_to_f32_dev(raw.x), y = bf16_to_f32_dev(raw.x>>16);
+            float z = bf16_to_f32_dev(raw.y), w = bf16_to_f32_dev(raw.y>>16);
+            float inv = rsqrtf(warp_sum_xor((x*x+y*y)+(z*z+w*w))+1e-6f);
+            if (!lane) t.inv[row] = i == 3 ? inv * rsqrtf(128.f) : inv;
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float2 f = s[i][j];
+                wy_split(f.x, f.y, t.s[0][sr+i*8][sc+j*4], t.s[1][sr+i*8][sc+j*4]);
+            }
+        __syncthreads();
+        if (tid < 64) {
+            int token = tid < 48 ? tid/3 : tid-48;
+            t.scale[tid] = t.inv[tid] * expf(t.log_g[token]);
+            if (tid < 48) t.tail[tid] = t.inv[tid] * expf(t.log_g[15]-t.log_g[token]);
+        }
+        // Four warps share each 16-row panel: two for Gram, two for X*S'.
+        int row = warp/4*16 + r, col = (warp%2)*(warp%4 < 2 ? 24 : 16);
+        float4 acc[3] = {};
+        #pragma unroll
+        for (int d = 0; d < 64; d += 8) {
+            unsigned a0 = t.x[row][d+p], a1 = t.x[row+8][d+p];
+            unsigned a2 = t.x[row][d+p+4], a3 = t.x[row+8][d+p+4];
+            if (warp%4 < 2) {
+                #pragma unroll
+                for (int n = 0; n < 3; ++n) {
+                    const unsigned* b = t.x[col+n*8+r]+d+p;
+                    wy_mma(acc[n],a0,a1,a2,a3,b[0],b[4]);
+                }
+            } else {
+                #pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    #pragma unroll
+                    for (int l = 0; l < 2; ++l) {
+                        const unsigned* b = t.s[l][col+n*8+r]+d+p;
+                        wy_mma(acc[n],a0,a1,a2,a3,b[0],b[4]);
+                    }
+            }
+        }
+        __syncthreads(); // s -> rhs
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int x = row+i*8, token = x < 48 ? x/3 : x-48;
+            float mul = x < 48 ? -t.gain[x] : 1.f;
+            #pragma unroll
+            for (int n = 0; n < 3; ++n)
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int y = col+n*8+p*2+j;
+                    float dot = i ? (j ? acc[n].w : acc[n].z) : (j ? acc[n].y : acc[n].x);
+                    if (warp%4 < 2) {
+                        bool causal = x < 48 ? y < x : y/3 <= token;
+                        t.coeff[y][x] = causal ? dot * (mul*t.inv[x]) * t.inv[y]
+                            * expf(t.log_g[token]-t.log_g[y/3]) : 0.f;
+                    } else if (n < 2) {
+                        int head = (start+token)*HEADS+h;
+                        float val = x < 48 && token < count ?
+                            bf16_to_f32_dev(v[(head*3+x%3)*DV+base+y]) : 0.f;
+                        t.rhs[y][x] = mul * (dot*t.scale[x]-val);
+                    }
+                }
+        }
+        __syncthreads();
+        // One warp per pair of value channels. A pivot is broadcast only
+        // after all earlier pivots have been applied, including same-token ones.
+        float u[2][2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+                u[i][j] = t.rhs[warp*2+i][lane+j*32];
+        #pragma unroll
+        for (int m = 0; m < 48; ++m) {
+            float c0 = t.coeff[m][lane], c1 = t.coeff[m][lane+32];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float pivot = __shfl_sync(0xffffffff, u[i][m/32], m%32);
+                if (m < 32) u[i][0] += c0*pivot;
+                u[i][1] += c1*pivot;
+            }
+        }
+        __syncthreads(); // rhs -> u
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int channel = warp*2+i;
+            if (lane >= 16 && lane-16 < count) {
+                int idx = ((start+lane-16)*HEADS+h)*DV+base+channel;
+                float g = bf16_to_f32_dev(gate_raw[idx]);
+                gated[idx] = u[i][1] * (g * sigmoid_dev(g));
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int x = lane+j*32;
+                float val = x < 48 ? u[i][j]*t.tail[x] : 0;
+                float other = __shfl_xor_sync(0xffffffff,val,1);
+                if (x < 48 && !(lane&1))
+                    wy_split(val,other,t.u[0][channel][x/2],t.u[1][channel][x/2]);
+            }
+        }
+        __syncthreads();
+        float end = expf(t.log_g[15]);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float4 z = make_float4(s[0][j].x*end, s[0][j].y*end, s[1][j].x*end, s[1][j].y*end);
+            #pragma unroll
+            for (int d = 0; d < 24; d += 8) {
+                int col_k = warp%8*8+j*4+r/2;
+                unsigned b0 = __byte_perm(t.x[2*(d+p)][col_k],t.x[2*(d+p)+1][col_k],r%2 ? 0x7632 : 0x5410);
+                unsigned b1 = __byte_perm(t.x[2*(d+p)+8][col_k],t.x[2*(d+p)+9][col_k],r%2 ? 0x7632 : 0x5410);
+                #pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    const unsigned* b = t.u[l][sr]+d+p;
+                    const unsigned* c = t.u[l][sr+8]+d+p;
+                    wy_mma(z,b[0],c[0],b[4],c[4],b0,b1);
+                }
+            }
+            s[0][j] = make_float2(z.x,z.y);
+            s[1][j] = make_float2(z.z,z.w);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            S[(sr+i*8)*64+sc+j*4] = s[i][j];
+}
+
 extern "C" __global__ void gdp_gate_norm_kernel(
     const float* gated, const uint16_t* norm, uint16_t* out) {
     int head = blockIdx.x, lane = threadIdx.x;

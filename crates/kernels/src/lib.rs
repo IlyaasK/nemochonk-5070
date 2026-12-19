@@ -249,7 +249,11 @@ impl Kernels {
                 split.push_ptr(*snapshots);
                 split.push_ptr(gated);
                 split.push_i32(*rows);
-                self.run(m, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1), &mut split)?;
+                if *rows >= 16 && *snapshots == 0 {
+                    self.run(m, "gdp_delta_h3_wy_kernel", (48, 1, 1), (512, 1, 1), &mut split)?;
+                } else {
+                    self.run(m, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1), &mut split)?;
+                }
                 let mut merge = KernelArgs::new();
                 merge.push_ptr(gated);
                 merge.push_ptr(*norm);

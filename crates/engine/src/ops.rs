@@ -1111,8 +1111,13 @@ impl Gpu {
             // also holds all 512 * 24 * 64 unrounded gated activations.
             let gated = self.sample_scratch.ptr() + SAMPLE_SCRATCH_BYTES as u64;
             a.p(state).p(snapshots).p(gated).i(rows as i32);
-            self.go(&self.m_gdp, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1),
-                    &self.compute, &mut a)?;
+            if rows >= 16 && snapshots == 0 {
+                self.go(&self.m_gdp, "gdp_delta_h3_wy_kernel", (48, 1, 1), (512, 1, 1),
+                        &self.compute, &mut a)?;
+            } else {
+                self.go(&self.m_gdp, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1),
+                        &self.compute, &mut a)?;
+            }
             return self.go(&self.m_gdp, "gdp_gate_norm_kernel", (24 * rows as u32, 1, 1),
                            (32, 1, 1), &self.compute, Args::new().p(gated).p(o_norm).p(out));
         }

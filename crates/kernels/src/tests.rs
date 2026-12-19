@@ -1297,13 +1297,14 @@ fn ref_gdp_delta(
     dt_bias: &[u16],
     o_norm: &[u16],
     rows: usize,
+    mut state: Vec<f32>,
+    save_snapshots: bool,
 ) -> (Vec<u16>, Vec<f32>, Vec<f32>) {
     const HEADS: usize = 24;
     const DQK: usize = 128;
     const DV: usize = 64;
     const NR: usize = 3;
-    let mut state = vec![0f32; HEADS * DV * DQK];
-    let mut snaps = vec![0f32; rows * HEADS * DV * DQK];
+    let mut snaps = vec![0f32; if save_snapshots { rows * HEADS * DV * DQK } else { 0 }];
     let mut out = vec![0u16; rows * HEADS * DV];
     let qscale = 1.0f32 / (128.0f32).sqrt();
 
@@ -1386,9 +1387,11 @@ fn ref_gdp_delta(
                 let onw = bf16_to_f32(o_norm[h * DV + row]);
                 out[(m * HEADS + h) * DV + row] = f32_to_bf16_bits((yt[row] * inv) * onw);
             }
-            let snap_base = (m * HEADS + h) * DV * DQK;
-            snaps[snap_base..snap_base + DV * DQK]
-                .copy_from_slice(&state[s_base..s_base + DV * DQK]);
+            if save_snapshots {
+                let snap_base = (m * HEADS + h) * DV * DQK;
+                snaps[snap_base..snap_base + DV * DQK]
+                    .copy_from_slice(&state[s_base..s_base + DV * DQK]);
+            }
         }
     }
     (out, state, snaps)
@@ -1470,6 +1473,7 @@ fn gdp_delta_h3_gate_norm_matches_cpu_with_real_gdp_params() {
         .unwrap();
     let (exp_out, exp_state, exp_snaps) = ref_gdp_delta(
         &q, &kk, &v, &gate_raw, &decay, &beta, &a_log, &dt_bias, &o_norm, rows,
+        vec![0.; 24 * 64 * 128], true,
     );
     check_close_u16("gdp_delta_h3_gate_norm", &got, &exp_out, 0.03);
     let serr = max_abs_err_f32(&state, &exp_state);
@@ -1478,6 +1482,98 @@ fn gdp_delta_h3_gate_norm_matches_cpu_with_real_gdp_params() {
     println!("KERNEL gdp_delta_snapshots max_abs_err={snperr:.6e}");
     assert!(serr < 2e-3, "gdp state err {serr}");
     assert!(snperr < 2e-3, "gdp snapshot err {snperr}");
+}
+
+#[test]
+fn gdp_chunked_wy_matches_sequential_m64_and_m512() {
+    let (_guard, kernels) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    let real_a = tensor_u16(&ckpt, "layers.4.attention.decay.A_log");
+    let real_bias = tensor_u16(&ckpt, "layers.4.attention.decay.dt_bias");
+    let real_norm = tensor_u16(&ckpt, "layers.4.attention.o_norm.weight");
+    let conv_q = tensor_u16(&ckpt, "layers.4.attention.q_conv1d.weight");
+    let conv_k = tensor_u16(&ckpt, "layers.4.attention.k_conv1d.weight");
+    let conv_v = tensor_u16(&ckpt, "layers.4.attention.v_conv1d.weight");
+    for rows in [16, 17, 64, 512] {
+        let n = rows * 24;
+        let raw_q = rand_bf16_vec(111, n * 128, 0.5);
+        let raw_v = rand_bf16_vec(113, n * 3 * 64, 0.5);
+        let gate = rand_bf16_vec(114, n * 64, 0.8);
+        let beta = rand_f32_vec(116, n * 3, 2.0);
+        for case in ["checkpoint", "random", "strong_decay", "collinear", "full_scale"] {
+            let mut keys = rand_bf16_vec(112, n * 3 * 128, 0.5);
+            let mut decay = rand_f32_vec(115, n, 1.0);
+            let (conv_query, conv_value);
+            let (q, v, initial) = if case == "checkpoint" {
+                conv_query = ref_gdp_conv(&raw_q, &conv_q, rows, 24 * 128).0;
+                keys = ref_gdp_conv(&keys, &conv_k, rows, 24 * 384).0;
+                conv_value = ref_gdp_conv(&raw_v, &conv_v, rows, 24 * 192).0;
+                // Start from the state produced by a preceding convolved prefix.
+                let prefix = ref_gdp_delta(
+                    &conv_query, &keys, &conv_value, &gate, &decay, &beta, &real_a, &real_bias,
+                    &real_norm, 16, vec![0.; 24 * 64 * 128], false,
+                ).1;
+                (&conv_query, &conv_value, prefix)
+            } else {
+                (&raw_q, &raw_v, rand_f32_vec(110, 24 * 64 * 128, 0.1))
+            };
+            let (a, bias, norm) = match case {
+                "checkpoint" | "full_scale" => (real_a.clone(), real_bias.clone(), real_norm.clone()),
+                "strong_decay" => {
+                    decay.fill(9f32.ln()); // exp(-softplus(log(9))) = 0.1
+                    (vec![0; 24], vec![0; 24], rand_bf16_vec(119, 24 * 64, 1.0))
+                }
+                "collinear" => {
+                    for key in keys.chunks_exact_mut(128) {
+                        key[1..].fill(f32_to_bf16_bits(0.25));
+                    }
+                    (real_a.clone(), real_bias.clone(), real_norm.clone())
+                }
+                _ => (rand_bf16_vec(117, 24, 0.5), rand_bf16_vec(118, 24, 0.5),
+                      rand_bf16_vec(119, 24 * 64, 1.0)),
+            };
+            let mut state = initial.clone();
+            let out = kernels.gdp_delta_h3_gate_norm(
+                q, &keys, v, &gate, &decay, &beta, &a, &bias, &norm, &mut state, None, rows,
+            ).unwrap();
+            let (cpu, cpu_state, _) = ref_gdp_delta(
+                q, &keys, v, &gate, &decay, &beta, &a, &bias, &norm, rows, initial.clone(), false,
+            );
+            // Request snapshots to force the sequential split path, in bounded batches.
+            let mut split_state = initial.clone();
+            let mut split = Vec::with_capacity(out.len());
+            let mut snapshots = vec![0.; rows.min(64) * initial.len()];
+            for first in (0..rows).step_by(64) {
+                let count = (rows - first).min(64);
+                let span = |width| first * 24 * width..(first + count) * 24 * width;
+                split.extend(kernels.gdp_delta_h3_gate_norm(
+                    &q[span(128)], &keys[span(384)], &v[span(192)], &gate[span(64)],
+                    &decay[span(1)], &beta[span(3)], &a, &bias, &norm, &mut split_state,
+                    Some(&mut snapshots[..count * initial.len()]), count,
+                ).unwrap());
+            }
+            assert!(state.iter().all(|x| x.is_finite()));
+            assert!(out.iter().all(|&x| bf16_to_f32(x).is_finite()));
+            let spread = max_abs_err_u16(&cpu, &split);
+            println!("Reference spread M={rows} {case}: out={spread}");
+            for (name, expected, expected_state) in [
+                ("cpu", cpu, cpu_state), ("split", split, split_state),
+            ] {
+                let se = max_abs_err_f32(&state, &expected_state);
+                let oe = max_abs_err_u16(&out, &expected);
+                println!("WY M={rows} {case} vs {name}: state={se:.7e} out={oe:.7e}");
+                assert!(se < 1.5e-3, "M={rows} {case} vs {name}: {se}");
+                if case == "full_scale" && spread >= 0.04 {
+                    // No output can lie within 0.02 of both references. Check each
+                    // element against one BF16 rounding step in this diagnostic.
+                    assert!(out.iter().zip(&expected).all(|(&x, &y)|
+                        (bf16_to_f32(x) - bf16_to_f32(y)).abs() < 0.02 || x.abs_diff(y) == 1));
+                } else {
+                    assert!(oe < 2e-2, "M={rows} {case} vs {name}: {oe}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
