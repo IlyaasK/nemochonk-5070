@@ -7,6 +7,7 @@ repository.workspace = true
 description = "3-tier VRAM / pinned DDR5 RAM / io_uring O_DIRECT NVMe expert store and prefetcher"
 
 [dependencies]
+smallvec.workspace = true
 nemochonk-model = { path = "../model" }
 nemochonk-cuda = { path = "../cuda" }
 libc = "0.2"

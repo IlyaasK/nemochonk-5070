@@ -17,6 +17,7 @@ license = "MIT"
 repository = "https://github.com/IlyaasK/nemochonk-5070"
 
 [workspace.dependencies]
+smallvec = { version = "1", features = ["const_generics"] }
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

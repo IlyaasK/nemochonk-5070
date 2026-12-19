@@ -122,10 +122,13 @@ version = "0.1.0"
 name = "nemochonk-engine"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nemochonk-cuda",
  "nemochonk-model",
  "nemochonk-store",
  "nemochonk-tokenizer",
+ "rayon",
+ "smallvec",
 ]
 
 [[package]]
@@ -164,6 +167,7 @@ dependencies = [
  "nemochonk-cuda",
  "nemochonk-model",
  "rayon",
+ "smallvec",
 ]
 
 [[package]]
@@ -287,6 +291,12 @@ dependencies = [
  "serde_core",
  "zmij",
 ]
+
+[[package]]
+name = "smallvec"
+version = "1.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "syn"

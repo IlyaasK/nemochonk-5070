@@ -19,7 +19,8 @@ use nemochonk_model::config::ExpertFormat;
 use nemochonk_store::cpu_lane::ExpertLayout;
 use nemochonk_store::{expert_forward, ExpertState, ExpertStore};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use smallvec::SmallVec;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,7 @@ pub enum LogitsMode {
     AllRows,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct LookTarget {
     moe_idx: usize,
     read_logit: u64,
@@ -242,10 +243,14 @@ impl LayerPins {
     }
 }
 
+// Inline the full GPU decode block; larger hybrid CPU batches may spill.
+type Routes<T> = SmallVec<[T; 8 * TOPK]>;
+type Targets = SmallVec<[LookTarget; 1]>;
+
 struct PendingMoe {
-    cold: Vec<(u32, Option<u64>)>,
+    cold: Routes<(u32, Option<u64>)>,
     layer: usize,
-    look_targets: Vec<LookTarget>,
+    look_targets: Targets,
     look_rows: usize,
     cpu_lane: bool,
     gpu_counts: Vec<usize>,
@@ -253,16 +258,16 @@ struct PendingMoe {
     cpu_pins: Vec<(u8, u32)>,
     // GPU split path: pure VRAM-hot entries run before NVMe waits; RAM/NVMe
     // staged entries run after the DMA event. Compact per-token arrays.
-    ram_copies: Vec<(u64, usize, u32)>,
-    hot_counts: Vec<usize>,
-    cold_counts: Vec<usize>,
-    hot_off: Vec<usize>,
-    cold_off: Vec<usize>,
-    hot_rec: Vec<u64>,
-    cold_rec: Vec<u64>,
-    full_rec: Vec<u64>,
-    full_h: Vec<u64>,
-    full_w: Vec<f32>,
+    ram_copies: Routes<(u64, usize, u32)>,
+    hot_counts: [usize; 8],
+    cold_counts: [usize; 8],
+    hot_off: [usize; 8],
+    cold_off: [usize; 8],
+    hot_rec: Routes<u64>,
+    cold_rec: Routes<u64>,
+    full_rec: Routes<u64>,
+    full_h: Routes<u64>,
+    full_w: Routes<f32>,
 }
 
 pub struct ForwardCtx<'a> {
@@ -310,8 +315,9 @@ fn mapped_dev(buf: &PinnedBuf) -> EResult<u64> {
         .ok_or_else(|| "pinned router buffer is not device-mapped".into())
 }
 
-fn read_host_i32(buf: &PinnedBuf, n: usize) -> EResult<Vec<i32>> {
-    read_host_i32_at(buf, 0, n)
+fn read_host_i32(buf: &PinnedBuf, n: usize) -> EResult<Routes<i32>> {
+    let bytes = buf.as_slice().get(..n * 4).ok_or("router ID overflow")?;
+    Ok(bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect())
 }
 
 fn read_host_i32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Vec<i32>> {
@@ -329,8 +335,9 @@ fn read_host_i32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Ve
     Ok(out)
 }
 
-fn read_host_f32(buf: &PinnedBuf, n: usize) -> EResult<Vec<f32>> {
-    read_host_f32_at(buf, 0, n)
+fn read_host_f32(buf: &PinnedBuf, n: usize) -> EResult<Routes<f32>> {
+    let bytes = buf.as_slice().get(..n * 4).ok_or("router weight overflow")?;
+    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
 }
 
 fn read_host_f32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Vec<f32>> {
@@ -410,12 +417,12 @@ impl<'a> ForwardCtx<'a> {
         self.staging.uploads.upload_f32s(gpu, dst, v, &gpu.compute)
     }
 
-    fn future_targets(&self, current_block: usize) -> Vec<LookTarget> {
+    fn future_targets(&self, current_block: usize) -> Targets {
         if !self.prefetch_ahead || self.prefetch_cap == 0 || self.prefetch_depth == 0 {
-            return Vec::new();
+            return Targets::new();
         }
         let depth = self.prefetch_depth.min(1);
-        let mut out = Vec::with_capacity(depth);
+        let mut out = Targets::new();
         for b in self.weights.blocks.iter().skip(current_block + 1) {
             if out.len() >= depth {
                 break;
@@ -440,7 +447,7 @@ impl<'a> ForwardCtx<'a> {
         ids_h: &[i32],
         weights_h: &[f32],
     ) -> EResult<PendingMoe> {
-        let ids_u32: Vec<u32> = ids_h.iter().map(|&e| e as u32).collect();
+        let ids_u32: Routes<u32> = ids_h.iter().map(|&e| e as u32).collect();
         for &e in ids_h {
             if e < 0 || e as usize >= 512 {
                 return Err(format!("router produced invalid expert id {e}").into());
@@ -482,21 +489,19 @@ impl<'a> ForwardCtx<'a> {
         let transient_capacity = pf_stage_slots + h_rot_extra_slots;
         let allow_total_hot = !self.ram_only;
         let mut transient_next = 0usize;
-        let mut full_rec = vec![0u64; rows * TOPK];
-        let mut full_h = vec![0u64; rows * TOPK];
-        let mut full_w = vec![0f32; rows * TOPK];
-        let mut cold: Vec<(u32, Option<u64>)> = Vec::new();
-        let mut cold_seen: HashSet<u32> = HashSet::new();
-        let mut ram_copies: Vec<(u64, usize, u32)> = Vec::new();
-        let mut ram_seen: HashSet<(u8, u32)> = HashSet::new();
-        // Experts first seen as a miss in this block (destination slot held in
-        // either HotCache or the transient `pf_stage` decode arena).
-        let mut staged_experts: HashMap<usize, u64> = HashMap::new();
-        let mut lfu_noted: HashSet<usize> = HashSet::new();
-        let mut hot_counts = vec![0usize; rows];
-        let mut cold_counts = vec![0usize; rows];
-        let mut hot_rec = Vec::new();
-        let mut cold_rec = Vec::new();
+        let mut full_rec = Routes::from_elem(0u64, rows * TOPK);
+        let mut full_h = Routes::from_elem(0u64, rows * TOPK);
+        let mut full_w = Routes::from_elem(0f32, rows * TOPK);
+        let mut cold = Routes::new();
+        let mut ram_copies = Routes::new();
+        // Nonzero device addresses identify every staged miss, including
+        // admissions. A RAM slot has exactly one owner, so this also dedups DMA.
+        let mut staged_experts = [0u64; 512];
+        let mut lfu_noted = [false; 512];
+        let mut hot_counts = [0usize; 8];
+        let mut cold_counts = [0usize; 8];
+        let mut hot_rec = Routes::new();
+        let mut cold_rec = Routes::new();
 
         for idx in 0..rows * TOPK {
             let m = idx / TOPK;
@@ -505,13 +510,15 @@ impl<'a> ForwardCtx<'a> {
             let weight = weights_h[idx];
             self.stats.requests += 1;
             // Count one LFU access per unique (layer, expert) per decode block.
-            if lfu_noted.insert(e) {
+            if !lfu_noted[e] {
+                lfu_noted[e] = true;
                 self.hot.bump_lfu(moe_idx, e);
             }
             // An expert first seen in this block as RAM/NVMe is staged by DMA
             // (or transient pf_stage); later tokens referencing it must stay in
             // the cold group even if admission inserted it into HotCache.
-            if let Some(&dest) = staged_experts.get(&e) {
+            let dest = staged_experts[e];
+            if dest != 0 {
                 let st = self.store.state(moe_idx, e);
                 if self.ram_only && !matches!(st, ExpertState::Ram(_)) {
                     return Err(format!(
@@ -573,16 +580,17 @@ impl<'a> ForwardCtx<'a> {
                 let slot = self.hot.reserve(moe_idx, e)?;
                 self.hot.slot_ptr(moe_idx, slot)
             };
-            staged_experts.insert(e, dest);
+            staged_experts[e] = dest;
             match st {
                 ExpertState::Ram(ram_slot) => {
                     if !self.store.pin_ram_slot(class, ram_slot)? {
                         return Err("failed to pin resident RAM slot".into());
                     }
-                    if ram_seen.insert((class as u8, ram_slot)) {
-                        ram_copies.push((dest, class, ram_slot));
-                        self.stats.dma_bytes += rec_len as u64;
+                    if self.prof.stage() == crate::profiler::Stage::Decode {
+                        self.store.note_decode(moe_idx, e);
                     }
+                    ram_copies.push((dest, class, ram_slot));
+                    self.stats.dma_bytes += rec_len as u64;
                     self.stats.ram_hits += 1;
                     let pos = cold_counts[m];
                     cold_counts[m] += 1;
@@ -593,9 +601,7 @@ impl<'a> ForwardCtx<'a> {
                     cold_rec.push(dest);
                 }
                 ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
-                    if cold_seen.insert(e_i as u32) {
-                        cold.push((e_i as u32, Some(dest)));
-                    }
+                    cold.push((e_i as u32, Some(dest)));
                     self.stats.nvme_misses += 1;
                     let pos = cold_counts[m];
                     cold_counts[m] += 1;
@@ -613,8 +619,8 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
         }
-        let mut hot_off = vec![0usize; rows];
-        let mut cold_off = vec![0usize; rows];
+        let mut hot_off = [0usize; 8];
+        let mut cold_off = [0usize; 8];
         let mut acc = 0usize;
         for m in 0..rows {
             hot_off[m] = acc;
@@ -628,10 +634,10 @@ impl<'a> ForwardCtx<'a> {
         Ok(PendingMoe {
             cold,
             layer: moe_idx,
-            look_targets: Vec::new(),
+            look_targets: Targets::new(),
             look_rows: rows,
             cpu_lane: false,
-            gpu_counts: vec![0usize; rows],
+            gpu_counts: Vec::new(),
             cpu_per_token: Vec::new(),
             cpu_pins: Vec::new(),
             ram_copies,
@@ -662,7 +668,7 @@ impl<'a> ForwardCtx<'a> {
         let mut h_addrs = vec![0u64; rows * TOPK];
         let mut gpu_weights = vec![0f32; rows * TOPK];
         let h_rot_base = self.p(self.scratch.layout.moe_h_rot);
-        let mut cold: Vec<(u32, Option<u64>)> = Vec::new();
+        let mut cold = Routes::new();
         let mut cold_seen: HashSet<u32> = HashSet::new();
         let mut gpu_counts = vec![0usize; rows];
         let mut cpu_per_token: Vec<Vec<CpuEntry>> = (0..rows).map(|_| Vec::new()).collect();
@@ -724,22 +730,22 @@ impl<'a> ForwardCtx<'a> {
         Ok(PendingMoe {
             cold,
             layer: moe_idx,
-            look_targets: Vec::new(),
+            look_targets: Targets::new(),
             look_rows: rows,
             cpu_lane: true,
             gpu_counts,
             cpu_per_token,
             cpu_pins,
-            ram_copies: Vec::new(),
-            hot_counts: vec![0; rows],
-            cold_counts: vec![0; rows],
-            hot_off: vec![0; rows],
-            cold_off: vec![0; rows],
-            hot_rec: Vec::new(),
-            cold_rec: Vec::new(),
-            full_rec: Vec::new(),
-            full_h: Vec::new(),
-            full_w: Vec::new(),
+            ram_copies: Routes::new(),
+            hot_counts: [0; 8],
+            cold_counts: [0; 8],
+            hot_off: [0; 8],
+            cold_off: [0; 8],
+            hot_rec: Routes::new(),
+            cold_rec: Routes::new(),
+            full_rec: Routes::new(),
+            full_h: Routes::new(),
+            full_w: Routes::new(),
         })
     }
 
@@ -779,7 +785,7 @@ impl<'a> ForwardCtx<'a> {
         }
         let qd = self.store.io_queue_depth();
         if self.store.pending_nvme() < qd {
-            let to_resubmit: Vec<u32> = remaining
+            let to_resubmit: Routes<u32> = remaining
                 .iter()
                 .filter(|(e, _)| {
                     matches!(
@@ -814,13 +820,18 @@ impl<'a> ForwardCtx<'a> {
             if guard > 200_000 {
                 return Err("NVMe cold wait exceeded iteration limit".into());
             }
-            let mut next = Vec::with_capacity(remaining.len());
+            let mut next = Routes::with_capacity(remaining.len());
             for (e, dest) in remaining {
                 match self.store.state(pending.layer, e as usize) {
                     ExpertState::Ram(ram_slot) => match dest {
                         Some(slot_ptr) => {
                             if !self.store.pin_ram_slot(class, ram_slot)? {
                                 return Err("failed to pin RAM slot for DMA copy".into());
+                            }
+                            // Count even repeated misses evicted between decode
+                            // steps, once the incoming record owns a real slot.
+                            if self.prof.stage() == crate::profiler::Stage::Decode {
+                                self.store.note_decode(pending.layer, e as usize);
                             }
                             self.pins.add(class, ram_slot);
                             let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
@@ -917,24 +928,24 @@ impl<'a> ForwardCtx<'a> {
         if let Some(target) = pending.look_targets.first() {
             let ids = read_host_i32(&self.look_host_ids[0], rows * TOPK)?;
             let ws = read_host_f32(&self.look_host_weights[0], rows * TOPK)?;
-            let mut seen = HashSet::new();
-            let mut candidates: Vec<(f32, u32)> = Vec::new();
+            let mut seen = [false; 512];
+            let mut candidates = Routes::new();
             for i in 0..rows * TOPK {
                 let e = ids[i];
                 if e < 0 || e as usize >= 512 {
                     return Err("lookahead router produced invalid expert id".into());
                 }
                 let eu = e as usize;
-                if seen.insert(eu)
+                if !std::mem::replace(&mut seen[eu], true)
                     && matches!(self.store.state(target.moe_idx, eu), ExpertState::NvmeOnly)
                 {
                     candidates.push((ws[i], e as u32));
                 }
             }
-            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             candidates.truncate(self.prefetch_cap);
             if !candidates.is_empty() && self.store.pending_nvme() < self.store.io_queue_depth() {
-                let cold: Vec<u32> = candidates.into_iter().map(|(_, e)| e).collect();
+                let cold: Routes<u32> = candidates.into_iter().map(|(_, e)| e).collect();
                 let _ = self.store.submit_prefetch(target.moe_idx, &cold)?;
             }
         }
@@ -970,13 +981,13 @@ impl<'a> ForwardCtx<'a> {
         // QD-batched io_uring wave BEFORE any attention/shared work is queued
         // and before RAM DMA/array uploads happen.
         if !pending.cold.is_empty() {
-            let ids: Vec<u32> = pending.cold.iter().map(|(e, _)| *e).collect();
+            let ids: Routes<u32> = pending.cold.iter().map(|(e, _)| *e).collect();
             let _ = self.store.submit_prefetch(moe_idx, &ids)?;
         }
         if !pending.cpu_lane {
             self.finalize_gpu_moe(&mut pending)?;
         }
-        pending.look_targets = targets.to_vec();
+        pending.look_targets.extend_from_slice(targets);
         pending.look_rows = rows;
         if let Some(t) = t_prep {
             self.prof.add(Phase::HostPrep, t.elapsed());
@@ -1093,35 +1104,51 @@ impl<'a> ForwardCtx<'a> {
                 )?;
             }
         } else {
-            // Batched multi-query indexer: one pass over the FP8 K cache per
-            // DSA_BATCH queries, bit-identical to the one-row score kernel.
+            use crate::scratch::DSA_BATCH;
             let total_keys = pos0 + rows;
+            let batch = self.scratch.indexer_batch(rows, total_keys);
+            let (scores_base, topk_base) = if batch > DSA_BATCH {
+                (self.p(lay.pf_stage), self.p(lay.moe_h_rot))
+            } else {
+                (self.p(lay.dsa_scores_b), self.p(lay.dsa_topk_b))
+            };
             let mut q_off = 0usize;
             while q_off < rows {
-                let qn = (rows - q_off).min(crate::scratch::DSA_BATCH);
+                let qn = (rows - q_off).min(batch);
                 let base = pos0 + q_off;
                 let stride = base + qn;
                 let q_idx_ptr = self.p(lay.dsa_qidx) + (q_off * 512 * 2) as u64;
                 let w_h_ptr = self.p(lay.dsa_idx_wp) + (q_off * 4 * 2) as u64;
-                let scores_base = self.p(lay.dsa_scores_b);
                 self.gpu.dsa_indexer_scores_batched(
                     q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base,
                 )?;
                 let needs_topk = base + qn > 2048;
                 if needs_topk {
                     self.gpu.dsa_indexer_topk2048_batched(
-                        scores_base, stride, base, qn, 2048, self.p(lay.dsa_topk_b),
+                        scores_base, stride, base, qn, 2048, topk_base,
                     )?;
                 }
-                let q_ptr = self.p(lay.dsa_q) + (q_off * 4096 * 2) as u64;
-                let out_ptr = self.p(lay.dsa_attn) + (q_off * 4096 * 2) as u64;
-                let idx_ptr = if needs_topk { self.p(lay.dsa_topk_b) } else { 0 };
-                let splits = if qn <= 4 { 48 } else { 12 };
-                self.gpu.dsa_mqa_attn_nvfp4_batched(
-                    q_ptr, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr,
-                    base, qn, splits, out_ptr, self.p(lay.dsa_partials_b),
-                )?;
+                // Partials hold 192 query/split pairs, not a full score tile.
+                for i in (0..qn).step_by(DSA_BATCH) {
+                    let n = (qn - i).min(DSA_BATCH);
+                    let offset = ((q_off + i) * 4096 * 2) as u64;
+                    let idx = if base + i + n > 2048 {
+                        topk_base + (i * 2048 * 4) as u64
+                    } else { 0 };
+                    self.gpu.dsa_mqa_attn_nvfp4_batched(
+                        self.p(lay.dsa_q) + offset, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx,
+                        base + i, n, if n <= 4 { 48 } else { 12 },
+                        self.p(lay.dsa_attn) + offset, self.p(lay.dsa_partials_b),
+                    )?;
+                }
                 q_off += qn;
+            }
+            if batch > DSA_BATCH {
+                // The DMA stream can start staging this same block's MoE
+                // before its dense trunk finishes. Fence both halves.
+                for done in self.stage_compute_done {
+                    done.record(&self.gpu.compute)?;
+                }
             }
         }
         self.int8_linear_opt(
@@ -3078,7 +3105,7 @@ impl<'a> ForwardCtx<'a> {
             let mut pending_opt: Option<PendingMoe> = None;
             let mut prefill_done = false;
             let mut moe_idx_opt: Option<usize> = None;
-            let mut targets_saved: Vec<LookTarget> = Vec::new();
+            let mut targets_saved = Targets::new();
             // ---- router / wide-read phase ----
             let r_start = if self.prof.enabled {
                 self.timers.begin(&self.gpu.compute)
@@ -3361,8 +3388,8 @@ impl<'a> ForwardCtx<'a> {
             self.router_event.synchronize()?;
             let ids_h = read_host_i32(self.router_host_ids, TOPK)?;
             let weights_h = read_host_f32(self.router_host_weights, TOPK)?;
-            let mut rec_addrs = vec![0u64; TOPK];
-            let mut h_addrs = vec![0u64; TOPK];
+            let mut rec_addrs = [0u64; TOPK];
+            let mut h_addrs = [0u64; TOPK];
             let hrot = self.p(lay.moe_h_rot);
             for idx in 0..TOPK {
                 let e = ids_h[idx];
@@ -3422,8 +3449,8 @@ impl<'a> ForwardCtx<'a> {
         self.router_event.synchronize()?;
         let ids_h = read_host_i32(self.router_host_ids, rows * TOPK)?;
         let weights_h = read_host_f32(self.router_host_weights, rows * TOPK)?;
-        let mut rec_addrs = vec![0u64; rows * TOPK];
-        let mut h_addrs = vec![0u64; rows * TOPK];
+        let mut rec_addrs = Routes::from_elem(0u64, rows * TOPK);
+        let mut h_addrs = Routes::from_elem(0u64, rows * TOPK);
         let hrot = self.p(lay.moe_h_rot);
         for idx in 0..rows * TOPK {
             let e = ids_h[idx];
@@ -3460,7 +3487,7 @@ impl<'a> ForwardCtx<'a> {
         let z_slots = self.p(lay.moe_z_out);
         for base in (0..rows).step_by(16) {
             let cr = (rows - base).min(16);
-            let mut chunk_h = Vec::with_capacity(cr * TOPK);
+            let mut chunk_h = SmallVec::<[u64; 16 * TOPK]>::new();
             for idx in 0..cr * TOPK {
                 chunk_h.push(hrot + (idx * HIDDEN * 4) as u64);
             }

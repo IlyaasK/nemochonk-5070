@@ -39,6 +39,56 @@ pub use nemochonk_tokenizer::{
     ChatMessage as TokenizerChatMessage, ReasoningEffort as TokenizerReasoningEffort,
 };
 
+// Affinity is per calling thread. Restore the caller's mask after inference
+// (in particular, do not constrain threads subsequently spawned by a server).
+struct InferenceAffinity(libc::cpu_set_t);
+
+impl InferenceAffinity {
+    fn enter() -> Option<Self> {
+        static FAST: std::sync::LazyLock<Vec<usize>> = std::sync::LazyLock::new(|| {
+            let mut freqs = Vec::new();
+            if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(id) = name.to_str().and_then(|s| s.strip_prefix("cpu"))
+                        .and_then(|s| s.parse::<usize>().ok()) else { continue };
+                    let path = entry.path().join("cpufreq/cpuinfo_max_freq");
+                    if let Some(khz) = std::fs::read_to_string(path).ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        freqs.push((id, khz));
+                    }
+                }
+            }
+            let peak = freqs.iter().map(|&(_, f)| f).max().unwrap_or(0);
+            freqs.into_iter().filter(|&(_, f)| f * 100 >= peak * 95)
+                .map(|(id, _)| id).collect()
+        });
+        if FAST.is_empty() { return None; }
+        unsafe {
+            let mut old: libc::cpu_set_t = std::mem::zeroed();
+            let mut mask: libc::cpu_set_t = std::mem::zeroed();
+            let size = std::mem::size_of_val(&old);
+            if libc::sched_getaffinity(0, size, &mut old) != 0 { return None; }
+            for &id in FAST.iter() {
+                if id < libc::CPU_SETSIZE as usize && libc::CPU_ISSET(id, &old) {
+                    libc::CPU_SET(id, &mut mask);
+                }
+            }
+            if libc::CPU_COUNT(&mask) == 0 || libc::sched_setaffinity(0, size, &mask) != 0 {
+                return None;
+            }
+            Some(Self(old))
+        }
+    }
+}
+
+impl Drop for InferenceAffinity {
+    fn drop(&mut self) {
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&self.0), &self.0); }
+    }
+}
+
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 // Independent RNG key tag for stochastic MTP draft sampling (seed ^ DRAFT_TAG);
@@ -415,6 +465,7 @@ fn prewarm_store(
     hot: &mut HotCache,
     profile: &HotProfile,
     ram_only: bool,
+    max_routed_rows: usize,
 ) -> EResult<(usize, usize)> {
     let layers = 28usize;
     let mut by_class: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
@@ -515,10 +566,14 @@ fn prewarm_store(
         let ram_slots = store.ledger().ram_slots(class);
         let hot_count = hot_counts[class];
         let rest = &ranked[hot_count..];
-        let ram_count = if ram_only {
-            rest.len()
+        // Two DMA buffers plus current and two lookahead waves. Decode
+        // may also need 8 * TOPK distinct records before releasing pins.
+        let streaming = !ram_only && ranked.len() > ram_slots;
+        let ram_count = if streaming {
+            let reserve = (5 * scratch::PREFILL_WAVE_SLOTS).max(max_routed_rows * TOPK);
+            rest.len().min(ram_slots.saturating_sub(reserve))
         } else {
-            ram_slots.min(rest.len())
+            rest.len()
         };
         if ram_only && ram_count > ram_slots {
             return Err(format!(
@@ -526,17 +581,12 @@ fn prewarm_store(
             )
             .into());
         }
-        if ram_count == 0 {
-            continue;
+        if ram_count != 0 {
+            fetch_experts_to_ram(store, &rest[..ram_count])?;
+            total_ram += ram_count;
         }
-        // Flat-EMA winner (Variant A): prewarmed residents start at EMA 0;
-        // selecting the top set by profile is sufficient, and avoiding
-        // seeded/undecayed-EMA lock-in preserves cross-layer reuse during
-        // long prefill (121 GB NVMe vs 242 GB with seeded weighted EMA).
-        let batch_cap = ram_slots.max(1);
-        for batch in rest[..ram_count].chunks(batch_cap) {
-            fetch_experts_to_ram(store, batch)?;
-            total_ram += batch.len();
+        if streaming {
+            store.reserve_streaming(class, &rest[..ram_count]);
         }
         if ram_only {
             for &(layer, expert) in ranked {
@@ -639,9 +689,9 @@ impl Engine {
         let snap_b = if config.mtp { state::snapshot_bytes() } else { 0 };
         let mtp_b = if config.mtp { 512 * MTP_RECORD_SIZE } else { 0 };
         let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
-        // Keep >1.4 GiB free after startup so transient desktop/display VRAM
-        // growth cannot push the live free-VRAM floor below 1 GiB.
-        let reserve = (1.45 * (GIB as f64)) as usize;
+        // Graph instantiation happens after hot-slab sizing.
+        let graph_margin = if config.cuda_graphs { 48 * MIB } else { 0 };
+        let reserve = (1.45 * GIB as f64) as usize + graph_margin as usize;
         let (free_now, _total) = cuda::mem_get_info()?;
         if free_now < fixed_total + reserve + (64 * MIB) as usize {
             return Err(format!(
@@ -769,7 +819,7 @@ impl Engine {
             }
             if !issues.is_empty() {
                 return Err(format!(
-                    "--ram-only capacity insufficient: {} [host MemAvailable before pinning {:.3} GiB; the 4.5 GiB desktop safety floor caps pinned RAM at {:.3} GiB, current pinned RAM budget {:.3} GiB; use a smaller REAP keep set or raise --ram-gb within the floor]",
+                    "--ram-only capacity insufficient: {} [host MemAvailable before pinning {:.3} GiB; the desktop safety floor caps pinned RAM at {:.3} GiB, current pinned RAM budget {:.3} GiB; use a smaller REAP keep set or raise --ram-gb within the floor]",
                     issues.join("; "),
                     avail as f64 / GIB as f64,
                     ram_room as f64 / GIB as f64,
@@ -803,8 +853,13 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| HotProfile::default_path(&model_dir));
         let hot_profile = HotProfile::load(&profile_path);
-        let (prewarm_ram, prewarm_hot) =
-            prewarm_store(&gpu, &mut store, &mut hot, &hot_profile, config.ram_only)?;
+        let (prewarm_ram, prewarm_hot) = {
+            let _affinity = InferenceAffinity::enter();
+            prewarm_store(
+                &gpu, &mut store, &mut hot, &hot_profile, config.ram_only,
+                if config.cpu_lane { effective_chunk } else { 8 },
+            )?
+        };
         let avail_after_prewarm = cuda::mem_available_bytes()?;
         if avail_after_prewarm < 4 * GIB {
             return Err(format!(
@@ -905,6 +960,10 @@ impl Engine {
                 engine.config.mtp,
             )?;
             engine.graphs = gs;
+        }
+        if engine.config.cpu_lane {
+            // Initialize the global worker pool before narrowing this thread.
+            rayon::current_num_threads();
         }
         Ok(engine)
     }
@@ -1034,6 +1093,7 @@ impl Engine {
         if prompt_ids.len() > self.config.ctx {
             return Err("prefill prompt exceeds context capacity".into());
         }
+        let _affinity = InferenceAffinity::enter();
         self.reset_sequence()?;
         self.prof.set_stage(Stage::Prefill);
         let lay = self.scratch.layout;
@@ -1088,6 +1148,7 @@ impl Engine {
     fn reset_sequence(&mut self) -> EResult<()> {
         self.gpu.make_current()?;
         self.pins.release(&mut self.store, true)?;
+        self.store.set_decoding(false);
         let zeros = vec![0u8; self.states.state_len_bytes()];
         self.gpu.h2d(
             self.states.raw_state().ptr() as u64,
@@ -1554,6 +1615,7 @@ impl Engine {
         if prompt_ids.len() > self.config.ctx {
             return Err("prompt exceeds context capacity".into());
         }
+        let _affinity = InferenceAffinity::enter();
         let t_all = Instant::now();
         if opts.max_tokens == 0 {
             let decode_tokens = 0usize;
@@ -1704,6 +1766,7 @@ impl Engine {
 
         // ---------------- Decode ----------------
         self.prof.set_stage(Stage::Decode);
+        self.store.set_decoding(true);
         let t_decode = Instant::now();
         if !stop {
             if use_mtp {
@@ -2001,6 +2064,54 @@ mod tests {
     use std::sync::Mutex;
 
     static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn large_indexer_tiles_select_each_causal_self_and_bound_mqa_scratch() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new().unwrap();
+        let scratch = Scratch::alloc(512, 87244, 1).unwrap();
+        let lay = scratch.layout;
+        let cache = cuda::DeviceBuf::alloc(87244 * 132).unwrap();
+        gpu.zero_f32(cache.ptr(), cache.len() / 4).unwrap();
+        for (off, width) in [(lay.dsa_qidx, 512), (lay.dsa_idx_wp, 4), (lay.dsa_q, 4096)] {
+            gpu.zero_f32(scratch.p(off), 512 * width / 2).unwrap();
+        }
+        assert_eq!(scratch.indexer_batch(16, 32768), 16);
+        assert_eq!(scratch.indexer_batch(512, 600_000), 16);
+        for (keys, expected) in [(32768, 512), (87244, 208)] {
+            let n = scratch.indexer_batch(512, keys);
+            assert_eq!(n, expected);
+            let base = keys - n;
+            let scores = scratch.p(lay.pf_stage);
+            let topk = scratch.p(lay.moe_h_rot);
+            gpu.dsa_indexer_scores_batched(
+                scratch.p(lay.dsa_qidx), scratch.p(lay.dsa_idx_wp), cache.ptr(),
+                keys, base, n, keys, scores,
+            ).unwrap();
+            gpu.dsa_indexer_topk2048_batched(scores, keys, base, n, 2048, topk).unwrap();
+            let mut indices = vec![0u8; n * 2048 * 4];
+            gpu.d2h(&mut indices, topk, &gpu.compute).unwrap();
+            // All cache bytes are zero. Reuse the same backing for K, V and
+            // scales, and check the last wave against a poisoned output.
+            let q = scratch.p(lay.dsa_q);
+            let out = scratch.p(lay.dsa_attn);
+            let mut result = vec![0xff; 16 * 4096 * 2];
+            gpu.h2d(out, &result, &gpu.compute).unwrap();
+            let p = cache.ptr();
+            gpu.dsa_mqa_attn_nvfp4_batched(
+                q, p, p, p, p, topk + ((n - 16) * 2048 * 4) as u64, keys - 16,
+                16, 12, out, scratch.p(lay.dsa_partials_b),
+            ).unwrap();
+            gpu.d2h(&mut result, out, &gpu.compute).unwrap();
+            gpu.compute.synchronize().unwrap();
+            assert!(result.iter().all(|&b| b == 0));
+            for (i, row) in indices.chunks_exact(2048 * 4).enumerate() {
+                let max = row.chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).max();
+                assert_eq!(max, Some(base + i));
+            }
+        }
+    }
 
     #[test]
     fn router_select_from_logits_matches_rank_order_and_weights() {

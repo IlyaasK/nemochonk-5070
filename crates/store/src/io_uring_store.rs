@@ -254,11 +254,12 @@ impl IoUringFile {
                 "submit_reads requires registered buffers".into(),
             ));
         }
-        let mut offsets = Vec::with_capacity(reads.len());
-        let mut lens = Vec::with_capacity(reads.len());
-        let mut addrs = Vec::with_capacity(reads.len());
-        let mut idxs = Vec::with_capacity(reads.len());
-        let mut uds = Vec::with_capacity(reads.len());
+        use smallvec::SmallVec;
+        let mut offsets = SmallVec::<[u64; 80]>::with_capacity(reads.len());
+        let mut lens = SmallVec::<[u32; 80]>::with_capacity(reads.len());
+        let mut addrs = SmallVec::<[u64; 80]>::with_capacity(reads.len());
+        let mut idxs = SmallVec::<[u32; 80]>::with_capacity(reads.len());
+        let mut uds = SmallVec::<[u64; 80]>::with_capacity(reads.len());
         for r in reads {
             let reg = self.buffers.get(r.dst_buf_idx as usize).ok_or_else(|| {
                 StoreError::Invalid(format!(

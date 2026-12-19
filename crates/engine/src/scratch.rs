@@ -310,6 +310,17 @@ pub struct Scratch {
 }
 
 impl Scratch {
+    /// Borrow only whole tensor-core tiles; the final launch may be shorter.
+    pub(crate) fn indexer_batch(&self, rows: usize, keys: usize) -> usize {
+        if rows <= DSA_BATCH {
+            return DSA_BATCH;
+        }
+        let h_bytes = self.m_cap * TOPK * HIDDEN * 2;
+        let cap = (PREFILL_STAGE_BYTES / (keys * 4))
+            .min(h_bytes / (2048 * 4)).min(512) & !15;
+        if cap >= 32 { cap } else { DSA_BATCH }
+    }
+
     pub fn alloc(m_cap: usize, ctx: usize, group_chunks: usize) -> EResult<Scratch> {
         let layout = ScratchLayout::new(m_cap, ctx, group_chunks);
         let buf = cuda::DeviceBuf::alloc(layout.total)?;

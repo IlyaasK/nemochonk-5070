@@ -15,13 +15,19 @@ nchk_ring_t *nchk_uring_new(unsigned entries) {
     if (entries == 0) entries = 1;
     nchk_ring_t *r = (nchk_ring_t *)calloc(1, sizeof(*r));
     if (!r) return NULL;
-    // Prefer single-issuer + cooperative taskrun setup (lower submission/wake
-    // overhead); gracefully fall back to legacy flags if the kernel rejects it.
-    struct io_uring_params p;
-    memset(&p, 0, sizeof(p));
-    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
-    int rc = io_uring_queue_init_params(entries, &r->ring, &p);
-    if (rc < 0) {
+    struct io_uring_params p = {0};
+    int rc = -EINVAL;
+#ifdef IORING_SETUP_DEFER_TASKRUN
+    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
+              IORING_SETUP_TASKRUN_FLAG;
+    rc = io_uring_queue_init_params(entries, &r->ring, &p);
+#endif
+    if (rc == -EINVAL) {
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+        rc = io_uring_queue_init_params(entries, &r->ring, &p);
+    }
+    if (rc == -EINVAL) {
         rc = io_uring_queue_init(entries, &r->ring, 0);
     }
     if (rc < 0) {
@@ -153,6 +159,14 @@ int nchk_uring_peek_cqe(nchk_ring_t *r, uint64_t *user_data, int32_t *res) {
 int nchk_uring_drain_cqes(nchk_ring_t *r, uint64_t *out_ud, int32_t *out_res,
                           unsigned max_n) {
     if (!r) return -EINVAL;
+#ifdef IORING_SQ_TASKRUN
+    // Unlike wait_cqe, the raw CQ iteration below never enters the kernel.
+    if (io_uring_cq_ready(&r->ring) == 0 &&
+        (__atomic_load_n(r->ring.sq.kflags, __ATOMIC_ACQUIRE) & IORING_SQ_TASKRUN)) {
+        int rc = io_uring_get_events(&r->ring);
+        if (rc < 0) return rc;
+    }
+#endif
     unsigned n = 0;
     unsigned head;
     struct io_uring_cqe *cqe;

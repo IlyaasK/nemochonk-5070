@@ -1296,7 +1296,7 @@ impl Gpu {
         topk: usize,
         out_indices: u64,
     ) -> EResult<()> {
-        if !(1..=16).contains(&queries) || !(1..=2048).contains(&topk)
+        if !(1..=512).contains(&queries) || !(1..=2048).contains(&topk)
             || stride > i32::MAX as usize || pos0.checked_add(queries).is_none_or(|n| n > stride)
         {
             return Err("invalid DSA top-k batch".into());
@@ -1332,7 +1332,7 @@ impl Gpu {
         partials: u64,
     ) -> EResult<()> {
         if !(1..=16).contains(&queries) || !(1..=48).contains(&splits)
-            || queries * splits > 256 || pos0 >= i32::MAX as usize / 32
+            || queries * splits > crate::scratch::DSA_BATCH * 12 || pos0 >= i32::MAX as usize / 32
             || (pos0 + queries > 2048 && indices == 0)
         {
             return Err("invalid DSA MQA batch".into());

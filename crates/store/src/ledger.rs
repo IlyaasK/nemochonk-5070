@@ -88,6 +88,13 @@ pub struct ExpertLedger {
     states: Vec<ExpertState>,
     ram_owner: [Vec<Option<usize>>; NUM_CLASSES],
     ram_free: [Vec<u32>; NUM_CLASSES],
+    probation: [Vec<u32>; NUM_CLASSES],
+    probation_index: [Vec<usize>; NUM_CLASSES],
+    scan_slots: [usize; NUM_CLASSES],
+    decoding: bool,
+    hand: [usize; NUM_CLASSES],
+    victim_start: [usize; NUM_CLASSES],
+    decode_hits: Vec<u16>,
     ram_pinned: [Vec<bool>; NUM_CLASSES],
     vram_owner: [Vec<Option<usize>>; NUM_CLASSES],
     vram_free: [Vec<u32>; NUM_CLASSES],
@@ -202,6 +209,13 @@ impl ExpertLedger {
             states: vec![ExpertState::NvmeOnly; NUM_EXPERT_IDS],
             ram_owner: owner_ram.try_into().unwrap(),
             ram_free: free_ram.try_into().unwrap(),
+            probation: Default::default(),
+            probation_index: Default::default(),
+            scan_slots: [0; NUM_CLASSES],
+            decoding: false,
+            hand: [0; NUM_CLASSES],
+            victim_start: [0; NUM_CLASSES],
+            decode_hits: vec![0; NUM_EXPERT_IDS],
             ram_pinned: pinned_ram.try_into().unwrap(),
             vram_owner: owner_vram.try_into().unwrap(),
             vram_free: free_vram.try_into().unwrap(),
@@ -315,6 +329,11 @@ impl ExpertLedger {
 
     pub fn step(&mut self) -> u64 {
         self.tick += 1;
+        if self.tick % 8 == 0 {
+            for hits in &mut self.decode_hits {
+                *hits >>= 1;
+            }
+        }
         let decay = self.settings.hotness_decay;
         for v in &mut self.ema {
             *v *= decay;
@@ -378,6 +397,101 @@ impl ExpertLedger {
                 self.record_prefetch_hint(layer, e as usize);
             }
         }
+    }
+
+    /// Freeze the resident set after prewarm. The remaining slots form a
+    /// FIFO for scans, speculative reads and first-touch decode misses.
+    pub(crate) fn reserve_streaming(&mut self, class: usize, tail: &[(usize, usize)]) {
+        let mut slots: Vec<_> = self.ram_free[class].iter().rev().copied().collect();
+        self.scan_slots[class] = slots.len();
+        // Decode needs a longer reuse window than five prefill waves. Only
+        // the least popular prewarm tail joins probation during decode.
+        for &(layer, expert) in tail {
+            if let ExpertState::Ram(slot) = self.state(layer, expert) {
+                debug_assert_eq!(self.class_of_layer(layer), class);
+                slots.push(slot);
+            }
+        }
+        let mut index = vec![usize::MAX; self.ram_slots(class)];
+        for (i, &slot) in slots.iter().enumerate() {
+            index[slot as usize] = i;
+        }
+        self.probation[class] = slots;
+        self.probation_index[class] = index;
+    }
+
+    pub(crate) fn set_decoding(&mut self, decoding: bool) {
+        self.decoding = decoding;
+        self.hand.fill(0);
+    }
+
+    /// Only actual decode demand counts for admission, not prefill or hints.
+    /// Promote in place by exchanging slot roles, never the record bytes.
+    pub(crate) fn note_decode(&mut self, layer: usize, expert: usize) {
+        let class = self.class_of_layer(layer);
+        if self.probation[class].is_empty() {
+            return;
+        }
+        let eid = expert_eid(layer, expert);
+        let hits = self.decode_hits[eid].saturating_add(1);
+        self.decode_hits[eid] = hits;
+        if hits < 2 {
+            return;
+        }
+        let ExpertState::Ram(slot) = self.states[eid] else { return };
+        let index = self.probation_index[class][slot as usize];
+        if index == usize::MAX {
+            return;
+        }
+        let mut best = hits / 2;
+        let mut victim = None;
+        let owners = &self.ram_owner[class];
+        for offset in 0..owners.len() {
+            let s = (self.victim_start[class] + offset) % owners.len();
+            let Some(other) = owners[s] else { continue };
+            let score = self.decode_hits[other];
+            if score >= best || self.ram_pinned[class][s]
+                || !matches!(self.states[other], ExpertState::Ram(_))
+                || self.probation_index[class][s] != usize::MAX
+            {
+                continue;
+            }
+            best = score;
+            victim = Some(s as u32);
+            if best == 0 {
+                break;
+            }
+        }
+        if let Some(s) = victim {
+            self.probation[class][index] = s;
+            self.probation_index[class][slot as usize] = usize::MAX;
+            self.probation_index[class][s as usize] = index;
+            self.victim_start[class] = s as usize + 1;
+        }
+    }
+
+    pub(crate) fn alloc_stream_slot(&mut self, class: usize) -> Option<u32> {
+        if self.decoding {
+            return self.alloc_ram_slot(class, None);
+        }
+        let n = self.scan_slots[class];
+        if n == 0 || !self.ram_free[class].is_empty() {
+            return self.alloc_ram_slot(class, None);
+        }
+        for _ in 0..n {
+            let slot = self.probation[class][self.hand[class]];
+            self.hand[class] = (self.hand[class] + 1) % n;
+            let s = slot as usize;
+            let Some(eid) = self.ram_owner[class][s] else { continue };
+            if self.ram_pinned[class][s] || self.states[eid] != ExpertState::Ram(slot) {
+                continue;
+            }
+            self.states[eid] = ExpertState::NvmeOnly;
+            self.ram_owner[class][s] = None;
+            self.last_change[eid] = self.tick;
+            return Some(slot);
+        }
+        None
     }
 
     /// Allocate a free RAM slot for `class`, evicting the coldest `Ram`

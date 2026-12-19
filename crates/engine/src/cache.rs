@@ -4,7 +4,6 @@
 use crate::ops::{EResult, Gpu};
 use nemochonk_cuda::{DeviceBuf, Event, Stream};
 use nemochonk_store::{ExpertStore, NUM_CLASSES};
-use std::collections::{HashMap, HashSet};
 
 pub const CLASS_ABSVQ: usize = 0;
 pub const CLASS_MXFP4: usize = 1;
@@ -37,10 +36,6 @@ pub struct CacheStats {
     pub nvme_resubmits: u64,
 }
 
-fn key_of(layer: usize, expert: usize) -> u64 {
-    ((layer as u64) << 32) | expert as u64
-}
-
 fn lfu_key_index(layer: usize, expert: usize) -> usize {
     layer * LFU_EXPERTS + expert
 }
@@ -61,8 +56,8 @@ pub struct HotCache {
     bases: [u64; 2],
     slots: [usize; 2],
     layer_class: [u8; 28],
-    map: HashMap<u64, u32>,
-    slot_owner: [Vec<u64>; 2],
+    map: Vec<Option<usize>>,
+    slot_owner: [Vec<usize>; 2],
     slot_tick: [Vec<u64>; 2],
     /// `ram_only` protection: experts loaded into VRAM at prewarm without a
     /// backing RAM copy must never be evicted by runtime RAM->VRAM staging.
@@ -73,7 +68,7 @@ pub struct HotCache {
     lfu: Vec<u16>,
     /// Keys referenced/admitted in the current decode MoE block; never evict
     /// a slot that an in-flight launch in this block still points at.
-    block_active: HashSet<u64>,
+    block_active: Vec<bool>,
     /// Cached lower bound on the lowest non-protected resident LFU score per
     /// class so non-qualifying misses reject in O(1) without scanning slabs.
     class_min: [Option<u16>; 2],
@@ -140,13 +135,13 @@ impl HotCache {
             bases,
             slots,
             layer_class,
-            map: HashMap::with_capacity((slots[0] + slots[1]) * 2),
-            slot_owner: [vec![u64::MAX; slots[0]], vec![u64::MAX; slots[1]]],
+            map: vec![None; LFU_N],
+            slot_owner: [vec![usize::MAX; slots[0]], vec![usize::MAX; slots[1]]],
             slot_tick: [vec![0; slots[0]], vec![0; slots[1]]],
             protected: [vec![false; slots[0]], vec![false; slots[1]]],
             free: [Vec::new(), Vec::new()],
             lfu: vec![0u16; LFU_N],
-            block_active: HashSet::new(),
+            block_active: vec![false; LFU_N],
             class_min: [None, None],
             tick: 0,
         }
@@ -191,17 +186,17 @@ impl HotCache {
     }
 
     pub fn get(&self, layer: usize, expert: usize) -> Option<usize> {
-        self.map.get(&key_of(layer, expert)).map(|&s| s as usize)
+        if layer >= LFU_LAYERS || expert >= LFU_EXPERTS { return None; }
+        self.map[lfu_key_index(layer, expert)]
     }
 
     /// Mark a resident hot expert as non-evictable (used by `--ram-only`
     /// prewarm for experts whose RAM slot was released after H2D).
     pub fn protect(&mut self, layer: usize, expert: usize) -> bool {
         let class = self.class_of_layer(layer);
-        let Some(&slot) = self.map.get(&key_of(layer, expert)) else {
+        let Some(slot) = self.get(layer, expert) else {
             return false;
         };
-        let slot = slot as usize;
         if let Some(p) = self.protected[class].get_mut(slot) {
             *p = true;
             true
@@ -212,9 +207,8 @@ impl HotCache {
 
     pub fn is_protected(&self, layer: usize, expert: usize) -> bool {
         let class = self.class_of_layer(layer);
-        self.map
-            .get(&key_of(layer, expert))
-            .and_then(|&s| self.protected[class].get(s as usize))
+        self.get(layer, expert)
+            .and_then(|s| self.protected[class].get(s))
             .copied()
             .unwrap_or(false)
     }
@@ -281,17 +275,15 @@ impl HotCache {
         let mut overall_min: Option<u16> = None;
         for slot in 0..self.slots[class] {
             let key = self.slot_owner[class][slot];
-            if key == u64::MAX || self.protected[class][slot] {
+            if key == usize::MAX || self.protected[class][slot] {
                 continue;
             }
-            let layer = (key >> 32) as usize;
-            let expert = (key & 0xffff_ffff) as usize;
-            let score = self.lfu_score(layer, expert);
+            let score = self.lfu[key];
             overall_min = Some(match overall_min {
                 None => score,
                 Some(m) => m.min(score),
             });
-            if self.block_active.contains(&key) {
+            if self.block_active[key] {
                 continue;
             }
             let tick = self.slot_tick[class][slot];
@@ -311,13 +303,13 @@ impl HotCache {
 
     /// Start a new decode MoE block; clears the in-block eviction guard set.
     pub fn begin_decode_block(&mut self) {
-        self.block_active.clear();
+        self.block_active.fill(false);
     }
 
     /// Mark a resident key as referenced by the current decode block so a
     /// same-block admission cannot evict a slot whose pointer is already queued.
     pub fn mark_active(&mut self, layer: usize, expert: usize) {
-        self.block_active.insert(key_of(layer, expert));
+        self.block_active[lfu_key_index(layer, expert)] = true;
     }
 
     /// Return slot in the layer's class slab, allocating or evicting LRU.
@@ -325,21 +317,20 @@ impl HotCache {
     /// `try_admit` so 1-hit cold misses never evict prewarmed hot residents.
     pub fn reserve(&mut self, layer: usize, expert: usize) -> EResult<usize> {
         let class = self.class_of_layer(layer);
-        let key = key_of(layer, expert);
-        if let Some(&slot) = self.map.get(&key) {
-            let slot = slot as usize;
+        let key = lfu_key_index(layer, expert);
+        if let Some(slot) = self.map[key] {
             self.touch(class, slot);
             return Ok(slot);
         }
         let slot = if let Some(s) = self.free[class].pop() {
-            self.slot_owner[class][s] = u64::MAX;
+            self.slot_owner[class][s] = usize::MAX;
             s
         } else {
             let mut victim: Option<(u64, usize)> = None;
             for s in 0..self.slots[class] {
-                if self.slot_owner[class][s] == u64::MAX
+                if self.slot_owner[class][s] == usize::MAX
                     || self.protected[class][s]
-                    || self.block_active.contains(&self.slot_owner[class][s])
+                    || self.block_active[self.slot_owner[class][s]]
                 {
                     continue;
                 }
@@ -356,13 +347,13 @@ impl HotCache {
                 return Err(format!("hot cache class {class} has no evictable slot").into());
             };
             let old_key = self.slot_owner[class][s];
-            self.map.remove(&old_key);
-            self.slot_owner[class][s] = u64::MAX;
+            self.map[old_key] = None;
+            self.slot_owner[class][s] = usize::MAX;
             s
         };
-        self.map.insert(key, slot as u32);
+        self.map[key] = Some(slot);
         self.slot_owner[class][slot] = key;
-        self.block_active.insert(key);
+        self.block_active[key] = true;
         self.class_min[class] = None;
         self.touch(class, slot);
         Ok(slot)
@@ -383,17 +374,16 @@ impl HotCache {
             return None;
         }
         let class = self.class_of_layer(layer);
-        let key = key_of(layer, expert);
-        if let Some(&slot) = self.map.get(&key) {
-            let slot = slot as usize;
-            self.block_active.insert(key);
+        let key = lfu_key_index(layer, expert);
+        if let Some(slot) = self.map[key] {
+            self.block_active[key] = true;
             self.touch(class, slot);
             return Some(slot);
         }
         if let Some(slot) = self.free[class].pop() {
-            self.map.insert(key, slot as u32);
+            self.map[key] = Some(slot);
             self.slot_owner[class][slot] = key;
-            self.block_active.insert(key);
+            self.block_active[key] = true;
             if let Some(m) = self.class_min[class] {
                 if score < m {
                     self.class_min[class] = Some(score);
@@ -415,10 +405,10 @@ impl HotCache {
             return None;
         }
         let old_key = self.slot_owner[class][victim_slot];
-        self.map.remove(&old_key);
-        self.map.insert(key, victim_slot as u32);
+        self.map[old_key] = None;
+        self.map[key] = Some(victim_slot);
         self.slot_owner[class][victim_slot] = key;
-        self.block_active.insert(key);
+        self.block_active[key] = true;
         // The old victim's score is a safe lower bound for the new minimum.
         self.class_min[class] = Some(match overall_min {
             Some(m) => m.min(victim_score),

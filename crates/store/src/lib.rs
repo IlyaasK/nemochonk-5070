@@ -676,6 +676,18 @@ impl ExpertStore {
         self.ledger.resident_counts()
     }
 
+    pub fn reserve_streaming(&mut self, class: usize, ranked: &[(usize, usize)]) {
+        self.ledger.reserve_streaming(class, &ranked[ranked.len() - ranked.len() / 3..]);
+    }
+
+    pub fn set_decoding(&mut self, decoding: bool) {
+        self.ledger.set_decoding(decoding);
+    }
+
+    pub fn note_decode(&mut self, layer: usize, expert: usize) {
+        self.ledger.note_decode(layer, expert);
+    }
+
     pub fn record_access(&mut self, layer: usize, experts: &[u32]) {
         self.ledger.record_access_batch(layer, experts);
     }
@@ -689,7 +701,7 @@ impl ExpertStore {
     }
 
     pub fn submit_prefetch(&mut self, layer: usize, experts: &[u32]) -> Result<PrefetchReport> {
-        let weighted: Vec<(u32, f32)> = experts.iter().map(|&e| (e, 1.0)).collect();
+        let weighted: smallvec::SmallVec<[_; 80]> = experts.iter().map(|&e| (e, 1.0)).collect();
         self.submit_prefetch_weighted(layer, &weighted)
     }
 
@@ -704,7 +716,7 @@ impl ExpertStore {
         let mut rep = PrefetchReport::default();
         let qd = self.uring.entries() as usize;
         let threshold = self.ledger.cold_miss_mask_threshold();
-        let mut read_reqs: Vec<ReadReq> = Vec::new();
+        let mut read_reqs = smallvec::SmallVec::<[ReadReq; 80]>::new();
         let mut local_dma: HashSet<usize> = HashSet::new();
 
         for &(expert, weight) in experts {
@@ -747,7 +759,7 @@ impl ExpertStore {
                         continue;
                     };
                     let class = self.ledger.class_of_layer(layer);
-                    let Some(ram_slot) = self.ledger.alloc_ram_slot(class, None) else {
+                    let Some(ram_slot) = self.ledger.alloc_stream_slot(class) else {
                         rep.nvme_deferred += 1;
                         continue;
                     };
@@ -1947,6 +1959,78 @@ mod tests {
         // Frequency-weighted access bumps by token count, not flat +1.
         ledger.record_access_weighted(0, 0, 2.5);
         assert!((ledger.ema_score(0, 0) - 5.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn streaming_scans_preserve_26_layers_and_promote_repeat_decode_hits() {
+        const HOT: usize = 200;
+        let mut ledger = ExpertLedger::new(
+            [0; NUM_LAYERS], [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+            [(26 * HOT + 80) as u32, 0], [0; 2], LedgerSettings::default(),
+        );
+        let fetch = |l: &mut ExpertLedger, layer, expert| {
+            let slot = l.alloc_stream_slot(0).unwrap();
+            assert!(l.begin_nvme_read(layer, expert, slot));
+            assert!(l.complete_nvme_read(layer, expert, slot));
+        };
+        for layer in 0..26 {
+            for e in 0..HOT {
+                fetch(&mut ledger, layer, e);
+            }
+        }
+        ledger.reserve_streaming(0, &[(0, HOT - 1)]);
+        for _ in 0..3 {
+            for layer in 0..26 {
+                for e in 0..HOT {
+                    assert!(matches!(ledger.state(layer, e), ExpertState::Ram(_)));
+                }
+                for e in HOT..512 {
+                    if ledger.state(layer, e) == ExpertState::NvmeOnly {
+                        fetch(&mut ledger, layer, e);
+                    }
+                }
+            }
+        }
+        ledger.set_decoding(true);
+        ledger.note_decode(25, 511);
+        assert!(matches!(ledger.state(0, 0), ExpertState::Ram(_)));
+        ledger.note_decode(25, 511);
+        for e in HOT..512 {
+            fetch(&mut ledger, 0, e);
+        }
+        assert!(matches!(ledger.state(25, 511), ExpertState::Ram(_)));
+        assert_eq!(ledger.state(0, HOT - 1), ExpertState::NvmeOnly);
+        ledger.set_decoding(false);
+        for e in HOT..512 {
+            fetch(&mut ledger, 1, e);
+        }
+        assert!(matches!(ledger.state(25, 511), ExpertState::Ram(_)));
+    }
+
+    #[test]
+    fn busy_streaming_ring_defers_and_reuses_failed_reads_without_evicting_residents() {
+        let mut ledger = ExpertLedger::new(
+            [1; NUM_LAYERS], [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+            [0, 3], [0; 2], LedgerSettings::default(),
+        );
+        let resident = ledger.alloc_stream_slot(1).unwrap();
+        assert!(ledger.begin_nvme_read(0, 0, resident));
+        assert!(ledger.complete_nvme_read(0, 0, resident));
+        ledger.reserve_streaming(1, &[]);
+        let pinned = ledger.alloc_stream_slot(1).unwrap();
+        assert!(ledger.begin_nvme_read(1, 1, pinned));
+        assert!(ledger.complete_nvme_read(1, 1, pinned));
+        assert!(ledger.pin_ram_slot(1, pinned));
+        let pending = ledger.alloc_stream_slot(1).unwrap();
+        assert!(ledger.begin_nvme_read(1, 2, pending));
+        assert_eq!(ledger.alloc_stream_slot(1), None);
+        assert!(ledger.fail_nvme_read(1, 2, pending));
+        assert_eq!(ledger.alloc_stream_slot(1), Some(pending));
+        assert!(ledger.begin_nvme_read(1, 3, pending));
+        assert!(ledger.unpin_ram_slot(1, pinned));
+        assert_eq!(ledger.alloc_stream_slot(1), Some(pinned));
+        assert_eq!(ledger.state(1, 1), ExpertState::NvmeOnly);
+        assert_eq!(ledger.state(0, 0), ExpertState::Ram(resident));
     }
 
     #[test]

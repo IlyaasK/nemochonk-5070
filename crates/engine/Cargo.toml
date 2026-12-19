@@ -7,6 +7,9 @@ repository.workspace = true
 description = "Forward engine, KV cache, MTP drafting"
 
 [dependencies]
+smallvec.workspace = true
+libc = "0.2"
+rayon = "1"
 nemochonk-cuda = { path = "../cuda" }
 nemochonk-model = { path = "../model" }
 nemochonk-store = { path = "../store" }
