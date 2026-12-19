@@ -17,16 +17,18 @@ nchk_ring_t *nchk_uring_new(unsigned entries) {
     if (!r) return NULL;
     struct io_uring_params p = {0};
     int rc = -EINVAL;
-#ifdef IORING_SETUP_DEFER_TASKRUN
-    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
-              IORING_SETUP_TASKRUN_FLAG;
+    // Engine/Store are Send and may be locked from HTTP worker threads in
+    // `nemochonk serve` (different from the thread that ran prewarm_store).
+    // Do NOT set IORING_SETUP_SINGLE_ISSUER / IORING_SETUP_DEFER_TASKRUN here,
+    // which return -EEXIST when submitted from a different OS thread.
+#ifdef IORING_SETUP_COOP_TASKRUN
+    p.flags = IORING_SETUP_COOP_TASKRUN
+#ifdef IORING_SETUP_TASKRUN_FLAG
+            | IORING_SETUP_TASKRUN_FLAG
+#endif
+            ;
     rc = io_uring_queue_init_params(entries, &r->ring, &p);
 #endif
-    if (rc == -EINVAL) {
-        memset(&p, 0, sizeof(p));
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
-        rc = io_uring_queue_init_params(entries, &r->ring, &p);
-    }
     if (rc == -EINVAL) {
         rc = io_uring_queue_init(entries, &r->ring, 0);
     }
