@@ -338,7 +338,10 @@ extern "C" __global__ void gpu_cdf_finish_kernel(
         r.total = sum;
         return;
     }
-    if (k) {
+    // A draft draw also returns max(q). The winning softmax numerator
+    // is one and top-p retains it. r.total survives the second CDF pass.
+    if (k < 0) token[1] = __float_as_uint(1.0f / r.total);
+    if (k > 0) {
         auto result = reinterpret_cast<SpecResult*>(token);
         seed ^= result->accepted == k ? 0x424F4E5553544F4BULL : 0x524553494455414CULL;
         token = &result->next_tok;

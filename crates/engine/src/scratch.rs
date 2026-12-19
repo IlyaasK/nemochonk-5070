@@ -99,7 +99,7 @@ pub struct ScratchLayout {
     pub mtp_draft_probs: u64,  // [3, 262144] f32 normalized draft distributions
     pub spec_probs: u64,       // [262144] f32 target distribution workspace
     pub spec_result: u64,      // 8 B: { i32 accepted, u32 next_tok } (<64 B readback)
-    pub sample_id: u64,        // u32 token, followed by f32 margin for greedy drafts
+    pub sample_id: u64,        // u32 token, then f32 greedy margin or stochastic peak
     pub sample_max: u64,       // f32
     pub group_tokens: usize,   // capacity of grouped-prefill buffers (0 if G<=1)
     pub total: usize,

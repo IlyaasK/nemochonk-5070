@@ -1464,7 +1464,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn sample_cdf(
         &self, probs: u64, n: usize, rows: u32, top_p: f32,
-        seed: u64, counter: u64, token: u64, k: usize,
+        seed: u64, counter: u64, token: u64, k: i32,
     ) -> EResult<()> {
         let s = self.sample_scratch.ptr();
         let width = n.div_ceil(2048).next_multiple_of(32).max(64);
@@ -1474,7 +1474,7 @@ impl Gpu {
         self.sample_go("gpu_sample_from_probs_kernel", chunks.div_ceil(32), rows, 32,
                        Args::new().p(probs).i(n as i32).p(s))?;
         self.sample_go("gpu_cdf_finish_kernel", 1, rows, 256,
-                       Args::new().p(probs).i(n as i32).p(s).p(seed).p(counter).p(token).i(k as i32))
+                       Args::new().p(probs).i(n as i32).p(s).p(seed).p(counter).p(token).i(k))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1525,6 +1525,17 @@ impl Gpu {
         self.sample_cdf(probs, n, 1, 1.0, seed, counter, out_tok, 0)
     }
 
+    /// Keep the normalized proposal for verification. The second CDF pass
+    /// uses the first pass's total to return max(q) alongside the token.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sample_draft_with_peak(
+        &self, logits: u64, probs: u64, n: usize, temperature: f32, top_p: f32,
+        seed: u64, counter: u64, out_pair: u64,
+    ) -> EResult<()> {
+        self.normalize_logits(logits, probs, n, temperature, top_p)?;
+        self.sample_cdf(probs, n, 1, 1.0, seed, counter, out_pair, -1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn spec_verify(
         &self,
@@ -1555,7 +1566,7 @@ impl Gpu {
                 .i(draft2 as i32).i(k as i32).i(n as i32).p(seed).p(round_counter).p(s).p(out_result))?;
         self.sample_go("gpu_spec_distribution_kernel", 128, 1, 256,
             Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).p(s).p(out_result).p(probs_ws))?;
-        self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k)
+        self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k as i32)
     }
 
     // ------------------------------------------------------------------

@@ -623,6 +623,17 @@ fn dist_slots(total: usize, n: usize) -> Vec<usize> {
     v
 }
 
+/// Decide from q alone. Conditioning inclusion on the sampled token would
+/// change the proposal law while the verifier still divides by q.
+fn stochastic_draft_gate(peak: f32, ram_bytes: u64) -> (bool, bool) {
+    let (keep, continue_at) = if ram_bytes <= 8 * GIB {
+        (0.75, 0.95)
+    } else {
+        (0.55, 0.85)
+    };
+    (peak >= keep, peak >= continue_at)
+}
+
 /// Rollback/catch-up bookkeeping for speculative MTP: after accepting `r`
 /// drafts, the main state resumes at `base_pos + r + 1` and the MTP stream
 /// catches up over the accepted drafts followed by the correction/bonus token.
@@ -1530,6 +1541,18 @@ impl Engine {
         }
     }
 
+    /// Both draft samplers pack the token and confidence into one transfer.
+    fn read_draft(&self) -> EResult<(u32, f32)> {
+        let mut bytes = [0; 8];
+        let result = self.scratch.p(self.scratch.layout.sample_id);
+        self.gpu.d2h(&mut bytes, result, &self.gpu.compute)?;
+        self.gpu.compute.synchronize()?;
+        Ok((
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        ))
+    }
+
     /// Prime/catch-up already produced the first logits. Reject a weak draft
     /// before paying for its expert routes, or keep it but skip the next head.
     fn draft_chain(&mut self, depth: usize) -> EResult<Vec<u32>> {
@@ -1545,11 +1568,7 @@ impl Engine {
             if !self.mtp_argmax_done {
                 self.gpu.argmax_margin(self.scratch.p(lay.logits), VOCAB, result)?;
             }
-            let mut bytes = [0; 8];
-            self.gpu.d2h(&mut bytes, result, &self.gpu.compute)?;
-            self.gpu.compute.synchronize()?;
-            let tok = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-            let margin = f32::from_le_bytes(bytes[4..].try_into().unwrap());
+            let (tok, margin) = self.read_draft()?;
             if margin < keep_margin {
                 break;
             }
@@ -1573,37 +1592,41 @@ impl Engine {
 
     /// Normalize MTP logits into `mtp_draft_probs[slot]` and sample one draft
     /// token with the independent draft RNG stream (seed ^ DRAFT_TAG).
-    fn sample_draft_from_logits(&mut self, slot: usize, opts: &GenOptions) -> EResult<u32> {
+    /// Return the token and the peak probability of the whole proposal.
+    fn sample_draft_from_logits(&mut self, slot: usize, opts: &GenOptions) -> EResult<(u32, f32)> {
         let lay = self.scratch.layout;
         let probs = self.scratch.p(lay.mtp_draft_probs) + (slot * VOCAB * 4) as u64;
-        self.gpu.normalize_logits(
+        self.draft_rng_counter = self.draft_rng_counter.wrapping_add(1);
+        self.gpu.sample_draft_with_peak(
             self.scratch.p(lay.logits),
             probs,
             VOCAB,
             opts.temperature,
             opts.top_p,
-        )?;
-        self.draft_rng_counter = self.draft_rng_counter.wrapping_add(1);
-        self.gpu.sample_from_probs(
-            probs,
-            VOCAB,
             opts.seed ^ DRAFT_TAG,
             self.draft_rng_counter,
             self.scratch.p(lay.sample_id),
         )?;
-        self.read_u32_device(self.scratch.p(lay.sample_id))
+        self.read_draft()
     }
 
     fn draft_chain_stochastic(
         &mut self,
-        first: u32,
         opts: &GenOptions,
         depth: usize,
     ) -> EResult<Vec<u32>> {
         let lay = self.scratch.layout;
-        let mut drafts = vec![first];
-        for slot in 1..depth {
-            let tok = *drafts.last().unwrap();
+        let mut drafts = Vec::with_capacity(depth);
+        for slot in 0..depth {
+            let (tok, peak) = self.sample_draft_from_logits(slot, opts)?;
+            let (keep, more) = stochastic_draft_gate(peak, self.ram_budget_bytes);
+            if !keep {
+                break;
+            }
+            drafts.push(tok);
+            if !more || drafts.len() == depth {
+                break;
+            }
             let pos = self.mtp_pos;
             let h_in = self.scratch.p(lay.mtp_h_in);
             self.run_mtp_forward(1, pos, &[tok], h_in, true, true)?;
@@ -1614,8 +1637,6 @@ impl Engine {
                 &self.gpu.compute,
             )?;
             self.mtp_pos += 1;
-            let next = self.sample_draft_from_logits(slot, opts)?;
-            drafts.push(next);
         }
         Ok(drafts)
     }
@@ -1815,8 +1836,7 @@ impl Engine {
                         }
                     } else {
                         let t_draft = Instant::now();
-                        let d1 = self.sample_draft_from_logits(0, opts)?;
-                        let drafts = self.draft_chain_stochastic(d1, opts, 3)?;
+                        let drafts = self.draft_chain_stochastic(opts, max_drafts)?;
                         self.prof.add(Phase::MtpDraft, t_draft.elapsed());
                         drafts
                     };
@@ -1847,6 +1867,8 @@ impl Engine {
                             r += 1;
                         };
                         (r, next_tok)
+                    } else if k == 0 {
+                        (0, self.sample_logits_row(0, opts)?)
                     } else {
                         let mut dargs = [0u32; 3];
                         for i in 0..k {
@@ -2425,6 +2447,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stochastic_adaptive_mtp_preserves_binary_target() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new().unwrap();
+        let alloc = |bytes| cuda::DeviceBuf::alloc(bytes).unwrap();
+        let logits = alloc(8);
+        let target = alloc(16);
+        target.copy_from_host(&[0; 16]).unwrap();
+        let probs = alloc(8);
+        let workspace = alloc(8);
+        let result = alloc(8);
+        let read = || {
+            gpu.compute.synchronize().unwrap();
+            let mut bytes = [0; 8];
+            result.copy_to_host(&mut bytes).unwrap();
+            (u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+             u32::from_le_bytes(bytes[4..].try_into().unwrap()))
+        };
+
+        // q=(0.8, 0.2), p=(0.5, 0.5). Dropping only the less likely
+        // draw and switching to p would make token zero occur 60% of the time.
+        let run = |counter| {
+            gpu.sample_draft_with_peak(
+                logits.ptr(), probs.ptr(), 2, 1.0, 0.95, 42 ^ DRAFT_TAG, counter, result.ptr(),
+            ).unwrap();
+            let (draft, bits) = read();
+            let peak = f32::from_bits(bits);
+            assert!((peak - 0.8).abs() < 1e-5);
+            assert_eq!(stochastic_draft_gate(peak, 8 * GIB), (true, false));
+            gpu.spec_verify(target.ptr(), probs.ptr(), draft, 0, 0, 1, 2, 1.0, 0.95,
+                            42, counter, workspace.ptr(), result.ptr()).unwrap();
+            let (accepted, correction) = read();
+            (draft, if accepted == 1 { draft } else { correction })
+        };
+        assert_eq!(stochastic_draft_gate(0.5, 8 * GIB), (false, false));
+        assert_eq!(stochastic_draft_gate(1.0, 8 * GIB), (true, true));
+        let mut weights = [0; 8];
+        weights[..4].copy_from_slice(&4.0f32.ln().to_le_bytes());
+        logits.copy_from_host(&weights).unwrap();
+        let draws: Vec<_> = (1..=2048).map(run).collect();
+        assert!(draws.iter().take(16).copied().eq((1..=16).map(run)));
+        let draft_zeros = draws.iter().filter(|d| d.0 == 0).count();
+        let output_zeros = draws.iter().filter(|d| d.1 == 0).count();
+        assert!((1540..1740).contains(&draft_zeros), "{draft_zeros}");
+        assert!((924..1124).contains(&output_zeros), "{output_zeros}");
     }
 
     #[test]

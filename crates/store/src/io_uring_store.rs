@@ -414,3 +414,59 @@ impl Drop for IoUringFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
+
+    /// Regression test for `nemochonk serve`: the server creates and prewarms
+    /// the io_uring ring on the main thread, then submits NVMe reads from HTTP
+    /// worker threads under `Mutex<Engine>`. `IORING_SETUP_SINGLE_ISSUER` fails
+    /// on the second thread with `-EEXIST` (`os error 17`).
+    #[test]
+    fn io_uring_file_submits_from_different_thread_without_eexist() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "nchk_uring_xthread_{}.bin",
+            std::process::id()
+        ));
+        let mut payload = vec![0u8; 8192];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        std::fs::write(&path, &payload).unwrap();
+
+        let layout = Layout::from_size_align(4096, 4096).unwrap();
+        let buf = unsafe { alloc_zeroed(layout) };
+        assert!(!buf.is_null());
+        let buf_addr = buf as usize;
+
+        let res = std::panic::catch_unwind(|| {
+            let mut f = IoUringFile::open_direct(&path, 8).unwrap();
+            let _ = f.register_buffers_or_fallback(&[buf_addr as *const u8], &[4096]).unwrap();
+            // First submission on creator thread (like prewarm_store).
+            f.submit_reads_simple(&[(0, 4096, 0)]).unwrap();
+            let (ud, n) = f.wait_cqe().unwrap();
+            assert_eq!(ud, 0);
+            assert_eq!(n, 4096);
+            let slice0 = unsafe { std::slice::from_raw_parts(buf_addr as *const u8, 4096) };
+            assert_eq!(slice0, &payload[..4096]);
+
+            // Move to a worker thread and submit again (like nemochonk serve).
+            let handle = std::thread::spawn(move || {
+                f.submit_reads_simple(&[(4096, 4096, 0)]).unwrap();
+                let (ud2, n2) = f.wait_cqe().unwrap();
+                assert_eq!(ud2, 0);
+                assert_eq!(n2, 4096);
+            });
+            handle.join().unwrap();
+            let slice1 = unsafe { std::slice::from_raw_parts(buf_addr as *const u8, 4096) };
+            assert_eq!(slice1, &payload[4096..8192]);
+        });
+
+        unsafe { dealloc(buf, layout) };
+        let _ = std::fs::remove_file(&path);
+        res.unwrap();
+    }
+}
