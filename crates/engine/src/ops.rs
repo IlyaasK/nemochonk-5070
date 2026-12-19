@@ -441,22 +441,24 @@ impl Gpu {
         {
             return Err("int8_gemm_imma_g128: invalid shape or unaligned buffer".into());
         }
-        let name = if out_f32 {
-            "int8_gemm_imma_g128_f32_kernel"
-        } else {
-            "int8_gemm_imma_g128_bf16_kernel"
-        };
         let mut a = Args::new();
         a.p(w).p(w_scale).p(x_q).p(x_scale).p(out)
             .i(m.try_into()?).i(n.try_into()?).i(k.try_into()?);
-        self.go(
-            &self.m_dense,
-            name,
-            (ceil_div(n, 64), ceil_div(m, 64), 1),
-            (128, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        // Same complete-rotation and single-wave rules as nemochonk-kernels.
+        let wide = m % 64 == 0 && n % 128 == 0 && k % 256 == 0
+            && (m / 64) * (n / 128) > 48 && n / 128 <= 65535;
+        let name = match (wide, out_f32) {
+            (true, true) => "int8_gemm_imma_g128_f32_wide_kernel",
+            (true, false) => "int8_gemm_imma_g128_bf16_wide_kernel",
+            (false, true) => "int8_gemm_imma_g128_f32_kernel",
+            (false, false) => "int8_gemm_imma_g128_bf16_kernel",
+        };
+        let grid = if wide {
+            (ceil_div(m, 64), ceil_div(n, 128), 1)
+        } else {
+            (ceil_div(n, 64), ceil_div(m, 64), 1)
+        };
+        self.go(&self.m_dense, name, grid, (128, 1, 1), &self.compute, &mut a)
     }
 
     pub fn bf16_linear(

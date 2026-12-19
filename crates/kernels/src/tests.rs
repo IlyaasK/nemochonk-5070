@@ -821,6 +821,44 @@ fn ref_imma_g128(w: &[i8], x: &[i8], scales: &[f32], k: usize) -> Vec<f32> {
     out
 }
 
+fn check_imma_tiles(shapes: impl IntoIterator<Item = (usize, usize, usize)>) {
+    let (_guard, gpu) = with_gpu();
+    let mut rng = Rng::new(781);
+    for (m, n, k) in shapes {
+        let x: Vec<_> = (0..m * k).map(|_| rng.u8() as i8).collect();
+        let sx: Vec<_> = (0..m * k / 128).map(|_| rng.f32() * 0.02).collect();
+        let sw: Vec<_> = (0..n).map(|_| rng.f32() * 0.03).collect();
+        let w: Vec<_> = (0..n * k).map(|_| rng.u8() as i8).collect();
+        let f = gpu.int8_gemm_imma_g128_f32(&w, &sw, &x, &sx, m, n, k).unwrap();
+        let b = gpu.int8_gemm_imma_g128_bf16(&w, &sw, &x, &sx, m, n, k).unwrap();
+        for (i, dot) in ref_imma_g128(&w, &x, &sx, k).into_iter().enumerate() {
+            let expected = dot * sw[i % n];
+            assert_eq!(f[i].to_bits(), expected.to_bits(), "F32 {m}x{n}x{k} [{i}]");
+            assert_eq!(b[i], f32_to_bf16_bits(expected), "BF16 {m}x{n}x{k} [{i}]");
+        }
+    }
+}
+
+#[test]
+fn dense_imma_g128_tails() {
+    check_imma_tiles([1, 17, 65, 129].into_iter().flat_map(|m| {
+        [1, 63, 129].into_iter().flat_map(move |n| {
+            [128, 384, 3072, 12288].into_iter().map(move |k| (m, n, k))
+        })
+    }));
+}
+
+#[test]
+fn dense_imma_g128_tiles() {
+    check_imma_tiles([
+        (17, 63, 384),
+        (128, 128, 256),
+        (256, 256, 512),
+        (128, 128, 768),
+        (448, 896, 512), // 49 wide CTAs, two complete rotations.
+    ]);
+}
+
 #[test]
 fn dense_imma_g128_matches_cpu_and_bf16_linear() {
     let (_guard, gpu) = with_gpu();

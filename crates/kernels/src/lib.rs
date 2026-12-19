@@ -873,10 +873,21 @@ impl Kernels {
         a.push_i32(m.try_into()?);
         a.push_i32(n.try_into()?);
         a.push_i32(k.try_into()?);
-        self.run(
-            &self.m_dense, name, (ceil_div(n, 64), ceil_div(m, 64), 1),
-            (128, 1, 1), &mut a,
-        )?;
+        // Full 64x128 tiles, two groups per rotation. Subdivide a single
+        // wave and respect CUDA's grid.y limit when advancing M first.
+        let wide = m % 64 == 0 && n % 128 == 0 && k % 256 == 0
+            && (m / 64) * (n / 128) > 48 && n / 128 <= 65535;
+        let name = match (wide, size_of::<T>()) {
+            (true, 4) => "int8_gemm_imma_g128_f32_wide_kernel",
+            (true, _) => "int8_gemm_imma_g128_bf16_wide_kernel",
+            _ => name,
+        };
+        let grid = if wide {
+            (ceil_div(m, 64), ceil_div(n, 128), 1)
+        } else {
+            (ceil_div(n, 64), ceil_div(m, 64), 1)
+        };
+        self.run(&self.m_dense, name, grid, (128, 1, 1), &mut a)?;
         self.stream.synchronize()?;
         self.read(&out, m * n)
     }

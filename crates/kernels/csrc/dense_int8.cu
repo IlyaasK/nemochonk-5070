@@ -658,89 +658,133 @@ struct alignas(16) ImmaTile {
     int8_t w[BN][128];
 };
 
-template <int BN>
+// One warp copies four complete rows. The XOR maps the eight rows of
+// each LDSM matrix to distinct 16-byte bank groups.
+template <bool Predicated, int Rows>
+__device__ __forceinline__ void copy_imma(int8_t (&dst)[Rows][128],
+                                          const int8_t* src, int K, int g) {
+    int p = threadIdx.x % 8 * 16;
+    #pragma unroll
+    for (int i = 0; i < Rows; i += 16) {
+        int r = i + threadIdx.x / 8;
+        int8_t* ptr = &dst[r][p ^ ((r & 7) * 16)];
+        if constexpr (Predicated) {
+            // The short three-stage path drains up to two empty groups.
+            unsigned addr = __cvta_generic_to_shared(ptr);
+            // The launch guard bounds the tile to INT_MAX bytes. Add
+            // the drain distance in unsigned arithmetic before widening.
+            unsigned offset = r * (unsigned)K + g * 128 + p;
+            uintptr_t input = (uintptr_t)src + offset;
+            asm volatile("{ .reg .pred valid; setp.lt.s32 valid, %2, %3; "
+                         "@valid cp.async.cg.shared.global [%0], [%1], 16; }"
+                         :: "r"(addr), "l"(input), "r"(g), "r"(K / 128) : "memory");
+        } else {
+            copy_async(ptr, src + (size_t)r * K + g * 128 + p);
+        }
+    }
+}
+
+template <bool Full, int BN>
 __device__ __forceinline__ void stage_imma(ImmaTile<BN>& tile, const int8_t* w,
-                                           const int8_t* x, int m, int n,
-                                           int M, int N, int K, int g) {
-    load_panel<true, 7, 4>(tile.x, x, m, M, K, g * 128);
-    load_panel<true, 7, 4>(tile.w, w, n, N, K, g * 128);
+                                           const int8_t* x, int M, int N, int K, int g) {
+    if constexpr (Full && BN == 64) {
+        copy_imma<true>(tile.x, x, K, g);
+        copy_imma<true>(tile.w, w, K, g);
+    } else if (g < K / 128) {
+        if constexpr (Full) {
+            copy_imma<false>(tile.x, x, K, g);
+            copy_imma<false>(tile.w, w, K, g);
+        } else {
+            load_panel<true, 7, 4>(tile.x, x, 0, M, K, g * 128);
+            load_panel<true, 7, 4>(tile.w, w, 0, N, K, g * 128);
+        }
+    }
+    commit_stage(); // Even an empty group advances the pipeline.
 }
 
 // Four warps in a 2x2 grid. Each warp owns 32 rows and 32 or 64 columns.
-// Advancing M first shares weight panels in L2 across neighboring CTAs.
-template <int BN, int Stages, class Out>
+// The wide grid advances M first to reuse weights across neighboring CTAs.
+template <bool Full, int BN, int Stages, class Out>
 __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
     const int8_t* __restrict__ w, const float* __restrict__ sw,
     const int8_t* __restrict__ x, const float* __restrict__ sx,
     Out* __restrict__ out, int M, int N, int K) {
     constexpr int WN = BN / 2;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    int mt = (M + 63) / 64;
-    int index = blockIdx.x + blockIdx.y * gridDim.x;
-    if (index >= mt * ((N + BN - 1) / BN)) return;
-    int m0 = index % mt * 64, n0 = index / mt * BN;
+    int m0 = (BN == 128 ? blockIdx.x : blockIdx.y) * 64;
+    int n0 = (BN == 128 ? blockIdx.y : blockIdx.x) * BN;
+    x += (size_t)m0 * K;
+    w += (size_t)n0 * K;
     int wm = warp / 2 * 32, wn = warp % 2 * WN;
     int groups = K / 128;
+    sx += (size_t)m0 * groups;
     float sum[2][WN / 8][4] = {};
     #pragma unroll
-    for (int i = 0; i < Stages - 1; ++i) {
-        if (i < groups) stage_imma(tiles[i], w, x, m0, n0, M, N, K, i);
-        commit_stage();
-    }
-    #pragma unroll Stages
-    for (int g = 0; g < groups; ++g) {
-        float scale[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            scale[i] = sx[(size_t)min(m0 + wm + lane / 4 + 8 * i, M - 1) * groups + g];
-        int s = g % Stages;
-        await_stage<Stages>();
-        int next = g + Stages - 1;
-        if (next < groups) stage_imma(tiles[next % Stages], w, x, m0, n0, M, N, K, next);
-        commit_stage();
+    for (int i = 0; i < Stages - 1; ++i)
+        stage_imma<Full>(tiles[i], w, x, M - m0, N - n0, K, i);
 
-        // The integer accumulator lives for exactly four k32 steps. A
-        // 128-element dot fits in 22 signed bits, so conversion is exact.
-        int dot[2][WN / 8][4] = {};
+    // Complete rotations have constant shared addresses and no remainder
+    // loop. Only the general path needs bounds checks on the last rotation.
+    #pragma unroll 1
+    for (int start = 0; start < groups; start += Stages) {
         #pragma unroll
-        for (int k = 0; k < 128; k += 32) {
-            uint4 b[WN / 16];
+        for (int s = 0; s < Stages; ++s) {
+            int g = start + s;
+            if (!Full && g >= groups) break;
+            float scale[4];
             #pragma unroll
-            for (int j = 0; j < WN / 16; ++j)
-                b[j] = matrix16<true>(tiles[s].w, wn + 16 * j, k);
+            for (int i = 0; i < 4; ++i) {
+                int row = wm + lane / 4 + 8 * i;
+                if (!Full) row = min(row, M - m0 - 1);
+                scale[i] = sx[row * groups + g];
+            }
+            await_stage<Stages>();
+            stage_imma<Full>(tiles[(s + Stages - 1) % Stages], w, x,
+                             M - m0, N - n0, K, g + Stages - 1);
+
+            // Keep two activation fragments and stream one weight
+            // fragment at a time. Four k32 steps make one exact INT32 dot.
+            int dot[2][WN / 8][4] = {};
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                uint4 a = matrix16(tiles[s].x, wm + 16 * i, k);
+            for (int k = 0; k < 128; k += 32) {
+                uint4 a[2];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    a[i] = matrix16(tiles[s].x, wm + 16 * i, k);
                 #pragma unroll
                 for (int j = 0; j < WN / 16; ++j) {
-                    mma_s8(dot[i][2 * j], a, b[j].x, b[j].y);
-                    mma_s8(dot[i][2 * j + 1], a, b[j].z, b[j].w);
+                    uint4 b = matrix16<true>(tiles[s].w, wn + 16 * j, k);
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        mma_s8(dot[i][2 * j], a[i], b.x, b.y);
+                        mma_s8(dot[i][2 * j + 1], a[i], b.z, b.w);
+                    }
                 }
             }
-        }
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
             #pragma unroll
-            for (int j = 0; j < WN / 8; ++j) {
+            for (int i = 0; i < 2; ++i) {
                 #pragma unroll
-                for (int d = 0; d < 4; ++d)
-                    sum[i][j][d] = fmaf(float(dot[i][j][d]), scale[2 * i + d / 2], sum[i][j][d]);
+                for (int j = 0; j < WN / 8; ++j) {
+                    #pragma unroll
+                    for (int d = 0; d < 4; ++d)
+                        sum[i][j][d] = fmaf(float(dot[i][j][d]), scale[2 * i + d / 2], sum[i][j][d]);
+                }
             }
         }
     }
     #pragma unroll
     for (int j = 0; j < WN / 8; ++j) {
         int n = n0 + wn + lane % 4 * 2 + j * 8;
-        if (n >= N) continue;
-        float s0 = sw[n], s1 = sw[min(n + 1, N - 1)];
+        if (!Full && n >= N) continue;
+        float s0 = sw[n], s1 = sw[Full ? n + 1 : min(n + 1, N - 1)];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int m = m0 + wm + lane / 4 + i * 8;
-            if (m >= M) continue;
+            if (!Full && m >= M) continue;
             float a = sum[i / 2][j][i % 2 * 2] * s0;
             float b = sum[i / 2][j][i % 2 * 2 + 1] * s1;
             Out* p = out + (size_t)m * N + n;
-            if (N % 2 == 0) store_pair(p, a, b);
+            if (Full || N % 2 == 0) store_pair(p, a, b);
             else {
                 store_output(p, a);
                 if (n + 1 < N) store_output(p + 1, b);
@@ -752,17 +796,11 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
 template <class Out>
 __device__ __forceinline__ void imma_g128(const int8_t* w, const float* sw, const int8_t* x,
                                          const float* sx, Out* out, int M, int N, int K) {
-    // Both layouts use 48 KiB, allowing two resident CTAs. Subdivide a
-    // single wave to keep the SMs busy on the narrow projections.
-    union Storage {
-        ImmaTile<128> wide[2];
-        ImmaTile<64> narrow[3];
-    };
-    __shared__ Storage storage;
-    if (((M + 63) / 64) * ((N + 127) / 128) <= 48)
-        imma_tiles(storage.narrow, w, sw, x, sx, out, M, N, K);
+    __shared__ ImmaTile<64> tiles[3];
+    if (M % 64 == 0 && N % 64 == 0 && K % 384 == 0 && K <= INT_MAX / 64)
+        imma_tiles<true>(tiles, w, sw, x, sx, out, M, N, K);
     else
-        imma_tiles(storage.wide, w, sw, x, sx, out, M, N, K);
+        imma_tiles<false>(tiles, w, sw, x, sx, out, M, N, K);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -775,4 +813,18 @@ extern "C" __global__ void __launch_bounds__(128)
 int8_gemm_imma_g128_f32_kernel(const int8_t* w, const float* sw, const int8_t* x,
                                const float* sx, float* out, int M, int N, int K) {
     imma_g128(w, sw, x, sx, out, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+int8_gemm_imma_g128_bf16_wide_kernel(const int8_t* w, const float* sw, const int8_t* x,
+                                     const float* sx, uint16_t* out, int M, int N, int K) {
+    __shared__ ImmaTile<128> tiles[2];
+    imma_tiles<true>(tiles, w, sw, x, sx, out, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+int8_gemm_imma_g128_f32_wide_kernel(const int8_t* w, const float* sw, const int8_t* x,
+                                    const float* sx, float* out, int M, int N, int K) {
+    __shared__ ImmaTile<128> tiles[2];
+    imma_tiles<true>(tiles, w, sw, x, sx, out, M, N, K);
 }
