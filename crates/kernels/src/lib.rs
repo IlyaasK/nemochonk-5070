@@ -281,6 +281,19 @@ impl Kernels {
             (RawModule::Dsa, "dsa_indexer_scores_fp8_kernel", [_, _, _, RawArg::I32(n), ..]) => {
                 ((ceil_div(*n as usize, 32), grid.1, 1), (256, 1, 1))
             }
+            // Keep the short-batch bitwise path independent of the large
+            // tile's register footprint.
+            (RawModule::Dsa, "dsa_indexer_scores_fp8_batched_kernel",
+             [_, _, _, _, _, RawArg::I32(1..=32), _, _]) => {
+                let mut params = KernelArgs::from_raw(args);
+                return self.run(m, "dsa_indexer_scores_fp8_exact_kernel", grid, block, &mut params);
+            }
+            (RawModule::Dsa, "dsa_indexer_topk2048_kernel",
+             [_, RawArg::I32(16384..=1_000_000), RawArg::I32(2048), _]) if grid.1 <= 8 => {
+                let mut params = KernelArgs::from_raw(args);
+                self.run(m, "dsa_topk_hist_kernel", (16, grid.1, 1), (256, 1, 1), &mut params)?;
+                return self.run(m, "dsa_topk_finish_kernel", (1, grid.1, 1), (1024, 1, 1), &mut params);
+            }
             (RawModule::Dsa, "dsa_indexer_topk2048_kernel", [_, RawArg::I32(n), ..]) => {
                 (grid, (if *n >= 8192 { 1024 } else { 256 }, 1, 1))
             }
@@ -294,7 +307,7 @@ impl Kernels {
                 let mut split = KernelArgs::from_raw(inputs);
                 split.push_i32(*n);
                 split.push_ptr(self.dsa_partials.ptr());
-                self.run(m, "dsa_mqa_split_kernel", (splits, rows, 1), (512, 1, 1), &mut split)?;
+                self.run(m, "dsa_mqa_split_kernel", (splits, rows, 1), (128, 1, 1), &mut split)?;
                 let mut merge = KernelArgs::new();
                 merge.push_ptr(self.dsa_partials.ptr());
                 merge.push_i32(splits as i32);

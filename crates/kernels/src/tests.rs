@@ -3093,6 +3093,54 @@ fn grouped_w2_absvq8d16_slots_matches_cpu() {
 }
 
 #[test]
+fn dsa_indexer_512_rows_matches_decode() {
+    use RawArg::{I32, Ptr};
+    let (_guard, k) = with_gpu();
+    const M: usize = 512;
+    const N: usize = 32768;
+    let q = rand_bf16_vec(701, M * 512, 0.7);
+    let w = rand_bf16_vec(702, M * 4, 0.7);
+    let mut rng = Rng::new(703);
+    let mut cache = vec![0u8; N * 132];
+    for row in cache.chunks_exact_mut(132) {
+        for byte in &mut row[..128] {
+            *byte = f32_to_fp8_e4m3(rng.f32() * 200.0);
+        }
+        row[128..].copy_from_slice(&(0.01 + rng.f32() * 0.003).to_le_bytes());
+    }
+    // The engine's scratch-backed wrapper only accepts short batches.
+    let qd = k.upload(&q).unwrap();
+    let wd = k.upload(&w).unwrap();
+    let kd = k.upload(&cache).unwrap();
+    let out = k.alloc_device(M * N * 4).unwrap();
+    k.raw_launch(
+        RawModule::Dsa,
+        "dsa_indexer_scores_fp8_batched_kernel",
+        &[
+            Ptr(qd.ptr()), Ptr(wd.ptr()), Ptr(kd.ptr()), I32(N as i32),
+            I32((N - M) as i32), I32(M as i32), I32(N as i32), Ptr(out.ptr()),
+        ],
+        (ceil_div(N, 32), 1, 1),
+        (256, 1, 1),
+    ).unwrap();
+    k.sync_stream().unwrap();
+    let scores = k.read::<f32>(&out, M * N).unwrap();
+    for (t, row) in scores.chunks_exact(N).enumerate() {
+        let pos = N - M + t;
+        assert_eq!(row[pos], f32::MAX);
+        assert!(row[pos + 1..].iter().all(|&x| x == -f32::MAX));
+        if matches!(t, 0 | 15 | 16 | 127 | 128 | 255 | 511) {
+            let single = k.dsa_indexer_scores_fp8(
+                &q[t*512..(t+1)*512], &w[t*4..(t+1)*4], &cache, N, pos,
+            ).unwrap();
+            for j in 0..pos {
+                assert!((row[j] - single[j]).abs() < 1e-5, "row={t} key={j}");
+            }
+        }
+    }
+}
+
+#[test]
 fn dsa_large_context_kernels_match_reference() {
     let (_guard, k) = with_gpu();
 

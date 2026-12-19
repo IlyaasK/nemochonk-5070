@@ -1247,7 +1247,11 @@ impl Gpu {
             .p(scores);
         self.go(
             &self.m_dsa,
-            "dsa_indexer_scores_fp8_batched_kernel",
+            if queries <= 32 {
+                "dsa_indexer_scores_fp8_exact_kernel"
+            } else {
+                "dsa_indexer_scores_fp8_batched_kernel"
+            },
             (ceil_div(stride, 32), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1267,6 +1271,12 @@ impl Gpu {
             .i(n_keys as i32)
             .i(topk as i32)
             .p(out_indices);
+        if topk == 2048 && (16384..=1_000_000).contains(&n_keys) {
+            self.go(&self.m_dsa, "dsa_topk_hist_kernel", (16, 1, 1), (256, 1, 1),
+                    &self.compute, &mut a)?;
+            return self.go(&self.m_dsa, "dsa_topk_finish_kernel", (1, 1, 1), (1024, 1, 1),
+                           &self.compute, &mut a);
+        }
         self.go(
             &self.m_dsa,
             "dsa_indexer_topk2048_kernel",
@@ -1377,7 +1387,7 @@ impl Gpu {
                 &self.m_dsa,
                 "dsa_mqa_split_kernel",
                 (splits, 1, 1),
-                (512, 1, 1),
+                (128, 1, 1),
                 &self.compute,
                 &mut a,
             )?;
