@@ -193,3 +193,50 @@ INT8 3.99x, MXFP4 7.95x.
 
 Sustained BF16 peak 72.02 TF explains all reported MFU percentages; no 100% claim is made where
 the kernel does not physically reach it.
+
+## 7. Final post-Round-16 silicon ceilings, roofline, and information-theoretic bounds (`8f5ce71`)
+
+Final subsystem measurements after Rounds 6–16 (`33aca74` through `8f5ce71`, 0 register spills
+across all 20 `sm_120a` cubins, 36/36 `bench_kernels`, 154/154 workspace tests):
+
+| Kernel / path | Final achieved | Physical ceiling | % of ceiling / gain | Commit |
+|---|---:|---:|---:|---|
+| `lm_head` `int8_gemv_f32` `M=1..4` (`L2::evict_first`) | **637.9 / 632.2 / 630.7 / 630.7 GB/s** | 642.7 GB/s warm GDDR7 | **98.13–99.25%** | `569ac5c` |
+| MTP draft `lm_head` (55,300-row Pure-ASCII+Special shortlist) | **162 MiB** vs 768 MiB full vocab | exact lossless shortlist | **4.74× smaller** (`-48%` to `-52%` `mtp_draft`) | `c280175` |
+| `int8_gemm_imma_g128` (W8A8 prefill, `--imma-prefill`) | **192+ TOPS** (`+7.7%` cold g128) | 287.62 TOPS IMMA / 250 W TDP | **2.74×** vs BF16 HMMA; TDP-capped | `33aca74`, `e7c9c65` |
+| `moe_w2_absvq8d16_batched_slots` (adaptive grid-Z + `L2::256B`) | **59.4 TF** | 72.02 TF BF16 TC | **82.4%** (up from 37.97 TF in R5B) | `08c9bf8` |
+| `moe_w1_mxfp4_batched` (`OMMA.SF` + BF16 `h_rot`) | **60.2 TF** | 572.44 TF raw OMMA.SF | dequant/routing/BF16-activation bound | `2bb334f`, `08c9bf8` |
+| `moe_w1_absvq4d256` (3-term IMMA + cold decode MBU) | **1.78×** prefill / **95.0–99.8%** decode MBU | 612.73 GB/s cold GDDR7 | **95.0–99.8% MBU** | `47da0af` |
+| Tensor-Core HMMA DSA (`indexer`, `MQA`, `87K TopK`, 512-row) | **6.24× / 2.15× / 2.01×** vs R5C | 72.02 TF / GDDR7 | eliminates DSA prefill & long-ctx stall | `340f51a`, `0194188` |
+| Chunked-WY HMMA GDP (`M=512`) & 1-launch `gdp_snapshot_restore` | **-35.3% cold / -11.7% warm**; **92.7 µs** | 72.02 TF / GDDR7 | `3.76e-6` state err; **2.50×** restore | `b18d0a7`, `3915f54` |
+| Batched `gpu_greedy_verify` & `HotCache` L1d maps | **14.2 µs** (was 36.7 µs); **33.7 ns** | launch + L1d floor | **2.59×** verify; **2.39×** map lookup | `3915f54` |
+| 87K Omarchy `context` prefill (`--ram-gb 7.5 --mtp --imma-prefill`) | **1,370 / 1,416 tok/s** (`63.7 / 61.6 s`) | Layer-Major G=8 + Q39.24 + IMMA | **4.11×–4.20×** vs Round 5 (`333 / 337`) | `8f5ce71` |
+| 28.8K prefill (`p28800`, Unpruned 10G / REAP-384 Zero-NVMe) | **2,033 / 3,491 tok/s** | PCIe/NVMe + GPU overlap | **5.26× / 9.03×** vs pre-M7 (`386.8`) | `0194188`, `3915f54` |
+
+### Exact all-VRAM `M=1` roofline & information-theoretic limits
+
+Empirical checkpoint anatomy and Shannon-entropy audits (`target/tmp/deep_research_pass11_info_theory.md`,
+`target/tmp/deep_research_pass19_model_anatomy.md`) establish the hard mathematical boundaries on this
+checkpoint and silicon:
+
+1. **Exact all-VRAM `M=1` plain decode roofline = `7.967 ms` (`125.5 tok/s`)** using warm GDDR7
+   (`642.7 GB/s`) and exact active tensor bytes across the 40 blocks (4 dense FFNs, 28 routed+shared
+   MoE blocks, 8 FFN-less attention blocks, 3-stream wide residual). With REAP-384 + 3-tier
+   offloading and exact shortlist MTP, the engine achieves **`89.7–90.2 tok/s`** fresh and
+   **`110.2–112.8 tok/s`** repeat chat (**88–90% of the theoretical all-VRAM M=1 plain ceiling**).
+2. **`experts.nchk` (`24.727 GiB`) is within `2.6–3.0%` (`0.65–0.73 GiB`) of its lossless Shannon limit**:
+   weight signs measure `H = 0.99999 bit` and cross-expert XOR raises byte entropy to `7.99 / 8` bits.
+   Lossless weight re-compression cannot materially shrink PCIe or NVMe transfers.
+3. **Zero exploitable inter-expert or cross-layer routing correlation**: routed experts are
+   near-orthogonal (`cos <= 0.003`), router projection matrices are full-rank, and adjacent-layer
+   top-10 routing Jaccard is `0.018` (explaining why cross-layer bigram prefetch regresses end-to-end).
+4. **Tekken v15 vocabulary skew**: `138,465 / 262,144` (`52.8%`) tokens are non-ASCII scripts.
+   Filtering special tokens `0..1000` plus pure-ASCII tokens `< 98,304` yields `55,300` rows
+   (`2.3%` OOV on English vs `20.7%` for a naive 32K prefix) with a `<= 12.5%` non-ASCII prompt guard
+   and causal rolling OOV fallback to full `262,144` — preserving 100% mathematical exactness.
+5. **Exact adaptive speculative decoding invariance**: discarding drafts based on `q_s(d_s)` biases
+   rejection sampling; gating on **`max(q_s)`** (a deterministic function of the prefix alone) keeps
+   the target distribution strictly exact.
+6. **Host CPU compiler constraint (Arrow Lake, Intel Core Ultra 9 285)**: `rustc 1.96` lowers
+   `_mm256_dpbusd_epi32` to EVEX-encoded `vpdpbusd`, which traps with `SIGILL` (`exit 132`) on
+   Arrow Lake (AVX2/AVX-VNNI only, no AVX-512/EVEX). Keep CPU paths strictly VEX-encoded.

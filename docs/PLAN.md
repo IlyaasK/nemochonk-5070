@@ -405,3 +405,72 @@ Audited from `anthropics/FlashProve@c0b9013` for future follow-up (not claimed a
 | Recipe | 519 B, pin `nemochonk-nano-siphon-5090-128k@6bdea994d851` | 519 B, same pin |
 
 Prior Milestone 6 passes (`20261218T200243Z` / `20261218T201339Z`) were superseded by this post-Round-5 run and removed in final cleanup; only the two final pass dirs are retained.
+
+---
+
+## Milestone 8 — Rounds 6–16 Exhaustive Optimization, 20-Pass Deep Research, and Final 2/2 Omarchy SAFE (`8f5ce71`, 2026-12-19)
+
+Host: RTX 5070 12,227 MiB (`sm_120a`), Intel Core Ultra 9 285 (24c Arrow Lake: P-cores 0–7 / E-cores 8–23), 31.03 GiB DDR5, PM9F1 2 TB NVMe (`6.44 GB/s`), `TMPDIR=$PWD/target/tmp`. Desktop safety floors (`free VRAM >= 1024 MiB`, `MemAvailable >= 4096 MiB`) held across every run.
+
+### Complete `KEEP` commit progression (`33aca74` → `8f5ce71`)
+
+Every commit passed `nvcc -O3 -Xptxas=-v` (**0 spills**), `cargo test --release --workspace` (ending at **154/154**), `bench_kernels` (**36/36 `ALL_KERNELS_PASSED`**), and `compute-sanitizer` `memcheck`/`racecheck` (**0 errors / 0 hazards**).
+
+| Commit | Round | Key change | Verified measured delta | Verdict |
+|---|---|---|---|---|
+| `33aca74` | Astra 6A | W8A8 `IMMA.16832` (`--imma-prefill`) + faster exact BF16 GEMM | **192 TOPS (`2.74×`)** dense prefill | KEEP |
+| `2bb334f` | Astra 6B | Prefill MoE `OMMA.SF` + BF16 `h_rot` + `IMMA.16832` engine wiring | Eliminates FP32 intermediate BW on prefill MoE | KEEP |
+| `ee20224` | dsh T2 | `+3 GiB` RAM dedup, Zero-NVMe `--ram-only`, REAP-384 (`experts_reap384.nchk`) & Blackwell PDL FFI | Fits REAP-384 (`18.545 GiB`) Zero-NVMe in VRAM+RAM | KEEP |
+| `47da0af` | Astra 6C | 3-term IMMA AbsVQ4 W1 + cold decode MoE tuning | **1.78×** W1 prefill; **95.0–99.8%** cold decode MoE MBU | KEEP |
+| `a88e0a5` | dsh T3 | Layer-Major Prefill (`G=8`) + CPU Suffix/PLD Drafter | **1,540 tok/s** prefill (`5×` less DMA); `102.6 tok/s` PLD | KEEP |
+| `6e79e59` | dsh T3B | GPU `Q39.24` `int64` deterministic combine | **2,610 tok/s** REAP-384 / **1,684 tok/s** unpruned 32K; bit-exact | KEEP |
+| `958c6a1` | dsh T4 | Batched `G=8` sync, 3× LFU `HotCache`, `io_uring` flags | **-72%** host wait; **+19%** ram10 / `80.8 tok/s` REAP decode | KEEP |
+| `569ac5c` | Astra 7A | `lm_head` `L2::evict_first`, GDP lane-parallel gates, `l2_discard` & `red.relaxed` | `lm_head` **642.7 GB/s** (**99.25%** GDDR7); GDP M512 `-8.5%` | KEEP |
+| `b18d0a7` | Astra 7B | Chunked-WY HMMA GDP prefill + ops wiring | **-35.3% cold / -11.7% warm** M512 (`3.76e-6` state err) | KEEP |
+| `e7c9c65` | Astra 7C | Bit-exact IMMA `g128` specialization | **27/28 warm, 28/28 cold** wins (up to `+7.7%` cold) | KEEP |
+| `08c9bf8` | Astra 7D | Adaptive grid-Z batched MoE + W2 `L2::256B` | **+4.5–7.9%**: W2 **59.4 TF (82.4% BF16 TC)**, MXFP4 **60.2 TF** | KEEP |
+| `1ef0a43` | Astra 7E | SASS Pass-2 wins (`gdp_conv`, router, RMSNorm, 0 `CALL`s in `norm_resid`) | **3.24×** GDP conv M512, **2.52×** router, **1.83×** RMSNorm | KEEP |
+| `340f51a` | Astra 7F | Tensor-Core HMMA DSA | **6.24×** M512 indexer, **2.15×** MQA, **2.01×** 87K TopK | KEEP |
+| `0194188` | Astra 8A | Scan-Resistant RAM, 512-row DSA, P-core pinning | **+68% unpruned 28.8K (`2,033 tok/s`)**, REAP **`3,491 tok/s`** | KEEP |
+| `459bbb0` | Astra 8B | Adaptive confidence-gated greedy MTP | **+21% decode** (`51 tok/s` unpruned 10G, `84–86` REAP, bit-exact) | KEEP |
+| `07b7bfb` | Fix | Remove `SINGLE_ISSUER`/`DEFER_TASKRUN` on `io_uring` across HTTP worker threads | Eliminates `-EEXIST` (`os error 17`) in `nemochonk serve` | KEEP |
+| `5c8564c` | Astra 9A | Exact `max(q)`-gated stochastic adaptive MTP + cross-thread `io_uring` test | Stochastic **+17.3%** unpruned 7.5G (`42.2→49.5`, repeat `65.8`), **+23.1%** REAP (`65.0→80.0`, repeat `102.6`) | KEEP |
+| `c280175` | Astra 10 | 100%-exact 55,300-row Pure-ASCII+Special shortlist MTP + multi-turn cold-profile cache promotion (`<=4,096` prefill tok) | REAP **89.7 greedy / 90.2 stochastic / 110.2 repeat (112.8 peak)**; `-48%` to `-52%` `mtp_draft`; empty-profile 7.5G `44.1→52.2 (+18.4%)` | KEEP |
+| `3915f54` | Astra 15 | HFT ultra-low-latency super-pass (cached `CUfunction`s, 1-launch 32-CTA GDP restore, lazy indirection, multi-slot decode ring, batched `gpu_greedy_verify`, bounded `_mm_pause`, gated `/proc/meminfo`, L1d `u16`/`u32` maps, `cuStreamQuery` reap, `WILLNEED`/`MADV_HUGEPAGE` embeddings, blocking server accept + single-write SSE, `+80 MiB` VRAM reserve) | GDP restore `2.50×` (`92.7 µs`), verify `2.59×` (`14.2 µs`), spin `3.88×` (`15.2 µs`), L1d map `2.39×` (`33.7 ns`), `mtp_draft` `-7.6%` to `-12.2%` across 13/13 configs, 3/3 28.8K prefill wins, 35/35 bit-exact greedy SHA-256, `VRAM min_free = 1,540 MiB` | KEEP |
+| `8f5ce71` | Astra 16 | Extract `HotCache::slab_slots` helper + boundary unit tests (retained `c1=384` after 100-run sweep) | **154/154 workspace tests PASS**; clean code commit for final 2/2 Omarchy SAFE proofs | KEEP |
+
+### Proven dead ends / rejected experiments (`REVERT` / `REJECT` — do not repeat)
+
+| Episode | Hypothesis tested | Measured outcome | Verdict |
+|---|---|---|---|
+| 9A | Cross-layer bigram expert prefetch | Regressed 10G `55.62 → 52.56 tok/s` (Pass 19 confirmed adjacent-layer top-10 Jaccard = `0.018`) | REJECT |
+| 9A / 9B | Naive & runtime-branched SM120 PDL; `quack` `cvt.rn.scaled` | PDL slowed M=1 dense / end-to-end decode; `cvt.rn.scaled` M=1 `16.10` vs `14.66 µs` | REJECT |
+| 9B | Router norm/bias prior; GDP split-`d_v`; `MADV_COLLAPSE` THP; GVR TopK | Overlap `26.9–31.5%` (~random); GDP already 48 CTAs at M=4; THP dipped VRAM to `1.423 GiB`; GVR slower at 87K | REJECT |
+| 10 | Deeper MTP horizons `K=4` / `K=5` | Slower and broke greedy verification hashes | REJECT |
+| 11 | Exact ReLU² sparse W2; deferred shared-expert DMA; `DEVICEMAP` reads; VRAM→RAM D2H eviction mirror | M=4 simultaneous zeros drop to `30%` (`2.5×` slower); deferred DMA raised PCIe wait; D2H mirror regressed 10G `60.53 → 57.81` | REJECT |
+| 12 | `cuMemcpyBatchAsync_v2` + Packed-5; S3-FIFO/ghost RAM decode admission; per-layer cache floor | Neutral/mixed end-to-end (`n=5`); S3-FIFO raised NVMe reads (`-4 to -5 tok/s`); lowest layer hit rate already `85.82%` | REJECT |
+| 13 | Zero-extra-VRAM `6+2` certified bit-plane progressive `lm_head` | Beat GDDR7 ceiling in isolation (`-21.9%` greedy / `-17.6%` stoch, 60/60 bit-exact), but `<1%` E2E and `-2.16%` on REAP greedy | REJECT |
+| 14 | `arXiv:2611.24437` SASS `EXEMPT` cubin patcher; causal NVMe-EMA MTP controller; Cargo Thin/Fat LTO | `EXEMPT` (`168` patches, `38/38` bit-exact): `0.00–0.25%` on MoE/GEMM, `-6.26%` IMMA M=64; NVMe-EMA regressed 5/5 repeat chat; LTO `0%` for `3.9–15.5×` build time | REJECT |
+| 15 | Compute-high stream priority reversal; double-buffered prefill metadata | Priority reversal regressed unpruned stoch `45.24 → 43.60`; prefill metadata double-buffer regressed REAP prefill `-6.5%` | REVERT |
+| 16 | `HotCache` Class-1 slab rebalance `c1 = 384 → 124/160/200/256` | +1–5.2% decode, but regressed 28.8K prefill `-1.0%` to `-2.1%` across all 3 tiers (+1.05 GB MXFP4 NVMe reads) | REJECT |
+
+### Exhaustive 20/20 sequential OpenCode deep research archive
+
+All 20 sequential `opencode/subq-savant-1.4-free` deep-research encyclopedias (~2.2 MB total, zero rate-limit failures) are preserved under `target/tmp/deep_research_*.md` covering TRT-LLM/CUTLASS SM120, 169 `ptxas`-verified PTX/SASS facts, full-machine L1/L2/L3/TLB/DDR5/PCIe/NVMe caches, all 47 `deepseek-ai/*` repos, Tobi (216 commits) & FlashInfer (1,448 PRs), `sybil-solutions/deepseek-v4.1-flash-gb300` (all 5 commits including `v4c`), 14 OSS engines, 2024–2026 arXiv inference & compute multipliers, information theory, OS/storage caching, numerical linear algebra, compiler superoptimization, online control, formal memory models, raw-ELF SASS reverse engineering (396,608 instructions), CUDA 13.5 SDK + HFT Rust/Linux, and full 1,528-tensor checkpoint anatomy.
+
+### Final Official Omarchy Local AI 6-gate SAFE proof (`8f5ce71`, supersedes Milestone 7)
+
+Invocation: `RAM_GB=7.5 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omarchy-gates.sh` (run twice back-to-back on binary SHA-256 `e866f1cd830024629f90df05b2672856b6d8174b8c060ccd739091632dd0ac49`). Identical `launch_sha256` both passes: **`fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed`** (host pin `nemochonk-nano-siphon-5090-128k@d8cb8fe9f28d`).
+
+| Metric | Pass 1 | Pass 2 |
+|---|---:|---:|
+| Run dir | `scripts/omarchy-runs/20261219T164123Z` | `scripts/omarchy-runs/20261219T164645Z` |
+| Gates `load/chat/reasoning/tools/context/speed` | all **True** | all **True** |
+| Launch SHA-256 | `fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed` | identical |
+| Speed gate (`lab.py`, 30 s tokenizer) | **42.6 tok/s** (1,278 / 30.0 s; total 10,830 / 237.4 s = **45.6 tok/s**) | **44.1 tok/s** (1,326 / 30.0 s; total 6,253 / 129.7 s = **48.2 tok/s**) |
+| Prefill (`context` gate, 87,244 tok) | **1,370 tok/s** (`63.7 s`, exact `"58213"`) | **1,416 tok/s** (`61.6 s`, exact `"58213"`) |
+| VRAM `min_free` | **1,540 MiB** (peak `10,287 MiB`, `+516 MiB` above floor) | **1,540 MiB** (peak `10,287 MiB`, `+516 MiB` above floor) |
+| `MemAvailable` min | **14,433 MiB** (`before=23,452`, drop `8.81 GiB`) | **14,670 MiB** (`before=22,555`, drop `7.70 GiB`) |
+| `host_ram_gb_candidate` | **8.81 GiB** (`needs.host_ram_gb=10.0`) | **7.70 GiB** (`needs.host_ram_gb=10.0`) |
+| `watchdog_killed` / `floor_verdict` | `no` / **SAFE** | `no` / **SAFE** |
+| Recipe | **520 B** (`<= 1,024 B`), `log: sha256:4d2ae87594452c0c` | **520 B** (`<= 1,024 B`), `log: sha256:4f09d31fb3222c4e` |
