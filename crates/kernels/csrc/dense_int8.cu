@@ -40,7 +40,7 @@ __device__ __forceinline__ void unpack_int8(uint32_t bytes, float* dst) {
     }
 }
 
-template <int ROWS, class W, class Out>
+template <int ROWS, bool Stream = false, class W, class Out>
 __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
                                           const float* __restrict__ scales,
                                           const uint16_t* __restrict__ x,
@@ -54,7 +54,18 @@ __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
     const bool aligned = (((uintptr_t)weights | (uintptr_t)x | (K * sizeof(*x))) & 15) == 0;
     const int end = aligned ? K / width * width : 0;
     for (int k = lane * width; k < end; k += 32 * width) {
-        uint4 v = *reinterpret_cast<const uint4*>(weights + k);
+        uint4 v;
+        if constexpr (Stream) {
+            // The LM head streams past L2. Prefer retaining the reused activations.
+            unsigned long long policy;
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 "
+                "{%0,%1,%2,%3}, [%4], %5;"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                : "l"(weights + k), "l"(policy));
+        } else {
+            v = *reinterpret_cast<const uint4*>(weights + k);
+        }
         // Keep only half the INT8 vector expanded at once for M=5..8.
         #pragma unroll (ROWS == 8 ? 1 : 2)
         for (int h = 0; h < width / 8; ++h) {
@@ -233,7 +244,12 @@ int8_gemv_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
 extern "C" __global__ void __launch_bounds__(256, 4)
 int8_gemv_f32_kernel(const int8_t* w, const float* scales, const uint16_t* x,
                      float* out, int M, int N, int K) {
-    int8_gemv(w, scales, x, out, M, N, K);
+    if (N >= 16384 && (M == 1 || M == 4)) {
+        if (M == 1) gemv_rows<1, true>(w, scales, x, out, M, N, K);
+        else gemv_rows<4, true>(w, scales, x, out, M, N, K);
+    } else {
+        int8_gemv(w, scales, x, out, M, N, K);
+    }
 }
 
 __device__ __forceinline__ void copy_async(void* dst, const void* src) {

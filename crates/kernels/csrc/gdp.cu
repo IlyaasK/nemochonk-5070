@@ -239,6 +239,15 @@ extern "C" __global__ void gdp_delta_h3_split_kernel(
         int slot = (next / Batch) & 1;
         if (warp >= 4 && next < M) {
             int w = warp - 4;
+            // Process both tokens' scalar gates in parallel, rather than
+            // serializing two softplus evaluations on the same lane.
+            if (w == 2 && lane < Batch && next + lane < M) {
+                int head = (next + lane) * HEADS + h;
+                tile[slot][lane].token.decay_factor = expf(a * softplus_dev(decay[head] + bias));
+            } else if (w == 1 && lane < NR * Batch && next + lane / NR < M) {
+                int head = (next + lane / NR) * HEADS + h;
+                tile[slot][lane / NR].token.gain[lane % NR] = sigmoid_dev(beta[head * NR + lane % NR]);
+            }
             #pragma unroll
             for (int t = 0; t < Batch; ++t) {
                 if (next + t >= M) break;
@@ -248,10 +257,6 @@ extern "C" __global__ void gdp_delta_h3_split_kernel(
                 if (w == 0) {
                     float gr = bf16_to_f32_dev(gate_raw[head * DV + half_row + lane]);
                     dst.gate[lane] = gr / (1.0f + expf(-gr));
-                } else if (w == 1 && lane < NR) {
-                    dst.token.gain[lane] = sigmoid_dev(beta[head * NR + lane]);
-                } else if (w == 2 && lane == 0) {
-                    dst.token.decay_factor = expf(a * softplus_dev(decay[head] + bias));
                 }
             }
         } else if (warp < 4 && next > 0) {

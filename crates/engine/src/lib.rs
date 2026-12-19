@@ -2375,6 +2375,30 @@ mod tests {
     }
 
     #[test]
+    fn l2_discard_preserves_partial_lines_and_allows_reuse() {
+        let gpu = Gpu::new().unwrap();
+        let module = cuda::Module::load_data(include_bytes!(concat!(env!("OUT_DIR"), "/engine_ops.cubin"))).unwrap();
+        let discard = module.function("l2_discard_kernel").unwrap();
+        let mut data = vec![0x5au8; 131 * 128];
+        let buf = cuda::DeviceBuf::alloc(data.len()).unwrap();
+        buf.copy_from_host(&data).unwrap();
+
+        // The last launch spans more full lines than threads, with a partial
+        // line at either end. Do not read any discarded bytes before reuse.
+        for (offset, bytes) in [(0, 0), (0, 127), (1, 127), (128, 128), (1, data.len() - 2)] {
+            let mut args = [buf.ptr() + offset, bytes as u64];
+            let mut params = args.each_mut().map(|x| std::ptr::from_mut(x).cast());
+            discard.launch((2, 1, 1), (32, 1, 1), 0, Some(&gpu.compute), &mut params).unwrap();
+        }
+        gpu.zero_f32(buf.ptr() + 128, (data.len() - 256) / 4).unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mut got = vec![0; data.len()];
+        buf.copy_to_host(&mut got).unwrap();
+        data[128..130 * 128].fill(0);
+        assert_eq!(got, data);
+    }
+
+    #[test]
     fn moe_scatter_add_slots_i64_kernel_matches_cpu_and_order_invariant() {
         let gpu = Gpu::new().expect("gpu");
         let num_slots = 101usize;
