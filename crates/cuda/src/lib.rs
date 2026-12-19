@@ -29,6 +29,10 @@ pub const CUDA_ERROR_NOT_READY: CUresult = 600;
 pub const CU_STREAM_DEFAULT: c_uint = 0x0;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 
+/// Context scheduling policy: spin the host thread while waiting for GPU work
+/// instead of yielding/sleeping (lowest wake latency for decode sync points).
+pub const CU_CTX_SCHED_SPIN: c_uint = 0x1;
+
 pub const CU_EVENT_DEFAULT: c_uint = 0x0;
 pub const CU_EVENT_BLOCKING_SYNC: c_uint = 0x1;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
@@ -480,9 +484,14 @@ impl Context {
         init()?;
         let d = driver()?;
         let mut raw: CUcontext = std::ptr::null_mut();
-        check("cuCtxCreate_v2", unsafe {
-            (d.cuCtxCreate_v2)(&mut raw, 0, device.ordinal)
-        })?;
+        let mut rc = unsafe { (d.cuCtxCreate_v2)(&mut raw, CU_CTX_SCHED_SPIN, device.ordinal) };
+        if rc != CUDA_SUCCESS {
+            // Fall back to the default scheduling policy if the driver rejects
+            // the spin flag for this device/context mode.
+            raw = std::ptr::null_mut();
+            rc = unsafe { (d.cuCtxCreate_v2)(&mut raw, 0, device.ordinal) };
+        }
+        check("cuCtxCreate_v2", rc)?;
         let ctx = Context {
             raw,
             kind: ContextKind::Owned,
@@ -1002,8 +1011,16 @@ pub struct Event {
 }
 
 impl Event {
+    /// Profiler timing event (`CU_EVENT_DEFAULT`, timestamp capture enabled).
+    /// Use this only for `GpuTimers`/elapsed-time measurement.
     pub fn new() -> Result<Event> {
         Event::new_with_flags(CU_EVENT_DEFAULT)
+    }
+
+    /// Non-profiler synchronization event (`CU_EVENT_DISABLE_TIMING`): skips
+    /// hardware timestamp capture so host/GPU sync points are cheaper.
+    pub fn new_sync() -> Result<Event> {
+        Event::new_with_flags(CU_EVENT_DISABLE_TIMING)
     }
 
     pub fn new_with_flags(flags: c_uint) -> Result<Event> {

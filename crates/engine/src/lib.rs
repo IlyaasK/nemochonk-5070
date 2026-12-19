@@ -297,6 +297,8 @@ pub struct Engine {
     pub staging: PrefillStaging,
     pub router_host_ids: PinnedBuf,
     pub router_host_weights: PinnedBuf,
+    pub group_router_host_ids: PinnedBuf,
+    pub group_router_host_weights: PinnedBuf,
     pub look_host_ids: [PinnedBuf; 2],
     pub look_host_weights: [PinnedBuf; 2],
     pub hot_profile: HotProfile,
@@ -314,6 +316,7 @@ pub struct Engine {
     pub prewarm_hot: usize,
     rng_counter: u64,
     draft_rng_counter: u64,
+    decode_step_counter: u64,
     graphs: EngineGraphs,
     mtp_argmax_done: bool,
     group_prefill: Option<GroupPrefillHost>,
@@ -388,7 +391,11 @@ fn fetch_experts_to_ram(store: &mut ExpertStore, batch: &[(usize, usize)]) -> ER
                         )
                         .into());
                     }
-                    std::thread::sleep(std::time::Duration::from_micros(25));
+                    for _ in 0..32 {
+                        std::hint::spin_loop();
+                    }
+                    let _ = store.poll_completions()?;
+                    std::thread::sleep(std::time::Duration::from_micros(8));
                     continue;
                 }
                 if store.pending_nvme() > 0 {
@@ -477,6 +484,7 @@ fn prewarm_store(
                 let rec_len = HotCache::record_size_for_class(class_of);
                 let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
                 let slot = hot.reserve(layer, expert)?;
+                hot.seed_lfu_profile(layer, expert, profile.score(layer, expert));
                 let dst = hot.slot_ptr(layer, slot);
                 gpu.h2d(dst, src, &gpu.dma)?;
                 if ram_only && !hot.protect(layer, expert) {
@@ -806,11 +814,11 @@ impl Engine {
         }
         let pins = RamPins::new()?;
         let timers = GpuTimers::new(1024)?;
-        let router_event = Event::new()?;
-        let lookahead_event = Event::new()?;
-        let down_event = Event::new()?;
-        let stage_dma_done = [Event::new()?, Event::new()?];
-        let stage_compute_done = [Event::new()?, Event::new()?];
+        let router_event = Event::new_sync()?;
+        let lookahead_event = Event::new_sync()?;
+        let down_event = Event::new_sync()?;
+        let stage_dma_done = [Event::new_sync()?, Event::new_sync()?];
+        let stage_compute_done = [Event::new_sync()?, Event::new_sync()?];
         for i in 0..2 {
             stage_dma_done[i].record(&gpu.dma)?;
             stage_compute_done[i].record(&gpu.compute)?;
@@ -820,6 +828,12 @@ impl Engine {
         let rb = m_cap * TOPK * 4;
         let router_host_ids = PinnedBuf::alloc(rb)?;
         let router_host_weights = PinnedBuf::alloc(rb)?;
+        // Group-sized router host buffers for G-way layer-major prefill: each
+        // chunk writes its own slice so all chunks can run back-to-back with
+        // ONE router_event synchronize per MoE block.
+        let group_rb = host_group_chunks.max(1) * m_cap * TOPK * 4;
+        let group_router_host_ids = PinnedBuf::alloc(group_rb)?;
+        let group_router_host_weights = PinnedBuf::alloc(group_rb)?;
         let look_host_ids = [PinnedBuf::alloc(rb)?, PinnedBuf::alloc(rb)?];
         let look_host_weights = [PinnedBuf::alloc(rb)?, PinnedBuf::alloc(rb)?];
         let mut prof = Profiler::new(config.profile);
@@ -847,6 +861,8 @@ impl Engine {
             staging,
             router_host_ids,
             router_host_weights,
+            group_router_host_ids,
+            group_router_host_weights,
             look_host_ids,
             look_host_weights,
             hot_profile,
@@ -864,6 +880,7 @@ impl Engine {
             prewarm_hot,
             rng_counter: 0,
             draft_rng_counter: 0,
+            decode_step_counter: 0,
             gpu,
             graphs: EngineGraphs::disabled(),
             mtp_argmax_done: false,
@@ -953,6 +970,21 @@ impl Engine {
             pld_accepted: self.pld_accepted,
             pld_steps: self.pld_steps,
         }
+    }
+
+    /// Advance runtime decode maintenance counters: ExpertLedger EMA decay +
+    /// store maintenance every 64 decoded tokens, and LFU halving every 512.
+    fn decode_runtime_step(&mut self, tokens_advanced: usize) -> EResult<()> {
+        let prev = self.decode_step_counter;
+        self.decode_step_counter = prev.saturating_add(tokens_advanced as u64);
+        if prev / 64 != self.decode_step_counter / 64 {
+            let _ = self.store.maintenance_tick()?;
+        }
+        let halve_period = crate::cache::LFU_HALVE_PERIOD;
+        if prev / halve_period != self.decode_step_counter / halve_period {
+            self.hot.halve_lfu();
+        }
+        Ok(())
     }
 
     pub fn save_profile(&mut self) -> EResult<()> {
@@ -1110,6 +1142,8 @@ impl Engine {
                 expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
+                group_router_host_ids: &self.group_router_host_ids,
+                group_router_host_weights: &self.group_router_host_weights,
                 look_host_ids: &self.look_host_ids,
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
@@ -1181,6 +1215,8 @@ impl Engine {
                 expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
+                group_router_host_ids: &self.group_router_host_ids,
+                group_router_host_weights: &self.group_router_host_weights,
                 look_host_ids: &self.look_host_ids,
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
@@ -1194,6 +1230,8 @@ impl Engine {
         if self.prof.enabled {
             self.timers.flush(&self.gpu.compute, &mut self.prof)?;
         }
+        // Once per prefill group: age ExpertLedger EMA and keep maintenance live.
+        let _ = self.store.maintenance_tick()?;
         Ok(())
     }
 
@@ -1235,6 +1273,8 @@ impl Engine {
                 expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
+                group_router_host_ids: &self.group_router_host_ids,
+                group_router_host_weights: &self.group_router_host_weights,
                 look_host_ids: &self.look_host_ids,
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
@@ -1334,6 +1374,8 @@ impl Engine {
             expert_masks: self.expert_masks_dev.ptr() as u64,
             router_host_ids: &self.router_host_ids,
             router_host_weights: &self.router_host_weights,
+            group_router_host_ids: &self.group_router_host_ids,
+            group_router_host_weights: &self.group_router_host_weights,
             look_host_ids: &self.look_host_ids,
             look_host_weights: &self.look_host_weights,
             graphs: &self.graphs,
@@ -1766,6 +1808,7 @@ impl Engine {
                         (r as usize, next_tok)
                     };
                     self.prof.add(Phase::MtpVerify, t_verify.elapsed());
+                    self.decode_runtime_step(r + 1)?;
                     self.prof.mtp_drafts += k as u64;
                     self.prof.mtp_accepted += r as u64;
                     self.prof.mtp_rounds += 1;
@@ -1882,6 +1925,7 @@ impl Engine {
                         break;
                     }
                     pending = next;
+                    self.decode_runtime_step(1)?;
                     self.prof.sample_headroom();
                 }
             }
@@ -2715,6 +2759,9 @@ mod tests {
         let mtp = eng
             .generate_stream(&prompt, &GenOptions { use_mtp: Some(true), ..greedy }, &mut sink)
             .expect("mtp greedy");
+        if mtp.tokens != plain.tokens {
+            eprintln!("GREEDY_MISMATCH plain={:?} mtp={:?}", plain.tokens, mtp.tokens);
+        }
         assert!(!mtp.used_mtp || mtp.tokens == plain.tokens);
         assert_eq!(plain.tokens, mtp.tokens, "greedy parity plain vs MTP");
 

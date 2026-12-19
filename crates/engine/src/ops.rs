@@ -1753,7 +1753,7 @@ impl Gpu {
     }
 
     pub fn synchronized_dma_event(&self) -> EResult<Event> {
-        let ev = Event::new()?;
+        let ev = Event::new_sync()?;
         ev.record(&self.dma)?;
         Ok(ev)
     }

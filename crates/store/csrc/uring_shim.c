@@ -4,19 +4,30 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     struct io_uring ring;
+    int file_registered;
 } nchk_ring_t;
 
 nchk_ring_t *nchk_uring_new(unsigned entries) {
     if (entries == 0) entries = 1;
     nchk_ring_t *r = (nchk_ring_t *)calloc(1, sizeof(*r));
     if (!r) return NULL;
-    int rc = io_uring_queue_init(entries, &r->ring, 0);
+    // Prefer single-issuer + cooperative taskrun setup (lower submission/wake
+    // overhead); gracefully fall back to legacy flags if the kernel rejects it.
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    int rc = io_uring_queue_init_params(entries, &r->ring, &p);
     if (rc < 0) {
+        rc = io_uring_queue_init(entries, &r->ring, 0);
+    }
+    if (rc < 0) {
+        int e = -rc;
         free(r);
-        errno = -rc;
+        errno = e;
         return NULL;
     }
     return r;
@@ -25,8 +36,20 @@ nchk_ring_t *nchk_uring_new(unsigned entries) {
 void nchk_uring_free(nchk_ring_t *r) {
     if (!r) return;
     (void)io_uring_unregister_buffers(&r->ring);
+    if (r->file_registered) {
+        (void)io_uring_unregister_files(&r->ring);
+    }
     io_uring_queue_exit(&r->ring);
     free(r);
+}
+
+int nchk_uring_register_file(nchk_ring_t *r, int fd) {
+    if (!r || fd < 0) return -EINVAL;
+    int rc = io_uring_register_files(&r->ring, &fd, 1);
+    if (rc == 0) {
+        r->file_registered = 1;
+    }
+    return rc;
 }
 
 int nchk_uring_register_buffers(nchk_ring_t *r, const uint64_t *addrs,
@@ -55,6 +78,7 @@ int nchk_uring_submit_reads_fixed(nchk_ring_t *r, int fd,
                                   const uint64_t *user_data, unsigned n) {
     if (!r) return -EINVAL;
     unsigned submitted = 0;
+    int use_fd = r->file_registered ? 0 : fd;
     for (unsigned i = 0; i < n; i++) {
         struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
         if (!sqe) {
@@ -63,8 +87,9 @@ int nchk_uring_submit_reads_fixed(nchk_ring_t *r, int fd,
             sqe = io_uring_get_sqe(&r->ring);
             if (!sqe) return (int)submitted;
         }
-        io_uring_prep_read_fixed(sqe, fd, (void *)(uintptr_t)addrs[i],
+        io_uring_prep_read_fixed(sqe, use_fd, (void *)(uintptr_t)addrs[i],
                                  (unsigned)lens[i], offsets[i], buf_indices[i]);
+        sqe->flags = r->file_registered ? IOSQE_FIXED_FILE : 0;
         io_uring_sqe_set_data64(sqe, user_data[i]);
         submitted++;
     }
@@ -80,6 +105,7 @@ int nchk_uring_submit_reads_plain(nchk_ring_t *r, int fd,
                                   const uint64_t *user_data, unsigned n) {
     if (!r) return -EINVAL;
     unsigned submitted = 0;
+    int use_fd = r->file_registered ? 0 : fd;
     for (unsigned i = 0; i < n; i++) {
         struct io_uring_sqe *sqe = io_uring_get_sqe(&r->ring);
         if (!sqe) {
@@ -88,8 +114,9 @@ int nchk_uring_submit_reads_plain(nchk_ring_t *r, int fd,
             sqe = io_uring_get_sqe(&r->ring);
             if (!sqe) return (int)submitted;
         }
-        io_uring_prep_read(sqe, fd, (void *)(uintptr_t)addrs[i],
+        io_uring_prep_read(sqe, use_fd, (void *)(uintptr_t)addrs[i],
                            (unsigned)lens[i], offsets[i]);
+        sqe->flags = r->file_registered ? IOSQE_FIXED_FILE : 0;
         io_uring_sqe_set_data64(sqe, user_data[i]);
         submitted++;
     }
@@ -120,4 +147,21 @@ int nchk_uring_peek_cqe(nchk_ring_t *r, uint64_t *user_data, int32_t *res) {
     *res = cqe->res;
     io_uring_cqe_seen(&r->ring, cqe);
     return 1;
+}
+
+// Batch-drain up to max_n ready CQEs with one io_uring_cq_advance().
+int nchk_uring_drain_cqes(nchk_ring_t *r, uint64_t *out_ud, int32_t *out_res,
+                          unsigned max_n) {
+    if (!r) return -EINVAL;
+    unsigned n = 0;
+    unsigned head;
+    struct io_uring_cqe *cqe;
+    io_uring_for_each_cqe(&r->ring, head, cqe) {
+        if (n >= max_n) break;
+        if (out_ud) out_ud[n] = cqe->user_data;
+        if (out_res) out_res[n] = cqe->res;
+        n++;
+    }
+    if (n) io_uring_cq_advance(&r->ring, n);
+    return (int)n;
 }

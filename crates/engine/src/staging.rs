@@ -27,7 +27,7 @@ impl GuardedPinned {
     fn new(cap: usize) -> EResult<Self> {
         Ok(Self {
             buf: PinnedBuf::alloc(cap)?,
-            event: Event::new()?,
+            event: Event::new_sync()?,
             armed: false,
             cap,
         })
@@ -77,7 +77,7 @@ impl MetaSlot {
             rec_dev: DeviceBuf::alloc(cap * 8)?,
             off_dev: DeviceBuf::alloc(cap * 4)?,
             len_dev: DeviceBuf::alloc(cap * 4)?,
-            event: Event::new()?,
+            event: Event::new_sync()?,
             armed: false,
         })
     }

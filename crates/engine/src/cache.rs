@@ -4,13 +4,24 @@
 use crate::ops::{EResult, Gpu};
 use nemochonk_cuda::{DeviceBuf, Event, Stream};
 use nemochonk_store::{ExpertStore, NUM_CLASSES};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 pub const CLASS_ABSVQ: usize = 0;
 pub const CLASS_MXFP4: usize = 1;
 pub const RECORD_SIZE_ABSVQ: usize = 1_818_624;
 pub const RECORD_SIZE_MXFP4: usize = 2_285_568;
 pub const RECORD_SIZES: [usize; 2] = [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4];
+
+/// Per-(layer, expert) LFU admission table geometry.
+pub const LFU_LAYERS: usize = 28;
+pub const LFU_EXPERTS: usize = 512;
+pub const LFU_N: usize = LFU_LAYERS * LFU_EXPERTS;
+/// Never admit a 1-hit cold miss into the hot VRAM pool.
+pub const LFU_ADMIT_MIN: u16 = 2;
+/// Hysteresis: a candidate must have at least 3x the victim's LFU score.
+pub const LFU_HYSTERESIS: u32 = 3;
+/// Halve all LFU scores every this many decode tokens/steps.
+pub const LFU_HALVE_PERIOD: u64 = 512;
 
 #[derive(Debug, Default, Clone)]
 pub struct CacheStats {
@@ -30,18 +41,42 @@ fn key_of(layer: usize, expert: usize) -> u64 {
     ((layer as u64) << 32) | expert as u64
 }
 
+fn lfu_key_index(layer: usize, expert: usize) -> usize {
+    layer * LFU_EXPERTS + expert
+}
+
+/// Map a persistent hot-profile score (f32 route-EMA count) to the u16 LFU
+/// scale so prewarmed hot residents start with earned admission protection.
+/// A floor of 2 keeps 1-hit noise out (candidates need 6+ hits), while the
+/// logarithmic spread keeps the genuinely hottest profile experts protected
+/// from short-burst eviction.
+pub fn lfu_seed_from_profile(profile_score: f32) -> u16 {
+    let s = profile_score.max(0.0) as f64;
+    let v = 2.0 + 2.0 * (1.0 + s).ln();
+    v.clamp(2.0, 4.0) as u16
+}
+
 pub struct HotCache {
-    bufs: [DeviceBuf; 2],
+    bufs: Option<[DeviceBuf; 2]>,
     bases: [u64; 2],
     slots: [usize; 2],
     layer_class: [u8; 28],
     map: HashMap<u64, u32>,
+    slot_owner: [Vec<u64>; 2],
     slot_tick: [Vec<u64>; 2],
     /// `ram_only` protection: experts loaded into VRAM at prewarm without a
     /// backing RAM copy must never be evicted by runtime RAM->VRAM staging.
     protected: [Vec<bool>; 2],
     free: [Vec<usize>; 2],
-    lru: [VecDeque<(u64, u64)>; 2],
+    /// Saturating LFU score per (layer, expert), decimated by halving every
+    /// `LFU_HALVE_PERIOD` decode steps.
+    lfu: Vec<u16>,
+    /// Keys referenced/admitted in the current decode MoE block; never evict
+    /// a slot that an in-flight launch in this block still points at.
+    block_active: HashSet<u64>,
+    /// Cached lower bound on the lowest non-protected resident LFU score per
+    /// class so non-qualifying misses reject in O(1) without scanning slabs.
+    class_min: [Option<u16>; 2],
     tick: u64,
 }
 
@@ -81,25 +116,53 @@ impl HotCache {
         let buf1 = DeviceBuf::alloc(c1 * RECORD_SIZE_MXFP4)?;
         let bases = [buf0.ptr() as u64, buf1.ptr() as u64];
         let slots = [c0, c1];
-        let mut free = [Vec::new(), Vec::new()];
-        for class in 0..2 {
-            free[class] = (0..slots[class]).rev().collect();
-        }
-        Ok(HotCache {
-            bufs: [buf0, buf1],
+        let mut cache = HotCache::from_parts(
+            Some([buf0, buf1]),
             bases,
             slots,
-            layer_class: *layer_classes,
-            map: HashMap::with_capacity((c0 + c1) * 2),
-            slot_tick: [vec![0; c0], vec![0; c1]],
-            protected: [vec![false; c0], vec![false; c1]],
-            free,
-            lru: [
-                VecDeque::with_capacity(c0 * 4),
-                VecDeque::with_capacity(c1 * 4),
-            ],
+            *layer_classes,
+        );
+        cache.free = [Vec::new(), Vec::new()];
+        for class in 0..2 {
+            cache.free[class] = (0..slots[class]).rev().collect();
+        }
+        Ok(cache)
+    }
+
+    fn from_parts(
+        bufs: Option<[DeviceBuf; 2]>,
+        bases: [u64; 2],
+        slots: [usize; 2],
+        layer_class: [u8; 28],
+    ) -> HotCache {
+        HotCache {
+            bufs,
+            bases,
+            slots,
+            layer_class,
+            map: HashMap::with_capacity((slots[0] + slots[1]) * 2),
+            slot_owner: [vec![u64::MAX; slots[0]], vec![u64::MAX; slots[1]]],
+            slot_tick: [vec![0; slots[0]], vec![0; slots[1]]],
+            protected: [vec![false; slots[0]], vec![false; slots[1]]],
+            free: [Vec::new(), Vec::new()],
+            lfu: vec![0u16; LFU_N],
+            block_active: HashSet::new(),
+            class_min: [None, None],
             tick: 0,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(slots: [usize; 2], layer_classes: &[u8; 28]) -> HotCache {
+        let bases = [
+            0,
+            slots[0] as u64 * RECORD_SIZE_ABSVQ as u64,
+        ];
+        let mut cache = HotCache::from_parts(None, bases, slots, *layer_classes);
+        for class in 0..2 {
+            cache.free[class] = (0..slots[class]).rev().collect();
+        }
+        cache
     }
 
     pub fn slots_total(&self) -> usize {
@@ -109,7 +172,9 @@ impl HotCache {
         self.slots[class]
     }
     pub fn bytes(&self) -> usize {
-        self.bufs[0].len() + self.bufs[1].len()
+        self.bufs
+            .as_ref()
+            .map_or(0, |b| b[0].len() + b[1].len())
     }
     pub fn class_of_layer(&self, layer: usize) -> usize {
         self.layer_class[layer] as usize
@@ -154,43 +219,213 @@ impl HotCache {
             .unwrap_or(false)
     }
 
-    fn touch(&mut self, class: usize, key: u64, slot: usize) {
+    #[inline]
+    pub fn lfu_score(&self, layer: usize, expert: usize) -> u16 {
+        if layer >= LFU_LAYERS || expert >= LFU_EXPERTS {
+            return 0;
+        }
+        self.lfu[lfu_key_index(layer, expert)]
+    }
+
+    /// Saturating LFU bump; returns the new score.
+    #[inline]
+    pub fn bump_lfu(&mut self, layer: usize, expert: usize) -> u16 {
+        if layer >= LFU_LAYERS || expert >= LFU_EXPERTS {
+            return 0;
+        }
+        let idx = lfu_key_index(layer, expert);
+        let s = self.lfu[idx].saturating_add(1);
+        self.lfu[idx] = s;
+        s
+    }
+
+    pub fn seed_lfu(&mut self, layer: usize, expert: usize, score: u16) {
+        if layer >= LFU_LAYERS || expert >= LFU_EXPERTS {
+            return;
+        }
+        let idx = lfu_key_index(layer, expert);
+        if score > self.lfu[idx] {
+            self.lfu[idx] = score;
+            let class = self.class_of_layer(layer);
+            self.class_min[class] = None;
+        }
+    }
+
+    pub fn seed_lfu_profile(&mut self, layer: usize, expert: usize, profile_score: f32) {
+        self.seed_lfu(layer, expert, lfu_seed_from_profile(profile_score));
+    }
+
+    /// Halve every LFU score (periodic aging so old traffic cannot lock in).
+    pub fn halve_lfu(&mut self) {
+        for s in &mut self.lfu {
+            *s >>= 1;
+        }
+        for m in &mut self.class_min {
+            if let Some(v) = m {
+                *v >>= 1;
+            }
+        }
+    }
+
+    fn touch(&mut self, class: usize, slot: usize) {
         self.tick += 1;
         self.slot_tick[class][slot] = self.tick;
-        self.lru[class].push_back((self.tick, key));
+    }
+
+    /// Lowest-LFU non-protected/non-active resident slot in `class`; ties
+    /// break by oldest access tick (LRU), then lowest slot index. Also returns
+    /// the lowest score across all non-protected residents (including active
+    /// ones) as a safe lower bound for `class_min`.
+    fn choose_lfu_victim(&self, class: usize) -> Option<(Option<(usize, u16)>, Option<u16>)> {
+        let mut best: Option<(u16, u64, usize)> = None;
+        let mut overall_min: Option<u16> = None;
+        for slot in 0..self.slots[class] {
+            let key = self.slot_owner[class][slot];
+            if key == u64::MAX || self.protected[class][slot] {
+                continue;
+            }
+            let layer = (key >> 32) as usize;
+            let expert = (key & 0xffff_ffff) as usize;
+            let score = self.lfu_score(layer, expert);
+            overall_min = Some(match overall_min {
+                None => score,
+                Some(m) => m.min(score),
+            });
+            if self.block_active.contains(&key) {
+                continue;
+            }
+            let tick = self.slot_tick[class][slot];
+            let better = match best {
+                None => true,
+                Some((bs, bt, bslot)) => {
+                    score < bs
+                        || (score == bs && (tick < bt || (tick == bt && slot < bslot)))
+                }
+            };
+            if better {
+                best = Some((score, tick, slot));
+            }
+        }
+        Some((best.map(|(score, _, slot)| (slot, score)), overall_min))
+    }
+
+    /// Start a new decode MoE block; clears the in-block eviction guard set.
+    pub fn begin_decode_block(&mut self) {
+        self.block_active.clear();
+    }
+
+    /// Mark a resident key as referenced by the current decode block so a
+    /// same-block admission cannot evict a slot whose pointer is already queued.
+    pub fn mark_active(&mut self, layer: usize, expert: usize) {
+        self.block_active.insert(key_of(layer, expert));
     }
 
     /// Return slot in the layer's class slab, allocating or evicting LRU.
+    /// Used for prewarm and rare overflow hot-bypass; runtime decode misses use
+    /// `try_admit` so 1-hit cold misses never evict prewarmed hot residents.
     pub fn reserve(&mut self, layer: usize, expert: usize) -> EResult<usize> {
         let class = self.class_of_layer(layer);
         let key = key_of(layer, expert);
         if let Some(&slot) = self.map.get(&key) {
             let slot = slot as usize;
-            self.touch(class, key, slot);
+            self.touch(class, slot);
             return Ok(slot);
         }
         let slot = if let Some(s) = self.free[class].pop() {
+            self.slot_owner[class][s] = u64::MAX;
             s
         } else {
-            loop {
-                let Some((t, old_key)) = self.lru[class].pop_front() else {
-                    return Err(format!("hot cache class {class} has no evictable slot").into());
+            let mut victim: Option<(u64, usize)> = None;
+            for s in 0..self.slots[class] {
+                if self.slot_owner[class][s] == u64::MAX
+                    || self.protected[class][s]
+                    || self.block_active.contains(&self.slot_owner[class][s])
+                {
+                    continue;
+                }
+                let tick = self.slot_tick[class][s];
+                let better = match victim {
+                    None => true,
+                    Some((vt, vs)) => tick < vt || (tick == vt && s < vs),
                 };
-                if let Some(&old_slot) = self.map.get(&old_key) {
-                    let old_slot = old_slot as usize;
-                    if self.slot_tick[class][old_slot] == t {
-                        if self.protected[class][old_slot] {
-                            continue;
-                        }
-                        self.map.remove(&old_key);
-                        break old_slot;
-                    }
+                if better {
+                    victim = Some((tick, s));
                 }
             }
+            let Some((_, s)) = victim else {
+                return Err(format!("hot cache class {class} has no evictable slot").into());
+            };
+            let old_key = self.slot_owner[class][s];
+            self.map.remove(&old_key);
+            self.slot_owner[class][s] = u64::MAX;
+            s
         };
         self.map.insert(key, slot as u32);
-        self.touch(class, key, slot);
+        self.slot_owner[class][slot] = key;
+        self.block_active.insert(key);
+        self.class_min[class] = None;
+        self.touch(class, slot);
         Ok(slot)
+    }
+
+    /// LFU + 3x hysteresis admission for a runtime decode miss. Returns
+    /// `Some(slot)` only if `allow_admit` is set (`!ram_only`), the candidate's
+    /// LFU score is at least `LFU_ADMIT_MIN` (never 1-hit wonders), and it is
+    /// at least 3x the lowest non-protected resident's score (or a free slot is
+    /// available). Otherwise returns `None` without evicting anything so the
+    /// caller can stage the record transiently in `pf_stage`.
+    pub fn try_admit(&mut self, layer: usize, expert: usize, allow_admit: bool) -> Option<usize> {
+        if !allow_admit {
+            return None;
+        }
+        let score = self.lfu_score(layer, expert);
+        if score < LFU_ADMIT_MIN {
+            return None;
+        }
+        let class = self.class_of_layer(layer);
+        let key = key_of(layer, expert);
+        if let Some(&slot) = self.map.get(&key) {
+            let slot = slot as usize;
+            self.block_active.insert(key);
+            self.touch(class, slot);
+            return Some(slot);
+        }
+        if let Some(slot) = self.free[class].pop() {
+            self.map.insert(key, slot as u32);
+            self.slot_owner[class][slot] = key;
+            self.block_active.insert(key);
+            if let Some(m) = self.class_min[class] {
+                if score < m {
+                    self.class_min[class] = Some(score);
+                }
+            }
+            self.touch(class, slot);
+            return Some(slot);
+        }
+        // Fast O(1) reject using the cached lower bound on the victim's score.
+        if let Some(min) = self.class_min[class] {
+            if (score as u32) < LFU_HYSTERESIS.saturating_mul(min as u32) {
+                return None;
+            }
+        }
+        let (victim, overall_min) = self.choose_lfu_victim(class)?;
+        self.class_min[class] = overall_min;
+        let (victim_slot, victim_score) = victim?;
+        if (score as u32) < LFU_HYSTERESIS.saturating_mul(victim_score as u32) {
+            return None;
+        }
+        let old_key = self.slot_owner[class][victim_slot];
+        self.map.remove(&old_key);
+        self.map.insert(key, victim_slot as u32);
+        self.slot_owner[class][victim_slot] = key;
+        self.block_active.insert(key);
+        // The old victim's score is a safe lower bound for the new minimum.
+        self.class_min[class] = Some(match overall_min {
+            Some(m) => m.min(victim_score),
+            None => victim_score,
+        });
+        self.touch(class, victim_slot);
+        Some(victim_slot)
     }
 }
 
@@ -206,7 +441,7 @@ impl RamPins {
     pub fn new() -> EResult<RamPins> {
         Ok(RamPins {
             slots: [Vec::new(), Vec::new()],
-            event: Event::new()?,
+            event: Event::new_sync()?,
             armed: false,
         })
     }
@@ -242,5 +477,95 @@ impl RamPins {
         }
         self.armed = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cache(slots: [usize; 2]) -> HotCache {
+        let mut classes = [0u8; 28];
+        for c in classes.iter_mut().skip(26) {
+            *c = 1;
+        }
+        HotCache::new_for_test(slots, &classes)
+    }
+
+    fn fill_hot(cache: &mut HotCache, layer: usize, scores: &[u16]) -> Vec<usize> {
+        let mut slots = Vec::new();
+        for (expert, &score) in scores.iter().enumerate() {
+            let slot = cache.reserve(layer, expert).expect("reserve");
+            cache.seed_lfu(layer, expert, score);
+            slots.push(slot);
+        }
+        slots
+    }
+
+    #[test]
+    fn hot_cache_one_hit_cold_miss_never_evicts_hot_residents() {
+        let mut cache = test_cache([4, 1]);
+        let hot_slots = fill_hot(&mut cache, 0, &[8, 12, 10, 6]);
+        cache.begin_decode_block();
+        // First-ever miss: LFU becomes 1 (< LFU_ADMIT_MIN), must never admit.
+        let score = cache.bump_lfu(0, 42);
+        assert_eq!(score, 1);
+        assert_eq!(cache.try_admit(0, 42, true), None);
+        assert_eq!(cache.get(0, 42), None);
+        for (expert, &slot) in hot_slots.iter().enumerate() {
+            assert_eq!(cache.get(0, expert), Some(slot), "hot resident {expert} evicted");
+        }
+        // ram-only mode refuses admission even for a would-be-hot candidate.
+        cache.seed_lfu(0, 42, 64);
+        assert_eq!(cache.try_admit(0, 42, false), None);
+        for (expert, &slot) in hot_slots.iter().enumerate() {
+            assert_eq!(cache.get(0, expert), Some(slot));
+        }
+    }
+
+    #[test]
+    fn hot_cache_hot_candidate_with_3x_score_promotes_and_evicts_lowest_lfu() {
+        let mut cache = test_cache([4, 1]);
+        let hot_slots = fill_hot(&mut cache, 0, &[8, 4, 12, 6]);
+        cache.begin_decode_block();
+        let victim_slot = hot_slots[1];
+        // 11 bumps -> score 11 < 3 * victim_score(4) = 12: still rejected.
+        for i in 1..=11u16 {
+            let score = cache.bump_lfu(0, 42);
+            assert_eq!(score, i);
+            assert_eq!(cache.try_admit(0, 42, true), None);
+            assert_eq!(cache.get(0, 1), Some(victim_slot));
+        }
+        // 12th hit reaches 3x the lowest-LFU resident and promotes.
+        let score = cache.bump_lfu(0, 42);
+        assert_eq!(score, 12);
+        let admitted = cache.try_admit(0, 42, true).expect("candidate should promote");
+        assert_eq!(admitted, victim_slot, "must evict lowest-LFU (LRU tie-break) slot");
+        assert_eq!(cache.get(0, 1), None);
+        assert_eq!(cache.get(0, 42), Some(victim_slot));
+        for expert in [0usize, 2, 3] {
+            assert_eq!(cache.get(0, expert), Some(hot_slots[expert]));
+        }
+    }
+
+    #[test]
+    fn hot_cache_lfu_halving_decay_works() {
+        let mut cache = test_cache([4, 1]);
+        cache.seed_lfu(0, 0, 16);
+        cache.seed_lfu(0, 1, 9);
+        cache.seed_lfu(0, 2, 7);
+        cache.seed_lfu(0, 3, 1);
+        cache.halve_lfu();
+        assert_eq!(cache.lfu_score(0, 0), 8);
+        assert_eq!(cache.lfu_score(0, 1), 4);
+        assert_eq!(cache.lfu_score(0, 2), 3);
+        assert_eq!(cache.lfu_score(0, 3), 0);
+        cache.halve_lfu();
+        assert_eq!(cache.lfu_score(0, 0), 4);
+        assert_eq!(cache.lfu_score(0, 1), 2);
+        assert_eq!(cache.lfu_score(0, 2), 1);
+        // Profile seeding gives nonzero earned protection even from a zeroed profile.
+        assert!(lfu_seed_from_profile(0.0) >= 2);
+        assert!(lfu_seed_from_profile(1000.0) >= lfu_seed_from_profile(0.0));
     }
 }

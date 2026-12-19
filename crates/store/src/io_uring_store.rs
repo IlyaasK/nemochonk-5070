@@ -12,6 +12,7 @@ use std::path::Path;
 extern "C" {
     fn nchk_uring_new(entries: c_uint) -> *mut c_void;
     fn nchk_uring_free(ring: *mut c_void);
+    fn nchk_uring_register_file(ring: *mut c_void, fd: c_int) -> c_int;
     fn nchk_uring_register_buffers(
         ring: *mut c_void,
         addrs: *const u64,
@@ -39,6 +40,12 @@ extern "C" {
     ) -> c_int;
     fn nchk_uring_wait_cqe(ring: *mut c_void, user_data: *mut u64, res: *mut i32) -> c_int;
     fn nchk_uring_peek_cqe(ring: *mut c_void, user_data: *mut u64, res: *mut i32) -> c_int;
+    fn nchk_uring_drain_cqes(
+        ring: *mut c_void,
+        out_ud: *mut u64,
+        out_res: *mut i32,
+        max_n: c_uint,
+    ) -> c_int;
 }
 
 fn c_err(rc: c_int) -> StoreError {
@@ -69,6 +76,9 @@ pub struct IoUringFile {
     /// True after `IORING_REGISTER_BUFFERS` succeeds; false when using the
     /// plain `IORING_OP_READ` fallback into the same pinned buffers.
     kernel_registered: bool,
+    /// True after `IORING_REGISTER_FILES` succeeds for the `.nchk` fd; submissions
+    /// then use `IOSQE_FIXED_FILE` (index 0) instead of a regular fd.
+    file_registered: bool,
 }
 
 // The ring/file are only touched from the owning thread; Send lets the store
@@ -99,12 +109,16 @@ impl IoUringFile {
             }
             return Err(StoreError::Io(err));
         }
+        // Register the `.nchk` fd so SQEs can use IOSQE_FIXED_FILE; if the
+        // kernel rejects registration, transparently keep using the regular fd.
+        let file_registered = unsafe { nchk_uring_register_file(ring, fd) } == 0;
         Ok(IoUringFile {
             ring,
             fd,
             entries,
             buffers: Vec::new(),
             kernel_registered: false,
+            file_registered,
         })
     }
 
@@ -126,6 +140,10 @@ impl IoUringFile {
 
     pub fn is_kernel_registered(&self) -> bool {
         self.kernel_registered
+    }
+
+    pub fn is_file_registered(&self) -> bool {
+        self.file_registered
     }
 
     /// Register 4K-aligned buffers with `IORING_REGISTER_BUFFERS`. Each entry
@@ -323,6 +341,35 @@ impl IoUringFile {
             return Err(c_err(rc));
         }
         Ok((ud, res))
+    }
+
+    /// Batch-drain ready CQEs with a single CQ advance. Returns the number of
+    /// completions written into `out_ud`/`out_res` (0 when the CQ is empty).
+    pub fn drain_cqes(
+        &mut self,
+        out_ud: &mut [u64],
+        out_res: &mut [i32],
+    ) -> Result<usize, StoreError> {
+        if out_ud.len() != out_res.len() {
+            return Err(StoreError::Invalid(
+                "drain_cqes: output slice length mismatch".into(),
+            ));
+        }
+        if out_ud.is_empty() {
+            return Ok(0);
+        }
+        let rc = unsafe {
+            nchk_uring_drain_cqes(
+                self.ring,
+                out_ud.as_mut_ptr(),
+                out_res.as_mut_ptr(),
+                out_ud.len() as c_uint,
+            )
+        };
+        if rc < 0 {
+            return Err(c_err(rc));
+        }
+        Ok(rc as usize)
     }
 
     /// Non-blocking completion poll; `Ok(None)` when the CQ is empty.

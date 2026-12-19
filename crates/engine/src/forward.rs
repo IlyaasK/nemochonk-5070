@@ -19,7 +19,7 @@ use nemochonk_model::config::ExpertFormat;
 use nemochonk_store::cpu_lane::ExpertLayout;
 use nemochonk_store::{expert_forward, ExpertState, ExpertStore};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +291,8 @@ pub struct ForwardCtx<'a> {
     pub expert_masks: u64,
     pub router_host_ids: &'a PinnedBuf,
     pub router_host_weights: &'a PinnedBuf,
+    pub group_router_host_ids: &'a PinnedBuf,
+    pub group_router_host_weights: &'a PinnedBuf,
     pub look_host_ids: &'a [PinnedBuf; 2],
     pub look_host_weights: &'a [PinnedBuf; 2],
     pub graphs: &'a EngineGraphs,
@@ -309,7 +311,17 @@ fn mapped_dev(buf: &PinnedBuf) -> EResult<u64> {
 }
 
 fn read_host_i32(buf: &PinnedBuf, n: usize) -> EResult<Vec<i32>> {
-    let bytes = &buf.as_slice()[..n * 4];
+    read_host_i32_at(buf, 0, n)
+}
+
+fn read_host_i32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Vec<i32>> {
+    let start = start_elems * 4;
+    let end = start + n * 4;
+    let slice = buf.as_slice();
+    if end > slice.len() {
+        return Err("pinned router read exceeds buffer".into());
+    }
+    let bytes = &slice[start..end];
     let mut out = Vec::with_capacity(n);
     for c in bytes.chunks_exact(4) {
         out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32);
@@ -318,7 +330,17 @@ fn read_host_i32(buf: &PinnedBuf, n: usize) -> EResult<Vec<i32>> {
 }
 
 fn read_host_f32(buf: &PinnedBuf, n: usize) -> EResult<Vec<f32>> {
-    let bytes = &buf.as_slice()[..n * 4];
+    read_host_f32_at(buf, 0, n)
+}
+
+fn read_host_f32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Vec<f32>> {
+    let start = start_elems * 4;
+    let end = start + n * 4;
+    let slice = buf.as_slice();
+    if end > slice.len() {
+        return Err("pinned router read exceeds buffer".into());
+    }
+    let bytes = &slice[start..end];
     let mut out = Vec::with_capacity(n);
     for c in bytes.chunks_exact(4) {
         out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
@@ -428,6 +450,16 @@ impl<'a> ForwardCtx<'a> {
             return self.prepare_moe_hybrid(rows, moe_idx, ids_h, &ids_u32, weights_h);
         }
         let lay = self.scratch.layout;
+        // Any hot resident routed by this block must stay resident until this
+        // block's queued launches complete, even if a same-block admission
+        // triggers LFU victim selection.
+        self.hot.begin_decode_block();
+        for &e_i in ids_h {
+            let e = e_i as usize;
+            if self.hot.get(moe_idx, e).is_some() {
+                self.hot.mark_active(moe_idx, e);
+            }
+        }
         // Query previous block's DMA event; finalize waits only after current
         // NVMe reads have already been submitted.
         self.pins.release(self.store, false)?;
@@ -436,6 +468,20 @@ impl<'a> ForwardCtx<'a> {
         let rec_len = self.store.header().layers[moe_idx].record_size as usize;
         let h_rot_base = self.p(lay.moe_h_rot);
         let h_cold_base = self.p(lay.moe_h_cold);
+        let pf_stage_base = self.p(lay.pf_stage);
+        // pf_stage is 73 MiB = 32 MXFP4 slots or 40 AbsVQ slots (records are
+        // packed at the layer's exact record_size). Any leftover slack in
+        // moe_h_rot beyond the <=8-row F32 output footprint is also idle during
+        // the small-batch path and extends transient capacity at zero VRAM cost.
+        let pf_stage_slots = crate::scratch::PREFILL_STAGE_BYTES / rec_len;
+        let h_rot_small_footprint = 8 * TOPK * HIDDEN * 4;
+        let h_rot_total = self.scratch.m_cap * TOPK * HIDDEN * 2;
+        let h_rot_extra_base = h_rot_base + h_rot_small_footprint as u64;
+        let h_rot_extra_slots =
+            h_rot_total.saturating_sub(h_rot_small_footprint) / rec_len;
+        let transient_capacity = pf_stage_slots + h_rot_extra_slots;
+        let allow_total_hot = !self.ram_only;
+        let mut transient_next = 0usize;
         let mut full_rec = vec![0u64; rows * TOPK];
         let mut full_h = vec![0u64; rows * TOPK];
         let mut full_w = vec![0f32; rows * TOPK];
@@ -443,7 +489,10 @@ impl<'a> ForwardCtx<'a> {
         let mut cold_seen: HashSet<u32> = HashSet::new();
         let mut ram_copies: Vec<(u64, usize, u32)> = Vec::new();
         let mut ram_seen: HashSet<(u8, u32)> = HashSet::new();
-        let mut staged_experts: HashSet<usize> = HashSet::new();
+        // Experts first seen as a miss in this block (destination slot held in
+        // either HotCache or the transient `pf_stage` decode arena).
+        let mut staged_experts: HashMap<usize, u64> = HashMap::new();
+        let mut lfu_noted: HashSet<usize> = HashSet::new();
         let mut hot_counts = vec![0usize; rows];
         let mut cold_counts = vec![0usize; rows];
         let mut hot_rec = Vec::new();
@@ -455,15 +504,14 @@ impl<'a> ForwardCtx<'a> {
             let e = e_i as usize;
             let weight = weights_h[idx];
             self.stats.requests += 1;
-            // An expert first seen in this block as RAM/NVMe is staged by DMA;
-            // later tokens referencing it must stay in the cold group even
-            // though reserve() has inserted it into the HotCache map.
-            if staged_experts.contains(&e) {
-                let slot = self
-                    .hot
-                    .get(moe_idx, e)
-                    .ok_or("staged expert missing hot slot")?;
-                let dest = self.hot.slot_ptr(moe_idx, slot);
+            // Count one LFU access per unique (layer, expert) per decode block.
+            if lfu_noted.insert(e) {
+                self.hot.bump_lfu(moe_idx, e);
+            }
+            // An expert first seen in this block as RAM/NVMe is staged by DMA
+            // (or transient pf_stage); later tokens referencing it must stay in
+            // the cold group even if admission inserted it into HotCache.
+            if let Some(&dest) = staged_experts.get(&e) {
                 let st = self.store.state(moe_idx, e);
                 if self.ram_only && !matches!(st, ExpertState::Ram(_)) {
                     return Err(format!(
@@ -504,14 +552,33 @@ impl<'a> ForwardCtx<'a> {
                 )
                 .into());
             }
-            staged_experts.insert(e);
+            // Runtime miss: admit into HotCache only under LFU>=2 + 3x
+            // hysteresis (unless ram_only). Otherwise stage transiently in the
+            // idle pf_stage arena (32 slots) with zero eviction of hot VRAM.
+            let admitted_slot = self.hot.try_admit(moe_idx, e, allow_total_hot);
+            let dest = if let Some(slot) = admitted_slot {
+                self.hot.slot_ptr(moe_idx, slot)
+            } else if transient_next < transient_capacity {
+                let ptr = if transient_next < pf_stage_slots {
+                    pf_stage_base + (transient_next * rec_len) as u64
+                } else {
+                    h_rot_extra_base
+                        + ((transient_next - pf_stage_slots) * rec_len) as u64
+                };
+                transient_next += 1;
+                ptr
+            } else {
+                // Extreme overflow beyond transient capacity in one small-batch
+                // step: fall back to legacy hot-bypass so execution still completes.
+                let slot = self.hot.reserve(moe_idx, e)?;
+                self.hot.slot_ptr(moe_idx, slot)
+            };
+            staged_experts.insert(e, dest);
             match st {
                 ExpertState::Ram(ram_slot) => {
-                    let slot = self.hot.reserve(moe_idx, e)?;
                     if !self.store.pin_ram_slot(class, ram_slot)? {
                         return Err("failed to pin resident RAM slot".into());
                     }
-                    let dest = self.hot.slot_ptr(moe_idx, slot);
                     if ram_seen.insert((class as u8, ram_slot)) {
                         ram_copies.push((dest, class, ram_slot));
                         self.stats.dma_bytes += rec_len as u64;
@@ -526,19 +593,17 @@ impl<'a> ForwardCtx<'a> {
                     cold_rec.push(dest);
                 }
                 ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
-                    let slot = self.hot.reserve(moe_idx, e)?;
-                    let slot_ptr = self.hot.slot_ptr(moe_idx, slot);
                     if cold_seen.insert(e_i as u32) {
-                        cold.push((e_i as u32, Some(slot_ptr)));
+                        cold.push((e_i as u32, Some(dest)));
                     }
                     self.stats.nvme_misses += 1;
                     let pos = cold_counts[m];
                     cold_counts[m] += 1;
                     let hp = h_cold_base + ((m * TOPK + pos) * HIDDEN * 4) as u64;
-                    full_rec[idx] = slot_ptr;
+                    full_rec[idx] = dest;
                     full_h[idx] = hp;
                     full_w[idx] = weight;
-                    cold_rec.push(slot_ptr);
+                    cold_rec.push(dest);
                 }
                 ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
                     return Err(format!(
@@ -792,7 +857,11 @@ impl<'a> ForwardCtx<'a> {
             }
             self.pump_store(pending, &remaining)?;
             if self.store.pending_nvme() == 0 {
-                std::thread::sleep(std::time::Duration::from_micros(25));
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+                let _ = self.store.poll_completions()?;
+                std::thread::sleep(std::time::Duration::from_micros(8));
                 continue;
             }
             let t = Instant::now();
@@ -1523,7 +1592,11 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
             if self.store.pending_nvme() == 0 {
-                std::thread::sleep(std::time::Duration::from_micros(25));
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+                let _ = self.store.poll_completions()?;
+                std::thread::sleep(std::time::Duration::from_micros(8));
                 continue;
             }
             let t = Instant::now();
@@ -2604,8 +2677,9 @@ impl<'a> ForwardCtx<'a> {
                 DIM,
             )?;
         }
-        let router_ids_dev = mapped_dev(self.router_host_ids)?;
-        let router_w_dev = mapped_dev(self.router_host_weights)?;
+        let group_ids_dev = mapped_dev(self.group_router_host_ids)?;
+        let group_w_dev = mapped_dev(self.group_router_host_weights)?;
+        let router_slice = self.scratch.m_cap * TOPK;
         let nblocks = self.weights.blocks.len();
         for bi in 0..nblocks {
             let block = self.weights.blocks[bi].clone();
@@ -2621,14 +2695,29 @@ impl<'a> ForwardCtx<'a> {
                     ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?;
                 let mut chunk_ids: Vec<Vec<i32>> = Vec::with_capacity(g_len);
                 let mut chunk_weights: Vec<Vec<f32>> = Vec::with_capacity(g_len);
-                // Phase 1: per-chunk causal attention + router + shared FFN.
+                // Phase 1a: light router pre-pass for ALL chunks back-to-back.
+                // Each chunk writes its router ids/weights into its OWN slice
+                // of the group pinned buffer; ONE router_event sync covers the
+                // whole MoE block. Keeping this pass light (wide read + gate +
+                // router only) lets the host read all routes early and start
+                // Phase-2 NVMe prep while the GPU runs Phase-1b dense trunk
+                // work (attention/mixer/shared FFN) for the chunks.
                 for c in 0..g_len {
                     let rows = rows_v[c];
-                    let pos = chunks[c].start;
                     let tok0 = tok_off[c];
                     let streams_c =
                         self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
-                    self.imma_cache.set(None);
+                    let ids_dev_c =
+                        group_ids_dev + (c * router_slice * 4) as u64;
+                    let w_dev_c =
+                        group_w_dev + (c * router_slice * 4) as u64;
+                    // Keep each chunk's dual-norm outputs in already-allocated
+                    // group scratch (exact same byte size: DIM*2 == LATENT*8)
+                    // so Phase 1b never needs to recompute the dual read.
+                    let x_attn_saved =
+                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
+                    let x_sc_saved =
+                        self.p(lay.group_moe_z_acc_i64) + (tok0 * DIM * 2) as u64;
                     let r_start = if self.prof.enabled {
                         self.timers.begin(&self.gpu.compute)
                     } else {
@@ -2640,15 +2729,15 @@ impl<'a> ForwardCtx<'a> {
                         block.attention.norm_w,
                         moe.shortcut_read_logit,
                         moe.shortcut_pre_norm,
-                        self.p(lay.x_attn),
-                        self.p(lay.x_sc),
+                        x_attn_saved,
+                        x_sc_saved,
                         rows,
                         DIM,
                         1e-5,
                     )?;
                     self.gpu.bf16_linear(
                         moe.gate.w,
-                        self.p(lay.x_sc),
+                        x_sc_saved,
                         self.p(lay.router_logits),
                         rows,
                         512,
@@ -2659,18 +2748,68 @@ impl<'a> ForwardCtx<'a> {
                         self.p(lay.router_logits),
                         moe.router_biases,
                         self.expert_masks,
-                        router_ids_dev,
-                        router_w_dev,
+                        ids_dev_c,
+                        w_dev_c,
                         self.scratch.counters(),
                         rows,
                         moe_idx as i32,
                         3.16,
                     )?;
-                    self.router_event.record(&self.gpu.compute)?;
+                    if let Some(s) = r_start {
+                        self.timers.end(Phase::RouterNorm, s, &self.gpu.compute);
+                    }
+                    if c + 1 == g_len {
+                        self.router_event.record(&self.gpu.compute)?;
+                    }
+                }
+                if self.prof.enabled {
+                    let t = Instant::now();
+                    self.router_event.synchronize()?;
+                    self.prof.add(Phase::RouterHostWait, t.elapsed());
+                } else {
+                    self.router_event.synchronize()?;
+                }
+                for c in 0..g_len {
+                    let start_elems = c * router_slice;
+                    let n = rows_v[c] * TOPK;
+                    let ids_h =
+                        read_host_i32_at(self.group_router_host_ids, start_elems, n)?;
+                    let ws_h =
+                        read_host_f32_at(self.group_router_host_weights, start_elems, n)?;
+                    chunk_ids.push(ids_h);
+                    chunk_weights.push(ws_h);
+                }
+                // Phase 1b: per-chunk causal down/fwht + attention/mixer +
+                // shared FFN, queued back-to-back on the compute stream.
+                for c in 0..g_len {
+                    let rows = rows_v[c];
+                    let pos = chunks[c].start;
+                    let tok0 = tok_off[c];
+                    let streams_c =
+                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
+                    let x_attn_saved =
+                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
+                    let x_sc_saved =
+                        self.p(lay.group_moe_z_acc_i64) + (tok0 * DIM * 2) as u64;
+                    self.imma_cache.set(None);
+                    let d_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
+                    // Restore the chunk's attention-norm input into the single
+                    // x_attn scratch used by the mixer; x_sc_saved is read
+                    // directly by down_proj/fwht.
+                    self.gpu.d2d(
+                        self.p(lay.x_attn),
+                        x_attn_saved,
+                        rows * DIM * 2,
+                        &self.gpu.compute,
+                    )?;
                     self.int8_linear_opt(
                         moe.down.w,
                         moe.down.scale,
-                        self.p(lay.x_sc),
+                        x_sc_saved,
                         self.p(lay.moe_z),
                         rows,
                         LATENT,
@@ -2696,14 +2835,6 @@ impl<'a> ForwardCtx<'a> {
                             &self.gpu.compute,
                         )?;
                     }
-                    if let Some(s) = r_start {
-                        self.timers.end(Phase::RouterNorm, s, &self.gpu.compute);
-                    }
-                    let d_start = if self.prof.enabled {
-                        self.timers.begin(&self.gpu.compute)
-                    } else {
-                        None
-                    };
                     match &block.mixer {
                         MixerWeights::Gdp(g) => {
                             self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, false)?;
@@ -2761,17 +2892,6 @@ impl<'a> ForwardCtx<'a> {
                     if let Some(s) = d_start {
                         self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
                     }
-                    if self.prof.enabled {
-                        let t = Instant::now();
-                        self.router_event.synchronize()?;
-                        self.prof.add(Phase::RouterHostWait, t.elapsed());
-                    } else {
-                        self.router_event.synchronize()?;
-                    }
-                    let ids_h = read_host_i32(&self.router_host_ids, rows * TOPK)?;
-                    let ws_h = read_host_f32(&self.router_host_weights, rows * TOPK)?;
-                    chunk_ids.push(ids_h);
-                    chunk_weights.push(ws_h);
                 }
                 // Phase 2: single unioned MoE pass over the entire group.
                 self.prefill_moe_grouped_union(

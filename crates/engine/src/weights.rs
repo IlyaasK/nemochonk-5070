@@ -236,8 +236,8 @@ impl Staging {
         let chunk = 16 * 1024 * 1024;
         let b0 = PinnedBuf::alloc(chunk)?;
         let b1 = PinnedBuf::alloc(chunk)?;
-        let e0 = Event::new()?;
-        let e1 = Event::new()?;
+        let e0 = Event::new_sync()?;
+        let e1 = Event::new_sync()?;
         Ok(Staging {
             bufs: [b0, b1],
             evs: [e0, e1],
@@ -440,7 +440,7 @@ impl ModelWeights {
         let tok_embed_base = tok_view.data.as_ptr() as usize;
         // m_cap * 3072 * 2 = 3.0 MiB at chunk_size 512.
         let embed_stage = PinnedBuf::alloc(embed_rows * 3072 * 2)?;
-        let embed_event = Event::new()?;
+        let embed_event = Event::new_sync()?;
         embed_event.record(&gpu.compute)?;
 
         let tm = TensorMap { map: &tensors };

@@ -899,47 +899,58 @@ impl ExpertStore {
         self.poll_completions_inner(false)
     }
 
+    fn handle_nvme_cqe(
+        &mut self,
+        ud: u64,
+        res: i32,
+        rep: &mut CompletionReport,
+        ready: &mut Vec<(usize, usize)>,
+    ) {
+        if self.pending_nvme == 0 {
+            rep.nvme_failed += 1;
+            return;
+        }
+        self.pending_nvme -= 1;
+        let ram_slot = (ud & 0xffff_ffff) as u32;
+        let eid = (ud >> 32) as usize;
+        if eid >= NUM_EXPERT_IDS {
+            rep.nvme_failed += 1;
+            return;
+        }
+        let layer = eid / NUM_EXPERTS;
+        let expert = eid % NUM_EXPERTS;
+        let class = self.ledger.class_of_layer(layer);
+        let expected = self.ledger.record_size(class) as i32;
+        if res == expected && self.ledger.complete_nvme_read(layer, expert, ram_slot) {
+            rep.nvme_completed += 1;
+            if self.dma.is_some() {
+                ready.push((layer, expert));
+            }
+        } else {
+            self.ledger.fail_nvme_read(layer, expert, ram_slot);
+            rep.nvme_failed += 1;
+        }
+    }
+
     fn poll_completions_inner(&mut self, wait_one: bool) -> Result<CompletionReport> {
         let mut rep = CompletionReport::default();
         let mut ready: Vec<(usize, usize)> = Vec::new();
+        let mut ud_buf = [0u64; 256];
+        let mut res_buf = [0i32; 256];
         loop {
-            let cqe = match self.uring.peek_cqe()? {
-                Some(c) => Some(c),
-                None => {
-                    if wait_one && self.pending_nvme > 0 && ready.is_empty() {
-                        Some(self.uring.wait_cqe()?)
-                    } else {
-                        None
-                    }
+            let n = self.uring.drain_cqes(&mut ud_buf, &mut res_buf)?;
+            if n > 0 {
+                for i in 0..n {
+                    self.handle_nvme_cqe(ud_buf[i], res_buf[i], &mut rep, &mut ready);
                 }
-            };
-            let Some((ud, res)) = cqe else {
-                break;
-            };
-            if self.pending_nvme == 0 {
-                rep.nvme_failed += 1;
                 continue;
             }
-            self.pending_nvme -= 1;
-            let ram_slot = (ud & 0xffff_ffff) as u32;
-            let eid = (ud >> 32) as usize;
-            if eid >= NUM_EXPERT_IDS {
-                rep.nvme_failed += 1;
+            if wait_one && self.pending_nvme > 0 && ready.is_empty() {
+                let (ud, res) = self.uring.wait_cqe()?;
+                self.handle_nvme_cqe(ud, res, &mut rep, &mut ready);
                 continue;
             }
-            let layer = eid / NUM_EXPERTS;
-            let expert = eid % NUM_EXPERTS;
-            let class = self.ledger.class_of_layer(layer);
-            let expected = self.ledger.record_size(class) as i32;
-            if res == expected && self.ledger.complete_nvme_read(layer, expert, ram_slot) {
-                rep.nvme_completed += 1;
-                if self.dma.is_some() {
-                    ready.push((layer, expert));
-                }
-            } else {
-                self.ledger.fail_nvme_read(layer, expert, ram_slot);
-                rep.nvme_failed += 1;
-            }
+            break;
         }
         for (layer, expert) in ready {
             if !self.dma_queue.iter().any(|&(l, e)| l == layer && e == expert) {
@@ -1000,7 +1011,12 @@ impl ExpertStore {
                 return Ok(total);
             }
             if self.pending_nvme == 0 {
-                std::thread::sleep(Duration::from_micros(50));
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+                let rep = self.poll_completions()?;
+                total.merge(rep);
+                std::thread::sleep(Duration::from_micros(8));
             }
         }
         Err(StoreError::Invalid("drain exceeded max_iters".into()))
@@ -1619,6 +1635,56 @@ mod tests {
             }
             assert_eq!(got, 3);
             assert!(file.peek_cqe().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn io_uring_batch_drain_cqes_and_fixed_file() {
+        let Some(path) = test_support::experts_path() else {
+            eprintln!("skipping: experts.nchk not found");
+            return;
+        };
+        test_support::with_cuda(|| {
+            let header = read_header(&path).unwrap();
+            let rec = header.layers[0].record_size as usize;
+            let buf = cuda::PinnedBuf::alloc(rec * 4).unwrap();
+            let mut file = IoUringFile::open_direct(&path, 8).unwrap();
+            let file_registered = file.is_file_registered();
+            eprintln!("io_uring fixed_file_registered={file_registered}");
+            let addrs: Vec<_> = (0..4)
+                .map(|i| unsafe { buf.as_ptr().add(i * rec) })
+                .collect();
+            let lens = vec![rec; 4];
+            file.register_buffers(&addrs, &lens).unwrap();
+            let meta = &header.layers[0];
+            let reqs: Vec<_> = (0..4u32)
+                .map(|e| (expert_offset(meta, e, header.flags).unwrap(), rec as u32, e))
+                .collect();
+            assert_eq!(file.submit_reads_simple(&reqs).unwrap(), 4);
+            let mut uds = [0u64; 8];
+            let mut ress = [0i32; 8];
+            let mut total = 0usize;
+            let mut non_empty_calls = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while total < 4 && std::time::Instant::now() < deadline {
+                let n = file.drain_cqes(&mut uds, &mut ress).unwrap();
+                if n > 0 {
+                    non_empty_calls += 1;
+                    for i in 0..n {
+                        assert_eq!(ress[i] as usize, rec);
+                    }
+                    total += n;
+                } else {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            }
+            assert_eq!(total, 4, "batch CQE drain missed completions");
+            assert!(non_empty_calls >= 1);
+            assert_eq!(
+                file.drain_cqes(&mut uds, &mut ress).unwrap(),
+                0,
+                "CQ must be empty after draining all completions"
+            );
         });
     }
 

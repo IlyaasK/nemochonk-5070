@@ -131,7 +131,7 @@ impl DmaManager {
             effective_bank_slots[c] = eff;
             let mut cls_banks = Vec::with_capacity(NUM_BANKS);
             for _ in 0..NUM_BANKS {
-                let event = check_rc("cuda event", cuda::Event::new())?;
+                let event = check_rc("cuda event", cuda::Event::new_sync())?;
                 cls_banks.push(BankState {
                     event,
                     in_flight: false,
