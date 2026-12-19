@@ -98,9 +98,8 @@ pub struct HotCache {
 impl HotCache {
     /// Allocate exact two-class slabs inside `budget_bytes`.
     ///
-    /// Class 1 (the 2 MXFP4 layers, 2,285,568 B/record) is sized to cover
-    /// `10 * min(requested_chunk, 384/10)` co-resident experts while keeping the
-    /// total slot count above the old uniform-slot layout (~2,700 slots plain).
+    /// The CPU lane still stages up to ten experts per token. GPU prefill
+    /// uses separate wave slots, but also benefits from MXFP4 residency.
     pub fn new(
         _gpu: &Gpu,
         budget_bytes: usize,
@@ -108,25 +107,8 @@ impl HotCache {
         requested_chunk: usize,
         mtp: bool,
     ) -> EResult<HotCache> {
-        let min_c1 = if mtp { 40usize } else { 10usize };
-        let mut c1 = (requested_chunk.max(1) * 10).min(384).max(min_c1);
-        let min_c0 = 10usize;
-        while c1 >= min_c1 && c1 * RECORD_SIZE_MXFP4 + min_c0 * RECORD_SIZE_ABSVQ > budget_bytes {
-            if c1 == min_c1 {
-                break;
-            }
-            c1 = c1.saturating_sub(10).max(min_c1);
-        }
-        if c1 * RECORD_SIZE_MXFP4 + min_c0 * RECORD_SIZE_ABSVQ > budget_bytes {
-            return Err(format!(
-                "VRAM hot-expert budget {budget_bytes} too small for 2-class slabs"
-            )
-            .into());
-        }
-        let c0 = (budget_bytes - c1 * RECORD_SIZE_MXFP4) / RECORD_SIZE_ABSVQ;
-        if c0 < min_c0 {
-            return Err("VRAM hot-expert budget too small for AbsVQ slab".into());
-        }
+        let target_c1 = (requested_chunk.max(1) * 10).min(384);
+        let [c0, c1] = Self::slab_slots(budget_bytes, target_c1, mtp)?;
         let buf0 = DeviceBuf::alloc(c0 * RECORD_SIZE_ABSVQ)?;
         let buf1 = DeviceBuf::alloc(c1 * RECORD_SIZE_MXFP4)?;
         let bases = [buf0.ptr() as u64, buf1.ptr() as u64];
@@ -142,6 +124,22 @@ impl HotCache {
             cache.free[class] = (0..slots[class]).rev().collect();
         }
         Ok(cache)
+    }
+
+    fn slab_slots(budget_bytes: usize, target_c1: usize, mtp: bool) -> EResult<[usize; 2]> {
+        let min_c1 = if mtp { 40 } else { 10 };
+        let mut c1 = target_c1.max(min_c1);
+        while c1 * RECORD_SIZE_MXFP4 + 10 * RECORD_SIZE_ABSVQ > budget_bytes {
+            if c1 == min_c1 {
+                return Err(format!(
+                    "VRAM hot-expert budget {budget_bytes} too small for 2-class slabs"
+                )
+                .into());
+            }
+            c1 = c1.saturating_sub(10).max(min_c1);
+        }
+        let c0 = (budget_bytes - c1 * RECORD_SIZE_MXFP4) / RECORD_SIZE_ABSVQ;
+        Ok([c0, c1])
     }
 
     fn from_parts(
@@ -617,6 +615,23 @@ impl RamPins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balanced_slab_target_fits_equal_slots_per_layer() {
+        let budget = 60 * (26 * RECORD_SIZE_ABSVQ + 2 * RECORD_SIZE_MXFP4);
+        let balanced = HotCache::slab_slots(budget, 120, true).unwrap();
+        assert_eq!(balanced, [1560, 120]);
+        let legacy = HotCache::slab_slots(budget, 384, true).unwrap();
+        assert!(balanced.iter().sum::<usize>() > legacy.iter().sum::<usize>());
+
+        // A partial record cannot fund an extra slot in either slab.
+        assert_eq!(HotCache::slab_slots(budget - 1, 120, true).unwrap(), [1559, 120]);
+        for (mtp, floor) in [(false, 10), (true, 40)] {
+            let minimum = 10 * RECORD_SIZE_ABSVQ + floor * RECORD_SIZE_MXFP4;
+            assert_eq!(HotCache::slab_slots(minimum, 120, mtp).unwrap(), [10, floor]);
+            assert!(HotCache::slab_slots(minimum - 1, 120, mtp).is_err());
+        }
+    }
 
     fn test_cache(slots: [usize; 2]) -> HotCache {
         let mut classes = [0u8; 28];
