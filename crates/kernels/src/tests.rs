@@ -740,6 +740,156 @@ fn dense_int8_prefill_tiles_and_four_token_decode() {
 }
 
 #[test]
+fn dense_int8_mixed_wave_matches_cpu() {
+    let (_guard, gpu) = with_gpu();
+    // 240 full tiles followed by 32 half tiles. Unique row scales and
+    // non-periodic channel data expose skipped or duplicated columns.
+    let (m, n, k) = (256, 4096, 3072);
+    let mut rng = Rng::new(814);
+    let w: Vec<_> = (0..n * k).map(|_| rng.u8() as i8).collect();
+    let scales = rand_f32_vec(815, n, 0.01);
+    let x: Vec<_> = (0..m * k).map(|_| f32_to_bf16_bits(rng.range(-4, 5) as f32)).collect();
+    let f = gpu.int8_gemm_f32(&w, &scales, &x, m, n, k).unwrap();
+    let b = gpu.int8_gemm_bf16(&w, &scales, &x, m, n, k).unwrap();
+    // Check both sides of the change in tile geometry for every token.
+    for col in [0, 3839, 3840, 3969, 4095] {
+        let expected = ref_int8_linear(&w[col * k..][..k], &scales[col..], &x, m, 1, k);
+        for (row, value) in expected.into_iter().enumerate() {
+            assert_eq!(f[row * n + col], value);
+            assert_eq!(b[row * n + col], f32_to_bf16_bits(value));
+        }
+    }
+}
+
+fn ref_quantize_g128(x: &[u16]) -> (Vec<i8>, Vec<f32>) {
+    let mut q = Vec::with_capacity(x.len());
+    let mut scales = Vec::with_capacity(x.len() / 128);
+    for group in x.chunks_exact(128) {
+        let mx = group.iter().map(|&v| bf16_to_f32(v).abs()).fold(0.0, f32::max);
+        let s = mx / 127.0;
+        scales.push(s);
+        q.extend(group.iter().map(|&v| {
+            if s == 0.0 { 0 } else {
+                (bf16_to_f32(v) / s).round_ties_even().clamp(-127.0, 127.0) as i8
+            }
+        }));
+    }
+    (q, scales)
+}
+
+#[test]
+fn dense_quantize_bf16_to_int8_g128_bits() {
+    let (_guard, gpu) = with_gpu();
+    for k in [128, 384, 768, 1536, 3072, 4096, 12288] {
+        let m = 37;
+        let mut x = rand_bf16_vec(816, m * k, 2.0);
+        x[..128].fill(0x8000);
+        // s=1: both signs, even and odd halfway cases and both extrema.
+        for (i, v) in x[128..256].iter_mut().enumerate() {
+            *v = f32_to_bf16_bits(i as f32 - 63.5);
+        }
+        x[128] = f32_to_bf16_bits(127.0);
+        x[255] = f32_to_bf16_bits(-127.0);
+        for (group, peak) in x[256..].chunks_exact_mut(128).zip([1, 0x7f, 0x80, 0x1100, 0x7f7f]) {
+            for (i, v) in group.iter_mut().enumerate() {
+                *v = peak - (i as u16).min(peak) | ((i as u16 & 1) << 15);
+            }
+        }
+        let (q, scales) = gpu.quantize_bf16_to_int8_g128(&x, m, k).unwrap();
+        let (expected, expected_scales) = ref_quantize_g128(&x);
+        assert_eq!(q, expected, "quantized values K={k}");
+        for (a, b) in scales.iter().zip(expected_scales) {
+            assert_eq!(a.to_bits(), b.to_bits(), "scale K={k}");
+        }
+    }
+    assert!(gpu.quantize_bf16_to_int8_g128(&[0; 129], 1, 129).is_err());
+    assert!(gpu.int8_gemm_imma_g128_f32(&[0; 128], &[1.0], &[0; 128], &[], 1, 1, 128).is_err());
+}
+
+fn ref_imma_g128(w: &[i8], x: &[i8], scales: &[f32], k: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity((w.len() / k) * (x.len() / k));
+    for (row, sx) in x.chunks_exact(k).zip(scales.chunks_exact(k / 128)) {
+        for channel in w.chunks_exact(k) {
+            let mut sum = 0.0;
+            for ((a, b), &s) in row.chunks_exact(128).zip(channel.chunks_exact(128)).zip(sx) {
+                let dot: i32 = a.iter().zip(b).map(|(&x, &w)| i32::from(x) * i32::from(w)).sum();
+                sum = (dot as f32).mul_add(s, sum);
+            }
+            out.push(sum);
+        }
+    }
+    out
+}
+
+#[test]
+fn dense_imma_g128_matches_cpu_and_bf16_linear() {
+    let (_guard, gpu) = with_gpu();
+    let mut rng = Rng::new(817);
+    // Reuse CPU dots across projections, not GPU outputs. A random selection
+    // from a bank of channels plus per-channel scales lets us check *every*
+    // output bit on the full shapes without a huge scalar reference GEMM.
+    const BANK: usize = 37;
+    for (k, widths) in [
+        (3072, &[9216, 12288, 4096, 3072, 1536, 768][..]),
+        (12288, &[3072][..]),
+        (768, &[3072][..]),
+        (384, &[1571][..]),
+        (128, &[73][..]),
+    ] {
+        let mut x: Vec<u16> = (0..512 * k).map(|_| {
+            let v = (0..12).map(|_| rng.f32()).sum::<f32>() * 0.5;
+            f32_to_bf16_bits(v)
+        }).collect();
+        // Approximately unit RMS with sparse 7-9 sigma activation outliers.
+        for chunk in x.chunks_mut(1024) {
+            let i = rng.next_u32() as usize % chunk.len();
+            let sign = if rng.u8() & 1 == 0 { 1.0 } else { -1.0 };
+            chunk[i] = f32_to_bf16_bits(sign * (8.0 + rng.f32()));
+        }
+        x[..128].fill(0);
+        let bank: Vec<_> = (0..BANK * k).map(|_| rng.u8() as i8).collect();
+        let (qx, sx) = gpu.quantize_bf16_to_int8_g128(&x, 512, k).unwrap();
+        let (cpu_q, cpu_s) = ref_quantize_g128(&x);
+        assert_eq!(qx, cpu_q);
+        assert_eq!(sx, cpu_s);
+        let grouped = ref_imma_g128(&bank, &cpu_q, &cpu_s, k);
+        let exact = ref_int8_linear(&bank, &[1.0; BANK], &x, 512, BANK, k);
+        let max_n = *widths.iter().max().unwrap();
+        let ids: Vec<_> = (0..max_n).map(|_| rng.next_u32() as usize % BANK).collect();
+        let mut w = Vec::with_capacity(max_n * k);
+        for &i in &ids {
+            w.extend_from_slice(&bank[i * k..][..k]);
+        }
+        let sw: Vec<_> = (0..max_n).map(|_| 0.002 + rng.f32().abs() * 0.008).collect();
+        for &n in widths {
+            let (w, sw) = (&w[..n * k], &sw[..n]);
+            for m in [37, 64, 128, 250, 256, 512] {
+                let (q, s) = (&qx[..m * k], &sx[..m * k / 128]);
+                let f = gpu.int8_gemm_imma_g128_f32(w, sw, q, s, m, n, k).unwrap();
+                let b = gpu.int8_gemm_imma_g128_bf16(w, sw, q, s, m, n, k).unwrap();
+                let (mut norm, mut err_f, mut err_b) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for row in 0..m {
+                    for col in 0..n {
+                        let i = row * n + col;
+                        let j = row * BANK + ids[col];
+                        let expected = grouped[j] * sw[col];
+                        assert_eq!(f[i].to_bits(), expected.to_bits(), "F32 {m}x{n}x{k} [{row},{col}]");
+                        assert_eq!(b[i], f32_to_bf16_bits(expected), "BF16 {m}x{n}x{k} [{row},{col}]");
+                        let target = f64::from(exact[j] * sw[col]);
+                        norm += target * target;
+                        err_f += (f64::from(f[i]) - target).powi(2);
+                        err_b += (f64::from(bf16_to_f32(b[i])) - target).powi(2);
+                    }
+                }
+                let (rf, rb) = ((err_f / norm).sqrt(), (err_b / norm).sqrt());
+                println!("IMMA {m}x{n}x{k} rel_l2 F32={rf:.6} BF16={rb:.6}");
+                assert!(rf < 0.01 && rb < 0.01, "{m}x{n}x{k}: F32 {rf}, BF16 {rb}");
+            }
+        }
+    }
+}
+
+#[test]
 fn dense_int8_kernels_match_cpu_and_real_lm_head() {
     let (_g, k) = with_gpu();
     let dir = ckpt_dir();

@@ -412,6 +412,53 @@ impl Gpu {
         }
     }
 
+    /// Quantize once into caller-owned [M,K] bytes and [M,K/128] FP32 scales.
+    pub fn quantize_bf16_to_int8_g128(
+        &self, x: u64, x_q: u64, x_scale: u64, m: usize, k: usize,
+    ) -> EResult<()> {
+        if m == 0 || k == 0 || k % 128 != 0 || x % 16 != 0 || x_q % 16 != 0 {
+            return Err("quantize_bf16_to_int8_g128: invalid shape or unaligned buffer".into());
+        }
+        let mut a = Args::new();
+        a.p(x).p(x_q).p(x_scale).i(m.try_into()?).i(k.try_into()?);
+        self.go(
+            &self.m_dense,
+            "quantize_bf16_to_int8_g128_kernel",
+            (ceil_div(m * (k / 128), 8), 1, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Optional prefill path. The activation buffers may be shared across projections.
+    pub fn int8_gemm_imma_g128(
+        &self, w: u64, w_scale: u64, x_q: u64, x_scale: u64, out: u64,
+        m: usize, n: usize, k: usize, out_f32: bool,
+    ) -> EResult<()> {
+        if m == 0 || n == 0 || k == 0 || k % 128 != 0 || (w | x_q) % 16 != 0
+            || out % (if out_f32 { 8 } else { 4 }) != 0
+        {
+            return Err("int8_gemm_imma_g128: invalid shape or unaligned buffer".into());
+        }
+        let name = if out_f32 {
+            "int8_gemm_imma_g128_f32_kernel"
+        } else {
+            "int8_gemm_imma_g128_bf16_kernel"
+        };
+        let mut a = Args::new();
+        a.p(w).p(w_scale).p(x_q).p(x_scale).p(out)
+            .i(m.try_into()?).i(n.try_into()?).i(k.try_into()?);
+        self.go(
+            &self.m_dense,
+            name,
+            (ceil_div(n, 64), ceil_div(m, 64), 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     pub fn bf16_linear(
         &self,
         w: u64,

@@ -820,6 +820,77 @@ impl Kernels {
         self.read(&out, m * n)
     }
 
+    /// Return row-major signed activations [M,K] and FP32 scales [M,K/128].
+    pub fn quantize_bf16_to_int8_g128(
+        &self, x: &[u16], m: usize, k: usize,
+    ) -> KResult<(Vec<i8>, Vec<f32>)> {
+        if m == 0 || k == 0 || k % 128 != 0 || m.checked_mul(k) != Some(x.len()) {
+            return Err("quantize_bf16_to_int8_g128: expected [M,K] with K divisible by 128".into());
+        }
+        let groups = x.len() / 128;
+        let xd = self.upload(x)?;
+        let q = DeviceBuf::alloc(x.len())?;
+        let scales = DeviceBuf::alloc(groups * size_of::<f32>())?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(xd.ptr());
+        a.push_ptr(q.ptr());
+        a.push_ptr(scales.ptr());
+        a.push_i32(m.try_into()?);
+        a.push_i32(k.try_into()?);
+        self.run(
+            &self.m_dense, "quantize_bf16_to_int8_g128_kernel",
+            (ceil_div(groups, 8), 1, 1), (128, 1, 1), &mut a,
+        )?;
+        self.stream.synchronize()?;
+        Ok((self.read(&q, x.len())?, self.read(&scales, groups)?))
+    }
+
+    fn int8_gemm_imma_g128<T: Copy + Default>(
+        &self, name: &str, w: &[i8], w_scale: &[f32], x: &[i8], x_scale: &[f32],
+        m: usize, n: usize, k: usize,
+    ) -> KResult<Vec<T>> {
+        if m == 0 || n == 0 || k == 0 || k % 128 != 0
+            || n.checked_mul(k) != Some(w.len()) || w_scale.len() != n
+            || m.checked_mul(k) != Some(x.len()) || x_scale.len() != x.len() / 128
+        {
+            return Err("int8_gemm_imma_g128: bad shape or scale count".into());
+        }
+        let wd = self.upload(w)?;
+        let sw = self.upload(w_scale)?;
+        let xd = self.upload(x)?;
+        let sx = self.upload(x_scale)?;
+        let out = DeviceBuf::alloc(m * n * size_of::<T>())?;
+        let mut a = KernelArgs::new();
+        a.push_ptr(wd.ptr());
+        a.push_ptr(sw.ptr());
+        a.push_ptr(xd.ptr());
+        a.push_ptr(sx.ptr());
+        a.push_ptr(out.ptr());
+        a.push_i32(m.try_into()?);
+        a.push_i32(n.try_into()?);
+        a.push_i32(k.try_into()?);
+        self.run(
+            &self.m_dense, name, (ceil_div(n, 64), ceil_div(m, 64), 1),
+            (128, 1, 1), &mut a,
+        )?;
+        self.stream.synchronize()?;
+        self.read(&out, m * n)
+    }
+
+    pub fn int8_gemm_imma_g128_bf16(
+        &self, w: &[i8], w_scale: &[f32], x: &[i8], x_scale: &[f32],
+        m: usize, n: usize, k: usize,
+    ) -> KResult<Vec<u16>> {
+        self.int8_gemm_imma_g128("int8_gemm_imma_g128_bf16_kernel", w, w_scale, x, x_scale, m, n, k)
+    }
+
+    pub fn int8_gemm_imma_g128_f32(
+        &self, w: &[i8], w_scale: &[f32], x: &[i8], x_scale: &[f32],
+        m: usize, n: usize, k: usize,
+    ) -> KResult<Vec<f32>> {
+        self.int8_gemm_imma_g128("int8_gemm_imma_g128_f32_kernel", w, w_scale, x, x_scale, m, n, k)
+    }
+
     fn bf16_gemv(&self, name: &str, w: &[u16], x: &[u16],
                  m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
         if m == 0 || m > 8 {
