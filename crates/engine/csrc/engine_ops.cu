@@ -58,13 +58,12 @@ extern "C" __global__ void router_select_from_logits_kernel(
     if (m >= M) return;
     constexpr int N = 512, TOPK = 10;
     int lane = threadIdx.x;
-    constexpr unsigned all = 0xffffffffu;
     uint32_t keys[N / 32];
     float sig[N / 32];
     #pragma unroll
     for (int j = 0; j < N / 32; ++j) {
         int e = lane + j * 32;
-        sig[j] = sigmoid_dev(logits[(size_t)m * N + e]);
+        sig[j] = router_sigmoid(logits[(size_t)m * N + e]);
         bool masked = false;
         if (expert_masks != nullptr && layer >= 0) {
             uint32_t word = expert_masks[(size_t)layer * 16 + (e >> 5)];
@@ -75,47 +74,11 @@ extern "C" __global__ void router_select_from_logits_kernel(
             keys[j] = 0;
         } else {
             float score = sig[j] + (biases ? biases[e] : 0.0f);
-            // Ordered unsigned keys allow native warp REDUX. Both signed zeros
-            // compare equal; even -infinity sorts strictly above the used marker.
-            uint32_t b = score == 0.0f ? 0 : __float_as_uint(score);
-            keys[j] = b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
+            keys[j] = router_key(score);
         }
     }
-
-    int id = 0;
-    float weight = 0, sum = 0;
-    #pragma unroll
-    for (int rank = 0; rank < TOPK; ++rank) {
-        uint32_t best = 0;
-        #pragma unroll
-        for (int j = 0; j < N / 32; ++j) best = max(best, keys[j]);
-        best = __reduce_max_sync(all, best);
-        int candidate = N;
-        float value = 0;
-        #pragma unroll
-        for (int j = N / 32 - 1; j >= 0; --j) {
-            if (keys[j] == best) {
-                candidate = lane + j * 32;
-                value = sig[j];
-            }
-        }
-        int winner = __reduce_min_sync(all, candidate);
-        value = __shfl_sync(all, value, winner & 31);
-        #pragma unroll
-        for (int j = 0; j < N / 32; ++j)
-            if (winner == lane + j * 32) keys[j] = 0;
-        if (lane == rank) {
-            id = winner;
-            weight = value;
-        }
-        sum += value;
-    }
-    if (lane < TOPK) {
-        out_ids[m * TOPK + lane] = id;
-        out_weights[m * TOPK + lane] = sum != 0 ? routed_scale * weight / sum : 0;
-        if (hit_counters && layer >= 0)
-            atomicAdd(&hit_counters[(size_t)layer * N + id], 1u);
-    }
+    router_top10(keys, sig, out_ids + m * TOPK, out_weights + m * TOPK,
+                 hit_counters, layer, routed_scale);
 }
 
 extern "C" __global__ void zero_f32_kernel(float* __restrict__ x, int n) {

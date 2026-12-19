@@ -2,7 +2,9 @@
 #include "common.cuh"
 
 __device__ __forceinline__ float rms_inv_dev(float sumsq, float eps, int dim) {
-    return 1.0f / sqrtf(sumsq / (float)dim + eps);
+    float inv;
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(__fdividef(sumsq, (float)dim) + eps));
+    return inv;
 }
 
 __device__ __forceinline__ void rms_norm_row_warp(const uint16_t* x, const uint16_t* w,
@@ -22,17 +24,6 @@ __device__ __forceinline__ void rms_norm_row_warp(const uint16_t* x, const uint1
 }
 
 // One warp per row. grid.x = rows, block.x = 32.
-extern "C" __global__ void rms_norm_bf16_kernel(const uint16_t* __restrict__ x,
-                                                const uint16_t* __restrict__ w,
-                                                uint16_t* __restrict__ out,
-                                                int rows, int dim, float eps) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    int lane = threadIdx.x & 31;
-    rms_norm_row_warp(x + (size_t)row * dim, w, out + (size_t)row * dim, dim, eps, lane);
-}
-
-// One warp per row. grid.x = rows, block.x = 32.
 extern "C" __global__ void layer_norm_bf16_kernel(const uint16_t* __restrict__ x,
                                                   const uint16_t* __restrict__ w,
                                                   const uint16_t* __restrict__ b,
@@ -47,7 +38,7 @@ extern "C" __global__ void layer_norm_bf16_kernel(const uint16_t* __restrict__ x
     float sum = 0.0f;
     for (int i = lane; i < dim; i += 32) sum += bf16_to_f32_dev(xr[i]);
     sum = warp_sum_xor(sum);
-    float mean = sum / (float)dim;
+    float mean = __fdividef(sum, (float)dim);
 
     float varsum = 0.0f;
     for (int i = lane; i < dim; i += 32) {
@@ -55,7 +46,7 @@ extern "C" __global__ void layer_norm_bf16_kernel(const uint16_t* __restrict__ x
         varsum += d * d;
     }
     varsum = warp_sum_xor(varsum);
-    float inv = 1.0f / sqrtf(varsum / (float)dim + eps);
+    float inv = rms_inv_dev(varsum, eps, dim);
 
     for (int i = lane; i < dim; i += 32) {
         float d = bf16_to_f32_dev(xr[i]) - mean;
@@ -100,11 +91,42 @@ __device__ __forceinline__ void store_vec(uint16_t* dst, const float* v) {
         bf16_pair(v[4], v[5]), bf16_pair(v[6], v[7]));
 }
 
+// Wide writes own 32-byte aligned F32 vectors and may update them in place.
 __device__ __forceinline__ void store_vec(float* dst, const float* v) {
-    #pragma unroll
-    for (int i = 0; i < 2; ++i)
-        reinterpret_cast<float4*>(dst)[i] =
-            make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+    asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+        :: "l"(dst), "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
+           "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]) : "memory");
+}
+
+// The host launches a single warp per row. Process aligned rows in 16-byte chunks.
+extern "C" __global__ void rms_norm_bf16_kernel(const uint16_t* __restrict__ x,
+                                                const uint16_t* __restrict__ w,
+                                                uint16_t* __restrict__ out,
+                                                int rows, int dim, float eps) {
+    int row = blockIdx.x, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    x += (size_t)row * dim;
+    out += (size_t)row * dim;
+    if ((dim & 7) || (((uintptr_t)x | (uintptr_t)w | (uintptr_t)out) & 15)) {
+        rms_norm_row_warp(x, w, out, dim, eps, lane);
+        return;
+    }
+    float ss = 0.f;
+    for (int i = lane * 8; i < dim; i += 256) {
+        float v[8];
+        load_vec(x + i, v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) ss = fmaf(v[j], v[j], ss);
+    }
+    float inv = rms_inv_dev(warp_sum_xor(ss), eps, dim);
+    for (int i = lane * 8; i < dim; i += 256) {
+        float v[8], weight[8];
+        load_vec(x + i, v);
+        load_vec(w + i, weight);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = (v[j] * inv) * weight[j];
+        store_vec(out + i, v);
+    }
 }
 
 __device__ __forceinline__ float mix_streams(const float* gates, float a, float b, float c) {
@@ -130,7 +152,7 @@ __device__ __forceinline__ void wide_read(
     for (int p = 0; p < Outputs; ++p) {
         #pragma unroll
         for (int i = 0; i < 3; ++i) {
-            float g = sigmoid_dev(bf16_to_f32_dev((p ? logit1 : logit0)[i]));
+            float g = fast_sigmoid(bf16_to_f32_dev((p ? logit1 : logit0)[i]));
             gate[p][i] = sizeof(S) == 2 ? round_bf16_dev(g) : g;
         }
     }
@@ -236,7 +258,7 @@ extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__
         ss += v * v;
     }
     ss = warp_sum_xor(ss);
-    float inv = 1.0f / sqrtf(ss / (float)dim + eps);
+    float inv = rms_inv_dev(ss, eps, dim);
     uint16_t* orow = out + (size_t)row * dim;
     for (int i = lane; i < dim; i += 32) {
         float wv = bf16_to_f32_dev(w[i]);
@@ -257,15 +279,16 @@ __device__ __forceinline__ void wide_write(
     float beta[3], rho[3];
     #pragma unroll
     for (int i = 0; i < 3; ++i) {
-        beta[i] = 2.f * sigmoid_dev(bf16_to_f32_dev(write_logit[i]));
-        rho[i] = 1.f - max_forget * sigmoid_dev(-bf16_to_f32_dev(retention_logit[i]));
+        beta[i] = 2.f * fast_sigmoid(bf16_to_f32_dev(write_logit[i]));
+        rho[i] = 1.f - max_forget * fast_sigmoid(-bf16_to_f32_dev(retention_logit[i]));
     }
     size_t off = (size_t)row * dim;
     const S* src = streams_in + off * 3;
     S* dst = streams_out + off * 3;
     delta += off;
     if (extra) extra += off;
-    if (!(dim & 7) && !(((uintptr_t)src | (uintptr_t)dst | (uintptr_t)delta | (uintptr_t)extra) & 15)) {
+    if (!(dim & 7) && !(((uintptr_t)src | (uintptr_t)dst) & (8 * sizeof(S) - 1))
+        && !(((uintptr_t)delta | (uintptr_t)extra) & 15)) {
         for (int j = tid * 8; j < dim; j += step * 8) {
             float upd[8], add[8];
             load_vec(delta + j, upd);
@@ -277,7 +300,12 @@ __device__ __forceinline__ void wide_write(
             #pragma unroll
             for (int p = 0; p < 3; ++p) {
                 float v[8];
-                load_vec(src + p * dim + j, v);
+                if constexpr (sizeof(S) == 4) {
+                    asm("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                        : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]),
+                          "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7])
+                        : "l"(src + p * dim + j));
+                } else load_vec(src + p * dim + j, v);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v[i] = fmaf(upd[i], beta[p], rho[p] * v[i]);
                 store_vec(dst + p * dim + j, v);

@@ -33,16 +33,26 @@ __device__ __forceinline__ void encode_nvfp4_256(const uint16_t* src, int lane,
     #pragma unroll
     for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(x[j]));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    uint16_t sc_h = f32_to_f16_bits_dev(amax * (1.0f / 6.0f));
+    uint16_t sc_h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sc_h) : "f"(amax * (1.f / 6.f)));
     float sc = f16_to_f32_dev(sc_h);
     float inv = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;
-    uint8_t nib[8];
+    // E2M1 midpoints round away from zero in the cache format. Setting
+    // bit zero nudges exact ties up without crossing a threshold from below.
     #pragma unroll
-    for (int j = 0; j < 8; ++j) nib[j] = e2m1_encode_dev(x[j] * inv);
-    uint32_t packed = (uint32_t)(nib[0] | (nib[1] << 4))
-                    | ((uint32_t)(nib[2] | (nib[3] << 4)) << 8)
-                    | ((uint32_t)(nib[4] | (nib[5] << 4)) << 16)
-                    | ((uint32_t)(nib[6] | (nib[7] << 4)) << 24);
+    for (int j = 0; j < 8; ++j) {
+        float u = x[j] * inv;
+        x[j] = __uint_as_float(u == 0.f ? 0u : __float_as_uint(u) | 1u);
+    }
+    uint32_t packed;
+    asm("{ .reg .b8 a,b,c,d;"
+        "cvt.rn.satfinite.e2m1x2.f32 a, %2, %1;"
+        "cvt.rn.satfinite.e2m1x2.f32 b, %4, %3;"
+        "cvt.rn.satfinite.e2m1x2.f32 c, %6, %5;"
+        "cvt.rn.satfinite.e2m1x2.f32 d, %8, %7;"
+        "mov.b32 %0, {a,b,c,d}; }"
+        : "=r"(packed) : "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]),
+                         "f"(x[4]), "f"(x[5]), "f"(x[6]), "f"(x[7]));
     *reinterpret_cast<uint32_t*>(qout + lane * 4) = packed;
     if ((lane & 1) == 0) {
         sout[lane >> 1] = sc_h;
@@ -114,10 +124,9 @@ extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
     amax = warp_max_all(amax);
     float sc = fmaxf(amax * 0.002232143f, 1e-12f);
     uint8_t* rowptr = k_cache + (size_t)pos * 132;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        rowptr[lane * 4 + j] = f32_to_fp8_e4m3_dev(y[j] / sc);
-    }
+    uint16_t lo = fp8_pair(y[0] / sc, y[1] / sc);
+    uint16_t hi = fp8_pair(y[2] / sc, y[3] / sc);
+    reinterpret_cast<uint32_t*>(rowptr)[lane] = lo | ((uint32_t)hi << 16);
     if (lane == 0) *reinterpret_cast<float*>(rowptr + 128) = sc;
 }
 

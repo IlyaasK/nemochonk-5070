@@ -1854,7 +1854,14 @@ fn dsa_kv_append_nvfp4_matches_cpu() {
     let rows = 3usize;
     let cap = 6usize;
     let k_in = rand_bf16_vec(121, rows * 256, 1.5);
-    let v_in = rand_bf16_vec(122, rows * 256, 1.5);
+    let mut v_in = rand_bf16_vec(122, rows * 256, 1.5);
+    // Scale 1: exercise both signs of every E2M1 midpoint and canonicalize -0.
+    for (i, x) in [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0].into_iter().enumerate() {
+        v_in[2 * i] = f32_to_bf16_bits(x);
+        v_in[2 * i + 1] = f32_to_bf16_bits(-x);
+    }
+    v_in[14] = f32_to_bf16_bits(-0.0);
+    v_in[15] = f32_to_bf16_bits(6.0);
     let mut k_q = vec![0xAAu8; cap * 128];
     let mut k_s = vec![0x1234u16; cap * 16];
     let mut v_q = vec![0x55u8; cap * 128];

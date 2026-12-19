@@ -27,77 +27,9 @@ __device__ __forceinline__ float round_bf16_dev(float x) {
 }
 
 __device__ __forceinline__ float f16_to_f32_dev(uint16_t bits) {
-    uint32_t sign = (uint32_t)(bits >> 15);
-    int exp = (int)((bits >> 10) & 0x1fu);
-    uint32_t mant = (uint32_t)(bits & 0x3ffu);
-    float out;
-    if (exp == 0) {
-        if (mant == 0) {
-            out = 0.0f;
-        } else {
-            out = (float)mant * exp2f(-24.0f);
-        }
-    } else if (exp == 31) {
-        if (mant == 0) {
-            out = INFINITY;
-        } else {
-            return NAN;
-        }
-    } else {
-        out = (1.0f + (float)mant / 1024.0f) * exp2f((float)(exp - 15));
-    }
-    return sign ? -out : out;
-}
-
-__device__ __forceinline__ uint16_t f32_to_f16_bits_dev(float x) {
-    uint32_t bits = __float_as_uint(x);
-    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
-    int exp = (int)((bits >> 23) & 0xffu);
-    uint32_t mant = bits & 0x007fffffu;
-
-    if (exp == 255) {
-        if (mant == 0) {
-            return (uint16_t)(sign | 0x7c00u);
-        }
-        uint16_t nan_mant = (uint16_t)(mant >> 13);
-        if (nan_mant < 1) nan_mant = 1;
-        return (uint16_t)(sign | 0x7c00u | nan_mant | 0x0200u);
-    }
-    int e = exp - 127 + 15;
-    if (e >= 31) {
-        return (uint16_t)(sign | 0x7c00u);
-    }
-    if (e <= 0) {
-        if (e < -10) {
-            return sign;
-        }
-        uint32_t m = mant | 0x00800000u;
-        uint32_t shift = (uint32_t)(14 - e);
-        uint32_t q = m >> shift;
-        uint32_t rem = m & ((1u << shift) - 1u);
-        uint32_t half = 1u << (shift - 1u);
-        uint16_t h_mant = (uint16_t)q;
-        if (rem > half || (rem == half && (q & 1u) == 1u)) {
-            h_mant++;
-        }
-        if (h_mant >= 0x400u) {
-            return (uint16_t)(sign | 0x0400u);
-        }
-        return (uint16_t)(sign | h_mant);
-    }
-
-    uint32_t lsb = (mant >> 13) & 1u;
-    uint32_t rounded = mant + 0x0fffu + lsb;
-    uint16_t h_mant = (uint16_t)(rounded >> 13);
-    int h_exp = e;
-    if (h_mant >= 0x400u) {
-        h_mant = 0;
-        h_exp++;
-        if (h_exp >= 31) {
-            return (uint16_t)(sign | 0x7c00u);
-        }
-    }
-    return (uint16_t)(sign | ((uint16_t)h_exp << 10) | h_mant);
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(bits));
+    return x;
 }
 
 __device__ __forceinline__ float f16_from_bytes_dev(const uint8_t* p) {
@@ -121,36 +53,10 @@ __device__ __forceinline__ float fp8_e4m3_to_f32_dev(uint8_t byte) {
     return sign ? -v : v;
 }
 
-__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_dev(float x) {
-    if (isnan(x)) {
-        return 0x7fu;
-    }
-    uint8_t sign = signbit(x) ? 0x80u : 0x00u;
-    float ax = fabsf(x);
-    if (ax >= 448.0f) {
-        return (uint8_t)(sign | 0x7eu);
-    }
-    if (ax < exp2f(-6.0f)) {
-        int q = (int)rintf(ax * 512.0f);
-        if (q >= 8) {
-            return (uint8_t)(sign | 0x08u);
-        }
-        if (q < 0) q = 0;
-        return (uint8_t)(sign | (uint8_t)q);
-    }
-    uint32_t bits = __float_as_uint(ax);
-    int exp_unbiased = (int)((bits >> 23) & 0xffu) - 127;
-    float sig = ax / exp2f((float)exp_unbiased); // [1,2)
-    int m = (int)rintf((sig - 1.0f) * 8.0f);
-    int ef = exp_unbiased + 7;
-    if (m >= 8) {
-        m = 0;
-        ef++;
-    }
-    if (ef > 15 || (ef == 15 && m > 6)) {
-        return (uint8_t)(sign | 0x7eu);
-    }
-    return (uint8_t)(sign | ((uint8_t)ef << 3) | (uint8_t)m);
+__device__ __forceinline__ uint16_t fp8_pair(float lo, float hi) {
+    uint16_t bits;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(bits) : "f"(hi), "f"(lo));
+    return bits;
 }
 
 __device__ __forceinline__ float e2m1_decode_dev(uint32_t nib) {
@@ -193,9 +99,19 @@ __device__ __forceinline__ float e8m0_to_f32_dev(uint8_t s) {
     return __uint_as_float((uint32_t)s << 23);
 }
 
+__device__ __forceinline__ float fast_tanh(float x) {
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ float fast_sigmoid(float x) {
+    return fmaf(0.5f, fast_tanh(0.5f * x), 0.5f);
+}
+
 __device__ __forceinline__ float clamped_relu2_dev(float x) {
     float t = fminf(fmaxf(x / 16.0f, -10.0f), 10.0f);
-    float c = round_bf16_dev(16.0f * tanhf(t));
+    float c = round_bf16_dev(16.0f * fast_tanh(t));
     float r = fmaxf(c, 0.0f);
     return round_bf16_dev(r * r);
 }
@@ -205,9 +121,61 @@ __device__ __forceinline__ float sigmoid_dev(float x) {
 }
 
 // ---------------------------------------------------------------------------
-// Warp utilities + H_256
+// Warp router selection
 // ---------------------------------------------------------------------------
 
+// Avoid cancellation in the negative tail when normalizing small scores.
+__device__ __forceinline__ float router_sigmoid(float x) {
+    return __fdividef(1.f, 1.f + __expf(-x));
+}
+
+// The high word orders signed scores, the low word favors smaller IDs.
+__device__ __forceinline__ uint32_t router_key(float score) {
+    uint32_t b = score == 0.f ? 0 : __float_as_uint(score);
+    return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
+}
+
+__device__ __forceinline__ void router_top10(
+    uint32_t keys[16], const float sig[16], int32_t* ids, float* weights,
+    uint32_t* hits, int layer, float scale) {
+    constexpr unsigned all = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    int id = 0;
+    float weight = 0, sum = 0;
+    #pragma unroll
+    for (int rank = 0; rank < 10; ++rank) {
+        unsigned best = 0;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) best = max(best, keys[j]);
+        best = __reduce_max_sync(all, best);
+        unsigned tie = 0;
+        float value = 0;
+        #pragma unroll
+        for (int j = 15; j >= 0; --j) {
+            if (keys[j] == best) {
+                tie = 65535u - (lane + 32 * j);
+                value = sig[j];
+            }
+        }
+        int winner = 65535u - __reduce_max_sync(all, tie);
+        value = __shfl_sync(all, value, winner & 31);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (winner == lane + j * 32) keys[j] = 0;
+        if (lane == rank) {
+            id = winner;
+            weight = value;
+        }
+        sum += value;
+    }
+    if (lane < 10) {
+        ids[lane] = id;
+        weights[lane] = sum != 0 ? __fdividef(scale * weight, sum) : 0;
+        if (hits && layer >= 0) atomicAdd(&hits[(size_t)layer * 512 + id], 1u);
+    }
+}
+
+// Warp utilities + H_256
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -265,10 +233,14 @@ __device__ __forceinline__ void warp_fwht_256(float r[8], int lane) {
     // cross-lane strides 8,16,32,64,128 -> lane xor masks 1,2,4,8,16
     #pragma unroll
     for (int mask = 1; mask < 32; mask <<= 1) {
+        // Materialize one sign per stage; hoisting all five spills in batched W1.
+        float sign;
+        asm volatile("or.b32 %0, %1, 0x3f800000;" : "=f"(sign)
+                     : "r"((unsigned)(lane & mask) << (32 - __ffs(mask))));
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             float other = __shfl_xor_sync(0xffffffffu, r[j], mask);
-            r[j] = (lane & mask) ? (other - r[j]) : (r[j] + other);
+            r[j] = fmaf(sign, r[j], other);
         }
     }
     #pragma unroll

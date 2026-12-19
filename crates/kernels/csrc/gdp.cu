@@ -51,15 +51,12 @@ extern "C" __global__ void gdp_conv1d_silu_kernel(
         y = fmaf(s1, w1, y);
         y = fmaf(s2, w2, y);
         y = fmaf(x, w3, y);
-        float z = y / (1.0f + expf(-y));
+        float z = y * fast_sigmoid(y);
         out[(size_t)t * C + c] = f32_to_bf16_bits_dev(z);
 
         s0 = s1;
         s1 = s2;
         s2 = x;
-        state[(size_t)c * 3 + 0] = s0;
-        state[(size_t)c * 3 + 1] = s1;
-        state[(size_t)c * 3 + 2] = s2;
         if (snapshots) {
             float* snap = snapshots + ((size_t)t * C + c) * 3;
             snap[0] = s0;
@@ -67,6 +64,9 @@ extern "C" __global__ void gdp_conv1d_silu_kernel(
             snap[2] = s2;
         }
     }
+    state[(size_t)c * 3 + 0] = s0;
+    state[(size_t)c * 3 + 1] = s1;
+    state[(size_t)c * 3 + 2] = s2;
 }
 
 // Generic copy for MTP state snapshot/restore (F32 arrays).

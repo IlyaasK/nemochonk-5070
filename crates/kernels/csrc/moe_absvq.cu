@@ -17,9 +17,7 @@ extern "C" __global__ void moe_router_top10_kernel(
     if (m >= M) return;
     constexpr int N = 512, K = 3072, TOPK = 10;
     __shared__ uint16_t sx[K];
-    __shared__ float s_val[N];
-    __shared__ float s_key[N];
-    __shared__ uint8_t used[N];
+    __shared__ float logits[N];
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -43,46 +41,20 @@ extern "C" __global__ void moe_router_top10_kernel(
             dot += s;
         }
         dot = warp_sum(dot);
-        if (lane == 0) {
-            float logit = dot;
-            float sig = sigmoid_dev(logit);
-            float bias = router_biases ? router_biases[e] : 0.0f;
-            s_val[e] = sig;
-            s_key[e] = sig + bias;
-        }
+        if (lane == 0) logits[e] = dot;
     }
-    for (int i = tid; i < N; i += 256) used[i] = 0;
     __syncthreads();
-
-    if (tid == 0) {
-        int32_t ids[TOPK];
-        float top_s[TOPK];
-        float sum = 0.0f;
-        for (int t = 0; t < TOPK; ++t) {
-            int best_idx = -1;
-            float best_key = -INFINITY;
-            for (int e = 0; e < N; ++e) {
-                if (used[e]) continue;
-                float k = s_key[e];
-                if (best_idx < 0 || k > best_key || (k == best_key && e < best_idx)) {
-                    best_key = k;
-                    best_idx = e;
-                }
-            }
-            used[best_idx] = 1;
-            ids[t] = best_idx;
-            top_s[t] = s_val[best_idx];
-            sum += top_s[t];
+    if (warp == 0) {
+        uint32_t keys[16];
+        float sig[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int e = lane + 32 * j;
+            sig[j] = router_sigmoid(logits[e]);
+            keys[j] = router_key(sig[j] + (router_biases ? router_biases[e] : 0.f));
         }
-        int32_t* id_out = out_ids + (size_t)m * TOPK;
-        float* w_out = out_weights + (size_t)m * TOPK;
-        for (int t = 0; t < TOPK; ++t) {
-            id_out[t] = ids[t];
-            w_out[t] = (sum != 0.0f) ? (routed_scale * top_s[t] / sum) : 0.0f;
-            if (hit_counters && layer >= 0) {
-                atomicAdd(&hit_counters[(size_t)layer * N + ids[t]], 1u);
-            }
-        }
+        router_top10(keys, sig, out_ids + m * TOPK, out_weights + m * TOPK,
+                     hit_counters, layer, routed_scale);
     }
 }
 
@@ -147,14 +119,9 @@ __device__ __forceinline__ float moe_round_bf16(float x) {
 }
 
 // Same two rounding points as clamped_relu2_dev, using native BF16 conversion.
-template<bool Fast = false>
 __device__ __forceinline__ float moe_activate(float x) {
-    float t = fminf(fmaxf(x / 16.f, -10.f), 10.f), y;
-    if constexpr (Fast)
-        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(t));
-    else
-        y = tanhf(t);
-    float r = fmaxf(moe_round_bf16(16.f * y), 0.f);
+    float t = fminf(fmaxf(x / 16.f, -10.f), 10.f);
+    float r = fmaxf(moe_round_bf16(16.f * fast_tanh(t)), 0.f);
     return moe_round_bf16(r * r);
 }
 
@@ -1033,7 +1000,7 @@ __device__ __forceinline__ int dot_col(int row) {
     return row ^ (row >> 5);
 }
 
-template<int Tiles, bool VQ = false, class Output>
+template<int Tiles, class Output>
 __device__ __forceinline__ void finish_w1(
     float (&acc)[Tiles][4], uint4 (*stage)[32], const int* slots, int count, Output* out) {
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -1047,7 +1014,7 @@ __device__ __forceinline__ void finish_w1(
             #pragma unroll
             for (int j = 0; j < 4; ++j)
                 dots[k * 8 + 2 * (lane % 4) + j % 2][dot_col(row + 8 * (j / 2))] =
-                    moe_activate<VQ>(acc[i + k][j]);
+                    moe_activate(acc[i + k][j]);
         }
         __syncthreads();
         int t = i * 8 + warp;
@@ -1160,7 +1127,7 @@ __device__ __forceinline__ void up_panel(
         }
         __syncthreads();
     }
-    finish_w1<Tiles, true>(acc, stage, slots, count, out);
+    finish_w1(acc, stage, slots, count, out);
 }
 
 template<class Input, class Output>
