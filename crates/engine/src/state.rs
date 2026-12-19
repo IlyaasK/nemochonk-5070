@@ -203,19 +203,8 @@ impl StateManager {
         if row >= MAX_VERIFY {
             return Err("snapshot row out of range".into());
         }
-        for l in 0..GDP_LAYERS {
-            let st = self.gdp_offs[l];
-            let sp = self.snap_offs[l];
-            let s_off = (row * S_BYTES) as u64;
-            gpu.gdp_state_copy(sp.s + s_off, st.s, S_ELEMS)?;
-            let q_off = (row * CONV_Q_ELEMS * 4) as u64;
-            let k_off = (row * CONV_K_ELEMS * 4) as u64;
-            let v_off = (row * CONV_V_ELEMS * 4) as u64;
-            gpu.gdp_state_copy(sp.q_conv + q_off, st.q_conv, CONV_Q_ELEMS)?;
-            gpu.gdp_state_copy(sp.k_conv + k_off, st.k_conv, CONV_K_ELEMS)?;
-            gpu.gdp_state_copy(sp.v_conv + v_off, st.v_conv, CONV_V_ELEMS)?;
-        }
-        Ok(())
+        let snap = self.snap_buf.as_ref().ok_or("GDP snapshots disabled")?;
+        gpu.gdp_snapshot_restore(snap.ptr(), self.state_buf.ptr(), row)
     }
 
     pub fn kv_len_bytes(&self) -> usize {
@@ -233,4 +222,35 @@ impl StateManager {
     pub fn raw_state(&self) -> &DeviceBuf {
         &self.state_buf
     }
+}
+
+#[test]
+fn gdp_restore_all_regions_byte_exact() -> EResult<()> {
+    let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let state = StateManager::new(&gpu, 16, true)?;
+    let snap = state.snap_buf.as_ref().unwrap();
+    let mut input = vec![0u8; snapshot_bytes()];
+    for (i, word) in input.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&(i as u32).wrapping_mul(0x9e3779b9).to_ne_bytes());
+    }
+    snap.copy_from_host(&input)?;
+    let mut actual = vec![0; state_bytes()];
+    for row in 0..MAX_VERIFY {
+        state.restore_gdp_snapshot(&gpu, row)?;
+        gpu.compute.synchronize()?;
+        state.state_buf.copy_to_host(&mut actual)?;
+        for layer in 0..GDP_LAYERS {
+            let a = state.snap_ptr(layer).unwrap();
+            let b = state.gdp_ptr(layer);
+            for (src, dst, n) in [(a.s, b.s, S_ELEMS), (a.q_conv, b.q_conv, CONV_Q_ELEMS),
+                    (a.k_conv, b.k_conv, CONV_K_ELEMS), (a.v_conv, b.v_conv, CONV_V_ELEMS)] {
+                let i = (src - snap.ptr()) as usize + row * n * 4;
+                let j = (dst - state.state_buf.ptr()) as usize;
+                assert!(input[i..i+n*4] == actual[j..j+n*4], "layer {layer}, row {row}, offset {j}");
+            }
+        }
+    }
+    assert!(state.restore_gdp_snapshot(&gpu, MAX_VERIFY).is_err());
+    Ok(())
 }

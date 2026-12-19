@@ -410,19 +410,6 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.int8_linear(w, scale, x, out, rows, n, k, out_f32)
     }
 
-    fn upload_u64s(&mut self, dst: u64, v: &[u64]) -> EResult<()> {
-        let gpu = self.gpu;
-        self.staging.uploads.upload_u64s(gpu, dst, v, &gpu.compute)
-    }
-    fn upload_i32s(&mut self, dst: u64, v: &[i32]) -> EResult<()> {
-        let gpu = self.gpu;
-        self.staging.uploads.upload_i32s(gpu, dst, v, &gpu.compute)
-    }
-    fn upload_f32s(&mut self, dst: u64, v: &[f32]) -> EResult<()> {
-        let gpu = self.gpu;
-        self.staging.uploads.upload_f32s(gpu, dst, v, &gpu.compute)
-    }
-
     fn future_targets(&self, current_block: usize) -> Targets {
         if !self.prefetch_ahead || self.prefetch_cap == 0 || self.prefetch_depth == 0 {
             return Targets::new();
@@ -502,8 +489,6 @@ impl<'a> ForwardCtx<'a> {
         let mut ram_copies = Routes::new();
         // Nonzero device addresses identify every staged miss, including
         // admissions. A RAM slot has exactly one owner, so this also dedups DMA.
-        let mut staged_experts = [0u64; 512];
-        let mut lfu_noted = [false; 512];
         let mut hot_counts = [0usize; 8];
         let mut cold_counts = [0usize; 8];
         let mut hot_rec = Routes::new();
@@ -516,14 +501,10 @@ impl<'a> ForwardCtx<'a> {
             let weight = weights_h[idx];
             self.stats.requests += 1;
             // Count one LFU access per unique (layer, expert) per decode block.
-            if !lfu_noted[e] {
-                lfu_noted[e] = true;
-                self.hot.bump_lfu(moe_idx, e);
-            }
+            let dest = self.hot.note_route(moe_idx, e);
             // An expert first seen in this block as RAM/NVMe is staged by DMA
             // (or transient pf_stage); later tokens referencing it must stay in
             // the cold group even if admission inserted it into HotCache.
-            let dest = staged_experts[e];
             if dest != 0 {
                 let st = self.store.state(moe_idx, e);
                 if self.ram_only && !matches!(st, ExpertState::Ram(_)) {
@@ -586,7 +567,7 @@ impl<'a> ForwardCtx<'a> {
                 let slot = self.hot.reserve(moe_idx, e)?;
                 self.hot.slot_ptr(moe_idx, slot)
             };
-            staged_experts[e] = dest;
+            self.hot.stage_route(e, dest);
             match st {
                 ExpertState::Ram(ram_slot) => {
                     if !self.store.pin_ram_slot(class, ram_slot)? {
@@ -730,9 +711,9 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
         }
-        self.upload_u64s(self.p(self.scratch.layout.moe_record_addrs), &record_addrs)?;
-        self.upload_u64s(self.p(self.scratch.layout.moe_h_addrs), &h_addrs)?;
-        self.upload_f32s(self.p(self.scratch.layout.moe_weights_dev), &gpu_weights)?;
+        self.staging.uploads.moe_record_addrs.upload(self.gpu, &record_addrs)?;
+        self.staging.uploads.moe_h_addrs.upload(self.gpu, &h_addrs)?;
+        self.staging.uploads.moe_weights_dev.upload(self.gpu, &gpu_weights)?;
         Ok(PendingMoe {
             cold,
             layer: moe_idx,
@@ -759,7 +740,6 @@ impl<'a> ForwardCtx<'a> {
     /// the compact hot/cold index arrays. Called AFTER current NVMe reads have
     /// been submitted so io_uring runs in hardware during the host work.
     fn finalize_gpu_moe(&mut self, pending: &mut PendingMoe) -> EResult<()> {
-        let lay = self.scratch.layout;
         self.pins.release(self.store, true)?;
         let rec_len = self.store.header().layers[pending.layer].record_size as usize;
         for &(dest, class, ram_slot) in &pending.ram_copies {
@@ -771,11 +751,11 @@ impl<'a> ForwardCtx<'a> {
             let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
             self.gpu.h2d(dest, src, &self.gpu.dma)?;
         }
-        self.upload_u64s(self.p(lay.moe_hot_record_addrs), &pending.hot_rec)?;
-        self.upload_u64s(self.p(lay.moe_cold_record_addrs), &pending.cold_rec)?;
-        self.upload_u64s(self.p(lay.moe_record_addrs), &pending.full_rec)?;
-        self.upload_u64s(self.p(lay.moe_h_addrs), &pending.full_h)?;
-        self.upload_f32s(self.p(lay.moe_weights_dev), &pending.full_w)?;
+        self.staging.uploads.moe_hot_record_addrs.upload(self.gpu, &pending.hot_rec)?;
+        self.staging.uploads.moe_cold_record_addrs.upload(self.gpu, &pending.cold_rec)?;
+        self.staging.uploads.moe_record_addrs.upload(self.gpu, &pending.full_rec)?;
+        self.staging.uploads.moe_h_addrs.upload(self.gpu, &pending.full_h)?;
+        self.staging.uploads.moe_weights_dev.upload(self.gpu, &pending.full_w)?;
         pending.hot_rec.clear();
         pending.cold_rec.clear();
         pending.full_rec.clear();
@@ -878,7 +858,7 @@ impl<'a> ForwardCtx<'a> {
                     std::hint::spin_loop();
                 }
                 let _ = self.store.poll_completions()?;
-                std::thread::sleep(std::time::Duration::from_micros(8));
+                nemochonk_store::poll_backoff();
                 continue;
             }
             let t = Instant::now();
@@ -1441,7 +1421,7 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
             // Upload CPU partial and add it to z_out on the compute stream.
-            self.upload_f32s(self.p(lay.moe_cpu_out), &cpu_out)?;
+            self.staging.uploads.moe_cpu_out.upload(self.gpu, &cpu_out)?;
             self.gpu.add_f32(
                 self.p(lay.moe_z_out), self.p(lay.moe_cpu_out), self.p(lay.moe_z_out),
                 rows * LATENT,
@@ -1629,7 +1609,7 @@ impl<'a> ForwardCtx<'a> {
                     std::hint::spin_loop();
                 }
                 let _ = self.store.poll_completions()?;
-                std::thread::sleep(std::time::Duration::from_micros(8));
+                nemochonk_store::poll_backoff();
                 continue;
             }
             let t = Instant::now();
@@ -2020,10 +2000,10 @@ impl<'a> ForwardCtx<'a> {
 
         // Stage flat routing arrays through persistent pinned buffers, then
         // H2D on the compute stream for all batched W1/W2 launches.
-        self.upload_i32s(self.p(lay.pf_tok_ids), &flat_ids)?;
-        self.upload_i32s(self.p(lay.pf_slot_ids), &flat_slots)?;
-        self.upload_f32s(self.p(lay.pf_weights), &flat_weights)?;
-        self.upload_i32s(self.p(lay.pf_expert_ids), ids_h)?;
+        self.staging.uploads.pf_tok_ids.upload(self.gpu, &flat_ids)?;
+        self.staging.uploads.pf_slot_ids.upload(self.gpu, &flat_slots)?;
+        self.staging.uploads.pf_weights.upload(self.gpu, &flat_weights)?;
+        self.staging.uploads.pf_expert_ids.upload(self.gpu, ids_h)?;
         let tok_ids_dev = self.p(lay.pf_tok_ids);
         let slot_ids_dev = self.p(lay.pf_slot_ids);
         let weights_dev = self.p(lay.pf_weights);
@@ -2186,17 +2166,16 @@ impl<'a> ForwardCtx<'a> {
         if wave.nslots == 0 {
             return Ok(());
         }
-        let lay = self.scratch.layout;
         if wave.tok_ids.len() != wave.nslots
             || wave.weights.len() != wave.nslots
             || wave.expert_ids.len() != wave.nslots
         {
             return Err("group wave arrays malformed".into());
         }
-        self.upload_i32s(self.p(lay.pf_tok_ids), &wave.tok_ids)?;
-        self.upload_f32s(self.p(lay.pf_weights), &wave.weights)?;
+        self.staging.uploads.pf_tok_ids.upload(self.gpu, &wave.tok_ids)?;
+        self.staging.uploads.pf_weights.upload(self.gpu, &wave.weights)?;
         if self.prof.enabled {
-            self.upload_i32s(self.p(lay.pf_expert_ids), &wave.expert_ids)?;
+            self.staging.uploads.pf_expert_ids.upload(self.gpu, &wave.expert_ids)?;
         }
         Ok(())
     }
@@ -2614,7 +2593,7 @@ impl<'a> ForwardCtx<'a> {
         }
         self.store.record_access(moe_idx, &unique_ids);
         let identity: Vec<i32> = (0..max_wave_slots as i32).collect();
-        self.upload_i32s(self.p(lay.pf_slot_ids), &identity)?;
+        self.staging.uploads.pf_slot_ids.upload(self.gpu, &identity)?;
         let mut rank_pos = vec![usize::MAX; total_rows * TOPK];
         let mut slot_cursor = 0usize;
         let hot_waves =
@@ -3411,9 +3390,9 @@ impl<'a> ForwardCtx<'a> {
                 rec_addrs[idx] = self.weights.mtp_record_ptr(e as usize)?;
                 h_addrs[idx] = hrot + (idx * HIDDEN * 4) as u64;
             }
-            self.upload_u64s(self.p(lay.moe_record_addrs), &rec_addrs)?;
-            self.upload_u64s(self.p(lay.moe_h_addrs), &h_addrs)?;
-            self.upload_f32s(self.p(lay.moe_weights_dev), &weights_h)?;
+            self.staging.uploads.moe_record_addrs.upload(self.gpu, &rec_addrs)?;
+            self.staging.uploads.moe_h_addrs.upload(self.gpu, &h_addrs)?;
+            self.staging.uploads.moe_weights_dev.upload(self.gpu, &weights_h)?;
             self.forward_dsa(&mtp.dsa, crate::state::DSA_MTP_LAYER, mtp_pos0, 1)?;
             g.tail_a.launch(&self.gpu.compute)?;
             if compute_logits {
@@ -3472,9 +3451,9 @@ impl<'a> ForwardCtx<'a> {
             rec_addrs[idx] = self.weights.mtp_record_ptr(e as usize)?;
             h_addrs[idx] = hrot + (idx * HIDDEN * 4) as u64;
         }
-        self.upload_u64s(self.p(lay.moe_record_addrs), &rec_addrs)?;
-        self.upload_u64s(self.p(lay.moe_h_addrs), &h_addrs)?;
-        self.upload_f32s(self.p(lay.moe_weights_dev), &weights_h)?;
+        self.staging.uploads.moe_record_addrs.upload(self.gpu, &rec_addrs)?;
+        self.staging.uploads.moe_h_addrs.upload(self.gpu, &h_addrs)?;
+        self.staging.uploads.moe_weights_dev.upload(self.gpu, &weights_h)?;
         self.forward_dsa(&mtp.dsa, crate::state::DSA_MTP_LAYER, mtp_pos0, rows)?;
         self.gpu.vec_add_bf16(
             self.p(lay.mtp_h0), self.p(lay.trunk_out), self.p(lay.mtp_h1), rows * DIM,
@@ -3503,7 +3482,7 @@ impl<'a> ForwardCtx<'a> {
             for idx in 0..cr * TOPK {
                 chunk_h.push(hrot + (idx * HIDDEN * 4) as u64);
             }
-            self.upload_u64s(self.p(lay.moe_h_addrs), &chunk_h)?;
+            self.staging.uploads.moe_h_addrs.upload(self.gpu, &chunk_h)?;
             let haddrs = self.p(lay.moe_h_addrs);
             self.gpu.w1_absvq8d256_multi(
                 self.p(lay.moe_z_rot) + (base * LATENT * 4) as u64,

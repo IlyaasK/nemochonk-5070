@@ -74,15 +74,138 @@ pub struct MoeBatch {
     pub num_groups: usize,
 }
 
+// Each field is resolved exactly once. Keeping its module alive is mandatory
+// even when CUDA graphs, rather than direct launches, use the handle.
+macro_rules! kernels {
+    ($($module:ident: $image:ident => [$($kernel:ident),+ $(,)?]),+ $(,)?) => {
+        struct Kernels {
+            $($module: Module, $( $kernel: cuda::Function, )+)+
+        }
+        impl Kernels {
+            fn load() -> EResult<Self> {
+                $(let $module = Module::load_data($image)?;)+
+                Ok(Self {
+                    $($( $kernel: $module.function(stringify!($kernel))?, )+ $module,)+
+                })
+            }
+        }
+        #[test]
+        fn all_launch_handles_resolve_at_startup() {
+            let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let gpu = Gpu::new().unwrap();
+            $($(assert!(!gpu.k.$kernel.raw().is_null(), stringify!($kernel));)+)+
+        }
+    };
+}
+
+kernels! {
+    _norm: NORM_CUBIN => [
+        rms_norm_bf16_kernel,
+        rms_norm_f32_to_bf16_kernel,
+        layer_norm_bf16_kernel,
+        wide_residual_read_norm_f32_kernel,
+        wide_residual_write_f32_kernel,
+        wide_residual_dual_read_norm_f32_kernel,
+        clamped_relu2_inplace_kernel,
+        mtp_embed_concat_norm_kernel,
+    ],
+    _dense: DENSE_CUBIN => [
+        int8_verify_bf16_kernel,
+        int8_gemv_f32_indexed_kernel,
+        int8_gemv_f32_kernel,
+        int8_gemv_bf16_kernel,
+        int8_gemm_f32_kernel,
+        int8_gemm_bf16_kernel,
+        quantize_bf16_to_int8_g128_kernel,
+        int8_gemm_imma_g128_f32_wide_kernel,
+        int8_gemm_imma_g128_bf16_wide_kernel,
+        int8_gemm_imma_g128_f32_kernel,
+        int8_gemm_imma_g128_bf16_kernel,
+        bf16_gemv_f32_kernel,
+        bf16_gemv_bf16_kernel,
+        bf16_gemm_narrow_f32_kernel,
+        bf16_gemm_f32_kernel,
+        bf16_gemm_bf16_kernel,
+    ],
+    _ops: OPS_CUBIN => [
+        router_select_from_logits_kernel,
+        zero_f32_kernel,
+        add_f32_kernel,
+        gdp_snapshot_restore_kernel,
+        embed_to_streams_f32_kernel,
+        reap_saliency_accum_kernel,
+        moe_combine_slots_kernel,
+        moe_combine_slots_q39_kernel,
+        moe_scatter_add_slots_kernel,
+        moe_scatter_add_slots_i64_kernel,
+        i64_to_f32_scale_kernel,
+        vec_add_bf16_kernel,
+        vec_add3_bf16_kernel,
+        concat_132_bf16_kernel,
+    ],
+    _moe: MOE_CUBIN => [
+        moe_router_top10_kernel,
+        fwht_256_vec_kernel,
+        fwht_256_vec_bf16_kernel,
+        moe_w1_absvq4d256_multi_kernel,
+        moe_w1_mxfp4_multi_kernel,
+        moe_w1_absvq8d256_multi_kernel,
+        moe_w2_absvq8d16_accum_multi_kernel,
+        moe_w1_absvq4d256_batched_kernel,
+        moe_w1_absvq4d256_batched_f32_kernel,
+        moe_w1_mxfp4_batched_kernel,
+        moe_w1_absvq4d256_batched_bf16_kernel,
+        moe_w1_absvq4d256_batched_bf16in_bf16_kernel,
+        moe_w1_mxfp4_batched_bf16_kernel,
+        moe_w2_absvq8d16_batched_slots_kernel,
+        moe_w2_absvq8d16_batched_slots_bf16_kernel,
+        moe_w1_absvq4d256_grouped_kernel,
+        moe_w1_mxfp4_grouped_kernel,
+        moe_w2_absvq8d16_grouped_slots_kernel,
+    ],
+    _gdp: GDP_CUBIN => [
+        gdp_conv1d_silu_kernel,
+        gdp_delta_h3_wy_kernel,
+        gdp_delta_h3_split_kernel,
+        gdp_gate_norm_kernel,
+        gdp_delta_h3_gate_norm_kernel,
+    ],
+    _dsa: DSA_CUBIN => [
+        dsa_kv_append_nvfp4_kernel,
+        dsa_indexer_k_append_fp8_kernel,
+        dsa_indexer_scores_fp8_kernel,
+        dsa_indexer_scores_fp8_exact_kernel,
+        dsa_indexer_scores_fp8_batched_kernel,
+        dsa_topk_hist_kernel,
+        dsa_topk_finish_kernel,
+        dsa_indexer_topk2048_kernel,
+        dsa_indexer_topk2048_batched_kernel,
+        dsa_mqa_attn_nvfp4_batched_split_kernel,
+        dsa_mqa_attn_nvfp4_batched_merge_kernel,
+        dsa_mqa_split_kernel,
+        dsa_mqa_merge_kernel,
+        dsa_mqa_attn_nvfp4_kernel,
+    ],
+    _sample: SAMPLE_CUBIN => [
+        gpu_argmax_f32_kernel,
+        gpu_greedy_verify_kernel,
+        gpu_argmax_margin_f32_kernel,
+        gpu_argmax_margin_merge_kernel,
+        gpu_argmax_merge_kernel,
+        gpu_sample_top_p_kernel,
+        gpu_sample_from_probs_kernel,
+        gpu_cdf_finish_kernel,
+        gpu_logits_to_probs_kernel,
+        gpu_top_p_digit_kernel,
+        gpu_normalize_kernel,
+        gpu_spec_verify_kernel,
+        gpu_spec_distribution_kernel,
+    ],
+}
+
 pub struct Gpu {
-    m_norm: Module,
-    m_dense: Module,
-    m_moe: Module,
-    m_gdp: Module,
-    m_dsa: Module,
-    m_sample: Module,
+    k: Kernels,
     sample_scratch: cuda::DeviceBuf,
-    m_ops: Module,
     pub cb4d: cuda::DeviceBuf,
     pub cb8d16: cuda::DeviceBuf,
     pub cb8d256: cuda::DeviceBuf,
@@ -99,13 +222,7 @@ impl Gpu {
         let (least, greatest) = Stream::priority_range()?;
         let compute = Stream::with_priority(least)?;
         let dma = Stream::with_priority(greatest)?;
-        let m_norm = Module::load_data(NORM_CUBIN)?;
-        let m_dense = Module::load_data(DENSE_CUBIN)?;
-        let m_moe = Module::load_data(MOE_CUBIN)?;
-        let m_gdp = Module::load_data(GDP_CUBIN)?;
-        let m_dsa = Module::load_data(DSA_CUBIN)?;
-        let m_sample = Module::load_data(SAMPLE_CUBIN)?;
-        let m_ops = Module::load_data(OPS_CUBIN)?;
+        let k = Kernels::load()?;
         let cb4d = cuda::DeviceBuf::alloc(ABSVQ4D_U8_K256.len())?;
         cb4d.copy_from_host(&ABSVQ4D_U8_K256)?;
         let cb8d16 = cuda::DeviceBuf::alloc(ABSVQ8D_U8_K16.len())?;
@@ -113,14 +230,8 @@ impl Gpu {
         let cb8d256 = cuda::DeviceBuf::alloc(ABSVQ8D_U8_K256.len())?;
         cb8d256.copy_from_host(&ABSVQ8D_U8_K256)?;
         Ok(Gpu {
-            m_norm,
-            m_dense,
-            m_moe,
-            m_gdp,
-            m_dsa,
-            m_sample,
+            k,
             sample_scratch: cuda::DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES + 4 * crate::scratch::VOCAB * 4)?,
-            m_ops,
             cb4d,
             cb8d16,
             cb8d256,
@@ -132,15 +243,13 @@ impl Gpu {
 
     fn go(
         &self,
-        module: &Module,
-        name: &str,
+        func: cuda::Function,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         stream: &Stream,
         args: &mut Args,
     ) -> EResult<()> {
-        let f = module.function(name)?;
-        args.launch(&f, grid, block, stream)
+        args.launch(&func, grid, block, stream)
     }
 
     pub fn make_current(&self) -> EResult<()> {
@@ -176,8 +285,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x).p(w).p(out).i(rows as i32).i(dim as i32).f(eps);
         self.go(
-            &self.m_norm,
-            "rms_norm_bf16_kernel",
+            self.k.rms_norm_bf16_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -197,8 +305,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x).p(w).p(out).i(rows as i32).i(dim as i32).f(eps);
         self.go(
-            &self.m_norm,
-            "rms_norm_f32_to_bf16_kernel",
+            self.k.rms_norm_f32_to_bf16_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -219,8 +326,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x).p(w).p(b).p(out).i(rows as i32).i(dim as i32).f(eps);
         self.go(
-            &self.m_norm,
-            "layer_norm_bf16_kernel",
+            self.k.layer_norm_bf16_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -247,8 +353,7 @@ impl Gpu {
             .i(dim as i32)
             .f(eps);
         self.go(
-            &self.m_norm,
-            "wide_residual_read_norm_f32_kernel",
+            self.k.wide_residual_read_norm_f32_kernel,
             (rows as u32, 1, 1),
             (384, 1, 1),
             &self.compute,
@@ -279,8 +384,7 @@ impl Gpu {
             .i(dim as i32)
             .f(max_forget);
         self.go(
-            &self.m_norm,
-            "wide_residual_write_f32_kernel",
+            self.k.wide_residual_write_f32_kernel,
             (rows as u32, 6, 1),
             (64, 1, 1),
             &self.compute,
@@ -314,8 +418,7 @@ impl Gpu {
             .i(dim as i32)
             .f(eps);
         self.go(
-            &self.m_norm,
-            "wide_residual_dual_read_norm_f32_kernel",
+            self.k.wide_residual_dual_read_norm_f32_kernel,
             (rows as u32, 1, 1),
             (384, 1, 1),
             &self.compute,
@@ -327,8 +430,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x).i(n as i32);
         self.go(
-            &self.m_norm,
-            "clamped_relu2_inplace_kernel",
+            self.k.clamped_relu2_inplace_kernel,
             (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -357,8 +459,7 @@ impl Gpu {
             .i(dim as i32)
             .f(eps);
         self.go(
-            &self.m_norm,
-            "mtp_embed_concat_norm_kernel",
+            self.k.mtp_embed_concat_norm_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -373,7 +474,7 @@ impl Gpu {
         &self, w: u64, scale: u64, x: u64, out: u64, rows: usize, n: usize,
     ) -> EResult<()> {
         self.go(
-            &self.m_dense, "int8_verify_bf16_kernel", (ceil_div(n, 16), 1, 1),
+            self.k.int8_verify_bf16_kernel, (ceil_div(n, 16), 1, 1),
             (256, 1, 1), &self.compute,
             Args::new().p(w).p(scale).p(x).p(out).i(rows as i32).i(n as i32),
         )
@@ -383,7 +484,7 @@ impl Gpu {
         &self, w: u64, scale: u64, x: u64, out: u64, n: usize, ids: u64,
     ) -> EResult<()> {
         self.go(
-            &self.m_dense, "int8_gemv_f32_indexed_kernel", (ceil_div(n, 8), 1, 1),
+            self.k.int8_gemv_f32_indexed_kernel, (ceil_div(n, 8), 1, 1),
             (256, 1, 1), &self.compute,
             Args::new().p(w).p(scale).p(x).p(out).i(n as i32)
                 .i(crate::scratch::DIM as i32).p(ids),
@@ -404,28 +505,26 @@ impl Gpu {
         let mut a = Args::new();
         a.p(w).p(scale).p(x).p(out).i(m as i32).i(n as i32).i(k as i32);
         if m <= 8 {
-            let name = if out_f32 {
-                "int8_gemv_f32_kernel"
+            let func = if out_f32 {
+                self.k.int8_gemv_f32_kernel
             } else {
-                "int8_gemv_bf16_kernel"
+                self.k.int8_gemv_bf16_kernel
             };
             self.go(
-                &self.m_dense,
-                name,
+                func,
                 (ceil_div(n, 8), 1, 1),
                 (256, 1, 1),
                 &self.compute,
                 &mut a,
             )
         } else {
-            let name = if out_f32 {
-                "int8_gemm_f32_kernel"
+            let func = if out_f32 {
+                self.k.int8_gemm_f32_kernel
             } else {
-                "int8_gemm_bf16_kernel"
+                self.k.int8_gemm_bf16_kernel
             };
             self.go(
-                &self.m_dense,
-                name,
+                func,
                 (ceil_div(n, 32), ceil_div(m, 32), 1),
                 (128, 1, 1),
                 &self.compute,
@@ -444,8 +543,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x).p(x_q).p(x_scale).i(m.try_into()?).i(k.try_into()?);
         self.go(
-            &self.m_dense,
-            "quantize_bf16_to_int8_g128_kernel",
+            self.k.quantize_bf16_to_int8_g128_kernel,
             (ceil_div(m * (k / 128), 8), 1, 1),
             (128, 1, 1),
             &self.compute,
@@ -469,18 +567,18 @@ impl Gpu {
         // Same complete-rotation and single-wave rules as nemochonk-kernels.
         let wide = m % 64 == 0 && n % 128 == 0 && k % 256 == 0
             && (m / 64) * (n / 128) > 48 && n / 128 <= 65535;
-        let name = match (wide, out_f32) {
-            (true, true) => "int8_gemm_imma_g128_f32_wide_kernel",
-            (true, false) => "int8_gemm_imma_g128_bf16_wide_kernel",
-            (false, true) => "int8_gemm_imma_g128_f32_kernel",
-            (false, false) => "int8_gemm_imma_g128_bf16_kernel",
+        let func = match (wide, out_f32) {
+            (true, true) => self.k.int8_gemm_imma_g128_f32_wide_kernel,
+            (true, false) => self.k.int8_gemm_imma_g128_bf16_wide_kernel,
+            (false, true) => self.k.int8_gemm_imma_g128_f32_kernel,
+            (false, false) => self.k.int8_gemm_imma_g128_bf16_kernel,
         };
         let grid = if wide {
             (ceil_div(m, 64), ceil_div(n, 128), 1)
         } else {
             (ceil_div(n, 64), ceil_div(m, 64), 1)
         };
-        self.go(&self.m_dense, name, grid, (128, 1, 1), &self.compute, &mut a)
+        self.go(func, grid, (128, 1, 1), &self.compute, &mut a)
     }
 
     pub fn bf16_linear(
@@ -496,14 +594,13 @@ impl Gpu {
         let mut a = Args::new();
         a.p(w).p(x).p(out).i(m as i32).i(n as i32).i(k as i32);
         if m <= 8 {
-            let name = if out_f32 {
-                "bf16_gemv_f32_kernel"
+            let func = if out_f32 {
+                self.k.bf16_gemv_f32_kernel
             } else {
-                "bf16_gemv_bf16_kernel"
+                self.k.bf16_gemv_bf16_kernel
             };
             self.go(
-                &self.m_dense,
-                name,
+                func,
                 (ceil_div(n, 8), 1, 1),
                 (256, 1, 1),
                 &self.compute,
@@ -511,22 +608,20 @@ impl Gpu {
             )
         } else if out_f32 && k == 3072 && n <= 96 && (w | x) & 15 == 0 {
             self.go(
-                &self.m_dense,
-                "bf16_gemm_narrow_f32_kernel",
+                self.k.bf16_gemm_narrow_f32_kernel,
                 (ceil_div(n, 8), ceil_div(m, 16), 1),
                 (256, 1, 1),
                 &self.compute,
                 &mut a,
             )
         } else {
-            let name = if out_f32 {
-                "bf16_gemm_f32_kernel"
+            let func = if out_f32 {
+                self.k.bf16_gemm_f32_kernel
             } else {
-                "bf16_gemm_bf16_kernel"
+                self.k.bf16_gemm_bf16_kernel
             };
             self.go(
-                &self.m_dense,
-                name,
+                func,
                 (ceil_div(n, 32), ceil_div(m, 32), 1),
                 (128, 1, 1),
                 &self.compute,
@@ -562,8 +657,7 @@ impl Gpu {
             .i(layer)
             .f(routed_scale);
         self.go(
-            &self.m_ops,
-            "router_select_from_logits_kernel",
+            self.k.router_select_from_logits_kernel,
             (m as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -575,8 +669,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x).i(n as i32);
         self.go(
-            &self.m_ops,
-            "zero_f32_kernel",
+            self.k.zero_f32_kernel,
             (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -588,8 +681,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(a_ptr).p(b_ptr).p(out).i(n as i32);
         self.go(
-            &self.m_ops,
-            "add_f32_kernel",
+            self.k.add_f32_kernel,
             (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -620,8 +712,7 @@ impl Gpu {
             .i(layer as i32)
             .f(routed_scale);
         self.go(
-            &self.m_moe,
-            "moe_router_top10_kernel",
+            self.k.moe_router_top10_kernel,
             (m as u32, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -633,8 +724,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x_bf16).p(out_f32).i(rows as i32).i(dim as i32);
         self.go(
-            &self.m_moe,
-            "fwht_256_vec_kernel",
+            self.k.fwht_256_vec_kernel,
             ((rows * (dim / 256)) as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -655,8 +745,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(x_bf16).p(out_bf16).i(rows as i32).i(dim as i32);
         self.go(
-            &self.m_moe,
-            "fwht_256_vec_bf16_kernel",
+            self.k.fwht_256_vec_bf16_kernel,
             ((rows * (dim / 256)) as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -680,8 +769,7 @@ impl Gpu {
             .i(m as i32)
             .i(e as i32);
         self.go(
-            &self.m_moe,
-            "moe_w1_absvq4d256_multi_kernel",
+            self.k.moe_w1_absvq4d256_multi_kernel,
             (16, e as u32, m as u32),
             (256, 1, 1),
             &self.compute,
@@ -700,8 +788,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(z_bf16).p(record_addrs).p(out).i(m as i32).i(e as i32);
         self.go(
-            &self.m_moe,
-            "moe_w1_mxfp4_multi_kernel",
+            self.k.moe_w1_mxfp4_multi_kernel,
             (16, e as u32, m as u32),
             (256, 1, 1),
             &self.compute,
@@ -725,8 +812,7 @@ impl Gpu {
             .i(m as i32)
             .i(e as i32);
         self.go(
-            &self.m_moe,
-            "moe_w1_absvq8d256_multi_kernel",
+            self.k.moe_w1_absvq8d256_multi_kernel,
             (16, e as u32, m as u32),
             (256, 1, 1),
             &self.compute,
@@ -756,8 +842,7 @@ impl Gpu {
             .p(z_out)
             .i(if add_existing { 1 } else { 0 });
         self.go(
-            &self.m_moe,
-            "moe_w2_absvq8d16_accum_multi_kernel",
+            self.k.moe_w2_absvq8d16_accum_multi_kernel,
             (96, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -775,7 +860,7 @@ impl Gpu {
         h_slots: u64,
     ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_absvq4d256_batched_kernel",
+            self.k.moe_w1_absvq4d256_batched_kernel,
             z_rot_bf16,
             tok_ids,
             batch,
@@ -793,7 +878,7 @@ impl Gpu {
         h_slots: u64,
     ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_absvq4d256_batched_f32_kernel",
+            self.k.moe_w1_absvq4d256_batched_f32_kernel,
             z_rot,
             tok_ids,
             batch,
@@ -811,7 +896,7 @@ impl Gpu {
         h_slots: u64,
     ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_mxfp4_batched_kernel",
+            self.k.moe_w1_mxfp4_batched_kernel,
             z_bf16,
             tok_ids,
             batch,
@@ -830,7 +915,7 @@ impl Gpu {
         h_slots_bf16: u64,
     ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_absvq4d256_batched_bf16_kernel",
+            self.k.moe_w1_absvq4d256_batched_bf16_kernel,
             z_rot,
             tok_ids,
             batch,
@@ -850,7 +935,7 @@ impl Gpu {
         h_slots_bf16: u64,
     ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_absvq4d256_batched_bf16in_bf16_kernel",
+            self.k.moe_w1_absvq4d256_batched_bf16in_bf16_kernel,
             z_rot_bf16,
             tok_ids,
             batch,
@@ -869,7 +954,7 @@ impl Gpu {
         h_slots_bf16: u64,
     ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_mxfp4_batched_bf16_kernel",
+            self.k.moe_w1_mxfp4_batched_bf16_kernel,
             z_bf16,
             tok_ids,
             batch,
@@ -880,7 +965,7 @@ impl Gpu {
 
     fn batched_w1(
         &self,
-        name: &str,
+        func: cuda::Function,
         z: u64,
         tok_ids: u64,
         batch: &MoeBatch,
@@ -901,8 +986,7 @@ impl Gpu {
             .i(batch.num_groups as i32)
             .p(h_slots);
         self.go(
-            &self.m_moe,
-            name,
+            func,
             (16, batch.num_groups as u32, if batch.num_groups <= 16 { 2 } else { 1 }),
             (512, 1, 1),
             &self.compute,
@@ -934,8 +1018,7 @@ impl Gpu {
             .i(batch.num_groups as i32)
             .p(z_slots);
         self.go(
-            &self.m_moe,
-            "moe_w2_absvq8d16_batched_slots_kernel",
+            self.k.moe_w2_absvq8d16_batched_slots_kernel,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &self.compute,
@@ -968,8 +1051,7 @@ impl Gpu {
             .i(batch.num_groups as i32)
             .p(z_slots);
         self.go(
-            &self.m_moe,
-            "moe_w2_absvq8d16_batched_slots_bf16_kernel",
+            self.k.moe_w2_absvq8d16_batched_slots_bf16_kernel,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &self.compute,
@@ -995,8 +1077,7 @@ impl Gpu {
             .p(h_out)
             .i(t as i32);
         self.go(
-            &self.m_moe,
-            "moe_w1_absvq4d256_grouped_kernel",
+            self.k.moe_w1_absvq4d256_grouped_kernel,
             (16, 1, 1),
             (512, 1, 1),
             &self.compute,
@@ -1021,8 +1102,7 @@ impl Gpu {
             .p(h_out)
             .i(t as i32);
         self.go(
-            &self.m_moe,
-            "moe_w1_mxfp4_grouped_kernel",
+            self.k.moe_w1_mxfp4_grouped_kernel,
             (16, 1, 1),
             (512, 1, 1),
             &self.compute,
@@ -1051,8 +1131,7 @@ impl Gpu {
             .p(z_slots)
             .i(t as i32);
         self.go(
-            &self.m_moe,
-            "moe_w2_absvq8d16_grouped_slots_kernel",
+            self.k.moe_w2_absvq8d16_grouped_slots_kernel,
             (96, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1082,8 +1161,7 @@ impl Gpu {
             .i(rows as i32)
             .i(channels as i32);
         self.go(
-            &self.m_gdp,
-            "gdp_conv1d_silu_kernel",
+            self.k.gdp_conv1d_silu_kernel,
             (ceil_div(channels, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1091,17 +1169,19 @@ impl Gpu {
         )
     }
 
-    pub fn gdp_state_copy(&self, src: u64, dst: u64, n: usize) -> EResult<()> {
+    pub fn gdp_snapshot_restore(&self, src: u64, dst: u64, row: usize) -> EResult<()> {
+        use crate::state::*;
+        // Counts and strides are in uint4 units, not bytes.
         let mut a = Args::new();
-        a.p(src).p(dst).i(n as i32);
-        self.go(
-            &self.m_gdp,
-            "gdp_state_copy_kernel",
-            (ceil_div(n, 256).max(1), 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        a.p(src).p(dst).i(row as i32).i(MAX_VERIFY as i32)
+            .i((snapshot_bytes() / GDP_LAYERS / 16) as i32)
+            .i((state_bytes() / GDP_LAYERS / 16) as i32);
+        for n in [S_ELEMS, CONV_Q_ELEMS, CONV_K_ELEMS, CONV_V_ELEMS] {
+            assert_eq!(n % 4, 0);
+            a.i((n / 4) as i32);
+        }
+        self.go(self.k.gdp_snapshot_restore_kernel, (2, GDP_LAYERS as u32, 1),
+                (256, 1, 1), &self.compute, &mut a)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1136,13 +1216,13 @@ impl Gpu {
             let gated = self.sample_scratch.ptr() + SAMPLE_SCRATCH_BYTES as u64;
             a.p(state).p(snapshots).p(gated).i(rows as i32);
             if rows >= 16 && snapshots == 0 {
-                self.go(&self.m_gdp, "gdp_delta_h3_wy_kernel", (48, 1, 1), (512, 1, 1),
+                self.go(self.k.gdp_delta_h3_wy_kernel, (48, 1, 1), (512, 1, 1),
                         &self.compute, &mut a)?;
             } else {
-                self.go(&self.m_gdp, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1),
+                self.go(self.k.gdp_delta_h3_split_kernel, (48, 1, 1), (256, 1, 1),
                         &self.compute, &mut a)?;
             }
-            return self.go(&self.m_gdp, "gdp_gate_norm_kernel", (24 * rows as u32, 1, 1),
+            return self.go(self.k.gdp_gate_norm_kernel, (24 * rows as u32, 1, 1),
                            (32, 1, 1), &self.compute, Args::new().p(gated).p(o_norm).p(out));
         }
         a.p(o_norm)
@@ -1151,8 +1231,7 @@ impl Gpu {
             .p(out)
             .i(rows as i32);
         self.go(
-            &self.m_gdp,
-            "gdp_delta_h3_gate_norm_kernel",
+            self.k.gdp_delta_h3_gate_norm_kernel,
             (24, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1185,8 +1264,7 @@ impl Gpu {
             .i(pos0 as i32)
             .i(rows as i32);
         self.go(
-            &self.m_dsa,
-            "dsa_kv_append_nvfp4_kernel",
+            self.k.dsa_kv_append_nvfp4_kernel,
             (rows as u32, 1, 1),
             (64, 1, 1),
             &self.compute,
@@ -1211,8 +1289,7 @@ impl Gpu {
             .i(pos0 as i32)
             .i(rows as i32);
         self.go(
-            &self.m_dsa,
-            "dsa_indexer_k_append_fp8_kernel",
+            self.k.dsa_indexer_k_append_fp8_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -1237,8 +1314,7 @@ impl Gpu {
             .i(q_pos as i32)
             .p(scores);
         self.go(
-            &self.m_dsa,
-            "dsa_indexer_scores_fp8_kernel",
+            self.k.dsa_indexer_scores_fp8_kernel,
             (ceil_div(n_keys, 32), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1268,11 +1344,10 @@ impl Gpu {
             .i(stride as i32)
             .p(scores);
         self.go(
-            &self.m_dsa,
             if queries <= 32 {
-                "dsa_indexer_scores_fp8_exact_kernel"
+                self.k.dsa_indexer_scores_fp8_exact_kernel
             } else {
-                "dsa_indexer_scores_fp8_batched_kernel"
+                self.k.dsa_indexer_scores_fp8_batched_kernel
             },
             (ceil_div(stride, 32), 1, 1),
             (256, 1, 1),
@@ -1294,14 +1369,13 @@ impl Gpu {
             .i(topk as i32)
             .p(out_indices);
         if topk == 2048 && (16384..=1_000_000).contains(&n_keys) {
-            self.go(&self.m_dsa, "dsa_topk_hist_kernel", (16, 1, 1), (256, 1, 1),
+            self.go(self.k.dsa_topk_hist_kernel, (16, 1, 1), (256, 1, 1),
                     &self.compute, &mut a)?;
-            return self.go(&self.m_dsa, "dsa_topk_finish_kernel", (1, 1, 1), (1024, 1, 1),
+            return self.go(self.k.dsa_topk_finish_kernel, (1, 1, 1), (1024, 1, 1),
                            &self.compute, &mut a);
         }
         self.go(
-            &self.m_dsa,
-            "dsa_indexer_topk2048_kernel",
+            self.k.dsa_indexer_topk2048_kernel,
             (1, 1, 1),
             (if n_keys >= 8192 { 1024 } else { 256 }, 1, 1),
             &self.compute,
@@ -1327,8 +1401,7 @@ impl Gpu {
         a.p(scores).i(stride as i32).i(pos0 as i32).i(queries as i32)
             .i(topk as i32).p(out_indices);
         self.go(
-            &self.m_dsa,
-            "dsa_indexer_topk2048_batched_kernel",
+            self.k.dsa_indexer_topk2048_batched_kernel,
             (queries as u32, 1, 1),
             (1024, 1, 1),
             &self.compute,
@@ -1362,8 +1435,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(indices).i(pos0 as i32).p(partials);
         self.go(
-            &self.m_dsa,
-            "dsa_mqa_attn_nvfp4_batched_split_kernel",
+            self.k.dsa_mqa_attn_nvfp4_batched_split_kernel,
             (splits as u32, queries as u32, 1),
             (128, 1, 1),
             &self.compute,
@@ -1372,8 +1444,7 @@ impl Gpu {
         let mut m = Args::new();
         m.p(partials).i(splits as i32).p(out);
         self.go(
-            &self.m_dsa,
-            "dsa_mqa_attn_nvfp4_batched_merge_kernel",
+            self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
             (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
             (256, 1, 1),
             &self.compute,
@@ -1406,8 +1477,7 @@ impl Gpu {
                 .i(n_attend as i32)
                 .p(partials);
             self.go(
-                &self.m_dsa,
-                "dsa_mqa_split_kernel",
+                self.k.dsa_mqa_split_kernel,
                 (splits, 1, 1),
                 (128, 1, 1),
                 &self.compute,
@@ -1416,8 +1486,7 @@ impl Gpu {
             let mut m = Args::new();
             m.p(partials).i(splits as i32).p(out);
             self.go(
-                &self.m_dsa,
-                "dsa_mqa_merge_kernel",
+                self.k.dsa_mqa_merge_kernel,
                 (128, 1, 1),
                 (256, 1, 1),
                 &self.compute,
@@ -1434,8 +1503,7 @@ impl Gpu {
                 .i(n_attend as i32)
                 .p(out);
             self.go(
-                &self.m_dsa,
-                "dsa_mqa_attn_nvfp4_kernel",
+                self.k.dsa_mqa_attn_nvfp4_kernel,
                 (16, 1, 1),
                 (32, 1, 1),
                 &self.compute,
@@ -1447,28 +1515,37 @@ impl Gpu {
     // ------------------------------------------------------------------
     // sample
     // ------------------------------------------------------------------
-    fn sample_go(&self, name: &str, blocks: u32, rows: u32, threads: u32, args: &mut Args) -> EResult<()> {
-        self.go(&self.m_sample, name, (blocks, rows, 1), (threads, 1, 1), &self.compute, args)
+    fn sample_go(&self, func: cuda::Function, blocks: u32, rows: u32, threads: u32, args: &mut Args) -> EResult<()> {
+        self.go(func, (blocks, rows, 1), (threads, 1, 1), &self.compute, args)
     }
 
     fn sample_max(&self, logits: u64, n: usize, rows: u32) -> EResult<()> {
         let s = self.sample_scratch.ptr();
         let blocks = ARGMAX_BLOCKS;
-        self.sample_go("gpu_argmax_f32_kernel", blocks, rows, 256,
+        self.sample_go(self.k.gpu_argmax_f32_kernel, blocks, rows, 256,
                        Args::new().p(logits).i(n as i32).p(s).p(s + 16 * u64::from(blocks)))
+    }
+
+    pub fn greedy_verify(&self, logits: u64, n: usize, drafts: &[u32], out: u64) -> EResult<()> {
+        let mut ids = [0u32; 3];
+        ids[..drafts.len()].copy_from_slice(drafts);
+        self.sample_max(logits, n, drafts.len() as u32 + 1)?;
+        self.sample_go(self.k.gpu_greedy_verify_kernel, 1, 1, 32,
+            Args::new().p(self.sample_scratch.ptr()).i(drafts.len() as i32)
+                .i(ids[0] as i32).i(ids[1] as i32).i(ids[2] as i32).p(out))
     }
 
     pub fn argmax_margin(&self, logits: u64, n: usize, out: u64) -> EResult<()> {
         let s = self.sample_scratch.ptr();
-        self.sample_go("gpu_argmax_margin_f32_kernel", ARGMAX_BLOCKS, 1, 256,
+        self.sample_go(self.k.gpu_argmax_margin_f32_kernel, ARGMAX_BLOCKS, 1, 256,
                        Args::new().p(logits).i(n as i32).p(s))?;
-        self.sample_go("gpu_argmax_margin_merge_kernel", 1, 1, 32,
+        self.sample_go(self.k.gpu_argmax_margin_merge_kernel, 1, 1, 32,
                        Args::new().p(s).p(out))
     }
 
     pub fn argmax_f32(&self, logits: u64, n: usize, out_id: u64, out_max: u64) -> EResult<()> {
         self.sample_max(logits, n, 1)?;
-        self.sample_go("gpu_argmax_merge_kernel", 1, 1, 32,
+        self.sample_go(self.k.gpu_argmax_merge_kernel, 1, 1, 32,
                        Args::new().p(self.sample_scratch.ptr()).p(out_id).p(out_max))
     }
 
@@ -1480,11 +1557,11 @@ impl Gpu {
         let s = self.sample_scratch.ptr();
         let width = n.div_ceil(2048).next_multiple_of(32).max(64);
         let chunks = ceil_div(n, width);
-        self.sample_go("gpu_sample_top_p_kernel", chunks, rows, 256,
+        self.sample_go(self.k.gpu_sample_top_p_kernel, chunks, rows, 256,
                        Args::new().p(probs).i(n as i32).f(top_p).p(s))?;
-        self.sample_go("gpu_sample_from_probs_kernel", chunks.div_ceil(32), rows, 32,
+        self.sample_go(self.k.gpu_sample_from_probs_kernel, chunks.div_ceil(32), rows, 32,
                        Args::new().p(probs).i(n as i32).p(s))?;
-        self.sample_go("gpu_cdf_finish_kernel", 1, rows, 256,
+        self.sample_go(self.k.gpu_cdf_finish_kernel, 1, rows, 256,
                        Args::new().p(probs).i(n as i32).p(s).p(seed).p(counter).p(token).i(k))
     }
 
@@ -1495,19 +1572,19 @@ impl Gpu {
     ) -> EResult<()> {
         let s = self.sample_scratch.ptr();
         self.sample_max(logits, n, rows)?;
-        self.sample_go("gpu_logits_to_probs_kernel", 128, rows, 256,
+        self.sample_go(self.k.gpu_logits_to_probs_kernel, 128, rows, 256,
                        Args::new().p(logits).p(probs).i(n as i32).f(temp).f(top_p).p(s))?;
         let cutoff = if temp <= 0.0 || top_p <= 0.0 { 1.0 } else { top_p };
         if cutoff < 1.0 {
             for digit in 0..6 {
-                self.sample_go("gpu_top_p_digit_kernel", 64, rows, 128,
+                self.sample_go(self.k.gpu_top_p_digit_kernel, 64, rows, 128,
                                Args::new().p(probs).i(n as i32).f(cutoff).p(s).i(digit))?;
             }
         }
         let (seed, counter, token) = draw.unwrap_or_default();
         self.sample_cdf(probs, n, rows, cutoff, seed, counter, token, 0)?;
         if draw.is_none() {
-            self.sample_go("gpu_normalize_kernel", 128, rows, 256,
+            self.sample_go(self.k.gpu_normalize_kernel, 128, rows, 256,
                            Args::new().p(probs).i(n as i32).p(s))?;
         }
         Ok(())
@@ -1576,11 +1653,11 @@ impl Gpu {
         let s = self.sample_scratch.ptr();
         let target = s + SAMPLE_SCRATCH_BYTES as u64;
         self.sample_distribution(logits_rows, target, n, (k + 1) as u32, temperature, top_p, None)?;
-        self.sample_go("gpu_spec_verify_kernel", 64, 1, 32,
+        self.sample_go(self.k.gpu_spec_verify_kernel, 64, 1, 32,
             Args::new().p(target).p(draft_probs).i(draft0 as i32).i(draft1 as i32)
                 .i(draft2 as i32).i(k as i32).i(n as i32).i(draft_vocab as i32)
                 .p(reverse).p(seed).p(round_counter).p(s).p(out_result))?;
-        self.sample_go("gpu_spec_distribution_kernel", 128, 1, 256,
+        self.sample_go(self.k.gpu_spec_distribution_kernel, 128, 1, 256,
             Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).i(draft_vocab as i32)
                 .p(reverse).p(s).p(out_result).p(probs_ws))?;
         self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k as i32)
@@ -1600,8 +1677,7 @@ impl Gpu {
         a.p(embed).p(streams).i(rows as i32).i(dim as i32);
         let total = rows * dim;
         self.go(
-            &self.m_ops,
-            "embed_to_streams_f32_kernel",
+            self.k.embed_to_streams_f32_kernel,
             (ceil_div(total, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1633,8 +1709,7 @@ impl Gpu {
             .p(saliency)
             .i(dim as i32);
         self.go(
-            &self.m_ops,
-            "reap_saliency_accum_kernel",
+            self.k.reap_saliency_accum_kernel,
             (num_slots as u32, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1653,8 +1728,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(slots).p(out).i(rows as i32).i(dim as i32).i(topk as i32);
         self.go(
-            &self.m_ops,
-            "moe_combine_slots_kernel",
+            self.k.moe_combine_slots_kernel,
             (ceil_div(rows * dim, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1675,8 +1749,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(slots).p(out).i(rows as i32).i(dim as i32).i(topk as i32);
         self.go(
-            &self.m_ops,
-            "moe_combine_slots_q39_kernel",
+            self.k.moe_combine_slots_q39_kernel,
             (ceil_div(rows * dim, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1703,8 +1776,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(z_slots).p(tok_ids).i(num_slots as i32).p(z_acc).i(dim as i32);
         self.go(
-            &self.m_ops,
-            "moe_scatter_add_slots_kernel",
+            self.k.moe_scatter_add_slots_kernel,
             (1, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1746,8 +1818,7 @@ impl Gpu {
             .p(z_acc_i64)
             .i(dim as i32);
         self.go(
-            &self.m_ops,
-            "moe_scatter_add_slots_i64_kernel",
+            self.k.moe_scatter_add_slots_i64_kernel,
             (num_slots as u32, 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1762,8 +1833,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(src_i64).p(dst_f32).i(n as i32);
         self.go(
-            &self.m_ops,
-            "i64_to_f32_scale_kernel",
+            self.k.i64_to_f32_scale_kernel,
             (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1775,8 +1845,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(a_ptr).p(b_ptr).p(out).i(n as i32);
         self.go(
-            &self.m_ops,
-            "vec_add_bf16_kernel",
+            self.k.vec_add_bf16_kernel,
             (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1795,8 +1864,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(a_ptr).p(b_ptr).p(c_ptr).p(out).i(n as i32);
         self.go(
-            &self.m_ops,
-            "vec_add3_bf16_kernel",
+            self.k.vec_add3_bf16_kernel,
             (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
@@ -1808,8 +1876,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(wk).p(wp).p(out).i(rows as i32);
         self.go(
-            &self.m_ops,
-            "concat_132_bf16_kernel",
+            self.k.concat_132_bf16_kernel,
             (rows as u32, 1, 1),
             (256, 1, 1),
             &self.compute,

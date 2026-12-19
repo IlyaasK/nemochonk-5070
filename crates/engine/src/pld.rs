@@ -17,6 +17,7 @@ pub const MEMORY_BYTES: usize = (RING_CAP + GRAM4_SETS * GRAM4_WAYS + GRAM3_SETS
 
 const EMPTY: u32 = u32::MAX;
 const MAX_PROPOSE: usize = 3;
+pub type Drafts = smallvec::SmallVec<[u32; MAX_PROPOSE]>;
 
 pub struct SuffixDrafter {
     ring: Vec<u32>,
@@ -174,10 +175,10 @@ impl SuffixDrafter {
 
     /// Propose up to `max_k` (clamped to 3) continuation tokens, trying the
     /// 4-gram table first and falling back to 3-gram. Never reads past head.
-    pub fn propose(&self, max_k: usize) -> Vec<u32> {
+    pub fn propose(&self, max_k: usize) -> Drafts {
         let k = max_k.min(MAX_PROPOSE);
         if k == 0 || self.total == 0 {
-            return Vec::new();
+            return Drafts::new();
         }
         for &(n, sets) in &[(4usize, GRAM4_SETS), (3usize, GRAM3_SETS)] {
             if self.total < n as u64 {
@@ -189,7 +190,7 @@ impl SuffixDrafter {
                 continue;
             };
             let end = self.total.min(p + k as u64);
-            let mut out = Vec::with_capacity(k);
+            let mut out = Drafts::with_capacity(k);
             let mut q = p;
             while q < end {
                 match self.token_at(q) {
@@ -202,7 +203,7 @@ impl SuffixDrafter {
                 return out;
             }
         }
-        Vec::new()
+        Drafts::new()
     }
 }
 

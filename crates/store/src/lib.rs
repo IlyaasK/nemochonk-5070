@@ -25,7 +25,7 @@ use nemochonk_model::config::ExpertFormat;
 use nemochonk_model::pack::{
     expert_offset, NchkHeader, FLAG_REAP_SUBSET, NCHK_HEADER_BYTES,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -174,7 +174,6 @@ pub struct CompletionReport {
     pub dma_batches_completed: usize,
     pub dma_ops_completed: usize,
     pub dma_ops_failed: usize,
-    pub indirection_flushed: bool,
 }
 
 impl CompletionReport {
@@ -185,7 +184,6 @@ impl CompletionReport {
         self.dma_batches_completed += o.dma_batches_completed;
         self.dma_ops_completed += o.dma_ops_completed;
         self.dma_ops_failed += o.dma_ops_failed;
-        self.indirection_flushed |= o.indirection_flushed;
     }
 }
 
@@ -194,14 +192,6 @@ pub struct MaintenanceReport {
     pub promoted: usize,
     pub evictions: usize,
     pub dma_submitted: usize,
-    pub indirection_flushed: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DmaMeta {
-    layer: usize,
-    expert: usize,
-    vram_slot: u32,
 }
 
 fn read_header(path: &Path) -> Result<NchkHeader> {
@@ -346,58 +336,49 @@ pub struct ExpertStore {
     ram_reg_base: [u32; 2],
     dma: Option<DmaManager>,
     indirection_dev: Option<cuda::DeviceBuf>,
-    indirection_dirty: bool,
     pending_nvme: usize,
     dma_queue: VecDeque<(usize, usize)>,
+    dma_deferred: VecDeque<(usize, usize)>,
+    batches: [Vec<DmaOp>; 2],
 }
 
-fn try_submit_dma_batch(
+/// A successful submission hands the vector to the bank. On failure it
+/// stays here so all reservations can be unwound before retrying.
+fn submit_pending(
     dma: &mut DmaManager,
     ledger: &mut ExpertLedger,
     class: usize,
-    ops: &[DmaOp],
-    meta: &[DmaMeta],
-) -> Result<bool> {
-    if ops.is_empty() {
-        return Ok(true);
+    ops: &mut Vec<DmaOp>,
+    mut defer: impl FnMut((usize, usize)),
+) -> Result<usize> {
+    let count = ops.len();
+    if count == 0 {
+        return Ok(0);
     }
-    match dma.submit_batch(class, ops.to_vec()) {
-        Ok(_) => Ok(true),
-        Err(StoreError::DmaBusy) => {
-            for m in meta.iter().rev() {
-                ledger.fail_dma(m.layer, m.expert, m.vram_slot);
+    match dma.submit_reusable(class, ops) {
+        Ok(_) => Ok(count),
+        Err(err) => {
+            for op in ops.drain(..).rev() {
+                let eid = op.tag as usize;
+                let key = (eid / NUM_EXPERTS, eid % NUM_EXPERTS);
+                ledger.fail_dma(key.0, key.1, op.dst_slot);
+                defer(key);
             }
-            Ok(false)
-        }
-        Err(e) => {
-            for m in meta.iter().rev() {
-                ledger.fail_dma(m.layer, m.expert, m.vram_slot);
+            match err {
+                StoreError::DmaBusy => Ok(0),
+                _ => Err(err),
             }
-            Err(e)
         }
     }
 }
-fn flush_pending_batch(
-    dma: &mut DmaManager,
-    ledger: &mut ExpertLedger,
-    class: usize,
-    batches: &mut [Vec<DmaOp>; 2],
-    metas: &mut [Vec<DmaMeta>; 2],
-    deferred: &mut Vec<(usize, usize)>,
-) -> Result<usize> {
-    if batches[class].is_empty() {
-        return Ok(0);
+
+/// Bound the busy wait even if the device or I/O queue stalls.
+pub fn poll_backoff() {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_micros(15) {
+        std::hint::spin_loop();
     }
-    let ops = std::mem::take(&mut batches[class]);
-    let mt = std::mem::take(&mut metas[class]);
-    if try_submit_dma_batch(dma, ledger, class, &ops, &mt)? {
-        Ok(ops.len())
-    } else {
-        for m in mt.into_iter().rev() {
-            deferred.push((m.layer, m.expert));
-        }
-        Ok(0)
-    }
+    std::thread::yield_now();
 }
 
 impl ExpertStore {
@@ -544,9 +525,10 @@ impl ExpertStore {
             ram_reg_base,
             dma,
             indirection_dev,
-            indirection_dirty: false,
             pending_nvme: 0,
             dma_queue: VecDeque::new(),
+            dma_deferred: VecDeque::new(),
+            batches: Default::default(),
         })
     }
 
@@ -642,6 +624,16 @@ impl ExpertStore {
         self.ledger.indirection_table()
     }
 
+    /// Publish the current host ledger before a device consumer needs it.
+    /// Eviction can change the table even before replacement DMA completes.
+    pub fn flush_indirection(&mut self) -> Result<()> {
+        if let Some(dev) = &self.indirection_dev {
+            dev.copy_from_host(&self.ledger.indirection_device_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Stable address only. Call flush_indirection before reading its contents.
     pub fn indirection_device_ptr(&self) -> Option<u64> {
         self.indirection_dev.as_ref().map(|b| b.ptr())
     }
@@ -650,7 +642,8 @@ impl ExpertStore {
         self.uring.is_kernel_registered()
     }
 
-    pub fn copy_indirection_from_device(&self, dst: &mut [u8]) -> Result<()> {
+    pub fn copy_indirection_from_device(&mut self, dst: &mut [u8]) -> Result<()> {
+        self.flush_indirection()?;
         let dev = self
             .indirection_dev
             .as_ref()
@@ -721,7 +714,6 @@ impl ExpertStore {
         let qd = self.uring.entries() as usize;
         let threshold = self.ledger.cold_miss_mask_threshold();
         let mut read_reqs = smallvec::SmallVec::<[ReadReq; 80]>::new();
-        let mut local_dma: HashSet<usize> = HashSet::new();
 
         for &(expert, weight) in experts {
             if expert as usize >= NUM_EXPERTS {
@@ -739,10 +731,8 @@ impl ExpertStore {
                     self.ledger.record_prefetch_hint(layer, expert);
                     rep.skipped_resident += 1;
                     if self.dma.is_some()
-                        && !local_dma.contains(&eid)
                         && !self.dma_queue.iter().any(|&(l, e)| l == layer && e == expert)
                     {
-                        local_dma.insert(eid);
                         self.dma_queue.push_back((layer, expert));
                     }
                 }
@@ -828,19 +818,17 @@ impl ExpertStore {
         if self.dma_queue.is_empty() {
             return Ok((0, 0));
         }
-        let mut work = VecDeque::new();
-        std::mem::swap(&mut work, &mut self.dma_queue);
+        let work = &mut self.dma_queue;
         let ram_base_ptrs = [
             self.ram_arenas[0].as_ptr() as usize,
             self.ram_arenas[1].as_ptr() as usize,
         ];
         let dma = self.dma.as_mut().unwrap();
         let ledger = &mut self.ledger;
-        let mut deferred: VecDeque<(usize, usize)> = VecDeque::new();
+        let deferred = &mut self.dma_deferred;
         let mut submitted = 0usize;
         let mut blocked = [false; 2];
-        let mut batch_ops: [Vec<DmaOp>; 2] = [Vec::new(), Vec::new()];
-        let mut batch_meta: [Vec<DmaMeta>; 2] = [Vec::new(), Vec::new()];
+        let batch_ops = &mut self.batches;
 
         while let Some((layer, expert)) = work.pop_front() {
             if layer >= NUM_LAYERS || expert >= NUM_EXPERTS {
@@ -857,15 +845,11 @@ impl ExpertStore {
             };
             let cap = dma.bank_slots(class);
             if batch_ops[class].len() >= cap {
-                let ops_batch = std::mem::take(&mut batch_ops[class]);
-                let meta_batch = std::mem::take(&mut batch_meta[class]);
-                if try_submit_dma_batch(dma, ledger, class, &ops_batch, &meta_batch)? {
-                    submitted += ops_batch.len();
-                } else {
+                let n = submit_pending(dma, ledger, class, &mut batch_ops[class],
+                    |key| deferred.push_front(key))?;
+                submitted += n;
+                if n == 0 {
                     blocked[class] = true;
-                    for m in meta_batch.into_iter().rev() {
-                        deferred.push_front((m.layer, m.expert));
-                    }
                     deferred.push_back((layer, expert));
                     continue;
                 }
@@ -881,11 +865,6 @@ impl ExpertStore {
                             len,
                             tag: eid as u64,
                         });
-                        batch_meta[class].push(DmaMeta {
-                            layer,
-                            expert,
-                            vram_slot,
-                        });
                     } else {
                         ledger.free_vram_slot(class, vram_slot);
                         deferred.push_back((layer, expert));
@@ -895,19 +874,10 @@ impl ExpertStore {
             }
         }
         for class in 0..2 {
-            if !batch_ops[class].is_empty() {
-                let ops_batch = std::mem::take(&mut batch_ops[class]);
-                let meta_batch = std::mem::take(&mut batch_meta[class]);
-                if try_submit_dma_batch(dma, ledger, class, &ops_batch, &meta_batch)? {
-                    submitted += ops_batch.len();
-                } else {
-                    for m in meta_batch.into_iter().rev() {
-                        deferred.push_front((m.layer, m.expert));
-                    }
-                }
-            }
+            submitted += submit_pending(dma, ledger, class, &mut batch_ops[class],
+                |key| deferred.push_front(key))?;
         }
-        self.dma_queue = deferred;
+        std::mem::swap(work, deferred);
         Ok((submitted, self.dma_queue.len()))
     }
 
@@ -975,14 +945,10 @@ impl ExpertStore {
         }
         let (dsub, _remaining) = self.schedule_dma_queue()?;
         rep.dma_submitted += dsub;
-        if self.dma.is_some() {
-            let completed = {
-                let dma = self.dma.as_mut().unwrap();
-                dma.poll_completed()?
-            };
-            for batch in completed {
+        if let Some(dma) = &mut self.dma {
+            dma.drain_completed(|ops| {
                 rep.dma_batches_completed += 1;
-                for op in batch.ops {
+                for op in ops {
                     let eid = op.tag as usize;
                     if eid >= NUM_EXPERT_IDS {
                         rep.dma_ops_failed += 1;
@@ -992,20 +958,11 @@ impl ExpertStore {
                     let expert = eid % NUM_EXPERTS;
                     if self.ledger.complete_dma(layer, expert, op.dst_slot) {
                         rep.dma_ops_completed += 1;
-                        self.indirection_dirty = true;
                     } else {
                         rep.dma_ops_failed += 1;
                     }
                 }
-            }
-        }
-        if self.indirection_dirty {
-            if let Some(dev) = &self.indirection_dev {
-                let bytes = self.ledger.indirection_device_bytes();
-                dev.copy_from_host(&bytes)?;
-                rep.indirection_flushed = true;
-            }
-            self.indirection_dirty = false;
+            })?;
         }
         Ok(rep)
     }
@@ -1032,7 +989,7 @@ impl ExpertStore {
                 }
                 let rep = self.poll_completions()?;
                 total.merge(rep);
-                std::thread::sleep(Duration::from_micros(8));
+                poll_backoff();
             }
         }
         Err(StoreError::Invalid("drain exceeded max_iters".into()))
@@ -1040,7 +997,7 @@ impl ExpertStore {
 
     /// Background maintenance step: poll completions, decay hotness, promote
     /// hot RAM experts into VRAM and demote cold VRAM experts (hysteresis +
-    /// cooldown enforced by the ledger), then flush the fixed indirection table.
+    /// cooldown enforced by the ledger).
     pub fn maintenance_tick(&mut self) -> Result<MaintenanceReport> {
         let _ = self.poll_completions()?;
         self.ledger.step();
@@ -1054,8 +1011,7 @@ impl ExpertStore {
             ];
             let dma = self.dma.as_mut().unwrap();
             let ledger = &mut self.ledger;
-            let mut batches: [Vec<DmaOp>; 2] = [Vec::new(), Vec::new()];
-            let mut metas: [Vec<DmaMeta>; 2] = [Vec::new(), Vec::new()];
+            let batches = &mut self.batches;
             for p in plans {
                 let class = ledger.class_of_layer(p.layer);
                 let len = ledger.record_size(class);
@@ -1067,20 +1023,15 @@ impl ExpertStore {
                     len,
                     tag: expert_eid(p.layer, p.expert as usize) as u64,
                 });
-                metas[class].push(DmaMeta {
-                    layer: p.layer,
-                    expert: p.expert as usize,
-                    vram_slot: p.vram_slot,
-                });
                 let cap = dma.bank_slots(class);
                 if batches[class].len() >= cap {
                     rep.dma_submitted +=
-                        flush_pending_batch(dma, ledger, class, &mut batches, &mut metas, &mut deferred)?;
+                        submit_pending(dma, ledger, class, &mut batches[class], |key| deferred.push(key))?;
                 }
             }
             for class in 0..2 {
                 rep.dma_submitted +=
-                    flush_pending_batch(dma, ledger, class, &mut batches, &mut metas, &mut deferred)?;
+                    submit_pending(dma, ledger, class, &mut batches[class], |key| deferred.push(key))?;
             }
             rep.promoted = rep.dma_submitted;
         }
@@ -1092,15 +1043,6 @@ impl ExpertStore {
         let evicted = self.ledger.plan_evictions(64);
         if !evicted.is_empty() {
             rep.evictions = evicted.len();
-            self.indirection_dirty = true;
-        }
-        if self.indirection_dirty {
-            if let Some(dev) = &self.indirection_dev {
-                let bytes = self.ledger.indirection_device_bytes();
-                dev.copy_from_host(&bytes)?;
-                rep.indirection_flushed = true;
-            }
-            self.indirection_dirty = false;
         }
         Ok(rep)
     }
@@ -1821,6 +1763,23 @@ mod tests {
     }
 
     #[test]
+    fn device_indirection_is_lazy_until_explicit_read() {
+        let Some(path) = test_support::experts_path() else { return };
+        test_support::with_cuda(|| {
+            let mut store = ExpertStore::open(tiny_store_config(&path, Some([4, 4]))).unwrap();
+            let initial = store.ledger().indirection_device_bytes();
+            store.submit_prefetch(0, &[0, 0]).unwrap();
+            store.drain(10_000).unwrap();
+            let mut actual = vec![0; INDIRECTION_BYTES];
+            store.indirection_dev.as_ref().unwrap().copy_to_host(&mut actual).unwrap();
+            assert!(actual == initial);
+            assert_ne!(store.indirection_table()[0], -1);
+            store.copy_indirection_from_device(&mut actual).unwrap();
+            assert!(actual == store.ledger().indirection_device_bytes());
+        });
+    }
+
+    #[test]
     fn store_tiny_vram_dma_indirection_and_eviction() {
         let Some(path) = test_support::experts_path() else {
             eprintln!("skipping: experts.nchk not found");
@@ -1830,13 +1789,13 @@ mod tests {
             // Tiny VRAM: [4,4] slots = ~16.4 MB + 57 KB table (<64 MB).
             let cfg = tiny_store_config(&path, Some([4, 4]));
             let mut store = ExpertStore::open(cfg).unwrap();
+            store.flush_indirection().unwrap();
             let ptr_before = store.indirection_device_ptr().expect("indirection device ptr");
             let rep = store.submit_prefetch(0, &[0, 1]).unwrap();
             assert_eq!(rep.nvme_submitted, 2);
             let done = store.drain(10_000).unwrap();
             assert_eq!(done.nvme_completed, 2);
             assert_eq!(done.dma_ops_completed, 2);
-            assert!(done.indirection_flushed);
             for e in [0usize, 1] {
                 match store.state(0, e) {
                     ExpertState::Vram(slot) => {
@@ -1855,12 +1814,14 @@ mod tests {
             let mut dev_table = vec![0u8; INDIRECTION_BYTES];
             store.copy_indirection_from_device(&mut dev_table).unwrap();
             assert_eq!(dev_table, store.ledger().indirection_device_bytes());
+            store.flush_indirection().unwrap();
             assert_eq!(store.indirection_device_ptr().unwrap(), ptr_before);
             // Re-prefetch a resident VRAM expert is deduped, pointer still fixed.
             let rep2 = store.submit_prefetch(0, &[0]).unwrap();
             assert_eq!(rep2.skipped_resident, 1);
             assert_eq!(rep2.nvme_submitted, 0);
             store.drain(10_000).unwrap();
+            store.flush_indirection().unwrap();
             assert_eq!(store.indirection_device_ptr().unwrap(), ptr_before);
 
             // MXFP4 class prefetch into VRAM.
@@ -1901,6 +1862,7 @@ mod tests {
                 }
             }
             assert!(vram_seen >= 4);
+            store.flush_indirection().unwrap();
             assert_eq!(store.indirection_device_ptr().unwrap(), ptr_before);
         });
     }
@@ -1930,7 +1892,6 @@ mod tests {
             store.record_access(0, &[0, 0, 0, 0]);
             let rep = store.maintenance_tick().unwrap();
             assert_eq!(rep.evictions, 1);
-            assert!(rep.indirection_flushed);
             assert!(matches!(store.state(0, 0), ExpertState::Vram(_)));
             assert_eq!(store.state(0, 1), ExpertState::NvmeOnly);
             assert_eq!(store.indirection_table()[expert_eid(0, 1)], -1);

@@ -1,6 +1,22 @@
 // Small orchestration kernels owned by the engine.
 #include "common.cuh"
 
+// Two CTAs per layer. Snapshots are region-major, then row-major;
+// live state holds one contiguous row of each region. Copy raw bits.
+extern "C" __global__ void gdp_snapshot_restore_kernel(
+    const uint4* __restrict__ src, uint4* __restrict__ dst, int row, int rows,
+    int src_stride, int dst_stride, int s, int q, int k, int v) {
+    src += blockIdx.y * src_stride;
+    dst += blockIdx.y * dst_stride;
+    const int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const int step = gridDim.x * blockDim.x;
+    for (int i = first; i < s + q + k + v; i += step) {
+        int start = i < s ? 0 : i < s + q ? s : i < s + q + k ? s + q : s + q + k;
+        int len = i < s ? s : i < s + q ? q : i < s + q + k ? k : v;
+        dst[i] = src[start * (rows - 1) + row * len + i];
+    }
+}
+
 // Broadcast BF16 embedding rows [rows, dim] into 3 F32 wide-residual streams [rows, 3, dim].
 extern "C" __global__ void embed_to_streams_f32_kernel(const uint16_t* __restrict__ embed,
                                                        float* __restrict__ streams,

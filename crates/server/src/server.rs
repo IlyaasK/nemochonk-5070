@@ -5,6 +5,7 @@ use crate::http::{read_request, write_error};
 use crate::{AppState, InferenceBackend};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -199,11 +200,18 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
+                let mut fd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // Wake immediately on connections; bound shutdown-flag latency.
+                let rc = unsafe { libc::poll(&mut fd, 1, 1) };
+                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(10));
             }

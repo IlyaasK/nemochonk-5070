@@ -6,7 +6,6 @@
 use crate::ops::{EResult, Gpu, MoeBatch};
 use crate::scratch::ScratchLayout;
 use nemochonk_cuda::{DeviceBuf, Event, PinnedBuf, Stream};
-use std::collections::HashMap;
 
 #[inline]
 fn bytes_of<T>(v: &[T]) -> &[u8] {
@@ -138,74 +137,98 @@ impl MetaSlot {
     }
 }
 
-/// Per-destination pinned staging for typed flat/decode uploads.
-/// Each scratch destination owns its own pinned buffer + event, so back-to-back
-/// uploads to different destinations never serialize on one another, and an
-/// event guard protects each source buffer across blocks/tokens.
+/// Pace grouped prefill against the previous wave. Double buffering these
+/// arrays reduced long-prompt throughput, unlike the small decode uploads.
+pub struct UploadSlot<T> {
+    dst: u64,
+    source: GuardedPinned,
+    element: std::marker::PhantomData<T>,
+}
+
+impl<T> UploadSlot<T> {
+    fn new(dst: u64, entries: usize) -> EResult<Self> {
+        Ok(Self {
+            dst,
+            source: GuardedPinned::new(entries * std::mem::size_of::<T>())?,
+            element: std::marker::PhantomData,
+        })
+    }
+
+    pub fn upload(&mut self, gpu: &Gpu, src: &[T]) -> EResult<()> {
+        self.source.upload(gpu, self.dst, bytes_of(src), &gpu.compute)
+    }
+}
+
+/// Decode can enqueue the next block without waiting for the last copy.
+pub struct UploadRing<T> {
+    slots: [UploadSlot<T>; 2],
+    next: usize,
+}
+
+impl<T> UploadRing<T> {
+    fn new(dst: u64, entries: usize) -> EResult<Self> {
+        Ok(Self {
+            slots: [UploadSlot::new(dst, entries)?, UploadSlot::new(dst, entries)?],
+            next: 0,
+        })
+    }
+
+    pub fn upload(&mut self, gpu: &Gpu, src: &[T]) -> EResult<()> {
+        self.slots[self.next].upload(gpu, src)?;
+        self.next ^= 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn upload_ring_preserves_each_in_flight_pattern() -> EResult<()> {
+    let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    const WORDS: usize = 4096;
+    const BYTES: usize = WORDS * 4;
+    let dst = DeviceBuf::alloc(BYTES)?;
+    let history = DeviceBuf::alloc(32 * BYTES)?;
+    let mut ring = UploadRing::new(dst.ptr(), WORDS)?;
+    for i in 0..32 {
+        ring.upload(&gpu, &[i as u32; WORDS])?;
+        gpu.d2d(history.ptr() + (i * BYTES) as u64, dst.ptr(), BYTES, &gpu.compute)?;
+    }
+    gpu.compute.synchronize()?;
+    let mut data = vec![0; history.len()];
+    history.copy_to_host(&mut data)?;
+    for (i, chunk) in data.chunks_exact(BYTES).enumerate() {
+        assert!(chunk == bytes_of(&[i as u32; WORDS]), "torn upload {i}");
+    }
+    Ok(())
+}
+
 pub struct UploadStaging {
-    slots: Vec<GuardedPinned>,
-    map: HashMap<u64, usize>,
+    pub pf_tok_ids: UploadSlot<i32>,
+    pub pf_slot_ids: UploadSlot<i32>,
+    pub pf_weights: UploadSlot<f32>,
+    pub pf_expert_ids: UploadSlot<i32>,
+    pub moe_weights_dev: UploadRing<f32>,
+    pub moe_cpu_out: UploadRing<f32>,
+    pub moe_record_addrs: UploadRing<u64>,
+    pub moe_h_addrs: UploadRing<u64>,
+    pub moe_hot_record_addrs: UploadRing<u64>,
+    pub moe_cold_record_addrs: UploadRing<u64>,
 }
 
 impl UploadStaging {
-    pub fn new(base: u64, lay: &ScratchLayout, max_entries: usize) -> EResult<Self> {
-        let mut slots = Vec::new();
-        let mut map = HashMap::new();
-        let mut add = |off: u64, elem_bytes: usize| -> EResult<()> {
-            let idx = slots.len();
-            slots.push(GuardedPinned::new(max_entries * elem_bytes)?);
-            map.insert(base + off, idx);
-            Ok(())
-        };
-        add(lay.pf_tok_ids, 4)?;
-        add(lay.pf_slot_ids, 4)?;
-        add(lay.pf_weights, 4)?;
-        add(lay.pf_expert_ids, 4)?;
-        add(lay.moe_weights_dev, 4)?;
-        add(lay.moe_cpu_out, 4)?;
-        add(lay.moe_record_addrs, 8)?;
-        add(lay.moe_h_addrs, 8)?;
-        add(lay.moe_hot_record_addrs, 8)?;
-        add(lay.moe_cold_record_addrs, 8)?;
-        Ok(Self { slots, map })
-    }
-
-    fn upload_bytes(&mut self, gpu: &Gpu, dst: u64, src: &[u8], stream: &Stream) -> EResult<()> {
-        let idx = *self
-            .map
-            .get(&dst)
-            .ok_or_else(|| format!("no pinned upload staging slot for destination {dst:#x}"))?;
-        self.slots[idx].upload(gpu, dst, src, stream)
-    }
-
-    pub fn upload_i32s(
-        &mut self,
-        gpu: &Gpu,
-        dst: u64,
-        v: &[i32],
-        stream: &Stream,
-    ) -> EResult<()> {
-        self.upload_bytes(gpu, dst, bytes_of(v), stream)
-    }
-
-    pub fn upload_u64s(
-        &mut self,
-        gpu: &Gpu,
-        dst: u64,
-        v: &[u64],
-        stream: &Stream,
-    ) -> EResult<()> {
-        self.upload_bytes(gpu, dst, bytes_of(v), stream)
-    }
-
-    pub fn upload_f32s(
-        &mut self,
-        gpu: &Gpu,
-        dst: u64,
-        v: &[f32],
-        stream: &Stream,
-    ) -> EResult<()> {
-        self.upload_bytes(gpu, dst, bytes_of(v), stream)
+    fn new(base: u64, lay: &ScratchLayout, max_entries: usize) -> EResult<Self> {
+        Ok(Self {
+            pf_tok_ids: UploadSlot::new(base + lay.pf_tok_ids, max_entries)?,
+            pf_slot_ids: UploadSlot::new(base + lay.pf_slot_ids, max_entries)?,
+            pf_weights: UploadSlot::new(base + lay.pf_weights, max_entries)?,
+            pf_expert_ids: UploadSlot::new(base + lay.pf_expert_ids, max_entries)?,
+            moe_weights_dev: UploadRing::new(base + lay.moe_weights_dev, max_entries)?,
+            moe_cpu_out: UploadRing::new(base + lay.moe_cpu_out, max_entries)?,
+            moe_record_addrs: UploadRing::new(base + lay.moe_record_addrs, max_entries)?,
+            moe_h_addrs: UploadRing::new(base + lay.moe_h_addrs, max_entries)?,
+            moe_hot_record_addrs: UploadRing::new(base + lay.moe_hot_record_addrs, max_entries)?,
+            moe_cold_record_addrs: UploadRing::new(base + lay.moe_cold_record_addrs, max_entries)?,
+        })
     }
 }
 

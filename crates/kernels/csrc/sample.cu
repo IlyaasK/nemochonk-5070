@@ -140,6 +140,22 @@ extern "C" __global__ void gpu_argmax_merge_kernel(
     }
 }
 
+// Exactly one warp: reuse the single-row reduction, including its tie rule.
+extern "C" __global__ void gpu_greedy_verify_kernel(
+    const Scratch* s, int k, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t* result) {
+    for (int r = 0; r <= k; ++r) {
+        uint32_t id = row_best(s, r).idx;
+        uint32_t draft = r == 0 ? d0 : r == 1 ? d1 : d2;
+        if (r == k || id != draft) {
+            if (threadIdx.x == 0) {
+                result[0] = r;
+                result[1] = id;
+            }
+            return;
+        }
+    }
+}
+
 // Random123 Philox4x32-10. Counter = (lo, hi, 0, 0); key = (lo, hi).
 __device__ __forceinline__ float uniform(uint64_t seed, uint64_t counter) {
     unsigned k0 = seed, k1 = seed >> 32;

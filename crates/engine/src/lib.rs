@@ -745,7 +745,9 @@ impl Engine {
         let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
         // Graph instantiation happens after hot-slab sizing.
         let graph_margin = if config.cuda_graphs { 48 * MIB } else { 0 };
-        let reserve = (1.45 * GIB as f64) as usize + graph_margin as usize;
+        // Budget for transient display allocations as well as the device
+        // buffers created after the hot slabs. Neither is free headroom.
+        let reserve = (1.45 * GIB as f64) as usize + (96 * MIB + graph_margin) as usize;
         let (free_now, _total) = cuda::mem_get_info()?;
         if free_now < fixed_total + reserve + (64 * MIB) as usize {
             return Err(format!(
@@ -812,7 +814,7 @@ impl Engine {
             )
             .into());
         }
-        let hot_budget = free_now - reserve - (16 * MIB) as usize;
+        let hot_budget = free_now - reserve;
         let mut hot = HotCache::new(
             &gpu,
             hot_budget,
@@ -1151,6 +1153,9 @@ impl Engine {
         }
         let _affinity = InferenceAffinity::enter();
         self.reset_sequence()?;
+        if !self.prof.enabled {
+            self.prof.sample_headroom();
+        }
         self.prof.set_stage(Stage::Prefill);
         let lay = self.scratch.layout;
         let chunk = self.chunk_size.max(1);
@@ -1602,7 +1607,7 @@ impl Engine {
 
     /// Prime/catch-up already produced the first logits. Reject a weak draft
     /// before paying for its expert routes, or keep it but skip the next head.
-    fn draft_chain(&mut self, depth: usize) -> EResult<Vec<u32>> {
+    fn draft_chain(&mut self, depth: usize) -> EResult<pld::Drafts> {
         let (keep_margin, continue_margin) = if self.ram_budget_bytes <= 10 * GIB {
             (1.5, 4.0)
         } else {
@@ -1610,7 +1615,7 @@ impl Engine {
         };
         let lay = self.scratch.layout;
         let result = self.scratch.p(lay.sample_id);
-        let mut drafts = Vec::with_capacity(depth);
+        let mut drafts = pld::Drafts::new();
         while drafts.len() < depth {
             if !self.mtp_argmax_done {
                 self.gpu.argmax_margin(self.scratch.p(lay.logits), self.draft_vocab, result)?;
@@ -1661,9 +1666,9 @@ impl Engine {
         &mut self,
         opts: &GenOptions,
         depth: usize,
-    ) -> EResult<Vec<u32>> {
+    ) -> EResult<pld::Drafts> {
         let lay = self.scratch.layout;
-        let mut drafts = Vec::with_capacity(depth);
+        let mut drafts = pld::Drafts::new();
         for slot in 0..depth {
             let (tok, peak) = self.sample_draft_from_logits(slot, opts)?;
             let (keep, more) = stochastic_draft_gate(peak, self.ram_budget_bytes);
@@ -1884,7 +1889,7 @@ impl Engine {
                         let pld_props = if pld_active {
                             self.pld_drafter.propose(max_drafts)
                         } else {
-                            Vec::new()
+                            pld::Drafts::new()
                         };
                         if !pld_props.is_empty() {
                             used_pld = true;
@@ -1921,15 +1926,10 @@ impl Engine {
                     )?;
                     let t_verify = Instant::now();
                     let (r, next_tok) = if greedy {
-                        let mut r = 0;
-                        let next_tok = loop {
-                            let token = self.argmax_logits_row(r)?;
-                            if r == k || drafts[r] != token {
-                                break token;
-                            }
-                            r += 1;
-                        };
-                        (r, next_tok)
+                        self.gpu.greedy_verify(self.scratch.p(lay.logits), VOCAB,
+                            &drafts, self.scratch.p(lay.spec_result))?;
+                        let (accepted, next) = self.read_spec_result()?;
+                        (accepted as usize, next)
                     } else if k == 0 {
                         (0, self.sample_logits_row(0, opts)?)
                     } else {
@@ -2056,7 +2056,9 @@ impl Engine {
                     )?;
                     self.prof.add(Phase::MtpDraft, t_catch.elapsed());
                     last_tok = next_tok;
-                    self.prof.sample_headroom();
+                    if self.prof.enabled {
+                        self.prof.sample_headroom();
+                    }
                 }
             } else {
                 let mut pending = t0;
@@ -2095,7 +2097,9 @@ impl Engine {
                     }
                     pending = next;
                     self.decode_runtime_step(1)?;
-                    self.prof.sample_headroom();
+                    if self.prof.enabled {
+                        self.prof.sample_headroom();
+                    }
                 }
             }
         }
@@ -2169,7 +2173,45 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn greedy_verify_matches_sequential_argmax() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let n = 32768;
+        let mut host = vec![0u8; 4 * n * 4];
+        let logits = cuda::DeviceBuf::alloc(host.len())?;
+        let out = cuda::DeviceBuf::alloc(8)?;
+        for (row, id) in [10, 45, 222, 1025].into_iter().enumerate() {
+            for col in [id, n - 1] {
+                let i = 4 * (row * n + col);
+                host[i..i+4].copy_from_slice(&3.0f32.to_ne_bytes());
+            }
+        }
+        logits.copy_from_host(&host)?;
+        let mut best = [0; 4];
+        let mut result = [0; 8];
+        for (row, token) in best.iter_mut().enumerate() {
+            gpu.argmax_f32(logits.ptr() + (row * n * 4) as u64, n, out.ptr(), 0)?;
+            gpu.compute.synchronize()?;
+            out.copy_to_host(&mut result)?;
+            *token = u32::from_ne_bytes(result[..4].try_into()?);
+        }
+        assert_eq!(best, [10, 45, 222, 1025]);
+        for k in 0..=3 {
+            for accepted in 0..=k {
+                let mut drafts = best;
+                drafts[accepted] += 1;
+                gpu.greedy_verify(logits.ptr(), n, &drafts[..k], out.ptr())?;
+                gpu.compute.synchronize()?;
+                out.copy_to_host(&mut result)?;
+                assert_eq!(&result[..4], &(accepted as i32).to_ne_bytes());
+                assert_eq!(&result[4..], &best[accepted].to_ne_bytes());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn large_indexer_tiles_select_each_causal_self_and_bound_mqa_scratch() {

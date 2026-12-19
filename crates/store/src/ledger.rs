@@ -11,6 +11,13 @@ use nemochonk_model::config::ExpertFormat;
 pub const NUM_LAYERS: usize = 28;
 pub const NUM_EXPERTS: usize = 512;
 pub const NUM_EXPERT_IDS: usize = NUM_LAYERS * NUM_EXPERTS;
+const NO_OWNER: u32 = u32::MAX;
+const _: () = assert!(NUM_EXPERT_IDS < NO_OWNER as usize);
+
+fn owner_id(id: u32) -> Option<usize> {
+    (id != NO_OWNER).then_some(id as usize)
+}
+
 pub const NUM_CLASSES: usize = 2;
 pub const CLASS_ABSVQ: usize = 0;
 pub const CLASS_MXFP4: usize = 1;
@@ -86,7 +93,7 @@ pub struct ExpertLedger {
     record_sizes: [usize; NUM_CLASSES],
     settings: LedgerSettings,
     states: Vec<ExpertState>,
-    ram_owner: [Vec<Option<usize>>; NUM_CLASSES],
+    ram_owner: [Vec<u32>; NUM_CLASSES],
     ram_free: [Vec<u32>; NUM_CLASSES],
     probation: [Vec<u32>; NUM_CLASSES],
     probation_index: [Vec<usize>; NUM_CLASSES],
@@ -96,7 +103,7 @@ pub struct ExpertLedger {
     victim_start: [usize; NUM_CLASSES],
     decode_hits: Vec<u16>,
     ram_pinned: [Vec<bool>; NUM_CLASSES],
-    vram_owner: [Vec<Option<usize>>; NUM_CLASSES],
+    vram_owner: [Vec<u32>; NUM_CLASSES],
     vram_free: [Vec<u32>; NUM_CLASSES],
     /// Fixed `[28][512] -> i32 slot_id` table (host mirror); `-1` = not VRAM.
     indirection: Vec<i32>,
@@ -192,12 +199,12 @@ impl ExpertLedger {
         let mut owner_vram = Vec::new();
         let mut free_vram = Vec::new();
         for c in 0..NUM_CLASSES {
-            owner_ram.push(vec![None; ram_slots[c] as usize]);
+            owner_ram.push(vec![NO_OWNER; ram_slots[c] as usize]);
             let mut rfree: Vec<u32> = (0..ram_slots[c]).collect();
             rfree.reverse();
             free_ram.push(rfree);
             pinned_ram.push(vec![false; ram_slots[c] as usize]);
-            owner_vram.push(vec![None; vram_slots[c] as usize]);
+            owner_vram.push(vec![NO_OWNER; vram_slots[c] as usize]);
             let mut vfree: Vec<u32> = (0..vram_slots[c]).collect();
             vfree.reverse();
             free_vram.push(vfree);
@@ -261,7 +268,7 @@ impl ExpertLedger {
         let Some(slot_ref) = self.ram_owner[class].get(slot as usize) else {
             return false;
         };
-        let Some(eid) = *slot_ref else {
+        let Some(eid) = owner_id(*slot_ref) else {
             return false;
         };
         if !matches!(self.states[eid], ExpertState::Ram(s) if s == slot) {
@@ -320,11 +327,11 @@ impl ExpertLedger {
     }
 
     pub fn ram_owner_of_slot(&self, class: usize, slot: u32) -> Option<usize> {
-        self.ram_owner[class].get(slot as usize).copied().flatten()
+        self.ram_owner[class].get(slot as usize).copied().and_then(owner_id)
     }
 
     pub fn vram_owner_of_slot(&self, class: usize, slot: u32) -> Option<usize> {
-        self.vram_owner[class].get(slot as usize).copied().flatten()
+        self.vram_owner[class].get(slot as usize).copied().and_then(owner_id)
     }
 
     pub fn step(&mut self) -> u64 {
@@ -448,7 +455,7 @@ impl ExpertLedger {
         let owners = &self.ram_owner[class];
         for offset in 0..owners.len() {
             let s = (self.victim_start[class] + offset) % owners.len();
-            let Some(other) = owners[s] else { continue };
+            let Some(other) = owner_id(owners[s]) else { continue };
             let score = self.decode_hits[other];
             if score >= best || self.ram_pinned[class][s]
                 || !matches!(self.states[other], ExpertState::Ram(_))
@@ -509,12 +516,12 @@ impl ExpertLedger {
             let slot = self.probation[class][self.hand[class]];
             self.hand[class] = (self.hand[class] + 1) % n;
             let s = slot as usize;
-            let Some(eid) = self.ram_owner[class][s] else { continue };
+            let Some(eid) = owner_id(self.ram_owner[class][s]) else { continue };
             if self.ram_pinned[class][s] || self.states[eid] != ExpertState::Ram(slot) {
                 continue;
             }
             self.states[eid] = ExpertState::NvmeOnly;
-            self.ram_owner[class][s] = None;
+            self.ram_owner[class][s] = NO_OWNER;
             self.last_change[eid] = self.tick;
             return Some(slot);
         }
@@ -525,14 +532,14 @@ impl ExpertLedger {
     /// resident (excluding `protected`) if necessary.
     pub fn alloc_ram_slot(&mut self, class: usize, protected: Option<usize>) -> Option<u32> {
         if let Some(slot) = self.ram_free[class].pop() {
-            debug_assert!(self.ram_owner[class][slot as usize].is_none());
+            debug_assert!(self.ram_owner[class][slot as usize] == NO_OWNER);
             return Some(slot);
         }
         // Winning policy (Variant A): lowest-EMA eviction with deterministic
         // eid tie-break, flat +1 per unique expert access, no prefill seed.
         let mut victim: Option<(usize, u32, f32)> = None;
         for (slot, owner) in self.ram_owner[class].iter().enumerate() {
-            let Some(eid) = *owner else { continue };
+            let Some(eid) = owner_id(*owner) else { continue };
             if Some(eid) == protected || self.ram_pinned[class][slot] {
                 continue;
             }
@@ -554,7 +561,7 @@ impl ExpertLedger {
         }
         let (eid, slot, _) = victim?;
         self.states[eid] = ExpertState::NvmeOnly;
-        self.ram_owner[class][slot as usize] = None;
+        self.ram_owner[class][slot as usize] = NO_OWNER;
         self.ram_pinned[class][slot as usize] = false;
         self.last_change[eid] = self.tick;
         Some(slot)
@@ -563,7 +570,7 @@ impl ExpertLedger {
     /// Return a slot that failed to enter service (must have no owner).
     pub fn free_ram_slot(&mut self, class: usize, slot: u32) {
         if let Some(slot_ref) = self.ram_owner[class].get(slot as usize) {
-            if slot_ref.is_none() && !self.ram_free[class].contains(&slot) {
+            if *slot_ref == NO_OWNER && !self.ram_free[class].contains(&slot) {
                 if let Some(p) = self.ram_pinned[class].get_mut(slot as usize) {
                     *p = false;
                 }
@@ -585,12 +592,7 @@ impl ExpertLedger {
         };
         let class = self.layer_class[layer] as usize;
         let slot_idx = slot as usize;
-        if self.ram_owner[class]
-            .get(slot_idx)
-            .copied()
-            .flatten()
-            != Some(eid)
-        {
+        if self.ram_owner_of_slot(class, slot) != Some(eid) {
             return false;
         }
         if self.ram_pinned[class]
@@ -601,7 +603,7 @@ impl ExpertLedger {
             return false;
         }
         self.states[eid] = ExpertState::NvmeOnly;
-        self.ram_owner[class][slot_idx] = None;
+        self.ram_owner[class][slot_idx] = NO_OWNER;
         self.ram_pinned[class][slot_idx] = false;
         if !self.ram_free[class].contains(&slot) {
             self.ram_free[class].push(slot);
@@ -620,12 +622,12 @@ impl ExpertLedger {
         require_demote_hysteresis: bool,
     ) -> Option<u32> {
         if let Some(slot) = self.vram_free[class].pop() {
-            debug_assert!(self.vram_owner[class][slot as usize].is_none());
+            debug_assert!(self.vram_owner[class][slot as usize] == NO_OWNER);
             return Some(slot);
         }
         let mut victim: Option<(usize, u32, f32)> = None;
         for (slot, owner) in self.vram_owner[class].iter().enumerate() {
-            let Some(eid) = *owner else { continue };
+            let Some(eid) = owner_id(*owner) else { continue };
             if Some(eid) == protected {
                 continue;
             }
@@ -654,14 +656,14 @@ impl ExpertLedger {
         let (eid, slot, _) = victim?;
         self.states[eid] = ExpertState::NvmeOnly;
         self.indirection[eid] = -1;
-        self.vram_owner[class][slot as usize] = None;
+        self.vram_owner[class][slot as usize] = NO_OWNER;
         self.last_change[eid] = self.tick;
         Some(slot)
     }
 
     pub fn free_vram_slot(&mut self, class: usize, slot: u32) {
         if let Some(slot_ref) = self.vram_owner[class].get(slot as usize) {
-            if slot_ref.is_none() && !self.vram_free[class].contains(&slot) {
+            if *slot_ref == NO_OWNER && !self.vram_free[class].contains(&slot) {
                 self.vram_free[class].push(slot);
             }
         }
@@ -674,7 +676,7 @@ impl ExpertLedger {
             let class = self.layer_class[layer] as usize;
             self.states[eid] = ExpertState::NvmeOnly;
             self.indirection[eid] = -1;
-            self.vram_owner[class][slot as usize] = None;
+            self.vram_owner[class][slot as usize] = NO_OWNER;
             self.vram_free[class].push(slot);
             self.last_change[eid] = self.tick;
             true
@@ -689,10 +691,10 @@ impl ExpertLedger {
         if self.states[eid] != ExpertState::NvmeOnly {
             return false;
         }
-        if self.ram_owner[class].get(ram_slot as usize).copied().flatten().is_some() {
+        if self.ram_owner_of_slot(class, ram_slot).is_some() {
             return false;
         }
-        self.ram_owner[class][ram_slot as usize] = Some(eid);
+        self.ram_owner[class][ram_slot as usize] = eid as u32;
         self.states[eid] = ExpertState::InFlightNvme(ram_slot);
         true
     }
@@ -703,7 +705,7 @@ impl ExpertLedger {
             return false;
         }
         let class = self.layer_class[layer] as usize;
-        if self.ram_owner[class].get(ram_slot as usize).copied().flatten() != Some(eid) {
+        if self.ram_owner_of_slot(class, ram_slot) != Some(eid) {
             return false;
         }
         self.states[eid] = ExpertState::Ram(ram_slot);
@@ -718,8 +720,8 @@ impl ExpertLedger {
         }
         let class = self.layer_class[layer] as usize;
         self.states[eid] = ExpertState::NvmeOnly;
-        if self.ram_owner[class].get(ram_slot as usize).copied().flatten() == Some(eid) {
-            self.ram_owner[class][ram_slot as usize] = None;
+        if self.ram_owner_of_slot(class, ram_slot) == Some(eid) {
+            self.ram_owner[class][ram_slot as usize] = NO_OWNER;
             self.ram_free[class].push(ram_slot);
         }
         self.last_change[eid] = self.tick;
@@ -738,13 +740,13 @@ impl ExpertLedger {
         if self.states[eid] != ExpertState::Ram(ram_slot) {
             return false;
         }
-        if self.ram_owner[class].get(ram_slot as usize).copied().flatten() != Some(eid) {
+        if self.ram_owner_of_slot(class, ram_slot) != Some(eid) {
             return false;
         }
-        if self.vram_owner[class].get(vram_slot as usize).copied().flatten().is_some() {
+        if self.vram_owner_of_slot(class, vram_slot).is_some() {
             return false;
         }
-        self.vram_owner[class][vram_slot as usize] = Some(eid);
+        self.vram_owner[class][vram_slot as usize] = eid as u32;
         self.dma_src_ram[eid] = ram_slot;
         self.states[eid] = ExpertState::InFlightDma(vram_slot);
         true
@@ -756,16 +758,16 @@ impl ExpertLedger {
             return false;
         }
         let class = self.layer_class[layer] as usize;
-        if self.vram_owner[class].get(vram_slot as usize).copied().flatten() != Some(eid) {
+        if self.vram_owner_of_slot(class, vram_slot) != Some(eid) {
             return false;
         }
         self.states[eid] = ExpertState::Vram(vram_slot);
         self.indirection[eid] = vram_slot as i32;
         let ram_slot = self.dma_src_ram[eid];
         if ram_slot != u32::MAX
-            && self.ram_owner[class].get(ram_slot as usize).copied().flatten() == Some(eid)
+            && self.ram_owner_of_slot(class, ram_slot) == Some(eid)
         {
-            self.ram_owner[class][ram_slot as usize] = None;
+            self.ram_owner[class][ram_slot as usize] = NO_OWNER;
             self.ram_free[class].push(ram_slot);
         }
         self.dma_src_ram[eid] = u32::MAX;
@@ -785,8 +787,8 @@ impl ExpertLedger {
         } else {
             ExpertState::NvmeOnly
         };
-        if self.vram_owner[class].get(vram_slot as usize).copied().flatten() == Some(eid) {
-            self.vram_owner[class][vram_slot as usize] = None;
+        if self.vram_owner_of_slot(class, vram_slot) == Some(eid) {
+            self.vram_owner[class][vram_slot as usize] = NO_OWNER;
             self.vram_free[class].push(vram_slot);
         }
         self.dma_src_ram[eid] = u32::MAX;

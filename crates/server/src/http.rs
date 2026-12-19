@@ -278,6 +278,7 @@ pub(crate) fn write_error(
 pub(crate) struct SseWriter {
     stream: TcpStream,
     started: bool,
+    frame: Vec<u8>,
 }
 
 impl SseWriter {
@@ -285,6 +286,7 @@ impl SseWriter {
         SseWriter {
             stream,
             started: false,
+            frame: Vec::with_capacity(512),
         }
     }
 
@@ -298,24 +300,30 @@ impl SseWriter {
         Ok(())
     }
 
-    fn write_chunk(&mut self, data: &str) -> io::Result<()> {
-        self.start()?;
-        let bytes = data.as_bytes();
-        let head = format!("{:x}\r\n", bytes.len());
-        self.stream.write_all(head.as_bytes())?;
-        self.stream.write_all(bytes)?;
-        self.stream.write_all(b"\r\n")?;
-        self.stream.flush()
-    }
-
-    /// Write one `data: {...}\n\n` SSE event.
     pub(crate) fn send_data(&mut self, value: &Value) -> io::Result<()> {
-        let line = format!("data: {}\n\n", serde_json::to_string(value).expect("json"));
-        self.write_chunk(&line)
+        self.start()?;
+        // Reserve space for a hexadecimal size and CRLF. Backfill the size
+        // after serialization so neither JSON nor the body needs copying.
+        const HEX: usize = 2 * std::mem::size_of::<usize>();
+        let buf = &mut self.frame;
+        buf.clear();
+        buf.resize(HEX, 0);
+        buf.extend_from_slice(b"\r\ndata: ");
+        serde_json::to_writer(&mut *buf, value)?;
+        buf.extend_from_slice(b"\n\n\r\n");
+        let mut size = buf.len() - HEX - 4;
+        let mut start = HEX;
+        while size > 0 {
+            start -= 1;
+            buf[start] = b"0123456789abcdef"[size & 15];
+            size >>= 4;
+        }
+        self.stream.write_all(&buf[start..])
     }
 
     pub(crate) fn send_done(&mut self) -> io::Result<()> {
-        self.write_chunk("data: [DONE]\n\n")
+        self.start()?;
+        self.stream.write_all(b"e\r\ndata: [DONE]\n\n\r\n")
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<()> {

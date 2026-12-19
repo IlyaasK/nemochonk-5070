@@ -60,6 +60,7 @@ pub struct DmaManager {
     next_bank: [usize; 2],
     next_batch_id: u64,
     completed: VecDeque<CompletedBatch>,
+    recycled: [Vec<Vec<DmaOp>>; 2],
 }
 
 impl fmt::Debug for DmaManager {
@@ -152,6 +153,7 @@ impl DmaManager {
             next_bank: [0, 0],
             next_batch_id: 1,
             completed: VecDeque::new(),
+            recycled: Default::default(),
         })
     }
 
@@ -184,10 +186,17 @@ impl DmaManager {
     }
 
     fn reap_finished(&mut self) -> Result<(), StoreError> {
+        let pending = self.in_flight_count();
+        if pending == 0 {
+            return Ok(());
+        }
+        // An idle stream proves completion of every recorded bank. When
+        // busy, still reclaim earlier banks without waiting for the tail.
+        let idle = pending > 1 && check_rc("cuda stream query", self.stream.query())?;
         for c in 0..2 {
             for b in 0..NUM_BANKS {
                 if self.banks[c][b].in_flight {
-                    let done = check_rc("cuda event query", self.banks[c][b].event.query())?;
+                    let done = idle || check_rc("cuda event query", self.banks[c][b].event.query())?;
                     if done {
                         let bank = &mut self.banks[c][b];
                         bank.in_flight = false;
@@ -208,7 +217,11 @@ impl DmaManager {
 
     /// Submit a batch of H2D copies into alternating bank `b` on the priority
     /// stream and record its completion event. Returns the batch id.
-    pub fn submit_batch(&mut self, class: usize, ops: Vec<DmaOp>) -> Result<u64, StoreError> {
+    pub fn submit_batch(&mut self, class: usize, mut ops: Vec<DmaOp>) -> Result<u64, StoreError> {
+        self.submit_reusable(class, &mut ops)
+    }
+
+    pub(crate) fn submit_reusable(&mut self, class: usize, ops: &mut Vec<DmaOp>) -> Result<u64, StoreError> {
         if class >= 2 {
             return Err(StoreError::Invalid(format!("bad slab class {class}")));
         }
@@ -222,7 +235,7 @@ impl DmaManager {
                 self.bank_slots[class]
             )));
         }
-        for op in &ops {
+        for op in ops.iter() {
             if op.len == 0
                 || op.len > self.record_sizes[class]
                 || op.src_addr == 0
@@ -250,7 +263,7 @@ impl DmaManager {
         // Pre-compute destination pointers and issue async H2D copies.
         let base = self.arenas[class].ptr();
         let rs = self.record_sizes[class] as u64;
-        for op in &ops {
+        for op in ops.iter() {
             let dst = base + op.dst_slot as u64 * rs;
             check_rc(
                 "async H2D memcpy",
@@ -269,7 +282,8 @@ impl DmaManager {
             check_rc("record batch event", bank.event.record(&self.stream))?;
             bank.in_flight = true;
             bank.batch_id = id;
-            bank.ops = ops;
+            let spare = self.recycled[class].pop().unwrap_or_default();
+            bank.ops = std::mem::replace(ops, spare);
         }
         self.next_bank[class] = bank_idx ^ 1;
         Ok(id)
@@ -280,6 +294,16 @@ impl DmaManager {
     pub fn poll_completed(&mut self) -> Result<Vec<CompletedBatch>, StoreError> {
         self.reap_finished()?;
         Ok(self.completed.drain(..).collect())
+    }
+
+    pub(crate) fn drain_completed(&mut self, mut consume: impl FnMut(&[DmaOp])) -> Result<(), StoreError> {
+        self.reap_finished()?;
+        for mut batch in self.completed.drain(..) {
+            consume(&batch.ops);
+            batch.ops.clear();
+            self.recycled[batch.class].push(batch.ops);
+        }
+        Ok(())
     }
 
     pub fn completed_count(&self) -> usize {

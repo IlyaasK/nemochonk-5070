@@ -438,6 +438,25 @@ impl ModelWeights {
             return Err("unexpected tok_embeddings layout".into());
         }
         let tok_embed_base = tok_view.data.as_ptr() as usize;
+        let info = embed_ckpt.info("tok_embeddings.weight")?;
+        let shard = &embed_ckpt.shards[info.shard];
+        // Both are advisory. Restrict readahead to the embedding tensor,
+        // and round madvise down to a page within this whole-file mapping.
+        if let Ok(file) = std::fs::File::open(embed_ckpt.root.join(&shard.file_name)) {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), info.offset as _, info.len as _,
+                                    libc::POSIX_FADV_WILLNEED);
+            }
+        }
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page > 0 {
+            let prefix = info.offset % page as usize;
+            unsafe {
+                libc::madvise((tok_embed_base - prefix) as *mut _, info.len + prefix,
+                              libc::MADV_HUGEPAGE);
+            }
+        }
         // m_cap * 3072 * 2 = 3.0 MiB at chunk_size 512.
         let embed_stage = PinnedBuf::alloc(embed_rows * 3072 * 2)?;
         let embed_event = Event::new_sync()?;
