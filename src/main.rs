@@ -38,6 +38,7 @@ USAGE:
                      [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
                      [--cuda-graphs] [--chunk-size 256] [--profile]
                      [--ram-only] [--imma-prefill]
+                     [--prefill-group-chunks 8] [--pld|--no-pld]
                      [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
                      [--temp 0] [--top-p 1.0] [--seed N]
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
@@ -58,6 +59,8 @@ Defaults:
     model_dir = {DEFAULT_CHECKPOINT_DIR}
     cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
     prefill chunk_size = 512 (wave-streamed grouped MoE)
+    prefill_group_chunks = 8 (layer-major multi-chunk groups; 1 = chunk-major)
+    pld = on for greedy MTP decode (--no-pld disables prompt-lookup drafter)
     prefetch-ahead = off (E054: capped k=1 lookahead lost to the static hot set)
 "
     );
@@ -91,6 +94,8 @@ struct Common {
     imma_prefill: bool,
     ram_only: bool,
     prompt_file: Option<PathBuf>,
+    prefill_group_chunks: usize,
+    pld: bool,
 }
 
 impl Default for Common {
@@ -122,6 +127,8 @@ impl Default for Common {
             imma_prefill: false,
             ram_only: false,
             prompt_file: None,
+            prefill_group_chunks: 8,
+            pld: true,
         }
     }
 }
@@ -168,6 +175,11 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--cuda-graphs" => c.cuda_graphs = true,
             "--imma-prefill" => c.imma_prefill = true,
             "--ram-only" => c.ram_only = true,
+            "--prefill-group-chunks" => {
+                c.prefill_group_chunks = take(a)?.parse::<usize>()?.clamp(1, 16);
+            }
+            "--pld" => c.pld = true,
+            "--no-pld" => c.pld = false,
             "--host" => c.host = take(a)?,
             "--port" => c.port = take(a)?.parse()?,
             "--mtp" => c.mtp = true,
@@ -199,6 +211,8 @@ fn engine_config(c: &Common) -> EngineConfig {
         imma_prefill: c.imma_prefill,
         ram_only: c.ram_only,
         profile_path: c.profile_path.clone(),
+        prefill_group_chunks: c.prefill_group_chunks.clamp(1, 16),
+        pld: c.pld,
     }
 }
 
@@ -241,9 +255,9 @@ fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
         stats.effective_chunk_size
     );
     println!(
-        "options: cpu_lane={} ram_only={} prefetch_depth={} prefetch_cap={} ram_auto={} cuda_graphs={} graphs={} profile_path={} (nonzero {})",
+        "options: cpu_lane={} ram_only={} prefetch_depth={} prefetch_cap={} ram_auto={} cuda_graphs={} graphs={} prefill_group_chunks={} profile_path={} (nonzero {})",
         stats.cpu_lane, stats.ram_only, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
-        stats.cuda_graphs, stats.graph_count, stats.profile_path, stats.profile_nonzero
+        stats.cuda_graphs, stats.graph_count, stats.prefill_group_chunks, stats.profile_path, stats.profile_nonzero
     );
     println!(
         "memory: KV {:.3} GiB, state {:.3} GiB, snapshots {:.3} GiB, scratch {:.3} GiB, MTP experts {:.3} GiB",
@@ -286,6 +300,20 @@ fn print_run_stats(stats: &EngineStats) {
             p.mtp_drafts,
             p.mtp_accepted,
             100.0 * p.acceptance_rate()
+        );
+    }
+    if stats.pld_steps > 0 || stats.pld_proposed > 0 {
+        let rate = if stats.pld_proposed > 0 {
+            100.0 * stats.pld_accepted as f64 / stats.pld_proposed as f64
+        } else {
+            0.0
+        };
+        println!(
+            "pld: steps={} proposed={} accepted={} accept_rate={:.1}%",
+            stats.pld_steps,
+            stats.pld_proposed,
+            stats.pld_accepted,
+            rate
         );
     }
     if p.prefill_secs > 0.0 || p.decode_secs > 0.0 {
@@ -936,6 +964,8 @@ fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         imma_prefill: false,
         ram_only,
         profile_path: Some(profile_path.clone()),
+        prefill_group_chunks: 8,
+        pld: true,
     };
     let t_init = Instant::now();
     let mut engine = Engine::new(config)?;

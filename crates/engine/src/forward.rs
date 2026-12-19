@@ -50,6 +50,190 @@ struct PrefillGroup {
     len: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GroupChunkSpec {
+    pub start: usize,
+    pub rows: usize,
+    pub is_last_prompt: bool,
+}
+
+/// Persistent pinned host buffers holding shared-FFN outputs [G, chunk, DIM]
+/// BF16, per-routed-slot MoE outputs [G*chunk*10, LATENT] F32, and the
+/// fixed-rank combined [G*chunk, LATENT] F32 upload source. Allocated lazily
+/// on the first multi-chunk grouped prefill and accounted in the host RAM
+/// floor at Engine::new. Inter-block wide-residual streams live in VRAM
+/// (ScratchLayout::group_streams) so layer-major prefill adds no PCIe stream
+/// traffic.
+pub struct GroupPrefillHost {
+    pub shared: PinnedBuf,
+    /// Per routed slot MoE outputs scratched to host so the final per-token
+    /// combine can sum ranks 0..9 in the exact fixed rank order used by the
+    /// chunk-major path (bit-identical greedy parity).
+    pub slots: PinnedBuf,
+    /// Pinned upload source for the combined [total_rows, LATENT] F32 output.
+    pub z_comb: PinnedBuf,
+    pub max_chunks: usize,
+    pub m_cap: usize,
+}
+
+impl GroupPrefillHost {
+    pub fn host_bytes(max_chunks: usize, m_cap: usize) -> usize {
+        let tokens = max_chunks * m_cap;
+        tokens * (DIM * 2 + TOPK * LATENT * 4 + LATENT * 4)
+    }
+    pub fn new(max_chunks: usize, m_cap: usize) -> EResult<Self> {
+        if max_chunks == 0 || m_cap == 0 {
+            return Err("GroupPrefillHost bad capacity".into());
+        }
+        let tokens = max_chunks * m_cap;
+        let shared = PinnedBuf::alloc(tokens * DIM * 2)?;
+        let slots = PinnedBuf::alloc(tokens * TOPK * LATENT * 4)?;
+        let z_comb = PinnedBuf::alloc(tokens * LATENT * 4)?;
+        Ok(GroupPrefillHost {
+            shared,
+            slots,
+            z_comb,
+            max_chunks,
+            m_cap,
+        })
+    }
+    #[inline]
+    fn shared_off(&self, c: usize) -> usize {
+        c * self.m_cap * DIM * 2
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GroupEntry {
+    tok: i32,
+    weight: f32,
+    rank: u8,
+}
+
+#[derive(Default)]
+struct GroupWave {
+    groups: Vec<PrefillGroup>,
+    tok_ids: Vec<i32>,
+    weights: Vec<f32>,
+    expert_ids: Vec<i32>,
+    ranks: Vec<i32>,
+    host_base: usize,
+    nslots: usize,
+}
+
+fn build_group_waves(
+    experts: &[u32],
+    buckets: &[Vec<GroupEntry>],
+    max_wave_slots: usize,
+    slot_cursor: &mut usize,
+    rank_pos: &mut [usize],
+) -> EResult<Vec<GroupWave>> {
+    let mut waves: Vec<GroupWave> = Vec::new();
+    let mut cur = GroupWave::default();
+    for &e in experts {
+        let list = &buckets[e as usize];
+        let mut pos = 0usize;
+        while pos < list.len() {
+            if cur.groups.len() >= crate::scratch::PREFILL_WAVE_SLOTS
+                || cur.nslots >= max_wave_slots
+            {
+                waves.push(std::mem::take(&mut cur));
+            }
+            if cur.nslots == 0 {
+                cur.host_base = *slot_cursor;
+            }
+            let cap = max_wave_slots - cur.nslots;
+            let take = (list.len() - pos).min(cap);
+            let off = cur.nslots;
+            for (j, entry) in list[pos..pos + take].iter().enumerate() {
+                let tok = entry.tok;
+                let rank = entry.rank as usize;
+                let slot_idx = tok as usize * TOPK + rank;
+                if slot_idx >= rank_pos.len() || rank_pos[slot_idx] != usize::MAX {
+                    return Err("grouped prefill duplicate/invalid slot mapping".into());
+                }
+                if cur.host_base + off + j >= rank_pos.len() {
+                    return Err("grouped prefill host slot overflow".into());
+                }
+                rank_pos[slot_idx] = cur.host_base + off + j;
+                cur.tok_ids.push(tok);
+                cur.weights.push(entry.weight);
+                cur.expert_ids.push(e as i32);
+                cur.ranks.push(entry.rank as i32);
+            }
+            cur.groups.push(PrefillGroup {
+                expert: e,
+                off,
+                len: take,
+            });
+            cur.nslots += take;
+            *slot_cursor += take;
+            pos += take;
+            if pos < list.len() {
+                // Never repeat the same expert in one wave: split the bucket.
+                waves.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    if cur.nslots > 0 {
+        waves.push(cur);
+    }
+    Ok(waves)
+}
+
+/// Exact fixed-rank-order CPU combine matching `moe_combine_slots_kernel`
+/// (`acc = 0; for rank 0..10 acc += slot[token*10+rank]`). Runs over pinned
+/// host slot chunks with a small worker pool; output goes to `group.z_comb`.
+fn combine_group_slots(
+    group: &mut GroupPrefillHost,
+    rank_pos: &[usize],
+    total_rows: usize,
+) -> EResult<()> {
+    if rank_pos.len() != total_rows * TOPK {
+        return Err("combine_group_slots rank_pos length mismatch".into());
+    }
+    let slots_addr = group.slots.as_ptr() as usize;
+    let z_addr = group.z_comb.as_mut_ptr() as usize;
+    if slots_addr == 0 || z_addr == 0 {
+        return Err("combine_group_slots null buffer".into());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .max(1);
+    let rows_per = (total_rows + threads - 1) / threads;
+    std::thread::scope(|scope| {
+        for tid in 0..threads {
+            let start = tid * rows_per;
+            let end = (start + rows_per).min(total_rows);
+            if start >= end {
+                continue;
+            }
+            let rank_pos = &rank_pos[start * TOPK..end * TOPK];
+            scope.spawn(move || {
+                let slots = slots_addr as *const f32;
+                let z = z_addr as *mut f32;
+                for local in 0..(end - start) {
+                    let t = start + local;
+                    let out = unsafe { z.add(t * LATENT) };
+                    for d in 0..LATENT {
+                        unsafe { *out.add(d) = 0.0f32 };
+                    }
+                    for r in 0..TOPK {
+                        let p = rank_pos[local * TOPK + r];
+                        let src = unsafe { slots.add(p * LATENT) };
+                        for d in 0..LATENT {
+                            unsafe { *out.add(d) += *src.add(d) };
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 const PREFILL_PIN_RESERVE: usize = 48;
 
 /// Bounded per-layer RAM pin set for prefill. Keeps at least
@@ -1900,6 +2084,938 @@ impl<'a> ForwardCtx<'a> {
             self.p(lay.moe_routed_out), self.p(lay.moe_shared_out), self.p(lay.streams),
             rows, DIM, 0.1,
         )?;
+        Ok(())
+    }
+
+
+    fn group_shared_upload(
+        &self,
+        group: &GroupPrefillHost,
+        c: usize,
+        rows: usize,
+    ) -> EResult<()> {
+        if c >= group.max_chunks || rows == 0 || rows > group.m_cap {
+            return Err("group_shared_upload bad chunk shape".into());
+        }
+        let off = group.shared_off(c);
+        let len = rows * DIM * 2;
+        let src = &group.shared.as_slice()[off..off + len];
+        self.gpu.h2d(
+            self.p(self.scratch.layout.moe_shared_out),
+            src,
+            &self.gpu.compute,
+        )
+    }
+
+    fn group_shared_download(
+        &self,
+        group: &mut GroupPrefillHost,
+        c: usize,
+        rows: usize,
+    ) -> EResult<()> {
+        if c >= group.max_chunks || rows == 0 || rows > group.m_cap {
+            return Err("group_shared_download bad chunk shape".into());
+        }
+        let off = group.shared_off(c);
+        let len = rows * DIM * 2;
+        let dst = &mut group.shared.as_mut_slice()[off..off + len];
+        self.gpu.d2h(
+            dst,
+            self.p(self.scratch.layout.moe_shared_out),
+            &self.gpu.compute,
+        )
+    }
+
+    /// Run the wide readout for one grouped chunk's final post-block VRAM
+    /// streams into `h_final`, and optionally compute logits (used for the
+    /// final prompt chunk and MTP prefill seeding).
+    pub fn finalize_group_chunk(
+        &mut self,
+        tok_off: usize,
+        rows: usize,
+        logits_mode: LogitsMode,
+    ) -> EResult<()> {
+        let lay = self.scratch.layout;
+        let streams_c = self.p(lay.group_streams) + (tok_off * 3 * DIM * 4) as u64;
+        let ro = self.weights.readout;
+        self.gpu.wide_read_f32(
+            streams_c,
+            ro.conn.read,
+            ro.norm_w,
+            self.p(lay.h_final),
+            rows,
+            DIM,
+            1e-5,
+        )?;
+        self.compute_logits(rows, logits_mode)?;
+        Ok(())
+    }
+
+    fn launch_group_w1(
+        &self,
+        w1_fmt: ExpertFormat,
+        batch: &crate::ops::MoeBatch,
+        w1_weights: u64,
+        tok_ids_dev: u64,
+        h_slots: u64,
+    ) -> EResult<()> {
+        let z = self.p(self.scratch.layout.group_moe_x_rot);
+        match w1_fmt {
+            ExpertFormat::AbsVq4d256 => self.gpu.w1_batched_absvq4d_bf16(
+                z,
+                tok_ids_dev,
+                batch,
+                w1_weights,
+                h_slots,
+            ),
+            ExpertFormat::Mxfp4 => {
+                self.gpu
+                    .w1_batched_mxfp4_bf16(z, tok_ids_dev, batch, w1_weights, h_slots)
+            }
+            other => Err(format!("unsupported prefill W1 format {other:?}").into()),
+        }
+    }
+
+    fn upload_group_wave_arrays(&mut self, wave: &GroupWave) -> EResult<()> {
+        if wave.nslots == 0 {
+            return Ok(());
+        }
+        let lay = self.scratch.layout;
+        if wave.tok_ids.len() != wave.nslots
+            || wave.weights.len() != wave.nslots
+            || wave.expert_ids.len() != wave.nslots
+        {
+            return Err("group wave arrays malformed".into());
+        }
+        self.upload_i32s(self.p(lay.pf_tok_ids), &wave.tok_ids)?;
+        self.upload_f32s(self.p(lay.pf_weights), &wave.weights)?;
+        if self.prof.enabled {
+            self.upload_i32s(self.p(lay.pf_expert_ids), &wave.expert_ids)?;
+        }
+        Ok(())
+    }
+
+    fn run_group_hot_wave(
+        &mut self,
+        moe_idx: usize,
+        w1_fmt: ExpertFormat,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        wave: &GroupWave,
+        group: &mut GroupPrefillHost,
+    ) -> EResult<()> {
+        if wave.nslots == 0 {
+            return Ok(());
+        }
+        let lay = self.scratch.layout;
+        self.upload_group_wave_arrays(wave)?;
+        let mut recs = Vec::with_capacity(wave.groups.len());
+        let mut offs = Vec::with_capacity(wave.groups.len());
+        let mut lens = Vec::with_capacity(wave.groups.len());
+        for g in &wave.groups {
+            let slot = self
+                .hot
+                .get(moe_idx, g.expert as usize)
+                .ok_or("grouped hot expert missing HotCache slot")?;
+            recs.push(self.hot.slot_ptr(moe_idx, slot));
+            offs.push(g.off as i32);
+            lens.push(g.len as i32);
+        }
+        let gpu = self.gpu;
+        self.staging
+            .hot
+            .upload(gpu, &recs, &offs, &lens, &gpu.compute)?;
+        let batch = self
+            .staging
+            .hot
+            .batch(self.p(lay.pf_slot_ids), wave.groups.len());
+        let v_start = if self.prof.enabled {
+            self.timers.begin(&gpu.compute)
+        } else {
+            None
+        };
+        self.launch_group_w1(
+            w1_fmt,
+            &batch,
+            w1_weights,
+            self.p(lay.pf_tok_ids),
+            self.p(lay.moe_h_rot),
+        )?;
+        gpu.w2_batched_absvq8d16_slots_bf16(
+            self.p(lay.moe_h_rot),
+            self.p(lay.pf_weights),
+            &batch,
+            w2_weights,
+            w2_scales,
+            self.p(lay.moe_z_slots),
+        )?;
+        if self.prof.enabled {
+            gpu.reap_saliency_accum(
+                self.p(lay.moe_z_slots),
+                self.p(lay.pf_expert_ids),
+                wave.nslots,
+                moe_idx as i32,
+                self.p(lay.reap_saliency),
+                LATENT,
+            )?;
+        }
+        let off = wave.host_base * LATENT * 4;
+        let len = wave.nslots * LATENT * 4;
+        let src = self.p(lay.moe_z_slots);
+        let dst = &mut group.slots.as_mut_slice()[off..off + len];
+        gpu.d2h(dst, src, &gpu.compute)?;
+        if let Some(s) = v_start {
+            self.timers.end(Phase::VramMoe, s, &gpu.compute);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_group_cold_wave(
+        &mut self,
+        moe_idx: usize,
+        wave: &GroupWave,
+        buf: usize,
+        w1_fmt: ExpertFormat,
+        class: usize,
+        rec_len: usize,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        layer_pins: &mut LayerPins,
+        group: &mut GroupPrefillHost,
+    ) -> EResult<()> {
+        let lay = self.scratch.layout;
+        self.release_stage_buffer_pins(buf)?;
+        self.gpu.dma.wait_event(&self.stage_compute_done[buf])?;
+        let stage_base = self.p(lay.pf_stage)
+            + (buf * crate::scratch::PREFILL_WAVE_SLOTS * RECORD_SIZE_MXFP4) as u64;
+        self.upload_group_wave_arrays(wave)?;
+        let mut rec_ptrs = Vec::with_capacity(wave.groups.len());
+        let mut offs = Vec::with_capacity(wave.groups.len());
+        let mut lens = Vec::with_capacity(wave.groups.len());
+        for (slot, g) in wave.groups.iter().enumerate() {
+            let ram_slot = match self.store.state(moe_idx, g.expert as usize) {
+                ExpertState::Ram(s) => s,
+                other => {
+                    return Err(format!(
+                        "grouped prefill expert {} not RAM-resident: {other:?}",
+                        g.expert
+                    )
+                    .into());
+                }
+            };
+            let owned = layer_pins.disown_take(ram_slot);
+            if owned {
+                self.wave_pins[buf].add(class, ram_slot);
+            } else {
+                let already = self.store.ledger().is_ram_slot_pinned(class, ram_slot);
+                if !already {
+                    if !self.store.pin_ram_slot(class, ram_slot)? {
+                        return Err("failed to pin RAM slot for grouped prefill DMA".into());
+                    }
+                    self.wave_pins[buf].add(class, ram_slot);
+                }
+            }
+            let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
+            let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
+            let dst = stage_base + (slot * RECORD_SIZE_MXFP4) as u64;
+            self.gpu.h2d(dst, src, &self.gpu.dma)?;
+            self.stats.dma_bytes += rec_len as u64;
+            rec_ptrs.push(dst);
+            offs.push(g.off as i32);
+            lens.push(g.len as i32);
+        }
+        self.stage_dma_done[buf].record(&self.gpu.dma)?;
+        self.wave_pins[buf].arm(&self.gpu.dma)?;
+        let dma_start = if self.prof.enabled {
+            self.timers.begin(&self.gpu.compute)
+        } else {
+            None
+        };
+        self.gpu.compute.wait_event(&self.stage_dma_done[buf])?;
+        if let Some(s) = dma_start {
+            self.timers.end(Phase::PcieDmaWait, s, &self.gpu.compute);
+        }
+        let gpu = self.gpu;
+        self.staging.cold[buf].upload(gpu, &rec_ptrs, &offs, &lens, &gpu.compute)?;
+        let batch = self
+            .staging
+            .cold[buf]
+            .batch(self.p(lay.pf_slot_ids), wave.groups.len());
+        let v_start = if self.prof.enabled {
+            self.timers.begin(&gpu.compute)
+        } else {
+            None
+        };
+        self.launch_group_w1(
+            w1_fmt,
+            &batch,
+            w1_weights,
+            self.p(lay.pf_tok_ids),
+            self.p(lay.moe_h_rot),
+        )?;
+        gpu.w2_batched_absvq8d16_slots_bf16(
+            self.p(lay.moe_h_rot),
+            self.p(lay.pf_weights),
+            &batch,
+            w2_weights,
+            w2_scales,
+            self.p(lay.moe_z_slots),
+        )?;
+        if self.prof.enabled {
+            gpu.reap_saliency_accum(
+                self.p(lay.moe_z_slots),
+                self.p(lay.pf_expert_ids),
+                wave.nslots,
+                moe_idx as i32,
+                self.p(lay.reap_saliency),
+                LATENT,
+            )?;
+        }
+        let off = wave.host_base * LATENT * 4;
+        let len = wave.nslots * LATENT * 4;
+        let src = self.p(lay.moe_z_slots);
+        let dst = &mut group.slots.as_mut_slice()[off..off + len];
+        gpu.d2h(dst, src, &gpu.compute)?;
+        if let Some(s) = v_start {
+            self.timers.end(Phase::VramMoe, s, &gpu.compute);
+        }
+        self.stage_compute_done[buf].record(&gpu.compute)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group_cold_waves_inner(
+        &mut self,
+        moe_idx: usize,
+        w1_fmt: ExpertFormat,
+        class: usize,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        rec_len: usize,
+        ram_waves: &[GroupWave],
+        nvme_waves: &[GroupWave],
+        layer_pins: &mut LayerPins,
+        seen: &mut HashSet<u32>,
+        group: &mut GroupPrefillHost,
+    ) -> EResult<()> {
+        let ram_slots = self.store.ledger().ram_slots(class);
+        for (wi, wave) in ram_waves.iter().enumerate() {
+            if wave.nslots == 0 {
+                continue;
+            }
+            self.run_group_cold_wave(
+                moe_idx, wave, wi & 1, w1_fmt, class, rec_len, w1_weights, w2_weights,
+                w2_scales, layer_pins, group,
+            )?;
+        }
+        for buf in 0..2 {
+            self.release_stage_buffer_pins(buf)?;
+        }
+        layer_pins.release_all(self.store)?;
+        if nvme_waves.is_empty() {
+            return Ok(());
+        }
+        if self.ram_only {
+            return Err(format!(
+                "ram-only mode: refusing {} NVMe grouped prefill wave(s) for layer {moe_idx}",
+                nvme_waves.len()
+            )
+            .into());
+        }
+        let nvme_groups: Vec<Vec<PrefillGroup>> =
+            nvme_waves.iter().map(|w| w.groups.clone()).collect();
+        for wave in nvme_waves.iter().take(2) {
+            let unpinned = self.pin_pending_wave_rams(moe_idx, &nvme_groups, layer_pins)?;
+            if unpinned == 0
+                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
+            {
+                self.submit_prefill_wave(moe_idx, &wave.groups, seen)?;
+            }
+        }
+        for (wi, wave) in nvme_waves.iter().enumerate() {
+            if wave.nslots == 0 {
+                continue;
+            }
+            let pending = &nvme_groups[wi..];
+            let unpinned = self.pin_pending_wave_rams(moe_idx, pending, layer_pins)?;
+            if wi + 2 < nvme_waves.len()
+                && unpinned == 0
+                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
+            {
+                self.submit_prefill_wave(moe_idx, &nvme_waves[wi + 2].groups, seen)?;
+            }
+            self.wait_prefill_wave_ram(
+                moe_idx, &wave.groups, rec_len, layer_pins, pending, seen,
+            )?;
+            self.run_group_cold_wave(
+                moe_idx, wave, wi & 1, w1_fmt, class, rec_len, w1_weights, w2_weights,
+                w2_scales, layer_pins, group,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group_cold_waves(
+        &mut self,
+        moe_idx: usize,
+        w1_fmt: ExpertFormat,
+        class: usize,
+        w1_weights: u64,
+        w2_weights: u64,
+        w2_scales: u64,
+        rec_len: usize,
+        ram_waves: &[GroupWave],
+        nvme_waves: &[GroupWave],
+        group: &mut GroupPrefillHost,
+    ) -> EResult<()> {
+        let ram_slots = self.store.ledger().ram_slots(class);
+        let mut layer_pins = LayerPins::new(class, ram_slots);
+        let mut seen: HashSet<u32> = HashSet::new();
+        for wave in ram_waves {
+            for g in &wave.groups {
+                let _ = layer_pins.try_pin_expert(self.store, moe_idx, g.expert)?;
+            }
+        }
+        let res = self.group_cold_waves_inner(
+            moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
+            ram_waves, nvme_waves, &mut layer_pins, &mut seen, group,
+        );
+        let mut cleanup_err: Option<Box<dyn std::error::Error>> = None;
+        for buf in 0..2 {
+            if let Err(e) = self.release_stage_buffer_pins(buf) {
+                if cleanup_err.is_none() {
+                    cleanup_err = Some(e);
+                }
+            }
+        }
+        if let Err(e) = layer_pins.release_all(self.store) {
+            if cleanup_err.is_none() {
+                cleanup_err = Some(e);
+            }
+        }
+        if let Some(e) = cleanup_err {
+            if res.is_ok() {
+                return Err(e);
+            }
+        }
+        res
+    }
+
+    /// Phase 2 of layer-major grouped prefill: a single unioned MoE pass over
+    /// all tokens of the group, grouped by expert and split into waves that
+    /// respect both `PREFILL_WAVE_SLOTS` experts and the existing
+    /// `moe_h_rot`/`moe_z_slots` slot capacity.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_moe_grouped_union(
+        &mut self,
+        moe_idx: usize,
+        chunk_ids: &[Vec<i32>],
+        chunk_weights: &[Vec<f32>],
+        chunk_rows: &[usize],
+        chunk_tok_off: &[usize],
+        total_rows: usize,
+        group: &mut GroupPrefillHost,
+    ) -> EResult<()> {
+        let lay = self.scratch.layout;
+        let meta = self.store.header().layers[moe_idx].clone();
+        let w1_fmt = ExpertFormat::from_u32(meta.format_w1)?;
+        match w1_fmt {
+            ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 => {}
+            other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+        }
+        let rec_len = meta.record_size as usize;
+        let class = self.store.ledger().class_of_layer(moe_idx);
+        let w1_weights = meta.w1_weight_bytes as u64;
+        let w1_scales = meta.w1_scale_bytes as u64;
+        let w2_weights = w1_weights + w1_scales;
+        let w2_scales = w2_weights + meta.w2_weight_bytes as u64;
+        if rec_len > crate::cache::RECORD_SIZE_MXFP4 {
+            return Err("expert record exceeds prefill staging slot capacity".into());
+        }
+        let max_wave_slots = self.scratch.m_cap * TOPK;
+        if max_wave_slots == 0 {
+            return Err("grouped prefill has zero wave slot capacity".into());
+        }
+        let mut buckets: Vec<Vec<GroupEntry>> = (0..512).map(|_| Vec::new()).collect();
+        for c in 0..chunk_ids.len() {
+            let rows = chunk_rows[c];
+            let ids = &chunk_ids[c];
+            let ws = &chunk_weights[c];
+            if ids.len() != rows * TOPK || ws.len() != rows * TOPK {
+                return Err("grouped prefill routing arrays malformed".into());
+            }
+            let tok0 = chunk_tok_off[c];
+            for m in 0..rows {
+                for t in 0..TOPK {
+                    let idx = m * TOPK + t;
+                    let e = ids[idx];
+                    if e < 0 || e as usize >= 512 {
+                        return Err(format!("router produced invalid expert id {e}").into());
+                    }
+                    buckets[e as usize].push(GroupEntry {
+                        tok: (tok0 + m) as i32,
+                        weight: ws[idx],
+                        rank: t as u8,
+                    });
+                }
+            }
+        }
+        let mut unique_ids = Vec::new();
+        for (e, b) in buckets.iter().enumerate() {
+            if !b.is_empty() {
+                unique_ids.push(e as u32);
+            }
+        }
+        self.stats.requests += (total_rows * TOPK) as u64;
+        let mut hot_experts: Vec<u32> = Vec::new();
+        let mut ram_experts: Vec<u32> = Vec::new();
+        let mut nvme_experts: Vec<u32> = Vec::new();
+        for &e in &unique_ids {
+            let len = buckets[e as usize].len();
+            if self.hot.get(moe_idx, e as usize).is_some() {
+                self.stats.vram_hits += len as u64;
+                hot_experts.push(e);
+            } else {
+                match self.store.state(moe_idx, e as usize) {
+                    ExpertState::Ram(_) => {
+                        self.stats.ram_hits += len as u64;
+                        ram_experts.push(e);
+                    }
+                    ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
+                        if self.ram_only {
+                            return Err(format!(
+                                "ram-only mode: routed expert layer {moe_idx} expert {e} is missing from HotCache/RAM; refusing NVMe fetch"
+                            )
+                            .into());
+                        }
+                        self.stats.nvme_misses += len as u64;
+                        nvme_experts.push(e);
+                    }
+                    ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
+                        return Err(format!(
+                            "unexpected store state for layer {moe_idx} expert {e}"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        self.store.record_access(moe_idx, &unique_ids);
+        let identity: Vec<i32> = (0..max_wave_slots as i32).collect();
+        self.upload_i32s(self.p(lay.pf_slot_ids), &identity)?;
+        let mut rank_pos = vec![usize::MAX; total_rows * TOPK];
+        let mut slot_cursor = 0usize;
+        let hot_waves =
+            build_group_waves(&hot_experts, &buckets, max_wave_slots, &mut slot_cursor, &mut rank_pos)?;
+        let ram_waves =
+            build_group_waves(&ram_experts, &buckets, max_wave_slots, &mut slot_cursor, &mut rank_pos)?;
+        let nvme_waves =
+            build_group_waves(&nvme_experts, &buckets, max_wave_slots, &mut slot_cursor, &mut rank_pos)?;
+        if slot_cursor != rank_pos.len() || rank_pos.iter().any(|&x| x == usize::MAX) {
+            return Err("grouped prefill incomplete slot mapping".into());
+        }
+        if self.ram_only && !nvme_waves.is_empty() {
+            return Err(format!(
+                "ram-only mode: layer {moe_idx} has {} experts missing from HotCache/RAM (refusing NVMe waves)",
+                nvme_experts.len()
+            )
+            .into());
+        }
+        for wave in &hot_waves {
+            self.run_group_hot_wave(
+                moe_idx, w1_fmt, w1_weights, w2_weights, w2_scales, wave, group,
+            )?;
+        }
+        if !ram_waves.is_empty() || !nvme_waves.is_empty() {
+            self.group_cold_waves(
+                moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
+                &ram_waves, &nvme_waves, group,
+            )?;
+        }
+        // Wait for all wave W2/D2H copies, combine in exact fixed rank order
+        // on host (matching moe_combine_slots_kernel), then upload the compact
+        // [total_rows, LATENT] F32 accumulator once for Phase 3.
+        self.gpu.compute.synchronize()?;
+        let t_comb = if self.prof.enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        combine_group_slots(group, &rank_pos, total_rows)?;
+        if let Some(t) = t_comb {
+            self.prof.add(Phase::HostPrep, t.elapsed());
+        }
+        let len = total_rows * LATENT * 4;
+        let src = &group.z_comb.as_slice()[..len];
+        self.gpu
+            .h2d(self.p(lay.group_moe_z_acc), src, &self.gpu.compute)?;
+        Ok(())
+    }
+
+    /// Layer-major multi-chunk prefill across all 40 blocks. Each block runs
+    /// all chunks in strict causal order so GDP/DSA state is updated exactly
+    /// like chunk-major; MoE blocks split attention/shared/router (Phase 1),
+    /// one unioned expert pass over the whole group (Phase 2), and per-chunk
+    /// FFN finish + wide residual write (Phase 3). Final readout, logits, and
+    /// MTP prefill are performed by the Engine after all blocks finish.
+    pub fn forward_main_group(
+        &mut self,
+        group: &mut GroupPrefillHost,
+        chunks: &[GroupChunkSpec],
+        prompt_ids: &[u32],
+    ) -> EResult<()> {
+        let g_len = chunks.len();
+        if g_len < 2 || g_len > group.max_chunks {
+            return Err("forward_main_group chunk count out of range".into());
+        }
+        let mut rows_v = Vec::with_capacity(g_len);
+        let mut tok_off = Vec::with_capacity(g_len);
+        let mut total_rows = 0usize;
+        for spec in chunks {
+            if spec.rows == 0
+                || spec.rows > self.scratch.m_cap
+                || spec.rows > group.m_cap
+                || spec.start + spec.rows > prompt_ids.len()
+            {
+                return Err("forward_main_group bad chunk spec".into());
+            }
+            rows_v.push(spec.rows);
+            tok_off.push(total_rows);
+            total_rows += spec.rows;
+        }
+        if total_rows > self.scratch.layout.group_tokens {
+            return Err("forward_main_group exceeds allocated group scratch".into());
+        }
+        let lay = self.scratch.layout;
+        if self.prof.enabled {
+            self.timers.reset();
+        }
+        // Step 0: embed every chunk directly into its VRAM group stream slice.
+        for (c, spec) in chunks.iter().enumerate() {
+            let tok0 = tok_off[c];
+            let streams_c =
+                self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
+            self.weights.gather_embed(
+                self.gpu,
+                &prompt_ids[spec.start..spec.start + spec.rows],
+                self.p(lay.embed),
+                &self.gpu.compute,
+            )?;
+            self.gpu.embed_to_streams_f32(
+                self.p(lay.embed),
+                streams_c,
+                spec.rows,
+                DIM,
+            )?;
+        }
+        let router_ids_dev = mapped_dev(self.router_host_ids)?;
+        let router_w_dev = mapped_dev(self.router_host_weights)?;
+        let nblocks = self.weights.blocks.len();
+        for bi in 0..nblocks {
+            let block = self.weights.blocks[bi].clone();
+            self.imma_cache.set(None);
+            let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
+            if has_moe {
+                let moe = match &block.ffn {
+                    FfnWeights::Moe(m) => m.clone(),
+                    _ => unreachable!(),
+                };
+                let moe_idx = block.moe_index.unwrap_or(0);
+                let w1_fmt =
+                    ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?;
+                let mut chunk_ids: Vec<Vec<i32>> = Vec::with_capacity(g_len);
+                let mut chunk_weights: Vec<Vec<f32>> = Vec::with_capacity(g_len);
+                // Phase 1: per-chunk causal attention + router + shared FFN.
+                for c in 0..g_len {
+                    let rows = rows_v[c];
+                    let pos = chunks[c].start;
+                    let tok0 = tok_off[c];
+                    let streams_c =
+                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
+                    self.imma_cache.set(None);
+                    let r_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
+                    self.gpu.wide_dual_read_f32(
+                        streams_c,
+                        block.attention.conn.read,
+                        block.attention.norm_w,
+                        moe.shortcut_read_logit,
+                        moe.shortcut_pre_norm,
+                        self.p(lay.x_attn),
+                        self.p(lay.x_sc),
+                        rows,
+                        DIM,
+                        1e-5,
+                    )?;
+                    self.gpu.bf16_linear(
+                        moe.gate.w,
+                        self.p(lay.x_sc),
+                        self.p(lay.router_logits),
+                        rows,
+                        512,
+                        DIM,
+                        true,
+                    )?;
+                    self.gpu.router_select_from_logits(
+                        self.p(lay.router_logits),
+                        moe.router_biases,
+                        self.expert_masks,
+                        router_ids_dev,
+                        router_w_dev,
+                        self.scratch.counters(),
+                        rows,
+                        moe_idx as i32,
+                        3.16,
+                    )?;
+                    self.router_event.record(&self.gpu.compute)?;
+                    self.int8_linear_opt(
+                        moe.down.w,
+                        moe.down.scale,
+                        self.p(lay.x_sc),
+                        self.p(lay.moe_z),
+                        rows,
+                        LATENT,
+                        DIM,
+                        false,
+                    )?;
+                    if w1_fmt != ExpertFormat::Mxfp4 {
+                        let xrot_dst =
+                            self.p(lay.group_moe_x_rot) + (tok0 * LATENT * 4) as u64;
+                        self.gpu.fwht_256_vec(
+                            self.p(lay.moe_z),
+                            xrot_dst,
+                            rows,
+                            LATENT,
+                        )?;
+                    } else {
+                        let xrot_dst =
+                            self.p(lay.group_moe_x_rot) + (tok0 * LATENT * 2) as u64;
+                        self.gpu.d2d(
+                            xrot_dst,
+                            self.p(lay.moe_z),
+                            rows * LATENT * 2,
+                            &self.gpu.compute,
+                        )?;
+                    }
+                    if let Some(s) = r_start {
+                        self.timers.end(Phase::RouterNorm, s, &self.gpu.compute);
+                    }
+                    let d_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
+                    match &block.mixer {
+                        MixerWeights::Gdp(g) => {
+                            self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, false)?;
+                        }
+                        MixerWeights::Dsa(d) => {
+                            self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos, rows)?;
+                        }
+                    }
+                    let conn_a = block.attention.conn;
+                    self.gpu.wide_write_f32(
+                        streams_c,
+                        conn_a.write,
+                        conn_a.retention,
+                        self.p(lay.trunk_out),
+                        0,
+                        streams_c,
+                        rows,
+                        DIM,
+                        0.1,
+                    )?;
+                    let ffn = block.ffn_conn.unwrap();
+                    self.gpu.wide_read_f32(
+                        streams_c,
+                        ffn.conn.read,
+                        ffn.norm_w,
+                        self.p(lay.x_ffn),
+                        rows,
+                        DIM,
+                        1e-5,
+                    )?;
+                    self.int8_linear_opt(
+                        moe.shared_w1.w,
+                        moe.shared_w1.scale,
+                        self.p(lay.x_ffn),
+                        self.p(lay.moe_shared_h),
+                        rows,
+                        HIDDEN,
+                        DIM,
+                        false,
+                    )?;
+                    self.gpu
+                        .clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
+                    self.int8_linear_opt(
+                        moe.shared_w2.w,
+                        moe.shared_w2.scale,
+                        self.p(lay.moe_shared_h),
+                        self.p(lay.moe_shared_out),
+                        rows,
+                        DIM,
+                        HIDDEN,
+                        false,
+                    )?;
+                    self.group_shared_download(group, c, rows)?;
+                    if let Some(s) = d_start {
+                        self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
+                    }
+                    if self.prof.enabled {
+                        let t = Instant::now();
+                        self.router_event.synchronize()?;
+                        self.prof.add(Phase::RouterHostWait, t.elapsed());
+                    } else {
+                        self.router_event.synchronize()?;
+                    }
+                    let ids_h = read_host_i32(&self.router_host_ids, rows * TOPK)?;
+                    let ws_h = read_host_f32(&self.router_host_weights, rows * TOPK)?;
+                    chunk_ids.push(ids_h);
+                    chunk_weights.push(ws_h);
+                }
+                // Phase 2: single unioned MoE pass over the entire group.
+                self.prefill_moe_grouped_union(
+                    moe_idx,
+                    &chunk_ids,
+                    &chunk_weights,
+                    &rows_v,
+                    &tok_off,
+                    total_rows,
+                    group,
+                )?;
+                // Phase 3: per-chunk FFN finish + wide residual write.
+                for c in 0..g_len {
+                    let rows = rows_v[c];
+                    let tok0 = tok_off[c];
+                    let streams_c =
+                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
+                    self.imma_cache.set(None);
+                    self.group_shared_upload(group, c, rows)?;
+                    let d_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
+                    let z_src =
+                        self.p(lay.group_moe_z_acc) + (tok0 * LATENT * 4) as u64;
+                    self.gpu.rms_norm_f32_to_bf16(
+                        z_src,
+                        moe.routed_norm,
+                        self.p(lay.moe_z_norm),
+                        rows,
+                        LATENT,
+                        1e-5,
+                    )?;
+                    self.int8_linear_opt(
+                        moe.up.w,
+                        moe.up.scale,
+                        self.p(lay.moe_z_norm),
+                        self.p(lay.moe_routed_out),
+                        rows,
+                        DIM,
+                        LATENT,
+                        false,
+                    )?;
+                    let conn = block.ffn_conn.unwrap().conn;
+                    self.gpu.wide_write_f32(
+                        streams_c,
+                        conn.write,
+                        conn.retention,
+                        self.p(lay.moe_routed_out),
+                        self.p(lay.moe_shared_out),
+                        streams_c,
+                        rows,
+                        DIM,
+                        0.1,
+                    )?;
+                    if let Some(s) = d_start {
+                        self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
+                    }
+                }
+            } else {
+                // Non-MoE block: strict causal order per chunk.
+                for c in 0..g_len {
+                    let rows = rows_v[c];
+                    let pos = chunks[c].start;
+                    let tok0 = tok_off[c];
+                    let streams_c =
+                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
+                    self.imma_cache.set(None);
+                    let d_start = if self.prof.enabled {
+                        self.timers.begin(&self.gpu.compute)
+                    } else {
+                        None
+                    };
+                    self.gpu.wide_read_f32(
+                        streams_c,
+                        block.attention.conn.read,
+                        block.attention.norm_w,
+                        self.p(lay.x_attn),
+                        rows,
+                        DIM,
+                        1e-5,
+                    )?;
+                    match &block.mixer {
+                        MixerWeights::Gdp(g) => {
+                            self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, false)?;
+                        }
+                        MixerWeights::Dsa(d) => {
+                            self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos, rows)?;
+                        }
+                    }
+                    let conn_a = block.attention.conn;
+                    self.gpu.wide_write_f32(
+                        streams_c,
+                        conn_a.write,
+                        conn_a.retention,
+                        self.p(lay.trunk_out),
+                        0,
+                        streams_c,
+                        rows,
+                        DIM,
+                        0.1,
+                    )?;
+                    if let FfnWeights::Dense(df) = &block.ffn {
+                        let ffn = block.ffn_conn.unwrap();
+                        self.gpu.wide_read_f32(
+                            streams_c,
+                            ffn.conn.read,
+                            ffn.norm_w,
+                            self.p(lay.x_ffn),
+                            rows,
+                            DIM,
+                            1e-5,
+                        )?;
+                        self.dense_ffn(df, rows)?;
+                        self.gpu.wide_write_f32(
+                            streams_c,
+                            ffn.conn.write,
+                            ffn.conn.retention,
+                            self.p(lay.trunk_out),
+                            0,
+                            streams_c,
+                            rows,
+                            DIM,
+                            0.1,
+                        )?;
+                    }
+                    if let Some(s) = d_start {
+                        self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
+                    }
+                }
+            }
+            if self.prof.enabled {
+                self.prof.sample_headroom();
+            }
+        }
         Ok(())
     }
 

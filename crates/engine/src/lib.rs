@@ -5,6 +5,7 @@ pub mod forward;
 mod graphs;
 pub mod hot_profile;
 pub mod ops;
+pub mod pld;
 pub mod profiler;
 pub mod scratch;
 pub mod staging;
@@ -12,10 +13,11 @@ pub mod state;
 pub mod weights;
 
 use crate::cache::{CacheStats, HotCache, RamPins};
-use crate::forward::{ForwardCtx, LogitsMode};
+use crate::forward::{ForwardCtx, GroupChunkSpec, GroupPrefillHost, LogitsMode};
 use crate::graphs::EngineGraphs;
 use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
+use crate::pld::SuffixDrafter;
 use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
 use crate::scratch::{Scratch, DIM, TOPK, VOCAB};
 use crate::staging::PrefillStaging;
@@ -63,6 +65,8 @@ pub struct EngineConfig {
     pub imma_prefill: bool,
     pub ram_only: bool,
     pub profile_path: Option<PathBuf>,
+    pub prefill_group_chunks: usize,
+    pub pld: bool,
 }
 
 impl Default for EngineConfig {
@@ -86,6 +90,8 @@ impl Default for EngineConfig {
             imma_prefill: false,
             ram_only: false,
             profile_path: None,
+            prefill_group_chunks: 8,
+            pld: true,
         }
     }
 }
@@ -160,6 +166,10 @@ pub struct EngineStats {
     pub graph_count: usize,
     pub prefetch_cap: usize,
     pub ram_gb_auto: bool,
+    pub prefill_group_chunks: usize,
+    pub pld_proposed: u64,
+    pub pld_accepted: u64,
+    pub pld_steps: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +316,13 @@ pub struct Engine {
     draft_rng_counter: u64,
     graphs: EngineGraphs,
     mtp_argmax_done: bool,
+    group_prefill: Option<GroupPrefillHost>,
+    pld_drafter: SuffixDrafter,
+    pld_proposed: u64,
+    pld_accepted: u64,
+    pld_steps: u64,
+    capture_prefill_logits: bool,
+    last_prefill_logits: Vec<f32>,
     // Must be dropped last (context owns module/stream lifetimes).
     pub gpu: Gpu,
 }
@@ -574,6 +591,12 @@ impl Engine {
         if config.chunk_size > 512 {
             config.chunk_size = 512;
         }
+        if config.prefill_group_chunks == 0 {
+            config.prefill_group_chunks = 1;
+        }
+        if config.prefill_group_chunks > crate::scratch::PREFILL_GROUP_MAX {
+            config.prefill_group_chunks = crate::scratch::PREFILL_GROUP_MAX;
+        }
         if config.prefetch_depth > 1 {
             config.prefetch_depth = 1;
         }
@@ -590,9 +613,19 @@ impl Engine {
 
         let ckpt = Checkpoint::open(&model_dir)?;
         let m_cap = config.chunk_size.max(8);
+        let host_group_chunks = if config.cpu_lane || config.prefill_group_chunks <= 1 {
+            1
+        } else {
+            config.prefill_group_chunks
+        };
+        let host_group_reserve = if host_group_chunks > 1 {
+            GroupPrefillHost::host_bytes(host_group_chunks, m_cap) as u64
+        } else {
+            0
+        };
         let mut weights = ModelWeights::load_dense(&gpu, &cfg, &ckpt, m_cap)?;
 
-        let scratch_b = scratch::scratch_bytes(m_cap, config.ctx);
+        let scratch_b = scratch::scratch_bytes(m_cap, config.ctx, host_group_chunks);
         let kv_b = state::kv_bytes(config.ctx, config.mtp);
         let state_b = state::state_bytes();
         let snap_b = if config.mtp { state::snapshot_bytes() } else { 0 };
@@ -614,7 +647,7 @@ impl Engine {
         drop(ckpt);
 
         let states = StateManager::new(&gpu, config.ctx, config.mtp)?;
-        let scratch = Scratch::alloc(m_cap, config.ctx)?;
+        let scratch = Scratch::alloc(m_cap, config.ctx, host_group_chunks)?;
         {
             let zeros = vec![0u8; 28 * 512 * 4];
             gpu.h2d(scratch.counters(), &zeros, &gpu.compute)?;
@@ -626,7 +659,9 @@ impl Engine {
         // --ram-gb auto = min(24 GiB, MemAvailable - 4.5 GiB).
         let avail = cuda::mem_available_bytes()?;
         let ram_floor = (4.5 * (GIB as f64)) as u64;
-        let ram_room = avail.saturating_sub(ram_floor);
+        let ram_room = avail
+            .saturating_sub(ram_floor)
+            .saturating_sub(host_group_reserve);
         let requested_ram = if config.ram_gb_auto {
             (24.0 * (GIB as f64)) as u64
         } else {
@@ -832,6 +867,13 @@ impl Engine {
             gpu,
             graphs: EngineGraphs::disabled(),
             mtp_argmax_done: false,
+            group_prefill: None,
+            pld_drafter: SuffixDrafter::new(),
+            pld_proposed: 0,
+            pld_accepted: 0,
+            pld_steps: 0,
+            capture_prefill_logits: false,
+            last_prefill_logits: Vec::new(),
         };
         if engine.config.cuda_graphs && !engine.config.cpu_lane {
             let gs = graphs::capture_engine_graphs(
@@ -906,6 +948,10 @@ impl Engine {
             graph_count: self.graphs.count,
             prefetch_cap: self.config.prefetch_cap,
             ram_gb_auto: self.config.ram_gb_auto,
+            prefill_group_chunks: self.config.prefill_group_chunks,
+            pld_proposed: self.pld_proposed,
+            pld_accepted: self.pld_accepted,
+            pld_steps: self.pld_steps,
         }
     }
 
@@ -960,16 +1006,51 @@ impl Engine {
         self.prof.set_stage(Stage::Prefill);
         let lay = self.scratch.layout;
         let chunk = self.chunk_size.max(1);
+        let n = prompt_ids.len();
+        let group_cfg = if self.config.cpu_lane {
+            1
+        } else {
+            self.config.prefill_group_chunks.clamp(1, crate::scratch::PREFILL_GROUP_MAX)
+        };
+        let group_cap = self.scratch.group_cap_chunks.max(1).min(group_cfg);
+        let use_group = group_cfg > 1 && group_cap > 1 && n > chunk;
         let mut start = 0usize;
-        while start < prompt_ids.len() {
-            let m = chunk.min(prompt_ids.len() - start);
+        while start < n {
+            if use_group {
+                let rem_chunks = (n - start + chunk - 1) / chunk;
+                let g_max = group_cap.min(rem_chunks);
+                let mut specs = Vec::with_capacity(g_max);
+                let mut p = start;
+                for _ in 0..g_max {
+                    let m = chunk.min(n - p);
+                    // Match chunk-major's legacy path for <=8-row tail chunks:
+                    // leave them to the unsplit chunk-major loop below.
+                    if m <= 8 {
+                        break;
+                    }
+                    specs.push(GroupChunkSpec {
+                        start: p,
+                        rows: m,
+                        is_last_prompt: p + m == n,
+                    });
+                    p += m;
+                }
+                if specs.len() >= 2 {
+                    self.ensure_group_host()?;
+                    self.run_main_forward_group(&specs, prompt_ids)?;
+                    self.main_pos = p;
+                    start = p;
+                    continue;
+                }
+            }
+            let m = chunk.min(n - start);
             self.gather_embed(&prompt_ids[start..start + m], self.scratch.p(lay.embed))?;
             self.run_main_forward(m, start, false, LogitsMode::None)?;
             self.main_pos = start + m;
             start += m;
         }
         self.gpu.compute.synchronize()?;
-        Ok(prompt_ids.len())
+        Ok(n)
     }
 
     fn reset_sequence(&mut self) -> EResult<()> {
@@ -1041,6 +1122,177 @@ impl Engine {
             self.timers.flush(&self.gpu.compute, &mut self.prof)?;
         }
         Ok(())
+    }
+
+    fn ensure_group_host(&mut self) -> EResult<()> {
+        if self.group_prefill.is_none() {
+            let cap = self.scratch.group_cap_chunks;
+            if cap < 2 {
+                return Err("grouped prefill host buffers were not allocated at startup (prefill_group_chunks <= 1)".into());
+            }
+            let host = GroupPrefillHost::new(cap, self.scratch.m_cap)?;
+            if let Ok(av) = cuda::mem_available_bytes() {
+                if av < 4 * GIB {
+                    return Err(format!(
+                        "grouped prefill host buffers violated MemAvailable floor: {av}"
+                    )
+                    .into());
+                }
+            }
+            self.group_prefill = Some(host);
+        }
+        Ok(())
+    }
+
+    fn run_main_forward_group(
+        &mut self,
+        specs: &[GroupChunkSpec],
+        prompt_ids: &[u32],
+    ) -> EResult<()> {
+        let group = self
+            .group_prefill
+            .as_mut()
+            .ok_or("grouped prefill host buffers not allocated")?;
+        {
+            let mut ctx = ForwardCtx {
+                gpu: &self.gpu,
+                weights: &self.weights,
+                scratch: &self.scratch,
+                states: &self.states,
+                store: &mut self.store,
+                hot: &mut self.hot,
+                pins: &mut self.pins,
+                router_event: &self.router_event,
+                lookahead_event: &self.lookahead_event,
+                down_event: &self.down_event,
+                stage_dma_done: &self.stage_dma_done,
+                stage_compute_done: &self.stage_compute_done,
+                staging: &mut self.staging,
+                wave_pins: &mut self.wave_pins,
+                timers: &mut self.timers,
+                prof: &mut self.prof,
+                stats: &mut self.cache_stats,
+                prefetch_ahead: self.config.prefetch_ahead,
+                prefetch_depth: self.config.prefetch_depth,
+                prefetch_cap: self.config.prefetch_cap,
+                cpu_lane: self.config.cpu_lane,
+                ram_only: self.config.ram_only,
+                expert_masks: self.expert_masks_dev.ptr() as u64,
+                router_host_ids: &self.router_host_ids,
+                router_host_weights: &self.router_host_weights,
+                look_host_ids: &self.look_host_ids,
+                look_host_weights: &self.look_host_weights,
+                graphs: &self.graphs,
+                mtp_argmax_done: &mut self.mtp_argmax_done,
+                imma_prefill: self.config.imma_prefill,
+                imma_cache: std::cell::Cell::new(None),
+            };
+            ctx.forward_main_group(group, specs, prompt_ids)?;
+        }
+        if self.prof.enabled {
+            self.timers.flush(&self.gpu.compute, &mut self.prof)?;
+        }
+        Ok(())
+    }
+
+    fn run_group_chunk_readout(
+        &mut self,
+        tok_off: usize,
+        rows: usize,
+        logits_mode: LogitsMode,
+    ) -> EResult<()> {
+        let t = if self.prof.enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        {
+            let mut ctx = ForwardCtx {
+                gpu: &self.gpu,
+                weights: &self.weights,
+                scratch: &self.scratch,
+                states: &self.states,
+                store: &mut self.store,
+                hot: &mut self.hot,
+                pins: &mut self.pins,
+                router_event: &self.router_event,
+                lookahead_event: &self.lookahead_event,
+                down_event: &self.down_event,
+                stage_dma_done: &self.stage_dma_done,
+                stage_compute_done: &self.stage_compute_done,
+                staging: &mut self.staging,
+                wave_pins: &mut self.wave_pins,
+                timers: &mut self.timers,
+                prof: &mut self.prof,
+                stats: &mut self.cache_stats,
+                prefetch_ahead: self.config.prefetch_ahead,
+                prefetch_depth: self.config.prefetch_depth,
+                prefetch_cap: self.config.prefetch_cap,
+                cpu_lane: self.config.cpu_lane,
+                ram_only: self.config.ram_only,
+                expert_masks: self.expert_masks_dev.ptr() as u64,
+                router_host_ids: &self.router_host_ids,
+                router_host_weights: &self.router_host_weights,
+                look_host_ids: &self.look_host_ids,
+                look_host_weights: &self.look_host_weights,
+                graphs: &self.graphs,
+                mtp_argmax_done: &mut self.mtp_argmax_done,
+                imma_prefill: self.config.imma_prefill,
+                imma_cache: std::cell::Cell::new(None),
+            };
+            ctx.finalize_group_chunk(tok_off, rows, logits_mode)?;
+        }
+        if let Some(t) = t {
+            self.prof.add(Phase::DenseTrunk, t.elapsed());
+        }
+        Ok(())
+    }
+
+    fn finalize_group_prefill(
+        &mut self,
+        specs: &[GroupChunkSpec],
+        prompt_ids: &[u32],
+        use_mtp: bool,
+        greedy: bool,
+    ) -> EResult<()> {
+        let mut tok_off = 0usize;
+        for spec in specs.iter() {
+            let is_last = spec.is_last_prompt;
+            if !use_mtp && !is_last {
+                tok_off += spec.rows;
+                continue;
+            }
+            let mode = if is_last {
+                LogitsMode::LastRow
+            } else {
+                LogitsMode::None
+            };
+            self.run_group_chunk_readout(tok_off, spec.rows, mode)?;
+            tok_off += spec.rows;
+            if use_mtp && !is_last {
+                let mut toks = Vec::with_capacity(spec.rows);
+                for j in 0..spec.rows {
+                    toks.push(prompt_ids[spec.start + 1 + j]);
+                }
+                let h_in = self.scratch.p(self.scratch.layout.h_final);
+                self.run_mtp_forward(spec.rows, spec.start, &toks, h_in, false, !greedy)?;
+                self.mtp_pos = spec.start + spec.rows;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_logits_row0(&mut self) -> EResult<Vec<f32>> {
+        let lay = self.scratch.layout;
+        let mut bytes = vec![0u8; VOCAB * 4];
+        self.gpu
+            .d2h(&mut bytes, self.scratch.p(lay.logits), &self.gpu.compute)?;
+        self.gpu.compute.synchronize()?;
+        let mut out = Vec::with_capacity(VOCAB);
+        for c in bytes.chunks_exact(4) {
+            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        Ok(out)
     }
 
     fn run_mtp_forward(
@@ -1281,6 +1533,16 @@ impl Engine {
         let greedy = opts.temperature <= 0.0 || opts.top_p <= 0.0;
         let chunk = self.chunk_size.max(1);
         let lay = self.scratch.layout;
+        let group_cfg = if self.config.cpu_lane {
+            1
+        } else {
+            self.config.prefill_group_chunks.clamp(1, crate::scratch::PREFILL_GROUP_MAX)
+        };
+        let group_cap = self.scratch.group_cap_chunks.max(1).min(group_cfg);
+        let use_group = group_cfg > 1 && group_cap > 1 && n > chunk;
+
+        self.pld_drafter.seed(prompt_ids);
+        self.last_prefill_logits.clear();
 
         let mut emitted: Vec<u32> = Vec::with_capacity(opts.max_tokens);
         let mut text_state = TextStream::new();
@@ -1293,6 +1555,39 @@ impl Engine {
         let mut last_chunk_m = 0usize;
         let mut start = 0usize;
         while start < n {
+            if use_group {
+                let rem_chunks = (n - start + chunk - 1) / chunk;
+                let g_max = group_cap.min(rem_chunks);
+                let mut specs = Vec::with_capacity(g_max);
+                let mut p = start;
+                for _ in 0..g_max {
+                    let m = chunk.min(n - p);
+                    // Match chunk-major's legacy path for <=8-row tail chunks.
+                    if m <= 8 {
+                        break;
+                    }
+                    specs.push(GroupChunkSpec {
+                        start: p,
+                        rows: m,
+                        is_last_prompt: p + m == n,
+                    });
+                    p += m;
+                }
+                if specs.len() >= 2 {
+                    self.ensure_group_host()?;
+                    self.run_main_forward_group(&specs, prompt_ids)?;
+                    self.finalize_group_prefill(&specs, prompt_ids, use_mtp, greedy)?;
+                    self.main_pos = p;
+                    if let Some(last) = specs.last() {
+                        if last.is_last_prompt {
+                            last_chunk_start = last.start;
+                            last_chunk_m = last.rows;
+                        }
+                    }
+                    start = p;
+                    continue;
+                }
+            }
             let m = chunk.min(n - start);
             let is_last = start + m == n;
             self.gather_embed(
@@ -1321,7 +1616,11 @@ impl Engine {
             }
             start += m;
         }
+        if self.capture_prefill_logits {
+            self.last_prefill_logits = self.read_logits_row0()?;
+        }
         let t0 = self.sample_logits_row(0, opts)?;
+        self.pld_drafter.push(t0);
         Self::emit_token(
             self.tokenizer.as_ref(),
             t0,
@@ -1368,12 +1667,26 @@ impl Engine {
                     if base_pos + 1 > self.config.ctx {
                         break;
                     }
+                    let pld_active = self.config.pld && greedy;
+                    let mut used_pld = false;
                     let mut drafts = if greedy {
-                        let d1 = self.argmax_logits_row(0)?;
-                        let t_draft = Instant::now();
-                        let drafts = self.draft_chain(d1, 3)?;
-                        self.prof.add(Phase::MtpDraft, t_draft.elapsed());
-                        drafts
+                        let pld_props = if pld_active {
+                            self.pld_drafter.propose(3)
+                        } else {
+                            Vec::new()
+                        };
+                        if !pld_props.is_empty() {
+                            used_pld = true;
+                            self.pld_steps += 1;
+                            self.pld_proposed += pld_props.len() as u64;
+                            pld_props
+                        } else {
+                            let d1 = self.argmax_logits_row(0)?;
+                            let t_draft = Instant::now();
+                            let drafts = self.draft_chain(d1, 3)?;
+                            self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                            drafts
+                        }
                     } else {
                         let t_draft = Instant::now();
                         let d1 = self.sample_draft_from_logits(0, opts)?;
@@ -1451,6 +1764,9 @@ impl Engine {
                     self.prof.mtp_drafts += k as u64;
                     self.prof.mtp_accepted += r as u64;
                     self.prof.mtp_rounds += 1;
+                    if used_pld {
+                        self.pld_accepted += r as u64;
+                    }
 
                     // Emit accepted drafts then correction/bonus token.
                     for i in 0..r {
@@ -1466,6 +1782,7 @@ impl Engine {
                             on_token,
                             &mut cancelled,
                         );
+                        self.pld_drafter.push(tok);
                         last_emitted = Some(tok);
                         if cancelled
                             || tok == nemochonk_tokenizer::token_ids::EOS
@@ -1484,6 +1801,7 @@ impl Engine {
                             on_token,
                             &mut cancelled,
                         );
+                        self.pld_drafter.push(next_tok);
                         last_emitted = Some(next_tok);
                         if cancelled
                             || next_tok == nemochonk_tokenizer::token_ids::EOS
@@ -1549,6 +1867,7 @@ impl Engine {
                         on_token,
                         &mut cancelled,
                     );
+                    self.pld_drafter.push(next);
                     last_emitted = Some(next);
                     if cancelled
                         || next == nemochonk_tokenizer::token_ids::EOS
@@ -1629,6 +1948,9 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn router_select_from_logits_matches_rank_order_and_weights() {
@@ -1918,7 +2240,244 @@ mod tests {
     }
 
     #[test]
+    fn moe_scatter_add_slots_kernel_matches_cpu() {
+        let gpu = Gpu::new().expect("gpu");
+        let num_slots = 37usize;
+        let tokens = 5usize;
+        let dim = 768usize;
+        let z: Vec<f32> = (0..num_slots * dim)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013)
+            .collect();
+        let tok_ids: Vec<i32> = (0..num_slots)
+            .map(|s| ((s * 7 + s / 3) % tokens) as i32)
+            .collect();
+        let init: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.01)
+            .collect();
+        let zd = cuda::DeviceBuf::alloc(z.len() * 4).unwrap();
+        zd.copy_from_host(unsafe {
+            std::slice::from_raw_parts(z.as_ptr().cast::<u8>(), z.len() * 4)
+        })
+        .unwrap();
+        let td = cuda::DeviceBuf::alloc(tok_ids.len() * 4).unwrap();
+        td.copy_from_host(unsafe {
+            std::slice::from_raw_parts(tok_ids.as_ptr().cast::<u8>(), tok_ids.len() * 4)
+        })
+        .unwrap();
+        let acc = cuda::DeviceBuf::alloc(init.len() * 4).unwrap();
+        acc.copy_from_host(unsafe {
+            std::slice::from_raw_parts(init.as_ptr().cast::<u8>(), init.len() * 4)
+        })
+        .unwrap();
+        gpu.scatter_add_slots(zd.ptr() as u64, td.ptr() as u64, num_slots, acc.ptr() as u64, dim)
+            .unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mut got_bytes = vec![0u8; init.len() * 4];
+        acc.copy_to_host(&mut got_bytes).unwrap();
+        let got: Vec<f32> = got_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let mut expected = init.clone();
+        for s in 0..num_slots {
+            let t = tok_ids[s] as usize;
+            for j in 0..dim {
+                expected[t * dim + j] += z[s * dim + j];
+            }
+        }
+        let mut max_err = 0f32;
+        for i in 0..expected.len() {
+            max_err = max_err.max((got[i] - expected[i]).abs());
+        }
+        assert!(max_err < 2e-5, "scatter-add max abs error {max_err}");
+    }
+
+    #[test]
+    fn layer_major_group_prefill_parity_with_mtp() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let profile = dir.join(format!("engine_test_hot_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&profile);
+        let config = EngineConfig {
+            model_dir: PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR),
+            ram_gb: 4.0,
+            ctx: 4096,
+            mtp: true,
+            chunk_size: 64,
+            profile_path: Some(profile.clone()),
+            prefill_group_chunks: 4,
+            pld: false,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::new(config).expect("engine init");
+        let base = eng.tokenizer().encode_ordinary(
+            "Explain in 3 concise sentences why PCIe Gen5 helps MoE offloading on a 12 GB GPU.",
+        );
+        assert!(!base.is_empty());
+        let mut prompt = Vec::new();
+        while prompt.len() < 200 {
+            prompt.extend_from_slice(&base);
+        }
+        prompt.truncate(200);
+        assert_eq!(prompt.len(), 200);
+        eng.capture_prefill_logits = true;
+        let mut sink = |_: &GeneratedToken| true;
+        for mtp_on in [false, true] {
+            let opts = GenOptions {
+                max_tokens: 8,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: 0,
+                use_mtp: Some(mtp_on),
+                reasoning_effort: None,
+            };
+            eng.config.prefill_group_chunks = 1;
+            let g1 = eng.generate_stream(&prompt, &opts, &mut sink).expect("chunk-major");
+            let l1 = eng.last_prefill_logits.clone();
+            eng.config.prefill_group_chunks = 4;
+            let g4 = eng.generate_stream(&prompt, &opts, &mut sink).expect("layer-major");
+            let l4 = eng.last_prefill_logits.clone();
+            assert_eq!(l1.len(), VOCAB);
+            assert_eq!(l4.len(), VOCAB);
+            let mut max_diff = 0f32;
+            for i in 0..VOCAB {
+                max_diff = max_diff.max((l1[i] - l4[i]).abs());
+            }
+            println!(
+                "LAYER_MAJOR_PARITY mtp={mtp_on} max_logit_diff={max_diff:.6} tokens1={:?} tokens4={:?}",
+                g1.tokens, g4.tokens
+            );
+            assert_eq!(g1.tokens, g4.tokens, "greedy token parity mtp={mtp_on}");
+            assert_eq!(g1.used_mtp, g4.used_mtp);
+            if mtp_on {
+                assert!(g1.used_mtp);
+            }
+            assert!(
+                max_diff < 0.05,
+                "layer-major prefill logit diff {max_diff} >= 0.05 (mtp={mtp_on})"
+            );
+        }
+        let _ = std::fs::remove_file(&profile);
+    }
+
+    #[test]
+    fn pld_greedy_decode_bit_exact_and_accepts() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let profile = dir.join(format!("engine_test_hot_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&profile);
+        let config = EngineConfig {
+            model_dir: PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR),
+            ram_gb: 4.0,
+            ctx: 4096,
+            mtp: true,
+            chunk_size: 64,
+            profile_path: Some(profile.clone()),
+            prefill_group_chunks: 8,
+            pld: true,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::new(config).expect("engine init");
+        let mut prompt_text = String::new();
+        for _ in 0..80 {
+            prompt_text.push_str("x = 1\n");
+        }
+        let prompt = eng.tokenizer().encode_ordinary(&prompt_text);
+        assert!(!prompt.is_empty());
+        let opts = GenOptions {
+            max_tokens: 32,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            use_mtp: Some(true),
+            reasoning_effort: None,
+        };
+        let mut sink = |_: &GeneratedToken| true;
+        eng.config.pld = false;
+        let no_pld = eng.generate_stream(&prompt, &opts, &mut sink).expect("no-pld");
+        assert!(no_pld.used_mtp);
+        eng.pld_steps = 0;
+        eng.pld_proposed = 0;
+        eng.pld_accepted = 0;
+        eng.config.pld = true;
+        let with_pld = eng.generate_stream(&prompt, &opts, &mut sink).expect("pld");
+        println!(
+            "PLD_PARITY tokens={:?} steps={} proposed={} accepted={}",
+            with_pld.tokens, eng.pld_steps, eng.pld_proposed, eng.pld_accepted
+        );
+        assert_eq!(no_pld.tokens, with_pld.tokens, "PLD greedy tokens must be bit-identical");
+        assert!(
+            eng.pld_steps > 0 && eng.pld_proposed > 0 && eng.pld_accepted > 0,
+            "PLD should propose and accept on a repetitive prompt (steps={} proposed={} accepted={})",
+            eng.pld_steps,
+            eng.pld_proposed,
+            eng.pld_accepted
+        );
+        let stats = eng.stats();
+        assert_eq!(stats.pld_steps, eng.pld_steps);
+        assert_eq!(stats.pld_proposed, eng.pld_proposed);
+        assert_eq!(stats.pld_accepted, eng.pld_accepted);
+        let _ = std::fs::remove_file(&profile);
+    }
+
+    #[test]
+    fn group_prefill_small_parity() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let profile = dir.join(format!("engine_test_hot_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&profile);
+        let config = EngineConfig {
+            model_dir: PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR),
+            ram_gb: 4.0,
+            ctx: 4096,
+            mtp: false,
+            chunk_size: 16,
+            profile_path: Some(profile.clone()),
+            prefill_group_chunks: 2,
+            pld: false,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::new(config).expect("engine init");
+        let base = eng.tokenizer().encode_ordinary(
+            "PCIe Gen5 DMA overlaps sparse MoE expert reads from NVMe.",
+        );
+        let mut prompt = Vec::new();
+        while prompt.len() < 32 {
+            prompt.extend_from_slice(&base);
+        }
+        prompt.truncate(32);
+        eng.capture_prefill_logits = true;
+        let opts = GenOptions {
+            max_tokens: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            use_mtp: Some(false),
+            reasoning_effort: None,
+        };
+        let mut sink = |_: &GeneratedToken| true;
+        eng.config.prefill_group_chunks = 1;
+        let g1 = eng.generate_stream(&prompt, &opts, &mut sink).expect("chunk-major");
+        let l1 = eng.last_prefill_logits.clone();
+        eng.config.prefill_group_chunks = 2;
+        let g2 = eng.generate_stream(&prompt, &opts, &mut sink).expect("layer-major");
+        let l2 = eng.last_prefill_logits.clone();
+        assert_eq!(g1.tokens, g2.tokens);
+        assert_eq!(l1.len(), VOCAB);
+        let mut max_diff = 0f32;
+        for i in 0..VOCAB {
+            max_diff = max_diff.max((l1[i] - l2[i]).abs());
+        }
+        assert!(max_diff < 0.05, "small group prefill logit diff {max_diff}");
+        let _ = std::fs::remove_file(&profile);
+    }
+
+    #[test]
     fn greedy_parity_and_stochastic_mtp_determinism() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         std::fs::create_dir_all(&dir).ok();
         let profile = dir.join(format!("engine_test_hot_{}.bin", std::process::id()));

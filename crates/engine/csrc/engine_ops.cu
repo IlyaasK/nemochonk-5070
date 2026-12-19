@@ -192,3 +192,22 @@ extern "C" __global__ void concat_132_bf16_kernel(const uint16_t* __restrict__ w
         out[(size_t)r * 132 + i] = wp[(size_t)r * 4 + (i - 128)];
     }
 }
+
+// Layer-major grouped prefill union-pass scatter: add each routed slot's
+// weighted expert output into the per-token group accumulator. Slots are
+// accumulated sequentially in a single block with one thread per column so
+// the floating-point addition order is deterministic (and race-free) while
+// z_slots/tok_ids stay compact per-wave arrays of length num_slots.
+extern "C" __global__ void moe_scatter_add_slots_kernel(const float* __restrict__ z_slots,
+                                                        const int32_t* __restrict__ tok_ids,
+                                                        int num_slots,
+                                                        float* __restrict__ z_acc,
+                                                        int dim) {
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        for (int s = 0; s < num_slots; ++s) {
+            int tok = tok_ids[s];
+            if (tok < 0) continue;
+            z_acc[(size_t)tok * dim + j] += z_slots[(size_t)s * dim + j];
+        }
+    }
+}

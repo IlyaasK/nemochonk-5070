@@ -11,6 +11,7 @@ pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
 pub const PREFILL_WAVE_SLOTS: usize = 16;
+pub const PREFILL_GROUP_MAX: usize = 16;
 pub const PREFILL_STAGE_BUFFERS: usize = 2;
 pub const PREFILL_STAGE_SLOT_BYTES: usize = 2_285_568;
 pub const PREFILL_STAGE_BYTES: usize =
@@ -73,6 +74,9 @@ pub struct ScratchLayout {
     pub pf_weights: u64,       // [M*10] f32 compact grouped weights
     pub pf_expert_ids: u64,    // [M*10] i32 routed slot -> logical expert id
     pub pf_stage: u64,         // 2 x PREFILL_WAVE_SLOTS ping-pong staged expert records
+    pub group_streams: u64,    // [group_tokens,3,3072] f32 wide-residual streams
+    pub group_moe_x_rot: u64,  // [group_tokens,768] f32 rotated (AbsVQ) / bf16 unrotated (MXFP4)
+    pub group_moe_z_acc: u64,  // [group_tokens,768] f32 union-pass accumulator
     pub moe_h_rot: u64,        // [M,10,4096] bf16 prefill W1 output (F32 decode fits first 2.6 MiB)
     pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
@@ -95,6 +99,7 @@ pub struct ScratchLayout {
     pub spec_result: u64,      // 8 B: { i32 accepted, u32 next_tok } (<64 B readback)
     pub sample_id: u64,        // u32
     pub sample_max: u64,       // f32
+    pub group_tokens: usize,   // capacity of grouped-prefill buffers (0 if G<=1)
     pub total: usize,
 }
 
@@ -112,8 +117,10 @@ impl B {
 }
 
 impl ScratchLayout {
-    pub fn new(m_cap: usize, ctx: usize) -> ScratchLayout {
+    pub fn new(m_cap: usize, ctx: usize, group_chunks: usize) -> ScratchLayout {
         let m = m_cap;
+        let group_chunks = if group_chunks > 1 { group_chunks } else { 0 };
+        let group_tokens = group_chunks.saturating_mul(m);
         let mut b = B { off: 0 };
         let streams = b.a(m * 3 * DIM * 4);
         let embed = b.a(m * DIM * 2);
@@ -170,6 +177,9 @@ impl ScratchLayout {
         let pf_weights = b.a(m * TOPK * 4);
         let pf_expert_ids = b.a(m * TOPK * 4);
         let pf_stage = b.a(PREFILL_STAGE_BYTES);
+        let group_streams = b.a(group_tokens * 3 * DIM * 4);
+        let group_moe_x_rot = b.a(group_tokens * LATENT * 4);
+        let group_moe_z_acc = b.a(group_tokens * LATENT * 4);
         // BF16 h_slots for batched prefill W1/W2 saves 40 MiB at m=512.
         // Decode/small-batch F32 h_rot uses the same base (rows*10*4096*4 <=
         // m*10*4096*2 for all rows <= m/2; decode rows <= 8, hybrid <= legacy).
@@ -253,6 +263,9 @@ impl ScratchLayout {
             pf_weights,
             pf_expert_ids,
             pf_stage,
+            group_streams,
+            group_moe_x_rot,
+            group_moe_z_acc,
             moe_h_rot,
             moe_h_cold,
             moe_cpu_out,
@@ -275,6 +288,7 @@ impl ScratchLayout {
             spec_result,
             sample_id,
             sample_max,
+            group_tokens,
             total,
         }
     }
@@ -285,17 +299,24 @@ pub struct Scratch {
     pub layout: ScratchLayout,
     pub m_cap: usize,
     pub ctx: usize,
+    pub group_cap_chunks: usize,
 }
 
 impl Scratch {
-    pub fn alloc(m_cap: usize, ctx: usize) -> EResult<Scratch> {
-        let layout = ScratchLayout::new(m_cap, ctx);
+    pub fn alloc(m_cap: usize, ctx: usize, group_chunks: usize) -> EResult<Scratch> {
+        let layout = ScratchLayout::new(m_cap, ctx, group_chunks);
         let buf = cuda::DeviceBuf::alloc(layout.total)?;
+        let group_cap_chunks = if group_chunks > 1 && m_cap > 0 {
+            layout.group_tokens / m_cap
+        } else {
+            0
+        };
         Ok(Scratch {
             buf,
             layout,
             m_cap,
             ctx,
+            group_cap_chunks,
         })
     }
     #[inline]
@@ -317,8 +338,8 @@ impl Scratch {
     }
 }
 
-pub fn scratch_bytes(m_cap: usize, ctx: usize) -> usize {
-    ScratchLayout::new(m_cap, ctx).total
+pub fn scratch_bytes(m_cap: usize, ctx: usize, group_chunks: usize) -> usize {
+    ScratchLayout::new(m_cap, ctx, group_chunks).total
 }
 
 #[allow(dead_code)]

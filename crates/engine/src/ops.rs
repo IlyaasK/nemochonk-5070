@@ -618,6 +618,28 @@ impl Gpu {
         )
     }
 
+    pub fn fwht_256_vec_bf16(
+        &self,
+        x_bf16: u64,
+        out_bf16: u64,
+        rows: usize,
+        dim: usize,
+    ) -> EResult<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(x_bf16).p(out_bf16).i(rows as i32).i(dim as i32);
+        self.go(
+            &self.m_moe,
+            "fwht_256_vec_bf16_kernel",
+            ((rows * (dim / 256)) as u32, 1, 1),
+            (32, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     pub fn w1_absvq4d_multi(
         &self,
         z_rot: u64,
@@ -786,6 +808,26 @@ impl Gpu {
         self.batched_w1(
             "moe_w1_absvq4d256_batched_bf16_kernel",
             z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots_bf16,
+        )
+    }
+
+    /// AbsVQ-4D-256 batched W1: BF16 rotated input, BF16 h_slots output
+    /// (compact grouped-prefill buffer).
+    pub fn w1_batched_absvq4d_bf16in_bf16(
+        &self,
+        z_rot_bf16: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots_bf16: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            "moe_w1_absvq4d256_batched_bf16in_bf16_kernel",
+            z_rot_bf16,
             tok_ids,
             batch,
             scale_off,
@@ -1549,6 +1591,34 @@ impl Gpu {
             &self.m_ops,
             "moe_combine_slots_kernel",
             (ceil_div(rows * dim, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Layer-major grouped prefill scatter-add of compact per-wave MoE slots
+    /// into the per-token F32 accumulator. Race-free via F32 atomicAdd.
+    pub fn scatter_add_slots(
+        &self,
+        z_slots: u64,
+        tok_ids: u64,
+        num_slots: usize,
+        z_acc: u64,
+        dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        if dim == 0 || dim > 4096 {
+            return Err("scatter_add_slots: invalid dim".into());
+        }
+        let mut a = Args::new();
+        a.p(z_slots).p(tok_ids).i(num_slots as i32).p(z_acc).i(dim as i32);
+        self.go(
+            &self.m_ops,
+            "moe_scatter_add_slots_kernel",
+            (1, 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,

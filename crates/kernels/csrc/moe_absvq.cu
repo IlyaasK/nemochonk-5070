@@ -108,6 +108,27 @@ extern "C" __global__ void fwht_256_vec_kernel(const uint16_t* __restrict__ x_bf
     for (int j = 0; j < 8; ++j) dst[j] = r[j];
 }
 
+// BF16-output variant for layer-major grouped prefill: the rotated MoE input
+// is kept in a compact BF16 group buffer instead of F32 per-chunk scratch.
+extern "C" __global__ void fwht_256_vec_bf16_kernel(const uint16_t* __restrict__ x_bf16,
+                                                    uint16_t* __restrict__ out_bf16,
+                                                    int rows, int dim) {
+    int chunks_per_row = dim / 256;
+    int idx = blockIdx.x;
+    int row = idx / chunks_per_row;
+    int chunk = idx - row * chunks_per_row;
+    if (row >= rows) return;
+    int lane = threadIdx.x & 31;
+    const uint16_t* src = x_bf16 + (size_t)row * dim + chunk * 256 + lane * 8;
+    float r[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) r[j] = bf16_to_f32_dev(src[j]);
+    warp_fwht_256(r, lane);
+    uint16_t* dst = out_bf16 + (size_t)row * dim + chunk * 256 + lane * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = f32_to_bf16_bits_dev(r[j]);
+}
+
 // ---------------------------------------------------------------------------
 // W1: each warp owns 32 consecutive rows. Lane l keeps the same eight
 // activation columns of all three chunks in registers across those rows.
@@ -1183,6 +1204,15 @@ extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_f32_
 
 extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_bf16_kernel(
     const float* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out) {
+    up_batch(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
+}
+
+// BF16 rotated input and BF16 h_slots output (grouped-prefill compact buffer).
+extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_bf16in_bf16_kernel(
+    const uint16_t* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out) {
     up_batch(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
