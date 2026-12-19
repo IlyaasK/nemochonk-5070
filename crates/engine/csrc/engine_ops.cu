@@ -124,8 +124,9 @@ extern "C" __global__ void zero_f32_kernel(float* __restrict__ x, int n) {
     for (; i < n; i += stride) x[i] = 0.0f;
 }
 
-// Deterministic prefill MoE combine: sum per-slot expert contributions in
-// fixed top-10 order so cache residency cannot change floating-point order.
+// Legacy deterministic prefill/decode MoE combine: sum per-slot expert
+// contributions in fixed top-10 order so cache residency cannot change
+// floating-point order.
 extern "C" __global__ void moe_combine_slots_kernel(const float* __restrict__ slots,
                                                     float* __restrict__ out,
                                                     int rows, int dim, int topk) {
@@ -138,6 +139,26 @@ extern "C" __global__ void moe_combine_slots_kernel(const float* __restrict__ sl
         acc += slots[((size_t)row * topk + rank) * dim + j];
     }
     out[i] = acc;
+}
+
+// Multi-chunk prefill deterministic MoE combine (G=1 reference): quantize each
+// per-slot expert contribution to signed Q39.24 (same fixed-point format as
+// the grouped prefill i64 scatter), sum exactly in int64, then scale back to
+// F32. Since int64 addition is associative/commutative, this matches the
+// grouped wave-order-invariant accumulator bit-for-bit.
+extern "C" __global__ void moe_combine_slots_q39_kernel(const float* __restrict__ slots,
+                                                        float* __restrict__ out,
+                                                        int rows, int dim, int topk) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * dim) return;
+    int row = i / dim;
+    int j = i - row * dim;
+    long long acc = 0;
+    for (int rank = 0; rank < topk; ++rank) {
+        float v = slots[((size_t)row * topk + rank) * dim + j];
+        acc += llroundf(v * 16777216.0f);
+    }
+    out[i] = (float)acc * (1.0f / 16777216.0f);
 }
 
 // REAP saliency accumulation: for each prefill MoE slot s, accumulate
@@ -209,5 +230,41 @@ extern "C" __global__ void moe_scatter_add_slots_kernel(const float* __restrict_
             if (tok < 0) continue;
             z_acc[(size_t)tok * dim + j] += z_slots[(size_t)s * dim + j];
         }
+    }
+}
+
+// Layer-major grouped prefill deterministic Q39.24 fixed-point scatter:
+// convert each routed slot's F32 latent element to signed Q39.24 (2^24 scale,
+// precision 6e-8, range +-5.5e11) and atomically accumulate into the per-token
+// 64-bit accumulator. Two's-complement 64-bit addition mod 2^64 is exactly
+// associative and commutative, so the result is bit-identical regardless of
+// wave order, thread scheduling, or VRAM/RAM/NVMe cache tier.
+extern "C" __global__ void moe_scatter_add_slots_i64_kernel(
+    const float* __restrict__ z_slots,
+    const int32_t* __restrict__ tok_ids,
+    int num_slots,
+    unsigned long long* __restrict__ z_acc_i64,
+    int dim) {
+    int slot = blockIdx.x;
+    if (slot >= num_slots) return;
+    int tok = tok_ids[slot];
+    if (tok < 0) return;
+    const float* src = z_slots + (size_t)slot * dim;
+    unsigned long long* dst = z_acc_i64 + (size_t)tok * dim;
+    for (int col = threadIdx.x; col < dim; col += blockDim.x) {
+        long long q = llroundf(src[col] * 16777216.0f);
+        atomicAdd(&dst[col], (unsigned long long)q);
+    }
+}
+
+// Convert the Q39.24 int64 accumulator back to F32 scaled by 2^-24.
+extern "C" __global__ void i64_to_f32_scale_kernel(
+    const unsigned long long* __restrict__ src_i64,
+    float* __restrict__ dst_f32,
+    int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    for (; i < n; i += stride) {
+        dst_f32[i] = (float)((long long)src_i64[i]) * (1.0f / 16777216.0f);
     }
 }

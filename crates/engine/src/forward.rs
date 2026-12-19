@@ -57,49 +57,29 @@ pub struct GroupChunkSpec {
     pub is_last_prompt: bool,
 }
 
-/// Persistent pinned host buffers holding shared-FFN outputs [G, chunk, DIM]
-/// BF16, per-routed-slot MoE outputs [G*chunk*10, LATENT] F32, and the
-/// fixed-rank combined [G*chunk, LATENT] F32 upload source. Allocated lazily
-/// on the first multi-chunk grouped prefill and accounted in the host RAM
-/// floor at Engine::new. Inter-block wide-residual streams live in VRAM
-/// (ScratchLayout::group_streams) so layer-major prefill adds no PCIe stream
-/// traffic.
+/// Layer-major grouped prefill capacity marker. All grouped-prefill buffers
+/// (inter-block wide-residual streams, rotated MoE inputs, Q39.24 routed-slot
+/// accumulator, shared-FFN outputs) now live on GPU in ScratchLayout, so the
+/// grouped path needs ZERO persistent pinned host buffers (down from ~156 MiB
+/// at G=8; the ~132 MiB z_slots/combine bounce and 24 MiB shared-FFN bounce
+/// are both gone).
 pub struct GroupPrefillHost {
-    pub shared: PinnedBuf,
-    /// Per routed slot MoE outputs scratched to host so the final per-token
-    /// combine can sum ranks 0..9 in the exact fixed rank order used by the
-    /// chunk-major path (bit-identical greedy parity).
-    pub slots: PinnedBuf,
-    /// Pinned upload source for the combined [total_rows, LATENT] F32 output.
-    pub z_comb: PinnedBuf,
     pub max_chunks: usize,
     pub m_cap: usize,
 }
 
 impl GroupPrefillHost {
-    pub fn host_bytes(max_chunks: usize, m_cap: usize) -> usize {
-        let tokens = max_chunks * m_cap;
-        tokens * (DIM * 2 + TOPK * LATENT * 4 + LATENT * 4)
+    pub fn host_bytes(_max_chunks: usize, _m_cap: usize) -> usize {
+        0
     }
     pub fn new(max_chunks: usize, m_cap: usize) -> EResult<Self> {
         if max_chunks == 0 || m_cap == 0 {
             return Err("GroupPrefillHost bad capacity".into());
         }
-        let tokens = max_chunks * m_cap;
-        let shared = PinnedBuf::alloc(tokens * DIM * 2)?;
-        let slots = PinnedBuf::alloc(tokens * TOPK * LATENT * 4)?;
-        let z_comb = PinnedBuf::alloc(tokens * LATENT * 4)?;
         Ok(GroupPrefillHost {
-            shared,
-            slots,
-            z_comb,
             max_chunks,
             m_cap,
         })
-    }
-    #[inline]
-    fn shared_off(&self, c: usize) -> usize {
-        c * self.m_cap * DIM * 2
     }
 }
 
@@ -179,59 +159,6 @@ fn build_group_waves(
         waves.push(cur);
     }
     Ok(waves)
-}
-
-/// Exact fixed-rank-order CPU combine matching `moe_combine_slots_kernel`
-/// (`acc = 0; for rank 0..10 acc += slot[token*10+rank]`). Runs over pinned
-/// host slot chunks with a small worker pool; output goes to `group.z_comb`.
-fn combine_group_slots(
-    group: &mut GroupPrefillHost,
-    rank_pos: &[usize],
-    total_rows: usize,
-) -> EResult<()> {
-    if rank_pos.len() != total_rows * TOPK {
-        return Err("combine_group_slots rank_pos length mismatch".into());
-    }
-    let slots_addr = group.slots.as_ptr() as usize;
-    let z_addr = group.z_comb.as_mut_ptr() as usize;
-    if slots_addr == 0 || z_addr == 0 {
-        return Err("combine_group_slots null buffer".into());
-    }
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8)
-        .max(1);
-    let rows_per = (total_rows + threads - 1) / threads;
-    std::thread::scope(|scope| {
-        for tid in 0..threads {
-            let start = tid * rows_per;
-            let end = (start + rows_per).min(total_rows);
-            if start >= end {
-                continue;
-            }
-            let rank_pos = &rank_pos[start * TOPK..end * TOPK];
-            scope.spawn(move || {
-                let slots = slots_addr as *const f32;
-                let z = z_addr as *mut f32;
-                for local in 0..(end - start) {
-                    let t = start + local;
-                    let out = unsafe { z.add(t * LATENT) };
-                    for d in 0..LATENT {
-                        unsafe { *out.add(d) = 0.0f32 };
-                    }
-                    for r in 0..TOPK {
-                        let p = rank_pos[local * TOPK + r];
-                        let src = unsafe { slots.add(p * LATENT) };
-                        for d in 0..LATENT {
-                            unsafe { *out.add(d) += *src.add(d) };
-                        }
-                    }
-                }
-            });
-        }
-    });
-    Ok(())
 }
 
 const PREFILL_PIN_RESERVE: usize = 48;
@@ -369,6 +296,9 @@ pub struct ForwardCtx<'a> {
     pub graphs: &'a EngineGraphs,
     pub mtp_argmax_done: &'a mut bool,
     pub imma_prefill: bool,
+    /// Multi-chunk prefill uses Q39.24 fixed-point combine in the chunk-major
+    /// path too, making G=1 and grouped G>1 bit-identical.
+    pub prefill_q39_combine: bool,
     pub(crate) imma_cache: Cell<Option<(u64, usize, usize)>>,
 }
 
@@ -2068,9 +1998,15 @@ impl<'a> ForwardCtx<'a> {
                 LATENT,
             )?;
         }
-        self.gpu.combine_slots(
-            self.p(lay.moe_z_slots), self.p(lay.moe_z_out), rows, LATENT, TOPK,
-        )?;
+        if self.prefill_q39_combine {
+            self.gpu.combine_slots_q39(
+                self.p(lay.moe_z_slots), self.p(lay.moe_z_out), rows, LATENT, TOPK,
+            )?;
+        } else {
+            self.gpu.combine_slots(
+                self.p(lay.moe_z_slots), self.p(lay.moe_z_out), rows, LATENT, TOPK,
+            )?;
+        }
         self.gpu.rms_norm_f32_to_bf16(
             self.p(lay.moe_z_out), moe.routed_norm, self.p(lay.moe_z_norm), rows, LATENT, 1e-5,
         )?;
@@ -2087,44 +2023,6 @@ impl<'a> ForwardCtx<'a> {
         Ok(())
     }
 
-
-    fn group_shared_upload(
-        &self,
-        group: &GroupPrefillHost,
-        c: usize,
-        rows: usize,
-    ) -> EResult<()> {
-        if c >= group.max_chunks || rows == 0 || rows > group.m_cap {
-            return Err("group_shared_upload bad chunk shape".into());
-        }
-        let off = group.shared_off(c);
-        let len = rows * DIM * 2;
-        let src = &group.shared.as_slice()[off..off + len];
-        self.gpu.h2d(
-            self.p(self.scratch.layout.moe_shared_out),
-            src,
-            &self.gpu.compute,
-        )
-    }
-
-    fn group_shared_download(
-        &self,
-        group: &mut GroupPrefillHost,
-        c: usize,
-        rows: usize,
-    ) -> EResult<()> {
-        if c >= group.max_chunks || rows == 0 || rows > group.m_cap {
-            return Err("group_shared_download bad chunk shape".into());
-        }
-        let off = group.shared_off(c);
-        let len = rows * DIM * 2;
-        let dst = &mut group.shared.as_mut_slice()[off..off + len];
-        self.gpu.d2h(
-            dst,
-            self.p(self.scratch.layout.moe_shared_out),
-            &self.gpu.compute,
-        )
-    }
 
     /// Run the wide readout for one grouped chunk's final post-block VRAM
     /// streams into `h_final`, and optionally compute logits (used for the
@@ -2203,7 +2101,6 @@ impl<'a> ForwardCtx<'a> {
         w2_weights: u64,
         w2_scales: u64,
         wave: &GroupWave,
-        group: &mut GroupPrefillHost,
     ) -> EResult<()> {
         if wave.nslots == 0 {
             return Ok(());
@@ -2260,11 +2157,13 @@ impl<'a> ForwardCtx<'a> {
                 LATENT,
             )?;
         }
-        let off = wave.host_base * LATENT * 4;
-        let len = wave.nslots * LATENT * 4;
-        let src = self.p(lay.moe_z_slots);
-        let dst = &mut group.slots.as_mut_slice()[off..off + len];
-        gpu.d2h(dst, src, &gpu.compute)?;
+        gpu.scatter_add_slots_i64(
+            self.p(lay.moe_z_slots),
+            self.p(lay.pf_tok_ids),
+            wave.nslots,
+            self.p(lay.group_moe_z_acc_i64),
+            LATENT,
+        )?;
         if let Some(s) = v_start {
             self.timers.end(Phase::VramMoe, s, &gpu.compute);
         }
@@ -2284,7 +2183,6 @@ impl<'a> ForwardCtx<'a> {
         w2_weights: u64,
         w2_scales: u64,
         layer_pins: &mut LayerPins,
-        group: &mut GroupPrefillHost,
     ) -> EResult<()> {
         let lay = self.scratch.layout;
         self.release_stage_buffer_pins(buf)?;
@@ -2374,11 +2272,13 @@ impl<'a> ForwardCtx<'a> {
                 LATENT,
             )?;
         }
-        let off = wave.host_base * LATENT * 4;
-        let len = wave.nslots * LATENT * 4;
-        let src = self.p(lay.moe_z_slots);
-        let dst = &mut group.slots.as_mut_slice()[off..off + len];
-        gpu.d2h(dst, src, &gpu.compute)?;
+        gpu.scatter_add_slots_i64(
+            self.p(lay.moe_z_slots),
+            self.p(lay.pf_tok_ids),
+            wave.nslots,
+            self.p(lay.group_moe_z_acc_i64),
+            LATENT,
+        )?;
         if let Some(s) = v_start {
             self.timers.end(Phase::VramMoe, s, &gpu.compute);
         }
@@ -2400,7 +2300,6 @@ impl<'a> ForwardCtx<'a> {
         nvme_waves: &[GroupWave],
         layer_pins: &mut LayerPins,
         seen: &mut HashSet<u32>,
-        group: &mut GroupPrefillHost,
     ) -> EResult<()> {
         let ram_slots = self.store.ledger().ram_slots(class);
         for (wi, wave) in ram_waves.iter().enumerate() {
@@ -2409,7 +2308,7 @@ impl<'a> ForwardCtx<'a> {
             }
             self.run_group_cold_wave(
                 moe_idx, wave, wi & 1, w1_fmt, class, rec_len, w1_weights, w2_weights,
-                w2_scales, layer_pins, group,
+                w2_scales, layer_pins,
             )?;
         }
         for buf in 0..2 {
@@ -2453,7 +2352,7 @@ impl<'a> ForwardCtx<'a> {
             )?;
             self.run_group_cold_wave(
                 moe_idx, wave, wi & 1, w1_fmt, class, rec_len, w1_weights, w2_weights,
-                w2_scales, layer_pins, group,
+                w2_scales, layer_pins,
             )?;
         }
         Ok(())
@@ -2471,7 +2370,6 @@ impl<'a> ForwardCtx<'a> {
         rec_len: usize,
         ram_waves: &[GroupWave],
         nvme_waves: &[GroupWave],
-        group: &mut GroupPrefillHost,
     ) -> EResult<()> {
         let ram_slots = self.store.ledger().ram_slots(class);
         let mut layer_pins = LayerPins::new(class, ram_slots);
@@ -2483,7 +2381,7 @@ impl<'a> ForwardCtx<'a> {
         }
         let res = self.group_cold_waves_inner(
             moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
-            ram_waves, nvme_waves, &mut layer_pins, &mut seen, group,
+            ram_waves, nvme_waves, &mut layer_pins, &mut seen,
         );
         let mut cleanup_err: Option<Box<dyn std::error::Error>> = None;
         for buf in 0..2 {
@@ -2519,7 +2417,6 @@ impl<'a> ForwardCtx<'a> {
         chunk_rows: &[usize],
         chunk_tok_off: &[usize],
         total_rows: usize,
-        group: &mut GroupPrefillHost,
     ) -> EResult<()> {
         let lay = self.scratch.layout;
         let meta = self.store.header().layers[moe_idx].clone();
@@ -2626,34 +2523,30 @@ impl<'a> ForwardCtx<'a> {
             )
             .into());
         }
+        // Zero the per-token Q39.24 int64 accumulator once per MoE block on
+        // GPU, then scatter-add every wave's slot outputs with 64-bit atomics
+        // (order-invariant, zero D2H/CPU combine/H2D, no host sync).
+        self.gpu.zero_i64(
+            self.p(lay.group_moe_z_acc_i64),
+            total_rows * LATENT,
+        )?;
         for wave in &hot_waves {
             self.run_group_hot_wave(
-                moe_idx, w1_fmt, w1_weights, w2_weights, w2_scales, wave, group,
+                moe_idx, w1_fmt, w1_weights, w2_weights, w2_scales, wave,
             )?;
         }
         if !ram_waves.is_empty() || !nvme_waves.is_empty() {
             self.group_cold_waves(
                 moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
-                &ram_waves, &nvme_waves, group,
+                &ram_waves, &nvme_waves,
             )?;
         }
-        // Wait for all wave W2/D2H copies, combine in exact fixed rank order
-        // on host (matching moe_combine_slots_kernel), then upload the compact
-        // [total_rows, LATENT] F32 accumulator once for Phase 3.
-        self.gpu.compute.synchronize()?;
-        let t_comb = if self.prof.enabled {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        combine_group_slots(group, &rank_pos, total_rows)?;
-        if let Some(t) = t_comb {
-            self.prof.add(Phase::HostPrep, t.elapsed());
-        }
-        let len = total_rows * LATENT * 4;
-        let src = &group.z_comb.as_slice()[..len];
-        self.gpu
-            .h2d(self.p(lay.group_moe_z_acc), src, &self.gpu.compute)?;
+        // Convert the exact Q39.24 accumulator back to F32 once for Phase 3.
+        self.gpu.i64_to_f32_scale(
+            self.p(lay.group_moe_z_acc_i64),
+            self.p(lay.group_moe_z_acc),
+            total_rows * LATENT,
+        )?;
         Ok(())
     }
 
@@ -2665,12 +2558,11 @@ impl<'a> ForwardCtx<'a> {
     /// MTP prefill are performed by the Engine after all blocks finish.
     pub fn forward_main_group(
         &mut self,
-        group: &mut GroupPrefillHost,
         chunks: &[GroupChunkSpec],
         prompt_ids: &[u32],
     ) -> EResult<()> {
         let g_len = chunks.len();
-        if g_len < 2 || g_len > group.max_chunks {
+        if g_len < 2 || g_len > self.scratch.group_cap_chunks {
             return Err("forward_main_group chunk count out of range".into());
         }
         let mut rows_v = Vec::with_capacity(g_len);
@@ -2679,7 +2571,6 @@ impl<'a> ForwardCtx<'a> {
         for spec in chunks {
             if spec.rows == 0
                 || spec.rows > self.scratch.m_cap
-                || spec.rows > group.m_cap
                 || spec.start + spec.rows > prompt_ids.len()
             {
                 return Err("forward_main_group bad chunk spec".into());
@@ -2855,17 +2746,18 @@ impl<'a> ForwardCtx<'a> {
                     )?;
                     self.gpu
                         .clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
+                    let shared_dst =
+                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
                     self.int8_linear_opt(
                         moe.shared_w2.w,
                         moe.shared_w2.scale,
                         self.p(lay.moe_shared_h),
-                        self.p(lay.moe_shared_out),
+                        shared_dst,
                         rows,
                         DIM,
                         HIDDEN,
                         false,
                     )?;
-                    self.group_shared_download(group, c, rows)?;
                     if let Some(s) = d_start {
                         self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
                     }
@@ -2889,7 +2781,6 @@ impl<'a> ForwardCtx<'a> {
                     &rows_v,
                     &tok_off,
                     total_rows,
-                    group,
                 )?;
                 // Phase 3: per-chunk FFN finish + wide residual write.
                 for c in 0..g_len {
@@ -2898,7 +2789,6 @@ impl<'a> ForwardCtx<'a> {
                     let streams_c =
                         self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
                     self.imma_cache.set(None);
-                    self.group_shared_upload(group, c, rows)?;
                     let d_start = if self.prof.enabled {
                         self.timers.begin(&self.gpu.compute)
                     } else {
@@ -2925,12 +2815,14 @@ impl<'a> ForwardCtx<'a> {
                         false,
                     )?;
                     let conn = block.ffn_conn.unwrap().conn;
+                    let shared_src =
+                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
                     self.gpu.wide_write_f32(
                         streams_c,
                         conn.write,
                         conn.retention,
                         self.p(lay.moe_routed_out),
-                        self.p(lay.moe_shared_out),
+                        shared_src,
                         streams_c,
                         rows,
                         DIM,

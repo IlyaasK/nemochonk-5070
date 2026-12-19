@@ -1045,7 +1045,7 @@ impl Engine {
             }
             let m = chunk.min(n - start);
             self.gather_embed(&prompt_ids[start..start + m], self.scratch.p(lay.embed))?;
-            self.run_main_forward(m, start, false, LogitsMode::None)?;
+            self.run_main_forward(m, start, false, LogitsMode::None, n > chunk)?;
             self.main_pos = start + m;
             start += m;
         }
@@ -1081,6 +1081,7 @@ impl Engine {
         pos0: usize,
         save_snapshots: bool,
         logits_mode: LogitsMode,
+        prefill_q39_combine: bool,
     ) -> EResult<()> {
         {
             let mut ctx = ForwardCtx {
@@ -1114,6 +1115,7 @@ impl Engine {
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
+                prefill_q39_combine,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
@@ -1149,10 +1151,9 @@ impl Engine {
         specs: &[GroupChunkSpec],
         prompt_ids: &[u32],
     ) -> EResult<()> {
-        let group = self
-            .group_prefill
-            .as_mut()
-            .ok_or("grouped prefill host buffers not allocated")?;
+        if self.group_prefill.is_none() {
+            return Err("grouped prefill state not initialized".into());
+        }
         {
             let mut ctx = ForwardCtx {
                 gpu: &self.gpu,
@@ -1185,9 +1186,10 @@ impl Engine {
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
+                prefill_q39_combine: true,
                 imma_cache: std::cell::Cell::new(None),
             };
-            ctx.forward_main_group(group, specs, prompt_ids)?;
+            ctx.forward_main_group(specs, prompt_ids)?;
         }
         if self.prof.enabled {
             self.timers.flush(&self.gpu.compute, &mut self.prof)?;
@@ -1238,6 +1240,7 @@ impl Engine {
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
+                prefill_q39_combine: false,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.finalize_group_chunk(tok_off, rows, logits_mode)?;
@@ -1336,6 +1339,7 @@ impl Engine {
             graphs: &self.graphs,
             mtp_argmax_done: &mut self.mtp_argmax_done,
             imma_prefill: self.config.imma_prefill,
+            prefill_q39_combine: false,
             imma_cache: std::cell::Cell::new(None),
         };
         ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only)
@@ -1599,7 +1603,7 @@ impl Engine {
             } else {
                 LogitsMode::None
             };
-            self.run_main_forward(m, start, false, mode)?;
+            self.run_main_forward(m, start, false, mode, n > chunk)?;
             self.main_pos = start + m;
             if use_mtp && !is_last {
                 let mut toks = Vec::with_capacity(m);
@@ -1715,6 +1719,7 @@ impl Engine {
                         base_pos,
                         true,
                         LogitsMode::AllRows,
+                        false,
                     )?;
                     let t_verify = Instant::now();
                     let (r, next_tok) = if greedy {
@@ -1856,6 +1861,7 @@ impl Engine {
                         self.main_pos,
                         false,
                         LogitsMode::LastRow,
+                        false,
                     )?;
                     self.main_pos += 1;
                     let next = self.sample_logits_row(0, opts)?;
@@ -2225,6 +2231,38 @@ mod tests {
                 assert!((got[r * dim + d] - acc).abs() < 1e-6);
             }
         }
+        // Multi-chunk prefill Q39.24 combine must match the exact int64 sum.
+        let q39_dev = cuda::DeviceBuf::alloc(rows * dim * 4).unwrap();
+        gpu.combine_slots_q39(
+            slots_dev.ptr() as u64,
+            q39_dev.ptr() as u64,
+            rows,
+            dim,
+            topk,
+        )
+        .unwrap();
+        gpu.compute.synchronize().unwrap();
+        let mut q39_bytes = vec![0u8; rows * dim * 4];
+        q39_dev.copy_to_host(&mut q39_bytes).unwrap();
+        let q39: Vec<f32> = q39_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        for r in 0..rows {
+            for d in 0..dim {
+                let mut acc = 0i64;
+                for rank in 0..topk {
+                    let v = slots[(r * topk + rank) * dim + d];
+                    acc += (v * 16777216.0f32).round() as i64;
+                }
+                let expect = (acc as f32) * (1.0f32 / 16777216.0f32);
+                assert_eq!(
+                    q39[r * dim + d].to_bits(),
+                    expect.to_bits(),
+                    "combine_slots_q39 mismatch r={r} d={d}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2293,6 +2331,126 @@ mod tests {
     }
 
     #[test]
+    fn moe_scatter_add_slots_i64_kernel_matches_cpu_and_order_invariant() {
+        let gpu = Gpu::new().expect("gpu");
+        let num_slots = 101usize;
+        let tokens = 7usize;
+        let dim = 768usize;
+        let z: Vec<f32> = (0..num_slots * dim)
+            .map(|i| {
+                let a = ((i * 37 + 11) % 211) as f32 - 105.0;
+                let b = ((i / 17) % 13) as f32 * 0.03125;
+                a * 0.0113 + b
+            })
+            .collect();
+        let tok_ids: Vec<i32> = (0..num_slots)
+            .map(|s| {
+                if s % 23 == 21 {
+                    -1
+                } else {
+                    ((s * 7 + s / 3) % tokens) as i32
+                }
+            })
+            .collect();
+        let z_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(z.as_ptr().cast::<u8>(), z.len() * 4)
+        };
+        let t_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(tok_ids.as_ptr().cast::<u8>(), tok_ids.len() * 4)
+        };
+        let zd = cuda::DeviceBuf::alloc(z.len() * 4).unwrap();
+        zd.copy_from_host(z_bytes).unwrap();
+        let td = cuda::DeviceBuf::alloc(tok_ids.len() * 4).unwrap();
+        td.copy_from_host(t_bytes).unwrap();
+        // CPU reference: exact Q39.24 signed integer sum + scale for F32 view.
+        let q: Vec<i64> = z
+            .iter()
+            .map(|&v| (v * 16777216.0f32).round() as i64)
+            .collect();
+        let mut expect_i64 = vec![0i64; tokens * dim];
+        for s in 0..num_slots {
+            let t = tok_ids[s];
+            if t < 0 {
+                continue;
+            }
+            let t = t as usize;
+            for j in 0..dim {
+                expect_i64[t * dim + j] += q[s * dim + j];
+            }
+        }
+        let expect_f32: Vec<f32> = expect_i64
+            .iter()
+            .map(|&v| (v as f32) * (1.0f32 / 16777216.0f32))
+            .collect();
+
+        let run = |order: &[usize]| -> (Vec<u8>, Vec<u8>) {
+            let zord: Vec<f32> = order
+                .iter()
+                .flat_map(|&s| z[s * dim..(s + 1) * dim].iter().copied())
+                .collect();
+            let tord: Vec<i32> = order.iter().map(|&s| tok_ids[s]).collect();
+            let zod = cuda::DeviceBuf::alloc(zord.len() * 4).unwrap();
+            let tord_d = cuda::DeviceBuf::alloc(tord.len() * 4).unwrap();
+            zod.copy_from_host(unsafe {
+                std::slice::from_raw_parts(zord.as_ptr().cast::<u8>(), zord.len() * 4)
+            })
+            .unwrap();
+            tord_d
+                .copy_from_host(unsafe {
+                    std::slice::from_raw_parts(tord.as_ptr().cast::<u8>(), tord.len() * 4)
+                })
+                .unwrap();
+            let acc_i64 = cuda::DeviceBuf::alloc(tokens * dim * 8).unwrap();
+            let out_f32 = cuda::DeviceBuf::alloc(tokens * dim * 4).unwrap();
+            gpu.zero_i64(acc_i64.ptr() as u64, tokens * dim).unwrap();
+            gpu.scatter_add_slots_i64(
+                zod.ptr() as u64,
+                tord_d.ptr() as u64,
+                num_slots,
+                acc_i64.ptr() as u64,
+                dim,
+            )
+            .unwrap();
+            gpu.i64_to_f32_scale(
+                acc_i64.ptr() as u64,
+                out_f32.ptr() as u64,
+                tokens * dim,
+            )
+            .unwrap();
+            gpu.compute.synchronize().unwrap();
+            let mut raw = vec![0u8; tokens * dim * 8];
+            acc_i64.copy_to_host(&mut raw).unwrap();
+            let mut out = vec![0u8; tokens * dim * 4];
+            out_f32.copy_to_host(&mut out).unwrap();
+            (raw, out)
+        };
+        let forward: Vec<usize> = (0..num_slots).collect();
+        let (raw0, out0) = run(&forward);
+        let got_i64: Vec<i64> = raw0
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let got_f32: Vec<f32> = out0
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(got_i64, expect_i64, "i64 accumulator mismatch vs CPU");
+        let mut max_err = 0f32;
+        for i in 0..expect_f32.len() {
+            max_err = max_err.max((got_f32[i] - expect_f32[i]).abs());
+        }
+        assert!(max_err < 1e-6, "i64 scaled F32 max abs error {max_err}");
+        // Reversed and permuted slot orders must be BIT-IDENTICAL.
+        let reversed: Vec<usize> = (0..num_slots).rev().collect();
+        let permuted: Vec<usize> = (0..num_slots).map(|i| (i * 37 + 13) % num_slots).collect();
+        for (name, order) in [("reversed", &reversed), ("permuted", &permuted)] {
+            let (raw, out) = run(order);
+            assert_eq!(raw, raw0, "i64 accumulator not bit-identical under {name} slot order");
+            assert_eq!(out, out0, "F32 output not bit-identical under {name} slot order");
+        }
+    }
+
+    #[test]
     fn layer_major_group_prefill_parity_with_mtp() {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
@@ -2354,8 +2512,8 @@ mod tests {
                 assert!(g1.used_mtp);
             }
             assert!(
-                max_diff < 0.05,
-                "layer-major prefill logit diff {max_diff} >= 0.05 (mtp={mtp_on})"
+                max_diff < 1e-3,
+                "layer-major prefill logit diff {max_diff} >= 1e-3 (mtp={mtp_on})"
             );
         }
         let _ = std::fs::remove_file(&profile);
@@ -2471,8 +2629,53 @@ mod tests {
         for i in 0..VOCAB {
             max_diff = max_diff.max((l1[i] - l2[i]).abs());
         }
-        assert!(max_diff < 0.05, "small group prefill logit diff {max_diff}");
+        println!("SMALL_GROUP_PARITY max_logit_diff={max_diff:.6}");
+        assert!(max_diff < 1e-3, "small group prefill logit diff {max_diff}");
+        // Release the first engine's VRAM/RAM before constructing the alt
+        // cache-budget engine.
+        let g2_tokens = g2.tokens.clone();
+        drop(eng);
+        // Cache-invariance: identical G=2 prefill on a fresh engine with a
+        // different RAM budget and VRAM budget (ctx changes KV/scratch/hot
+        // slots and wave tiering) must be bit-identical.
+        let profile2 = dir.join(format!("engine_test_hot2_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&profile2);
+        let config2 = EngineConfig {
+            model_dir: PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR),
+            ram_gb: 6.0,
+            ctx: 8192,
+            mtp: false,
+            chunk_size: 16,
+            profile_path: Some(profile2.clone()),
+            prefill_group_chunks: 2,
+            pld: false,
+            ..EngineConfig::default()
+        };
+        let mut eng2 = Engine::new(config2).expect("engine2 init");
+        eng2.capture_prefill_logits = true;
+        let g2b = eng2
+            .generate_stream(&prompt, &opts, &mut sink)
+            .expect("layer-major alt cache budget");
+        let l2b = eng2.last_prefill_logits.clone();
+        assert_eq!(g2_tokens, g2b.tokens);
+        assert_eq!(l2.len(), l2b.len());
+        let mut max_diff_cache = 0f32;
+        let mut bit_equal = true;
+        for i in 0..VOCAB {
+            max_diff_cache = max_diff_cache.max((l2[i] - l2b[i]).abs());
+            if l2[i].to_bits() != l2b[i].to_bits() {
+                bit_equal = false;
+            }
+        }
+        println!(
+            "SMALL_GROUP_CACHE_INVARIANCE max_logit_diff={max_diff_cache:.6} bit_equal={bit_equal}"
+        );
+        assert!(
+            bit_equal,
+            "G=2 prefill logits not bit-identical across cache budgets (max_diff {max_diff_cache})"
+        );
         let _ = std::fs::remove_file(&profile);
+        let _ = std::fs::remove_file(&profile2);
     }
 
     #[test]

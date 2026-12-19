@@ -77,6 +77,8 @@ pub struct ScratchLayout {
     pub group_streams: u64,    // [group_tokens,3,3072] f32 wide-residual streams
     pub group_moe_x_rot: u64,  // [group_tokens,768] f32 rotated (AbsVQ) / bf16 unrotated (MXFP4)
     pub group_moe_z_acc: u64,  // [group_tokens,768] f32 union-pass accumulator
+    pub group_moe_z_acc_i64: u64, // [group_tokens,768] i64 Q39.24 deterministic union accumulator (0 if G<=1)
+    pub group_shared_out: u64, // [group_tokens,3072] bf16 shared-FFN output kept on GPU (0 if G<=1)
     pub moe_h_rot: u64,        // [M,10,4096] bf16 prefill W1 output (F32 decode fits first 2.6 MiB)
     pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
@@ -180,6 +182,9 @@ impl ScratchLayout {
         let group_streams = b.a(group_tokens * 3 * DIM * 4);
         let group_moe_x_rot = b.a(group_tokens * LATENT * 4);
         let group_moe_z_acc = b.a(group_tokens * LATENT * 4);
+        // Q39.24 fixed-point accumulator: 100% wave-order-invariant on GPU.
+        let group_moe_z_acc_i64 = b.a(group_tokens * LATENT * 8);
+        let group_shared_out = b.a(group_tokens * DIM * 2);
         // BF16 h_slots for batched prefill W1/W2 saves 40 MiB at m=512.
         // Decode/small-batch F32 h_rot uses the same base (rows*10*4096*4 <=
         // m*10*4096*2 for all rows <= m/2; decode rows <= 8, hybrid <= legacy).
@@ -266,6 +271,8 @@ impl ScratchLayout {
             group_streams,
             group_moe_x_rot,
             group_moe_z_acc,
+            group_moe_z_acc_i64,
+            group_shared_out,
             moe_h_rot,
             moe_h_cold,
             moe_cpu_out,

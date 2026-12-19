@@ -1597,6 +1597,28 @@ impl Gpu {
         )
     }
 
+    /// Q39.24 fixed-point combine used by multi-chunk chunk-major prefill so
+    /// its output matches the grouped prefill i64 accumulator bit-for-bit.
+    pub fn combine_slots_q39(
+        &self,
+        slots: u64,
+        out: u64,
+        rows: usize,
+        dim: usize,
+        topk: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(slots).p(out).i(rows as i32).i(dim as i32).i(topk as i32);
+        self.go(
+            &self.m_ops,
+            "moe_combine_slots_q39_kernel",
+            (ceil_div(rows * dim, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     /// Layer-major grouped prefill scatter-add of compact per-wave MoE slots
     /// into the per-token F32 accumulator. Race-free via F32 atomicAdd.
     pub fn scatter_add_slots(
@@ -1619,6 +1641,65 @@ impl Gpu {
             &self.m_ops,
             "moe_scatter_add_slots_kernel",
             (1, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Zero `n` 64-bit values on the compute stream (via zero_f32_kernel,
+    /// whose 0.0f bit pattern is all-zero bytes).
+    pub fn zero_i64(&self, x: u64, n: usize) -> EResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.zero_f32(x, n * 2)
+    }
+
+    /// Deterministic Q39.24 fixed-point scatter-add of per-wave MoE slots
+    /// into a per-token int64 accumulator. 64-bit two's-complement atomicAdd
+    /// mod 2^64 is associative/commutative, so the sum is bit-identical for
+    /// any slot/wave order.
+    pub fn scatter_add_slots_i64(
+        &self,
+        z_slots: u64,
+        tok_ids: u64,
+        num_slots: usize,
+        z_acc_i64: u64,
+        dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        if dim == 0 || dim > 4096 {
+            return Err("scatter_add_slots_i64: invalid dim".into());
+        }
+        let mut a = Args::new();
+        a.p(z_slots)
+            .p(tok_ids)
+            .i(num_slots as i32)
+            .p(z_acc_i64)
+            .i(dim as i32);
+        self.go(
+            &self.m_ops,
+            "moe_scatter_add_slots_i64_kernel",
+            (num_slots as u32, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn i64_to_f32_scale(&self, src_i64: u64, dst_f32: u64, n: usize) -> EResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(src_i64).p(dst_f32).i(n as i32);
+        self.go(
+            &self.m_ops,
+            "i64_to_f32_scale_kernel",
+            (ceil_div(n, 256), 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,
