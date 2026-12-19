@@ -961,7 +961,7 @@ __device__ __forceinline__ void stage_down(const Input* h, const int (&slot)[Til
         const Input* p = h + (size_t)slot[i] * 4096 + c * 256 + lane * 8;
         uint4* dst = &stage[i * 8 + warp][stage_col(warp, lane)];
         if constexpr (sizeof(Input) == 2) {
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+            asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
                          :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(p) : "memory");
         } else {
             float4 a, b;

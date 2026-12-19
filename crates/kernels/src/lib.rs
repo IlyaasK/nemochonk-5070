@@ -1169,7 +1169,7 @@ impl Kernels {
         self.run(
             &self.m_moe,
             name,
-            (16, batch.num_groups as u32, 1),
+            (16, batch.num_groups as u32, if batch.num_groups <= 16 { 2 } else { 1 }),
             (512, 1, 1),
             &mut a,
         )
@@ -1206,7 +1206,7 @@ impl Kernels {
         self.run(
             &self.m_moe,
             "moe_w2_absvq8d16_batched_slots_kernel",
-            (6, batch.num_groups as u32, 1),
+            (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &mut a,
         )
@@ -1243,7 +1243,7 @@ impl Kernels {
         self.run(
             &self.m_moe,
             "moe_w2_absvq8d16_batched_slots_bf16_kernel",
-            (6, batch.num_groups as u32, 1),
+            (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &mut a,
         )
