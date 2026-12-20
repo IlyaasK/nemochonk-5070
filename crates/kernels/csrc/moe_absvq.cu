@@ -118,21 +118,26 @@ __device__ __forceinline__ float moe_round_bf16(float x) {
     return bf16_to_f32_dev(b);
 }
 
+__device__ __forceinline__ float moe_clamp(float x) {
+    return 16.f * fast_tanh(fminf(fmaxf(x / 16.f, -10.f), 10.f));
+}
+
 // Same two rounding points as clamped_relu2_dev, using native BF16 conversion.
 __device__ __forceinline__ float moe_activate(float x) {
-    float t = fminf(fmaxf(x / 16.f, -10.f), 10.f);
-    float r = fmaxf(moe_round_bf16(16.f * fast_tanh(t)), 0.f);
+    float r = fmaxf(moe_round_bf16(moe_clamp(x)), 0.f);
     return moe_round_bf16(r * r);
 }
 
 __device__ __forceinline__ float hadamard_step(float x, int mask) {
     float other = __shfl_xor_sync(0xffffffffu, x, mask);
-    return (threadIdx.x & mask) ? other - x : x + other;
+    unsigned sign = (threadIdx.x & mask) << (32 - __ffs(mask));
+    return fmaf(__uint_as_float(0x3f800000u | sign), x, other);
 }
 
 // Run the nonlinearity once per thread. After strides 1..16, transpose
 // eight groups of 32 into 32 groups of eight for the remaining strides.
-__device__ __forceinline__ void w1_finish(float* dots, float* out) {
+template<class Out>
+__device__ __forceinline__ void w1_finish(float* dots, Out* out) {
     __shared__ float tmp[8][36];
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     __syncwarp();
@@ -145,7 +150,16 @@ __device__ __forceinline__ void w1_finish(float* dots, float* out) {
     x = tmp[hi][lo];
     #pragma unroll
     for (int d = 1; d < 8; d *= 2) x = hadamard_step(x, d);
-    out[hi * 32 + lo] = x * 0.0625f;
+    x *= 0.0625f;
+    if constexpr (sizeof(Out) == 2) {
+        // Top-10 W2 rounds h to FP16 before its first product. Round here
+        // once per element instead of repeating the conversion in 96 CTAs.
+        uint16_t h;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+        out[hi * 32 + lo] = h;
+    } else {
+        out[hi * 32 + lo] = x;
+    }
 }
 
 __device__ __forceinline__ float dot4(float4 w, float4 x) {
@@ -203,10 +217,15 @@ __device__ __forceinline__ uint2 vq_halves(const uint8_t* p) {
     return make_uint2(pos, neg);
 }
 
+template<bool Delta = false>
 __device__ __forceinline__ uint2 vq_signed_digits(uint2 entry, unsigned signs) {
     // Spread four sign bits to the byte MSBs and sign-extend each byte.
     unsigned mask;
     asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(signs * 0x10204080u));
+    // The DP4A table stores pos XOR neg: its low bits already encode parity.
+    // IMMA uses pos/neg directly to keep its much larger tiles in registers.
+    if constexpr (Delta)
+        return make_uint2(entry.x ^ (entry.y & mask), (entry.y << 7) & 0x80808080u);
     return make_uint2((entry.x & ~mask) | (entry.y & mask),
                       ((entry.x ^ entry.y) << 7) & 0x80808080u);
 }
@@ -231,7 +250,7 @@ __device__ __forceinline__ uint2 vq_quantize(float4 x, float inv) {
 }
 
 __device__ __forceinline__ int vq_dot8(uint2 a, uint2 b, unsigned signs, uint2 x, uint2 y) {
-    uint2 w = vq_signed_digits(a, signs & 15), v = vq_signed_digits(b, signs >> 4);
+    uint2 w = vq_signed_digits<true>(a, signs & 15), v = vq_signed_digits<true>(b, signs >> 4);
     int high = __dp4a((int)w.x, (int)x.x, __dp4a((int)v.x, (int)y.x, 0));
     int low = __dp4a((int)w.x, (int)x.y, __dp4a((int)v.x, (int)y.y, 0));
     low = __dp4a((int)w.y, (int)x.x, __dp4a((int)v.y, (int)y.x, low));
@@ -239,9 +258,9 @@ __device__ __forceinline__ int vq_dot8(uint2 a, uint2 b, unsigned signs, uint2 x
     return high * 512 + low * 2 + (rem >> 7);
 }
 
-template<int D, bool Stage = false>
+template<int D, bool Stage = false, class Out>
 __device__ __forceinline__ void w1_vq_decode(const float* z_rot, const uint8_t* record,
-                                             const uint8_t* cb, float* out, int chunk) {
+                                             const uint8_t* cb, Out* out, int chunk) {
     constexpr int Stride = D == 4 ? 96 : 64;
     __shared__ __align__(16) uint2 table[256][D / 4];
     __shared__ float scale[256][3], dots[256];
@@ -276,7 +295,10 @@ __device__ __forceinline__ void w1_vq_decode(const float* z_rot, const uint8_t* 
     #pragma unroll
     for (int c = 0; c < 3; ++c) scale[tid][c] = half_scale(scales + c * 2) * norm[c];
     #pragma unroll
-    for (int j = 0; j < D / 4; ++j) table[tid][j] = vq_halves(cb + tid * D + j * 4);
+    for (int j = 0; j < D / 4; ++j) {
+        uint2 d = vq_halves(cb + tid * D + j * 4);
+        table[tid][j] = make_uint2(d.x, d.x ^ d.y);
+    }
     if constexpr (Stage) asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
 
@@ -343,23 +365,33 @@ __device__ __forceinline__ float2 decode_pair(uint32_t byte) {
     return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
 }
 
+__device__ __forceinline__ uint32_t load_weight_word(const void* p) {
+    uint32_t v;
+    asm("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+template<bool Stream = false, class Out>
 __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict__ z_bf16,
                                                      const uint8_t* __restrict__ record,
-                                                     float* __restrict__ out,
+                                                     Out* __restrict__ out,
                                                      int chunk) {
     __shared__ float dots[256];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     // All 24 UE8M0 bytes per output row, in three coalesced passes.
     __shared__ uint2 sm_scales[256 * 3];
     const uint2* src = reinterpret_cast<const uint2*>(record + 4096 * 384) + chunk * 768;
-    float z[3][8];
+    uint32_t z[3][4];
     #pragma unroll
     for (int c = 0; c < 3; ++c) {
         int i = c * 256 + threadIdx.x;
-        sm_scales[i] = src[i];
+        uint2 v;
+        asm("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+            : "=r"(v.x), "=r"(v.y) : "l"(src + i));
+        sm_scales[i] = v;
         const uint16_t* p = z_bf16 + c * 256 + lane * 8;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) z[c][j] = bf16_to_f32_dev(p[j]);
+        for (int j = 0; j < 4; ++j) z[c][j] = reinterpret_cast<const uint32_t*>(p)[j];
     }
     __syncthreads();
 
@@ -371,16 +403,26 @@ __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict_
         float acc = 0;
         #pragma unroll
         for (int c = 0; c < 3; ++c) {
+            const uint8_t* p = record + row * 384 + c * 128 + lane * 4;
             uint32_t bits;
-            asm("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(bits)
-                : "l"(record + row * 384 + c * 128 + lane * 4));
+            if constexpr (Stream)
+                asm("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(bits) : "l"(p));
+            else
+                bits = load_weight_word(p);
             float scale = e8m0_to_f32_dev(scales[c * 8 + lane / 4]);
+            // E2M1 is exactly representable in BF16. FHFMA keeps both FP32
+            // accumulation chains and applies the UE8M0 scale only at the end.
+            uint32_t w[4];
+            asm("{ .reg .b8 a,b,c,d; mov.b32 {a,b,c,d}, %4; "
+                "cvt.rn.bf16x2.e2m1x2 %0, a; cvt.rn.bf16x2.e2m1x2 %1, b; "
+                "cvt.rn.bf16x2.e2m1x2 %2, c; cvt.rn.bf16x2.e2m1x2 %3, d; }"
+                : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "r"(bits));
             float even = 0, odd = 0;
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                float2 w = decode_pair(bits >> (8 * b));
-                even = fmaf(w.x, z[c][b * 2], even);
-                odd = fmaf(w.y, z[c][b * 2 + 1], odd);
+                asm("{ .reg .b16 a,b,x,y; mov.b32 {a,b}, %2; mov.b32 {x,y}, %3; "
+                    "fma.rn.f32.bf16 %0, a, x, %0; fma.rn.f32.bf16 %1, b, y, %1; }"
+                    : "+f"(even), "+f"(odd) : "r"(w[b]), "r"(z[c][b]));
             }
             acc = fmaf(even + odd, scale, acc);
         }
@@ -406,7 +448,11 @@ extern "C" __global__ void moe_w1_mxfp4_multi_kernel(const uint16_t* __restrict_
     const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[(size_t)token * E + slot];
     const uint16_t* z = z_bf16 + (size_t)token * 768;
     float* o = out + ((size_t)token * E + slot) * 4096;
-    w1_mxfp4_chunk_block(z, record, o, blockIdx.x);
+    // Large rectangular waves can stream more than GB205's 48 MiB L2.
+    // Keep short and potentially duplicate-heavy routed waves cacheable.
+    constexpr int Cached = (48 << 20) / (4096 * (384 + 24));
+    if (M * E > Cached) w1_mxfp4_chunk_block<true>(z, record, o, blockIdx.x);
+    else w1_mxfp4_chunk_block(z, record, o, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +479,39 @@ extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_multi_ker
     const float* z = z_rot + (size_t)token * 768;
     float* o = out + ((size_t)token * E + slot) * 4096;
     w1_vq_decode<8>(z, record, cb8d256, o, blockIdx.x);
+}
+
+// ---------------------------------------------------------------------------
+// Small decode blocks pass this packet by value (engine::ops::DecodeRoutes).
+// W1 can issue slots by readiness. W2 always sees contiguous token/rank order.
+struct DecodeRoutes {
+    uint64_t records[8 * 10];
+    float weights[8 * 10];
+    uint8_t order[8 * 10];
+};
+
+extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq4d256_routed_kernel(
+    const float* z, const uint8_t* cb, uint16_t* h, int first,
+    const __grid_constant__ DecodeRoutes routes) {
+    int slot = routes.order[first + blockIdx.y];
+    const uint8_t* record = reinterpret_cast<const uint8_t*>(routes.records[slot]);
+    w1_vq_decode<4>(z + slot / 10 * 768, record, cb, h + slot * 4096, blockIdx.x);
+}
+
+extern "C" __global__ void moe_w1_mxfp4_routed_kernel(
+    const uint16_t* z, uint16_t* h, int first, const __grid_constant__ DecodeRoutes routes) {
+    int slot = routes.order[first + blockIdx.y];
+    const uint8_t* record = reinterpret_cast<const uint8_t*>(routes.records[slot]);
+    w1_mxfp4_chunk_block(z + slot / 10 * 768, record, h + slot * 4096, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_mtp_kernel(
+    const float* z, const int* ids, const uint8_t* base, int stride, const uint8_t* cb,
+    uint16_t* h, uint64_t* records) {
+    int slot = blockIdx.z * 10 + blockIdx.y;
+    const uint8_t* record = base + ids[slot] * stride;
+    if (!blockIdx.x && !threadIdx.x) records[slot] = reinterpret_cast<uint64_t>(record);
+    w1_vq_decode<8>(z + blockIdx.z * 768, record, cb, h + slot * 4096, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -497,18 +576,27 @@ __device__ __forceinline__ float half_dot8(const uint2 (&table)[2][16], unsigned
     return lo + hi;
 }
 
-template<bool MULTI, bool Top10 = false>
+template<bool MULTI, bool Top10 = false, class Input = float>
 __device__ __forceinline__ void w2_block(
-    const float* h, const uint8_t* record, float weight,
+    const Input* h, const uint8_t* record, float weight,
     const uint64_t* h_addrs, const uint64_t* record_addrs, const float* weights,
     int E, int w2_weight_off, int w2_scale_off, const uint8_t* cb8d16,
     float* z_out, bool add_existing) {
+    constexpr bool Packed = sizeof(Input) == 2;
+    static_assert(!Packed || Top10);
     int tid = threadIdx.x;
     int lane = tid & 31, warp = tid >> 5;
     int c = tid / 16, pair = tid % 16;
     int first_row = blockIdx.x * 8;
     // 16 uint2 entries span exactly 32 banks. Repeated indices broadcast.
     __shared__ uint2 table[2][16];
+    if constexpr (Top10) {
+        // Issue this warp's first record read while building the centroid LUT.
+        int first = (warp + blockIdx.x) % 10;
+        auto p = reinterpret_cast<const uint8_t*>(record_addrs[first]);
+        asm volatile("prefetch.global.L2 [%0];" ::
+                     "l"(p + w2_weight_off + first_row * 768 + c * 48 + pair));
+    }
     if (tid < 32) {
         const uint8_t* p = cb8d16 + tid * 4;
         if constexpr (Top10) {
@@ -526,31 +614,38 @@ __device__ __forceinline__ void w2_block(
     constexpr int Unroll = Top10 ? 10 : 5;
     #pragma unroll Unroll
     for (int i = 0; i < (Top10 ? 10 : E); ++i) {
+        // Preserve the staggered record order for every K partition.
+        int e = Top10 ? (i + warp + blockIdx.x) % 10 : i;
         if constexpr (MULTI) {
-            // Stagger independent K partitions across records, preserving one
-            // writer per output row and a fixed reduction order.
-            int e = Top10 ? (i + warp + blockIdx.x) % 10 : i;
-            record = (const uint8_t*)(uintptr_t)record_addrs[e];
-            h = (const float*)(uintptr_t)h_addrs[e];
+            record = reinterpret_cast<const uint8_t*>(record_addrs[e]);
+            if constexpr (!Packed) h = reinterpret_cast<const float*>(h_addrs[e]);
             weight = weights[e];
         }
         float4 x0, x1, x2, x3;
-        load_eight(h + tid * 16, x0, x1);
-        load_eight(h + tid * 16 + 8, x2, x3);
         uint2 z0, z1, z2, z3;
-        if constexpr (Top10) {
-            z0 = half_four(x0);
-            z1 = half_four(x1);
-            z2 = half_four(x2);
-            z3 = half_four(x3);
+        if constexpr (Packed) {
+            asm("ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                : "=r"(z0.x), "=r"(z0.y), "=r"(z1.x), "=r"(z1.y),
+                  "=r"(z2.x), "=r"(z2.y), "=r"(z3.x), "=r"(z3.y)
+                : "l"(h + e * 4096 + tid * 16));
+        } else {
+            load_eight(h + tid * 16, x0, x1);
+            load_eight(h + tid * 16 + 8, x2, x3);
+            if constexpr (Top10) {
+                z0 = half_four(x0);
+                z1 = half_four(x1);
+                z2 = half_four(x2);
+                z3 = half_four(x3);
+            }
         }
         const uint8_t* w = record + w2_weight_off + first_row * 768 + c * 48;
         const uint8_t* scales = record + w2_scale_off + first_row * 32 + c * 2;
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const uint8_t* chunk = w + r * 768;
-            unsigned codes = __ldg(chunk + pair);
-            unsigned signs = __ldg(reinterpret_cast<const uint16_t*>(chunk + 16) + pair);
+            unsigned codes, signs;
+            asm("ld.global.nc.L2::256B.u8 %0, [%1];" : "=r"(codes) : "l"(chunk + pair));
+            asm("ld.global.nc.L2::256B.u16 %0, [%1];" : "=r"(signs) : "l"(chunk + 16 + pair * 2));
             float a, b;
             if constexpr (Top10) {
                 a = half_dot8(table, codes & 15, signs & 255, z0, z1);
@@ -601,12 +696,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_accum_mult
     float* __restrict__ z_out,
     int add_existing) {
     if (E == 10) {
-        w2_block<true, true>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, 10,
-                             w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
+        w2_block<true, true, float>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, 10,
+                                    w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
     } else {
-        w2_block<true>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, E,
-                       w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
+        w2_block<true, false, float>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, E,
+                                     w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_routed_kernel(
+    const uint16_t* h, int wo, int so, const uint8_t* cb, float* out,
+    const __grid_constant__ DecodeRoutes routes) {
+    int first = blockIdx.y * 10;
+    w2_block<true, true>(h + first * 4096, nullptr, 0, nullptr, routes.records + first,
+                         routes.weights + first, 10, wo, so, cb, out + blockIdx.y * 768, false);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_mtp_kernel(
+    const uint16_t* h, const uint64_t* records, const float* weights, int wo, int so,
+    const uint8_t* cb, float* out) {
+    int first = blockIdx.y * 10;
+    w2_block<true, true>(h + first * 4096, nullptr, 0, nullptr, records + first,
+                         weights + first, 10, wo, so, cb, out + blockIdx.y * 768, false);
 }
 
 __device__ __forceinline__ float warp_max_xor(float v) {
@@ -879,8 +990,9 @@ __device__ __forceinline__ void down_chunk(
         int index = (row + r * 8) * Chunks + c;
         const uint8_t* w = bytes + index * Stride;
         sc[r] = half_scale(scales + index * 2);
-        signs[r] = reinterpret_cast<const uint2*>(w + 16)[pair];
-        codes[r] = reinterpret_cast<const uint32_t*>(w)[pair];
+        codes[r] = load_weight_word(w + pair * 4);
+        asm("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+            : "=r"(signs[r].x), "=r"(signs[r].y) : "l"(w + 16 + pair * 8));
     }
     float partial[Tiles][4] = {};
     #pragma unroll
@@ -1023,35 +1135,48 @@ __device__ __forceinline__ void down_batch(
     }
 }
 
-// Reuse the input tile for the 16-warp to 16-token transpose. The XOR
-// distributes both the quad stores and stride-eight butterfly loads.
-__device__ __forceinline__ int dot_col(int row) {
-    return row ^ (row >> 5);
+// Pack adjacent token columns of one MMA fragment. The two rounding
+// points (before and after squaring) are identical to moe_activate.
+__device__ __forceinline__ uint32_t activate_pair(float a, float b) {
+    uint32_t v;
+    asm("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(v) : "f"(moe_clamp(b)), "f"(moe_clamp(a)));
+    asm("mul.rn.bf16x2 %0, %0, %0;" : "+r"(v));
+    return v;
 }
 
 template<int Tiles, class Output>
 __device__ __forceinline__ void finish_w1(
     float (&acc)[Tiles][4], uint4 (*stage)[32], const int* slots, int count, Output* out) {
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int row = warp * 16 + lane / 4;
-    auto dots = reinterpret_cast<float (*)[264]>(stage);
+    // The last MMA barrier releases stage. Each transposed 8x8 matrix
+    // gives one contiguous 16-byte vector per token for the warp FWHT.
     #pragma unroll
     for (int i = 0; i < Tiles; i += 2) {
-        __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < (Tiles == 1 ? 1 : 2); ++k) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                dots[k * 8 + 2 * (lane % 4) + j % 2][dot_col(row + 8 * (j / 2))] =
-                    moe_activate(acc[i + k][j]);
+        int token = i * 8 + (lane & 7) + (Tiles == 1 ? 0 : (lane >> 4) * 8);
+        int vec = (2 * warp + ((lane >> 3) & 1)) ^ (lane & 7);
+        unsigned address = __cvta_generic_to_shared(&stage[token][vec]);
+        uint32_t a = activate_pair(acc[i][0], acc[i][1]);
+        uint32_t b = activate_pair(acc[i][2], acc[i][3]);
+        if constexpr (Tiles == 1) {
+            asm volatile("stmatrix.sync.aligned.m8n8.x2.trans.shared.b16 [%0], {%1,%2};"
+                         :: "r"(address), "r"(a), "r"(b) : "memory");
+        } else {
+            uint32_t c = activate_pair(acc[i + 1][0], acc[i + 1][1]);
+            uint32_t d = activate_pair(acc[i + 1][2], acc[i + 1][3]);
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};"
+                         :: "r"(address), "r"(a), "r"(b), "r"(c), "r"(d) : "memory");
         }
-        __syncthreads();
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < Tiles; i += 2) {
         int t = i * 8 + warp;
+        // Keep every warp converged through the shuffles, including tails.
+        uint4 words = stage[Tiles == 1 ? (t & 7) : t][lane ^ (warp & 7)];
+        float4 lo = unpack_four(words.x, words.y), hi = unpack_four(words.z, words.w);
+        float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        warp_fwht_256(v, lane);
         if (t < count) {
-            float v[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) v[j] = dots[warp][dot_col(lane * 8 + j)];
-            warp_fwht_256(v, lane);
             Output* dst = out + (size_t)slots[t] * 4096 + blockIdx.x * 256 + lane * 8;
             if constexpr (sizeof(Output) == 2) {
                 *reinterpret_cast<uint4*>(dst) = make_uint4(round_pair(v[0], v[1]), round_pair(v[2], v[3]),
@@ -1081,12 +1206,21 @@ __device__ __forceinline__ void up_panel(
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 256 + warp * 16 + q;
     __shared__ float norm[32], correction[32];
+    // Stage each output index once, ahead of the K loop. Only the largest
+    // panel has two input indices per warp worth caching across all three K.
+    __shared__ int dest[32], input_id[32];
+    if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
+    if constexpr (Tiles == 4) {
+        if (threadIdx.x < 32) input_id[threadIdx.x] = ids[min(int(threadIdx.x), count - 1)];
+        __syncthreads();
+    }
     float acc[Tiles][4] = {};
     #pragma unroll 1
     for (int c = 0; c < 3; ++c) {
         #pragma unroll
         for (int t = warp; t < Tiles * 8; t += 16) {
-            const Input* p = x + (size_t)ids[min(t, count - 1)] * 768 + c * 256 + lane * 8;
+            int id = Tiles == 4 ? input_id[t] : ids[min(t, count - 1)];
+            const Input* p = x + (size_t)id * 768 + c * 256 + lane * 8;
             float4 a, b;
             if constexpr (sizeof(Input) == 2) {
                 uint4 v = *reinterpret_cast<const uint4*>(p);
@@ -1156,7 +1290,7 @@ __device__ __forceinline__ void up_panel(
         }
         __syncthreads();
     }
-    finish_w1(acc, stage, slots, count, out);
+    finish_w1(acc, stage, dest, count, out);
 }
 
 template<class Input, class Output>
@@ -1166,8 +1300,7 @@ __device__ __forceinline__ void up_batch(
     int g = blockIdx.y;
     if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
     __shared__ uint2 table[256];
-    // 32 activation rows, or 16 padded rows of 264 floats in finish_w1.
-    __shared__ uint4 stage[33][32];
+    __shared__ uint4 stage[32][32];
     if (threadIdx.x < 256) table[threadIdx.x] = vq_halves(batched_cb4d + threadIdx.x * 4);
     const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
     for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
@@ -1273,6 +1406,8 @@ template<int Tiles, class Output>
 __device__ __forceinline__ void mx_panel(
     const uint16_t* z, const int* ids, const int* slots, const uint8_t* bytes,
     const uint8_t* scales, uint4 (*stage)[32], uint32_t (*bs)[8], int count, Output* out) {
+    __shared__ int dest[64];
+    if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 256 + warp * 16 + q;
@@ -1294,7 +1429,8 @@ __device__ __forceinline__ void mx_panel(
         for (int k = 0; k < 4; ++k) {
             int col = c * 32 + k * 8 + pair;
             const uint32_t* w = reinterpret_cast<const uint32_t*>(bytes) + row * 96 + col;
-            uint32_t a[4] = {w[0], w[8 * 96], w[4], w[8 * 96 + 4]};
+            uint32_t a[4] = {load_weight_word(w), load_weight_word(w + 8 * 96),
+                             load_weight_word(w + 4), load_weight_word(w + 8 * 96 + 4)};
             uint32_t as = (k < 2 ? sa.x : sa.y) >> (16 * (k % 2));
             #pragma unroll
             for (int i = 0; i < Tiles; ++i) {
@@ -1310,7 +1446,7 @@ __device__ __forceinline__ void mx_panel(
         }
         __syncthreads();
     }
-    finish_w1(acc, stage, slots, count, out);
+    finish_w1(acc, stage, dest, count, out);
 }
 
 template<class Output>

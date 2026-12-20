@@ -2862,18 +2862,126 @@ mod tests {
         assert_eq!(got, data);
     }
 
+    fn upload<T: Copy>(data: &[T]) -> EResult<cuda::DeviceBuf> {
+        let bytes = std::mem::size_of_val(data);
+        let d = cuda::DeviceBuf::alloc(bytes)?;
+        d.copy_from_host(unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), bytes) })?;
+        Ok(d)
+    }
+
+    #[test]
+    fn moe_routed_and_mtp_match_ranked_multi_bits() -> EResult<()> {
+        use crate::ops::{DecodeRoutes, DECODE_ROWS};
+        use crate::scratch::{HIDDEN, LATENT, TOPK};
+        use nemochonk_model::codebooks::{f32_to_bf16_bits, f32_to_f16_bits};
+        use nemochonk_model::safetensors::Checkpoint;
+
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let ckpt = Checkpoint::open(nemochonk_model::DEFAULT_CHECKPOINT_DIR)?;
+        let inputs: Vec<_> = (0..DECODE_ROWS * LATENT)
+            .map(|i| f32_to_bf16_bits(((31 * i % 151) as f32 - 75.) / 128.))
+            .collect();
+        let z = upload(&inputs)?;
+        let rotated = cuda::DeviceBuf::alloc(inputs.len() * 4)?;
+        gpu.fwht_256_vec(z.ptr(), rotated.ptr(), DECODE_ROWS, LATENT)?;
+
+        for (prefix, mx, mtp) in [
+            ("layers.5.experts", false, false),
+            ("layers.23.experts", true, false),
+            ("mtp_layers.0.experts", false, true),
+        ] {
+            // Repack 11 real experts in one contiguous table. Each token
+            // selects ten different records, with repeats across tokens.
+            let parts = ["w1.weight", "w1.scale", "w2.weight", "w2.scale"]
+                .map(|name| ckpt.tensor(&format!("{prefix}.{name}")).unwrap().data);
+            let sizes = parts.map(|p| p.len() / 512);
+            let wo = sizes[0] + sizes[1];
+            let so = wo + sizes[2];
+            let stride = so + sizes[3];
+            if mtp {
+                assert_eq!(stride, MTP_RECORD_SIZE);
+            }
+            let mut records = Vec::with_capacity(stride * 11);
+            for expert in 0..11 {
+                for (part, len) in parts.iter().zip(sizes) {
+                    records.extend_from_slice(&part[expert * len..(expert + 1) * len]);
+                }
+            }
+            let base = upload(&records)?;
+            for rows in [1, 4, DECODE_ROWS] {
+                let n = rows * TOPK;
+                let ids: Vec<_> = (0..n).map(|i| ((i * 3 + i / TOPK * 2) % 11) as i32).collect();
+                let weights: Vec<_> = (0..n).map(|i| (1 + (7 * i) % 19) as f32 / 64.).collect();
+                let mut routes = DecodeRoutes::new(&weights);
+                let h = cuda::DeviceBuf::alloc(n * HIDDEN * 4)?;
+                let mut h_ptrs = Vec::with_capacity(n);
+                for (i, &id) in ids.iter().enumerate() {
+                    routes.records[i] = base.ptr() + (id as usize * stride) as u64;
+                    routes.order[i] = ((i * 3 + 1) % n) as u8;
+                    h_ptrs.push(h.ptr() + (i * HIDDEN * 4) as u64);
+                }
+                let rec = upload(&routes.records[..n])?;
+                let hp = upload(&h_ptrs)?;
+                let w = upload(&weights)?;
+                let reference = cuda::DeviceBuf::alloc(rows * LATENT * 4)?;
+                let actual = cuda::DeviceBuf::alloc(reference.len())?;
+                let packed = cuda::DeviceBuf::alloc(n * HIDDEN * 2)?;
+                let x = if mx { z.ptr() } else { rotated.ptr() };
+                if mtp {
+                    gpu.w1_absvq8d256_multi(x, rec.ptr(), h.ptr(), rows, TOPK)?;
+                } else if mx {
+                    gpu.w1_mxfp4_multi(x, rec.ptr(), h.ptr(), rows, TOPK)?;
+                } else {
+                    gpu.w1_absvq4d_multi(x, rec.ptr(), h.ptr(), rows, TOPK)?;
+                }
+                for t in 0..rows {
+                    let off = (t * TOPK) as u64;
+                    gpu.w2_absvq8d16_multi(
+                        hp.ptr() + off * 8, rec.ptr() + off * 8, w.ptr() + off * 4,
+                        TOPK, wo, so, reference.ptr() + (t * LATENT * 4) as u64, false,
+                    )?;
+                }
+                if mtp {
+                    let ids = upload(&ids)?;
+                    let addrs = cuda::DeviceBuf::alloc(n * 8)?;
+                    gpu.mtp_experts(
+                        x, ids.ptr(), w.ptr(), base.ptr(), addrs.ptr(), packed.ptr(), actual.ptr(), rows,
+                    )?;
+                    gpu.compute.synchronize()?;
+                } else {
+                    // Ragged hot, RAM and NVMe splits cross token boundaries.
+                    for range in [0..3, 3..n - 2, n - 2..n] {
+                        gpu.routed_w1(&routes, mx, x, packed.ptr(), range)?;
+                    }
+                    gpu.routed_w2(&routes, packed.ptr(), wo, so, actual.ptr(), rows)?;
+                    gpu.compute.synchronize()?;
+                }
+                let mut full = vec![0; h.len()];
+                let mut half = vec![0; packed.len()];
+                h.copy_to_host(&mut full)?;
+                packed.copy_to_host(&mut half)?;
+                for (a, b) in full.chunks_exact(4).zip(half.chunks_exact(2)) {
+                    let expected = f32_to_f16_bits(f32::from_le_bytes(a.try_into()?));
+                    assert_eq!(b, expected.to_le_bytes(), "{prefix} M={rows} W1");
+                }
+                let mut before = vec![0; reference.len()];
+                let mut after = vec![0; actual.len()];
+                reference.copy_to_host(&mut before)?;
+                actual.copy_to_host(&mut after)?;
+                assert!(before.iter().any(|&v| v != 0));
+                assert!(before == after, "{prefix} M={rows} W2 rank order");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fused_q39_w2_matches_slots_scatter() -> EResult<()> {
         use crate::scratch::{HIDDEN, LATENT};
         use nemochonk_model::codebooks::f32_to_bf16_bits;
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gpu = Gpu::new()?;
-        fn upload<T: Copy>(data: &[T]) -> EResult<cuda::DeviceBuf> {
-            let bytes = std::mem::size_of_val(data);
-            let d = cuda::DeviceBuf::alloc(bytes)?;
-            d.copy_from_host(unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), bytes) })?;
-            Ok(d)
-        }
 
         // All three panel widths, tails, a second grid-stride iteration,
         // repeated tokens across CTAs/groups and two independent reductions.

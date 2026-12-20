@@ -3378,6 +3378,71 @@ fn rel_l2_err_f32(got: &[f32], expect: &[f32]) -> f32 {
 }
 
 #[test]
+fn moe_panel_transpose_and_w2_preserve_slot_bits() {
+    let (_guard, k) = with_gpu();
+    let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();
+    // Exercise every STSM width and panel tail. The same tokens run in a
+    // full panel and short panels with a reversed, non-identity destination.
+    let lens = [1i32, 9, 17, 33, 65];
+    let mut n = 0;
+    let offsets = lens.map(|len| { let off = n; n += len; off });
+    let ids: Vec<_> = lens.iter().flat_map(|&len| 0..len).collect();
+    let slots: Vec<_> = (0..n).rev().collect();
+    let n = n as usize;
+    let z = rand_bf16_vec(9182, 65 * 768, 0.4);
+    let z_dev = k.upload(&z).unwrap();
+    let rotated = k.upload(&ref_fwht_vec(&z, 65, 768)).unwrap();
+    let tokens = k.upload(&ids).unwrap();
+    let weights = k.upload(&rand_f32_vec(9183, n, 0.5)).unwrap();
+    for (prefix, mx) in [("layers.5.experts", false), ("layers.23.experts", true)] {
+        let rec = load_expert_record(&ckpt, prefix, 9);
+        let bytes = k.upload_u8(&rec.bytes).unwrap();
+        let batch = MoeBatch {
+            rec_ptrs: &k.upload(&[bytes.ptr(); 5]).unwrap(),
+            group_lens: &k.upload(&lens).unwrap(),
+            group_offs: &k.upload(&offsets).unwrap(),
+            slot_ids: &k.upload(&slots).unwrap(),
+            num_groups: lens.len(),
+        };
+        let h = k.upload(&vec![f32::NAN; n * 4096]).unwrap();
+        let hb = k.upload(&vec![0xffffu16; n * 4096]).unwrap();
+        let scale = rec.w1_weight_len as u64;
+        if mx {
+            k.moe_w1_mxfp4_batched(&z_dev, &tokens, &batch, scale, &h).unwrap();
+            k.moe_w1_mxfp4_batched_bf16(&z_dev, &tokens, &batch, scale, &hb).unwrap();
+        } else {
+            k.moe_w1_absvq4d256_batched_f32(&rotated, &tokens, &batch, scale, &h).unwrap();
+            k.moe_w1_absvq4d256_batched_bf16(&rotated, &tokens, &batch, scale, &hb).unwrap();
+        }
+        let a = k.upload(&vec![f32::NAN; n * 768]).unwrap();
+        let b = k.upload(&vec![f32::NAN; n * 768]).unwrap();
+        let wo = rec.w2_weight_off() as u64;
+        let so = rec.w2_scale_off() as u64;
+        k.moe_w2_absvq8d16_batched_slots(&h, &weights, &batch, wo, so, &a).unwrap();
+        k.moe_w2_absvq8d16_batched_slots_bf16(&hb, &weights, &batch, wo, so, &b).unwrap();
+        k.sync_stream().unwrap();
+        let full = k.read::<f32>(&h, n * 4096).unwrap();
+        let compact = k.read::<u16>(&hb, n * 4096).unwrap();
+        for (i, &token) in ids.iter().enumerate() {
+            let dst = slots[i] as usize * 4096;
+            let reference = slots[(offsets[4] + token) as usize] as usize * 4096;
+            for j in 0..4096 {
+                let v = full[dst + j];
+                assert!(v.is_finite());
+                assert_eq!(v.to_bits(), full[reference + j].to_bits(), "{prefix} W1 slot {i}");
+                assert_eq!(f32_to_bf16_bits(v), compact[dst + j]);
+            }
+        }
+        let a = k.read::<f32>(&a, n * 768).unwrap();
+        let b = k.read::<f32>(&b, n * 768).unwrap();
+        for (x, y) in a.iter().zip(b) {
+            assert!(x.is_finite());
+            assert_eq!(x.to_bits(), y.to_bits(), "{prefix} W2");
+        }
+    }
+}
+
+#[test]
 fn moe_batched_bf16_hrot_kernels_match_cpu() {
     let (_guard, k) = with_gpu();
     let ckpt = Checkpoint::open(&ckpt_dir()).unwrap();

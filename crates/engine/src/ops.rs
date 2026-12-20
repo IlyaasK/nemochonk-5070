@@ -23,6 +23,33 @@ fn ceil_div(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
 }
 
+pub(crate) const DECODE_ROWS: usize = 8;
+const DECODE_SLOTS: usize = DECODE_ROWS * crate::scratch::TOPK;
+
+/// By-value kernel argument, matching DecodeRoutes in moe_absvq.cu. Only
+/// `order` is partitioned by readiness; records and weights stay rank-major
+/// within each token. cuLaunchKernel copies the packet before it returns.
+#[repr(C)]
+pub(crate) struct DecodeRoutes {
+    pub records: [u64; DECODE_SLOTS],
+    weights: [f32; DECODE_SLOTS],
+    pub order: [u8; DECODE_SLOTS],
+}
+
+const _: () = assert!(std::mem::size_of::<DecodeRoutes>() == 1040);
+
+impl DecodeRoutes {
+    pub fn new(weights: &[f32]) -> Self {
+        let mut routes = Self {
+            records: [0; DECODE_SLOTS],
+            weights: [0.; DECODE_SLOTS],
+            order: [0; DECODE_SLOTS],
+        };
+        routes.weights[..weights.len()].copy_from_slice(weights);
+        routes
+    }
+}
+
 #[repr(C, align(8))]
 struct Args {
     vals: [u64; 24],
@@ -54,12 +81,18 @@ impl Args {
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         stream: &Stream,
+        routes: Option<&DecodeRoutes>,
     ) -> EResult<()> {
         let mut ptrs: [*mut c_void; 24] = [std::ptr::null_mut(); 24];
         for i in 0..self.count {
             ptrs[i] = (&mut self.vals[i] as *mut u64) as *mut c_void;
         }
-        func.launch(grid, block, 0, Some(stream), &mut ptrs[..self.count])?;
+        let mut n = self.count;
+        if let Some(routes) = routes {
+            ptrs[n] = std::ptr::from_ref(routes).cast_mut().cast();
+            n += 1;
+        }
+        func.launch(grid, block, 0, Some(stream), &mut ptrs[..n])?;
         Ok(())
     }
 }
@@ -152,6 +185,11 @@ kernels! {
         moe_w1_mxfp4_multi_kernel,
         moe_w1_absvq8d256_multi_kernel,
         moe_w2_absvq8d16_accum_multi_kernel,
+        moe_w1_absvq4d256_routed_kernel,
+        moe_w1_mxfp4_routed_kernel,
+        moe_w2_absvq8d16_routed_kernel,
+        moe_w1_absvq8d256_mtp_kernel,
+        moe_w2_absvq8d16_mtp_kernel,
         moe_w1_absvq4d256_batched_kernel,
         moe_w1_absvq4d256_batched_f32_kernel,
         moe_w1_mxfp4_batched_kernel,
@@ -251,7 +289,7 @@ impl Gpu {
         stream: &Stream,
         args: &mut Args,
     ) -> EResult<()> {
-        args.launch(&func, grid, block, stream)
+        args.launch(&func, grid, block, stream, None)
     }
 
     pub fn make_current(&self) -> EResult<()> {
@@ -773,6 +811,75 @@ impl Gpu {
             (32, 1, 1),
             &self.compute,
             &mut a,
+        )
+    }
+
+    pub(crate) fn routed_w1(
+        &self,
+        routes: &DecodeRoutes,
+        mxfp4: bool,
+        z: u64,
+        h: u64,
+        range: std::ops::Range<usize>,
+    ) -> EResult<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(z);
+        let func = if mxfp4 {
+            &self.k.moe_w1_mxfp4_routed_kernel
+        } else {
+            a.p(self.cb4d.ptr());
+            &self.k.moe_w1_absvq4d256_routed_kernel
+        };
+        a.p(h).i(range.start as i32);
+        a.launch(func, (16, range.len() as u32, 1), (256, 1, 1), &self.compute, Some(routes))
+    }
+
+    pub(crate) fn routed_w2(
+        &self,
+        routes: &DecodeRoutes,
+        h: u64,
+        weight_off: usize,
+        scale_off: usize,
+        out: u64,
+        rows: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(h).i(weight_off as i32).i(scale_off as i32).p(self.cb8d16.ptr()).p(out);
+        a.launch(
+            &self.k.moe_w2_absvq8d16_routed_kernel, (96, rows as u32, 1),
+            (256, 1, 1), &self.compute, Some(routes),
+        )
+    }
+
+    /// MTP's expert table is entirely resident. W1 resolves the router IDs
+    /// against this table and publishes one address per slot for W2.
+    pub(crate) fn mtp_experts(
+        &self,
+        z: u64,
+        ids: u64,
+        weights: u64,
+        base: u64,
+        records: u64,
+        h: u64,
+        out: u64,
+        rows: usize,
+    ) -> EResult<()> {
+        use crate::weights::{MTP_RECORD_SIZE, MTP_W2_SCALE_OFF, MTP_W2_WEIGHT_OFF};
+        let mut a = Args::new();
+        a.p(z).p(ids).p(base).i(MTP_RECORD_SIZE as i32).p(self.cb8d256.ptr()).p(h).p(records);
+        self.go(
+            self.k.moe_w1_absvq8d256_mtp_kernel, (16, crate::scratch::TOPK as u32, rows as u32),
+            (256, 1, 1), &self.compute, &mut a,
+        )?;
+        let mut a = Args::new();
+        a.p(h).p(records).p(weights).i(MTP_W2_WEIGHT_OFF as i32).i(MTP_W2_SCALE_OFF as i32)
+            .p(self.cb8d16.ptr()).p(out);
+        self.go(
+            self.k.moe_w2_absvq8d16_mtp_kernel, (96, rows as u32, 1),
+            (256, 1, 1), &self.compute, &mut a,
         )
     }
 

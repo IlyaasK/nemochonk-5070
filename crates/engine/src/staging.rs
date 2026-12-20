@@ -214,8 +214,6 @@ pub struct UploadStaging {
     pub moe_cpu_out: UploadRing<f32>,
     pub moe_record_addrs: UploadRing<u64>,
     pub moe_h_addrs: UploadRing<u64>,
-    pub moe_hot_record_addrs: UploadRing<u64>,
-    pub moe_cold_record_addrs: UploadRing<u64>,
 }
 
 impl UploadStaging {
@@ -229,8 +227,6 @@ impl UploadStaging {
             moe_cpu_out: UploadRing::new(base + lay.moe_cpu_out, max_entries)?,
             moe_record_addrs: UploadRing::new(base + lay.moe_record_addrs, max_entries)?,
             moe_h_addrs: UploadRing::new(base + lay.moe_h_addrs, max_entries)?,
-            moe_hot_record_addrs: UploadRing::new(base + lay.moe_hot_record_addrs, max_entries)?,
-            moe_cold_record_addrs: UploadRing::new(base + lay.moe_cold_record_addrs, max_entries)?,
         })
     }
 }

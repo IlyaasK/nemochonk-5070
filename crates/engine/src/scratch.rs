@@ -85,8 +85,6 @@ pub struct ScratchLayout {
     pub moe_weights_dev: u64,  // [M,10] f32
     pub moe_record_addrs: u64, // [M,10] u64
     pub moe_h_addrs: u64,      // [M,10] u64
-    pub moe_hot_record_addrs: u64, // [M,10] u64 compact hot subset
-    pub moe_cold_record_addrs: u64, // [M,10] u64 compact cold/RAM subset
     pub pf_tok_ids: u64,       // [M*10] i32 compact grouped routing
     pub pf_slot_ids: u64,      // [M*10] i32 routed slot (m*10+rank)
     pub pf_weights: u64,       // [M*10] f32 compact grouped weights
@@ -99,8 +97,7 @@ pub struct ScratchLayout {
     pub group_moe_z_acc: u64,  // [group_tokens,768] f32 union-pass accumulator
     pub group_moe_z_acc_i64: u64, // [group_tokens,768] i64 Q39.24 deterministic union accumulator (0 if G<=1)
     pub group_shared_out: u64, // [group_tokens,3072] bf16 shared-FFN output kept on GPU (0 if G<=1)
-    pub moe_h_rot: u64,        // [M,10,4096] bf16 prefill W1 output (F32 decode fits first 2.6 MiB)
-    pub moe_h_cold: u64,       // [M,10,4096] f32 (staged W1 compact output)
+    pub moe_h_rot: u64,        // [M,10,4096] BF16 prefill / FP16 GPU decode and MTP / F32 hybrid
     pub moe_cpu_out: u64,      // [M,768] f32 (CPU hybrid lane partial)
     pub moe_counters: u64,     // [28,512] u32
     pub reap_saliency: u64,    // [28,512] f32 REAP saliency accumulator
@@ -210,8 +207,6 @@ impl ScratchLayout {
         let moe_weights_dev = b.a(m * TOPK * 4);
         let moe_record_addrs = b.a(m * TOPK * 8);
         let moe_h_addrs = b.a(m * TOPK * 8);
-        let moe_hot_record_addrs = b.a(m * TOPK * 8);
-        let moe_cold_record_addrs = b.a(m * TOPK * 8);
         let pf_tok_ids = b.a(m * TOPK * 4);
         let pf_slot_ids = b.a(m * TOPK * 4);
         let pf_weights = b.a(m * TOPK * 4);
@@ -235,8 +230,6 @@ impl ScratchLayout {
         let mtp_h2 = b.a(m * DIM * 2);
         let mtp_h_out = b.a(m * DIM * 2);
         b.off = b.off.max(group_end);
-        // Only the <=8-row decode/small-batch path uses the cold compact buffer.
-        let moe_h_cold = b.a(m.min(8) * TOPK * HIDDEN * 4);
         let moe_cpu_out = b.a(m * LATENT * 4);
         let moe_counters = b.a(28 * 512 * 4);
         let reap_saliency = b.a(28 * 512 * 4);
@@ -304,8 +297,6 @@ impl ScratchLayout {
             moe_weights_dev,
             moe_record_addrs,
             moe_h_addrs,
-            moe_hot_record_addrs,
-            moe_cold_record_addrs,
             pf_tok_ids,
             pf_slot_ids,
             pf_weights,
@@ -319,7 +310,6 @@ impl ScratchLayout {
             group_moe_z_acc_i64,
             group_shared_out,
             moe_h_rot,
-            moe_h_cold,
             moe_cpu_out,
             moe_counters,
             reap_saliency,

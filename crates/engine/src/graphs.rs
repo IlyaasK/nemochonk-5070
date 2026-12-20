@@ -7,8 +7,8 @@
 //! (down projection + H256), and GDP mixer + wide-write + shared/dense FFN core
 //! (or for DSA blocks, the tail wide-write + FFN; the dynamic DSA mixer stays
 //! outside the graph because its KV position changes each token).
-//! MTP drafts are captured as front / mid / tail_a / tail_b (MoE + lm_head +
-//! argmax).
+//! Resident MTP routing stays on device. Only the position-dependent DSA
+//! operation separates the draft front and the three output-tail variants.
 
 use crate::ops::{EResult, Gpu};
 use crate::scratch::Scratch;
@@ -22,7 +22,6 @@ use nemochonk_model::config::ExpertFormat;
 pub const DIM: usize = 3072;
 pub const HIDDEN: usize = 4096;
 pub const LATENT: usize = 768;
-pub const TOPK: usize = 10;
 pub const VOCAB: usize = 262144;
 
 pub struct BlockGraph {
@@ -38,11 +37,9 @@ pub struct BlockGraphPair {
 
 pub struct MtpGraphs {
     pub front: GraphExec,
-    pub mid: GraphExec,
-    pub tail_a: GraphExec,
-    pub tail_b_logits: GraphExec,
-    pub tail_b_logits_only: GraphExec,
-    pub tail_b_nologits: GraphExec,
+    pub tail_argmax: GraphExec,
+    pub tail_logits: GraphExec,
+    pub tail_no_logits: GraphExec,
 }
 
 pub struct EngineGraphs {
@@ -231,14 +228,13 @@ fn capture_mtp(
     gpu: &Gpu,
     scratch: &Scratch,
     weights: &ModelWeights,
-    router_ids_dev: u64,
-    router_w_dev: u64,
     expert_masks: u64,
 ) -> EResult<MtpGraphs> {
     let lay = scratch.layout;
     let p = |off: u64| scratch.p(off);
-    let mtp = weights.mtp.clone();
-    let moe = mtp.moe.clone();
+    let mtp = &weights.mtp;
+    let moe = &mtp.moe;
+    let records = weights.mtp_record_ptr(0)?;
     let front = capture(gpu, || {
         gpu.mtp_embed_concat_norm(
             p(lay.embed), p(lay.mtp_h_in), mtp.mtp_norm_e, mtp.mtp_norm_h,
@@ -252,57 +248,45 @@ fn capture_mtp(
         gpu.rms_norm_bf16(p(lay.mtp_h0), mtp.shortcut_pre_norm, p(lay.x_sc), 1, DIM, 1e-5)?;
         gpu.bf16_linear(moe.gate.w, p(lay.x_sc), p(lay.router_logits), 1, 512, DIM, true)?;
         gpu.router_select_from_logits(
-            p(lay.router_logits), moe.router_biases, expert_masks, router_ids_dev,
-            router_w_dev, 0, 1, -1, 3.16,
-        )
-    })?;
-    let mid = capture(gpu, || {
+            p(lay.router_logits), moe.router_biases, expert_masks, p(lay.moe_ids),
+            p(lay.moe_weights), 0, 1, -1, 3.16,
+        )?;
         gpu.int8_linear(
             moe.down.w, moe.down.scale, p(lay.x_sc), p(lay.moe_z),
             1, LATENT, DIM, false,
         )?;
         gpu.fwht_256_vec(p(lay.moe_z), p(lay.moe_z_rot), 1, LATENT)
     })?;
-    let mtp_ffn_norm = mtp.ffn_norm;
-    let moe_a = moe.clone();
-    let tail_a = capture(gpu, || {
-        gpu.vec_add_bf16(p(lay.mtp_h0), p(lay.trunk_out), p(lay.mtp_h1), DIM)?;
-        gpu.rms_norm_bf16(p(lay.mtp_h1), mtp_ffn_norm, p(lay.x_ffn), 1, DIM, 1e-5)?;
-        gpu.int8_linear(
-            moe_a.shared_w1.w, moe_a.shared_w1.scale, p(lay.x_ffn),
-            p(lay.moe_shared_h), 1, HIDDEN, DIM, false,
-        )?;
-        gpu.clamped_relu2_inplace(p(lay.moe_shared_h), HIDDEN)?;
-        gpu.int8_linear(
-            moe_a.shared_w2.w, moe_a.shared_w2.scale, p(lay.moe_shared_h),
-            p(lay.moe_shared_out), 1, DIM, HIDDEN, false,
-        )
-    })?;
-    let moe_b = moe.clone();
-    let mtp_norm = mtp.mtp_norm;
     let out_w = weights.output;
-    let make_tail_b = |logits: bool, argmax: bool| -> EResult<GraphExec> {
+    let make_tail = |logits: bool, argmax: bool| -> EResult<GraphExec> {
         capture(gpu, || {
-            gpu.w1_absvq8d256_multi(
-                p(lay.moe_z_rot), p(lay.moe_record_addrs), p(lay.moe_h_rot), 1, TOPK,
+            gpu.vec_add_bf16(p(lay.mtp_h0), p(lay.trunk_out), p(lay.mtp_h1), DIM)?;
+            gpu.rms_norm_bf16(p(lay.mtp_h1), mtp.ffn_norm, p(lay.x_ffn), 1, DIM, 1e-5)?;
+            gpu.int8_linear(
+                moe.shared_w1.w, moe.shared_w1.scale, p(lay.x_ffn),
+                p(lay.moe_shared_h), 1, HIDDEN, DIM, false,
             )?;
-            gpu.w2_absvq8d16_multi(
-                p(lay.moe_h_addrs), p(lay.moe_record_addrs), p(lay.moe_weights_dev),
-                TOPK, crate::weights::MTP_W2_WEIGHT_OFF, crate::weights::MTP_W2_SCALE_OFF,
-                p(lay.moe_z_out), false,
+            gpu.clamped_relu2_inplace(p(lay.moe_shared_h), HIDDEN)?;
+            gpu.int8_linear(
+                moe.shared_w2.w, moe.shared_w2.scale, p(lay.moe_shared_h),
+                p(lay.moe_shared_out), 1, DIM, HIDDEN, false,
+            )?;
+            gpu.mtp_experts(
+                p(lay.moe_z_rot), p(lay.moe_ids), p(lay.moe_weights), records,
+                p(lay.moe_record_addrs), p(lay.moe_h_rot), p(lay.moe_z_out), 1,
             )?;
             gpu.rms_norm_f32_to_bf16(
-                p(lay.moe_z_out), moe_b.routed_norm, p(lay.moe_z_norm), 1, LATENT, 1e-5,
+                p(lay.moe_z_out), moe.routed_norm, p(lay.moe_z_norm), 1, LATENT, 1e-5,
             )?;
             gpu.int8_linear(
-                moe_b.up.w, moe_b.up.scale, p(lay.moe_z_norm), p(lay.moe_routed_out),
+                moe.up.w, moe.up.scale, p(lay.moe_z_norm), p(lay.moe_routed_out),
                 1, DIM, LATENT, false,
             )?;
             gpu.vec_add3_bf16(
                 p(lay.mtp_h1), p(lay.moe_routed_out), p(lay.moe_shared_out),
                 p(lay.mtp_h2), DIM,
             )?;
-            gpu.rms_norm_bf16(p(lay.mtp_h2), mtp_norm, p(lay.mtp_h_out), 1, DIM, 1e-5)?;
+            gpu.rms_norm_bf16(p(lay.mtp_h2), mtp.mtp_norm, p(lay.mtp_h_out), 1, DIM, 1e-5)?;
             if logits {
                 gpu.int8_linear(
                     out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
@@ -315,16 +299,11 @@ fn capture_mtp(
             Ok(())
         })
     };
-    let tail_b_logits = make_tail_b(true, true)?;
-    let tail_b_logits_only = make_tail_b(true, false)?;
-    let tail_b_nologits = make_tail_b(false, false)?;
     Ok(MtpGraphs {
         front,
-        mid,
-        tail_a,
-        tail_b_logits,
-        tail_b_logits_only,
-        tail_b_nologits,
+        tail_argmax: make_tail(true, true)?,
+        tail_logits: make_tail(true, false)?,
+        tail_no_logits: make_tail(false, false)?,
     })
 }
 
@@ -368,8 +347,8 @@ pub fn capture_engine_graphs(
         blocks.push(BlockGraphPair { rows1, rows4 });
     }
     let mtp = if with_mtp {
-        count += 5;
-        Some(capture_mtp(gpu, scratch, weights, r_ids, r_w, expert_masks)?)
+        count += 4;
+        Some(capture_mtp(gpu, scratch, weights, expert_masks)?)
     } else {
         None
     };
