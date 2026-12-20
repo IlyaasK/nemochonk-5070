@@ -147,6 +147,9 @@ kernels! {
     _dense: DENSE_CUBIN => [
         int8_attention_bf16_kernel,
         int8_verify_bf16_kernel,
+        int8_ffn_bf16_kernel,
+        int8_verify_ffn_bf16_kernel,
+        int8_ffn_imma_bf16_kernel,
         int8_gemv_f32_indexed_kernel,
         int8_gemv_f32_kernel,
         int8_gemv_bf16_kernel,
@@ -576,6 +579,36 @@ impl Gpu {
         )
     }
 
+    /// Engine W1 inputs have a fixed 3072-column, 32-byte aligned stride.
+    pub(crate) fn ffn_decode(
+        &self, w: crate::weights::Int8Linear, x: u64, out: u64, rows: usize, split_k: bool,
+    ) -> EResult<()> {
+        debug_assert_eq!(w.k, crate::scratch::DIM);
+        debug_assert_eq!((w.w & 15) | (x & 31), 0);
+        debug_assert!((1..=4).contains(&rows));
+        let (func, width) = if split_k || rows == 4 {
+            (self.k.int8_verify_ffn_bf16_kernel, 16)
+        } else {
+            (self.k.int8_ffn_bf16_kernel, 8)
+        };
+        self.go(
+            func, (ceil_div(w.n, width), 1, 1), (256, 1, 1), &self.compute,
+            Args::new().p(w.w).p(w.scale).p(x).p(out).i(rows as i32).i(w.n as i32),
+        )
+    }
+
+    pub(crate) fn ffn_imma(
+        &self, w: crate::weights::Int8Linear, x_q: u64, scales: u64, out: u64, rows: usize,
+    ) -> EResult<()> {
+        debug_assert!(Self::wide_imma(rows, w.n, w.k) && out & 15 == 0);
+        self.go(
+            self.k.int8_ffn_imma_bf16_kernel,
+            ((rows / 64) as u32, (w.n / 128) as u32, 1), (128, 1, 1), &self.compute,
+            Args::new().p(w.w).p(w.scale).p(x_q).p(scales).p(out)
+                .i(rows as i32).i(w.n as i32).i(w.k as i32),
+        )
+    }
+
     pub(crate) fn indexed_head(
         &self, w: u64, scale: u64, x: u64, out: u64, n: usize, ids: u64,
     ) -> EResult<()> {
@@ -662,6 +695,12 @@ impl Gpu {
         )
     }
 
+    // Same complete-rotation and single-wave rules as nemochonk-kernels.
+    pub(crate) fn wide_imma(m: usize, n: usize, k: usize) -> bool {
+        m % 64 == 0 && n % 128 == 0 && k % 256 == 0
+            && (m / 64) * (n / 128) > 48 && n / 128 <= 65535
+    }
+
     /// Optional prefill path. The activation buffers may be shared across projections.
     pub fn int8_gemm_imma_g128(
         &self, w: u64, w_scale: u64, x_q: u64, x_scale: u64, out: u64,
@@ -675,9 +714,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(w).p(w_scale).p(x_q).p(x_scale).p(out)
             .i(m.try_into()?).i(n.try_into()?).i(k.try_into()?);
-        // Same complete-rotation and single-wave rules as nemochonk-kernels.
-        let wide = m % 64 == 0 && n % 128 == 0 && k % 256 == 0
-            && (m / 64) * (n / 128) > 48 && n / 128 <= 65535;
+        let wide = Self::wide_imma(m, n, k);
         let func = match (wide, out_f32) {
             (true, true) => self.k.int8_gemm_imma_g128_f32_wide_kernel,
             (true, false) => self.k.int8_gemm_imma_g128_bf16_wide_kernel,

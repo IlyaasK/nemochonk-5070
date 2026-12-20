@@ -29,6 +29,9 @@ pub struct CacheStats {
     pub ram_hits: u64,
     pub nvme_misses: u64,
     pub dma_bytes: u64,
+    /// One host round trip per streamed MoE boundary, not expert traffic.
+    pub group_bytes_per_direction: u64,
+    pub max_group_chunks: usize,
     pub nvme_bytes: u64,
     pub cpu_lane_experts: u64,
     /// Silent NVMe re-fetches caused by a resident expert being evicted before

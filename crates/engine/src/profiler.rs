@@ -40,6 +40,9 @@ pub struct Profiler {
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub total_secs: f64,
+    pub graph_capture: Duration,
+    /// Net observed free-memory decrease across graph capture batches.
+    pub graph_vram_delta: i64,
     pub vram_free_min: usize,
     pub ram_avail_min: u64,
 }
@@ -61,6 +64,8 @@ impl Profiler {
             prefill_secs: 0.0,
             decode_secs: 0.0,
             total_secs: 0.0,
+            graph_capture: Duration::ZERO,
+            graph_vram_delta: 0,
             vram_free_min: free,
             ram_avail_min: ram,
         }

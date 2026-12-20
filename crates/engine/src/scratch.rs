@@ -12,7 +12,11 @@ pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
 pub const PREFILL_WAVE_SLOTS: usize = 16;
-pub const PREFILL_GROUP_MAX: usize = 16;
+/// Resident groups own eight sets of streams. Larger groups reuse exactly
+/// those bytes for one FP32 latent and one Q39.24 accumulator per token.
+pub const RESIDENT_CHUNKS: usize = 8;
+pub const PREFILL_GROUP_MAX: usize = RESIDENT_CHUNKS * DIM / LATENT;
+const _: () = assert!(DIM * 2 == LATENT * 8);
 pub const PREFILL_STAGE_BUFFERS: usize = 2;
 /// One current wave plus two future reads, and space for the DMA banks.
 pub const PREFILL_READ_WAVES: usize = 3;
@@ -137,7 +141,7 @@ impl B {
 impl ScratchLayout {
     pub fn new(m_cap: usize, ctx: usize, group_chunks: usize) -> ScratchLayout {
         let m = m_cap;
-        let group_chunks = if group_chunks > 1 { group_chunks } else { 0 };
+        let group_chunks = if group_chunks > 1 { group_chunks.min(RESIDENT_CHUNKS) } else { 0 };
         let group_tokens = group_chunks.saturating_mul(m);
         let mut b = B { off: 0 };
         // Chunk-major and group-major forwards are mutually exclusive.
@@ -336,7 +340,7 @@ impl ScratchLayout {
 /// Rollback is live only from speculative verification to restore, never
 /// during prompt prefill. Keep the entire first chunk for decode streams.
 pub(crate) fn fits_snapshots(m: usize, chunks: usize) -> bool {
-    chunks.saturating_sub(1) * m * 3 * DIM * 4 >= crate::state::snapshot_bytes()
+    chunks.min(RESIDENT_CHUNKS).saturating_sub(1) * m * 3 * DIM * 4 >= crate::state::snapshot_bytes()
 }
 
 pub struct Scratch {

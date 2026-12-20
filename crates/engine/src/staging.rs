@@ -4,9 +4,154 @@
 //! transfer so the host never overwrites an in-flight source.
 
 use crate::ops::{EResult, Gpu, MoeBatch};
-use crate::scratch::{wave_bytes, ScratchLayout, PREFILL_STAGE_BUFFERS, PREFILL_WAVE_SLOTS, TOPK, WAVE_PANEL_ROWS};
+use crate::scratch::{
+    wave_bytes, ScratchLayout, DIM, LATENT, PREFILL_STAGE_BUFFERS, PREFILL_WAVE_SLOTS,
+    RESIDENT_CHUNKS, TOPK, WAVE_PANEL_ROWS,
+};
+use nemochonk_cuda::{CudaError, DeviceBuf, Event, PinnedBuf, Stream};
 use smallvec::SmallVec;
-use nemochonk_cuda::{DeviceBuf, Event, PinnedBuf, Stream};
+
+// Three non-overlapping slots in the resident group's 72 MiB temporary
+// arena: load i+1, run i, save i-1. Each row is three FP32 streams plus
+// one BF16 shared-expert output. No attention or expert scratch is borrowed.
+const BANKS: usize = 3;
+const HOST_FLOOR: u64 = 5 << 30;
+const ROW_BYTES: usize = DIM * (3 * 4 + 2);
+const _: () = assert!(BANKS * ROW_BYTES <= RESIDENT_CHUNKS * (LATENT * 16 + DIM * 2));
+
+struct Bank {
+    loaded: Event,
+    computed: Event,
+    saved: Event,
+}
+
+impl Bank {
+    fn new() -> EResult<Self> {
+        Ok(Self {
+            loaded: Event::new_sync()?,
+            computed: Event::new_sync()?,
+            saved: Event::new_sync()?,
+        })
+    }
+}
+
+/// Lives only for one long prompt. The copy streams are independent of
+/// expert staging and serialized only against the bank they reuse.
+pub(crate) struct HostGroup {
+    upload: Stream,
+    download: Stream,
+    banks: [Bank; BANKS],
+    storage: PinnedBuf,
+    stride: usize,
+    device: u64,
+}
+
+impl HostGroup {
+    fn capacity(available: u64, m: usize, requested: usize) -> usize {
+        // This is a live allocation decision, not a reduction in expert RAM.
+        let room = available.saturating_sub(HOST_FLOOR) as usize;
+        requested.min(room / (m * ROW_BYTES))
+    }
+
+    pub fn plan(
+        scratch: &crate::scratch::Scratch, requested: usize, tokens: usize,
+    ) -> EResult<(usize, Option<Self>)> {
+        let m = scratch.m_cap;
+        let resident = scratch.group_cap_chunks.max(1).min(requested);
+        // A final 1..=8 rows always take the chunk-major decode path.
+        let want = requested.min(tokens.saturating_sub(8).div_ceil(m));
+        if m <= 8 || resident < RESIDENT_CHUNKS || want <= resident {
+            return Ok((resident, None));
+        }
+        let cap = Self::capacity(nemochonk_cuda::mem_available_bytes()?, m, want);
+        if cap <= resident {
+            return Ok((resident, None));
+        }
+        let stride = m * ROW_BYTES;
+        let storage = match PinnedBuf::alloc_with_flags(cap * stride, 0) {
+            Ok(buf) => buf,
+            // Pinning can still race another application's allocation.
+            Err(CudaError::RamFloor { .. } | CudaError::Api { code: 2, .. }) => {
+                return Ok((resident, None));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if nemochonk_cuda::mem_available_bytes()? < HOST_FLOOR {
+            return Ok((resident, None));
+        }
+        Ok((cap, Some(Self {
+            upload: Stream::non_blocking()?,
+            download: Stream::non_blocking()?,
+            banks: [Bank::new()?, Bank::new()?, Bank::new()?],
+            storage,
+            stride,
+            device: scratch.p(scratch.layout.group_moe_x_rot),
+        })))
+    }
+
+    pub fn acquire(&self, gpu: &Gpu, i: usize, rows: usize, load: bool) -> EResult<(u64, u64)> {
+        let slot = i % BANKS;
+        let bank = &self.banks[slot];
+        let dst = self.device + (slot * self.stride) as u64;
+        if load {
+            self.upload.wait_event(&bank.saved)?;
+            let src = self.storage.as_ptr().wrapping_add(i * self.stride);
+            nemochonk_cuda::memcpy_h2d_async(dst, src, rows * ROW_BYTES, Some(&self.upload))?;
+            bank.loaded.record(&self.upload)?;
+            gpu.compute.wait_event(&bank.loaded)?;
+        } else {
+            gpu.compute.wait_event(&bank.saved)?;
+        }
+        Ok((dst, dst + (rows * 3 * DIM * 4) as u64))
+    }
+
+    /// The final readout has no download to fence a subsequent H2D.
+    pub fn finish_readout(&self, gpu: &Gpu, i: usize) -> EResult<()> {
+        self.banks[i % BANKS].saved.record(&gpu.compute)?;
+        Ok(())
+    }
+
+    pub fn save(&mut self, gpu: &Gpu, i: usize, rows: usize) -> EResult<usize> {
+        let slot = i % BANKS;
+        let bank = &self.banks[slot];
+        bank.computed.record(&gpu.compute)?;
+        self.download.wait_event(&bank.computed)?;
+        let dst = self.storage.as_mut_ptr().wrapping_add(i * self.stride);
+        let src = self.device + (slot * self.stride) as u64;
+        let bytes = rows * ROW_BYTES;
+        nemochonk_cuda::memcpy_dtoh_async(dst, src, bytes, Some(&self.download))?;
+        bank.saved.record(&self.download)?;
+        Ok(bytes)
+    }
+}
+
+impl Drop for HostGroup {
+    fn drop(&mut self) {
+        // Also drain partially submitted copies on an early error.
+        let _ = self.upload.synchronize();
+        let _ = self.download.synchronize();
+    }
+}
+
+#[test]
+fn host_group_respects_live_budget_and_snapshot_storage() {
+    use crate::scratch::{fits_snapshots, PREFILL_GROUP_MAX};
+    for m in [32, 256, 512] {
+        let cost = (m * ROW_BYTES) as u64;
+        assert_eq!(HostGroup::capacity(4 << 30, m, 32), 0);
+        assert_eq!(HostGroup::capacity((5 << 30) + cost * 16 - 1, m, 32), 15);
+        assert_eq!(HostGroup::capacity((5 << 30) + cost * 16, m, 32), 16);
+        assert_eq!(HostGroup::capacity(8 << 30, m, 24), 24);
+        let resident = ScratchLayout::new(m, 131072, RESIDENT_CHUNKS);
+        for g in [16, 24, PREFILL_GROUP_MAX] {
+            let lay = ScratchLayout::new(m, 131072, g);
+            assert_eq!(lay.total, resident.total);
+            assert_eq!(fits_snapshots(m, g), fits_snapshots(m, RESIDENT_CHUNKS));
+            assert!(lay.group_streams + (g * m * LATENT * 12) as u64 <= lay.embed);
+            assert!(lay.group_moe_x_rot + (BANKS * m * ROW_BYTES) as u64 <= lay.moe_cpu_out);
+        }
+    }
+}
 
 #[inline]
 fn bytes_of<T>(v: &[T]) -> &[u8] {

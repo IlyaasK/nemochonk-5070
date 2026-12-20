@@ -13,14 +13,14 @@ pub mod state;
 pub mod weights;
 
 use crate::cache::{CacheStats, HotCache, RamPins};
-use crate::forward::{ForwardCtx, GroupChunkSpec, GroupPrefillHost, LogitsMode};
+use crate::forward::{ForwardCtx, GroupChunkSpec, LogitsMode};
 use crate::graphs::EngineGraphs;
 use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
 use crate::pld::SuffixDrafter;
 use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
 use crate::scratch::{Scratch, DIM, LOGIT_ROWS, TOPK, VOCAB};
-use crate::staging::PrefillStaging;
+use crate::staging::{HostGroup, PrefillStaging};
 use crate::state::StateManager;
 use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
 use nemochonk_cuda as cuda;
@@ -140,7 +140,7 @@ impl Default for EngineConfig {
             imma_prefill: false,
             ram_only: false,
             profile_path: None,
-            prefill_group_chunks: 8,
+            prefill_group_chunks: scratch::PREFILL_GROUP_MAX,
             pld: true,
         }
     }
@@ -399,7 +399,6 @@ pub struct Engine {
     decode_step_counter: u64,
     graphs: EngineGraphs,
     mtp_argmax_done: bool,
-    group_prefill: Option<GroupPrefillHost>,
     pld_drafter: SuffixDrafter,
     pld_proposed: u64,
     pld_accepted: u64,
@@ -720,11 +719,6 @@ impl Engine {
         } else {
             config.prefill_group_chunks
         };
-        let host_group_reserve = if host_group_chunks > 1 {
-            GroupPrefillHost::host_bytes(host_group_chunks, m_cap) as u64
-        } else {
-            0
-        };
         let mut weights = ModelWeights::load_dense(&gpu, &cfg, &ckpt, m_cap)?;
 
         let scratch_b = scratch::scratch_bytes(m_cap, config.ctx, host_group_chunks);
@@ -775,9 +769,7 @@ impl Engine {
         // --ram-gb auto = min(24 GiB, MemAvailable - 4.5 GiB).
         let avail = cuda::mem_available_bytes()?;
         let ram_floor = (4.5 * (GIB as f64)) as u64;
-        let ram_room = avail
-            .saturating_sub(ram_floor)
-            .saturating_sub(host_group_reserve);
+        let ram_room = avail.saturating_sub(ram_floor);
         let requested_ram = if config.ram_gb_auto {
             24 * GIB
         } else {
@@ -1009,7 +1001,6 @@ impl Engine {
             gpu,
             graphs: EngineGraphs::disabled(),
             mtp_argmax_done: false,
-            group_prefill: None,
             pld_drafter: SuffixDrafter::new(),
             pld_proposed: 0,
             pld_accepted: 0,
@@ -1018,18 +1009,7 @@ impl Engine {
             last_prefill_logits: Vec::new(),
         };
         if engine.config.cuda_graphs && !engine.config.cpu_lane {
-            let gs = graphs::capture_engine_graphs(
-                &engine.gpu,
-                &engine.scratch,
-                &engine.states,
-                &engine.weights,
-                &engine.store,
-                &engine.router_host_ids,
-                &engine.router_host_weights,
-                engine.expert_masks_dev.ptr() as u64,
-                engine.config.mtp,
-            )?;
-            engine.graphs = gs;
+            engine.init_graphs()?;
         }
         if engine.config.cpu_lane {
             // Initialize the global worker pool before narrowing this thread.
@@ -1091,7 +1071,7 @@ impl Engine {
             vram_free_min,
             ram_avail_min,
             cuda_graphs: self.graphs.enabled,
-            graph_count: self.graphs.count,
+            graph_count: self.graphs.count(),
             prefetch_cap: self.config.prefetch_cap,
             ram_gb_auto: self.config.ram_gb_auto,
             prefill_group_chunks: self.config.prefill_group_chunks,
@@ -1172,13 +1152,8 @@ impl Engine {
         let lay = self.scratch.layout;
         let chunk = self.chunk_size.max(1);
         let n = prompt_ids.len();
-        let group_cfg = if self.config.cpu_lane {
-            1
-        } else {
-            self.config.prefill_group_chunks.clamp(1, crate::scratch::PREFILL_GROUP_MAX)
-        };
-        let group_cap = self.scratch.group_cap_chunks.max(1).min(group_cfg);
-        let use_group = group_cfg > 1 && group_cap > 1 && n > chunk;
+        let (group_cap, mut host) = self.prefill_plan(n)?;
+        let use_group = group_cap > 1 && n > chunk;
         let mut start = 0usize;
         while start < n {
             if use_group {
@@ -1201,8 +1176,7 @@ impl Engine {
                     p += m;
                 }
                 if specs.len() >= 2 {
-                    self.ensure_group_host()?;
-                    self.run_main_forward_group(&specs, prompt_ids)?;
+                    self.run_main_forward_group(&specs, prompt_ids, host.as_mut())?;
                     self.main_pos = p;
                     start = p;
                     continue;
@@ -1251,6 +1225,8 @@ impl Engine {
         logits_mode: LogitsMode,
         prefill_q39_combine: bool,
     ) -> EResult<()> {
+        let short_verify = matches!(logits_mode, LogitsMode::AllRows { greedy: true }) && rows < LOGIT_ROWS;
+        self.ensure_block_graphs(rows, save_snapshots, short_verify)?;
         {
             let mut ctx = ForwardCtx {
                 gpu: &self.gpu,
@@ -1286,8 +1262,7 @@ impl Engine {
                 mtp_argmax_done: &mut self.mtp_argmax_done,
                 imma_prefill: self.config.imma_prefill,
                 prefill_q39_combine,
-                short_verify: matches!(logits_mode, LogitsMode::AllRows { greedy: true })
-                    && rows < LOGIT_ROWS,
+                short_verify,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
@@ -1298,34 +1273,18 @@ impl Engine {
         Ok(())
     }
 
-    fn ensure_group_host(&mut self) -> EResult<()> {
-        if self.group_prefill.is_none() {
-            let cap = self.scratch.group_cap_chunks;
-            if cap < 2 {
-                return Err("grouped prefill host buffers were not allocated at startup (prefill_group_chunks <= 1)".into());
-            }
-            let host = GroupPrefillHost::new(cap, self.scratch.m_cap)?;
-            if let Ok(av) = cuda::mem_available_bytes() {
-                if av < 4 * GIB {
-                    return Err(format!(
-                        "grouped prefill host buffers violated MemAvailable floor: {av}"
-                    )
-                    .into());
-                }
-            }
-            self.group_prefill = Some(host);
-        }
-        Ok(())
+    fn prefill_plan(&self, n: usize) -> EResult<(usize, Option<HostGroup>)> {
+        let router_cap = self.group_router_host_ids.len() / (self.scratch.m_cap * TOPK * 4);
+        let requested = self.config.prefill_group_chunks.clamp(1, router_cap);
+        HostGroup::plan(&self.scratch, requested, n)
     }
 
     fn run_main_forward_group(
         &mut self,
         specs: &[GroupChunkSpec],
         prompt_ids: &[u32],
+        host: Option<&mut HostGroup>,
     ) -> EResult<()> {
-        if self.group_prefill.is_none() {
-            return Err("grouped prefill state not initialized".into());
-        }
         {
             let mut ctx = ForwardCtx {
                 gpu: &self.gpu,
@@ -1364,7 +1323,11 @@ impl Engine {
                 short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
             };
-            ctx.forward_main_group(specs, prompt_ids)?;
+            if specs.len() > ctx.scratch.group_cap_chunks {
+                ctx.forward_streamed_group(specs, prompt_ids, host.ok_or("missing host group")?)?;
+            } else {
+                ctx.forward_main_group(specs, prompt_ids)?;
+            }
         }
         if self.prof.enabled {
             self.timers.flush(&self.gpu.compute, &mut self.prof)?;
@@ -1379,6 +1342,7 @@ impl Engine {
         tok_off: usize,
         rows: usize,
         logits_mode: LogitsMode,
+        streamed: bool,
     ) -> EResult<()> {
         let t = if self.prof.enabled {
             Some(Instant::now())
@@ -1423,7 +1387,7 @@ impl Engine {
                 short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
             };
-            ctx.finalize_group_chunk(tok_off, rows, logits_mode)?;
+            ctx.finalize_group_chunk(tok_off, rows, logits_mode, streamed)?;
         }
         if let Some(t) = t {
             self.prof.add(Phase::DenseTrunk, t.elapsed());
@@ -1450,7 +1414,9 @@ impl Engine {
             } else {
                 LogitsMode::None
             };
-            self.run_group_chunk_readout(tok_off, spec.rows, mode)?;
+            self.run_group_chunk_readout(
+                tok_off, spec.rows, mode, specs.len() > self.scratch.group_cap_chunks,
+            )?;
             tok_off += spec.rows;
             if use_mtp && !is_last {
                 let mut toks = Vec::with_capacity(spec.rows);
@@ -1751,14 +1717,6 @@ impl Engine {
         let greedy = opts.temperature <= 0.0 || opts.top_p <= 0.0;
         let chunk = self.chunk_size.max(1);
         let lay = self.scratch.layout;
-        let group_cfg = if self.config.cpu_lane {
-            1
-        } else {
-            self.config.prefill_group_chunks.clamp(1, crate::scratch::PREFILL_GROUP_MAX)
-        };
-        let group_cap = self.scratch.group_cap_chunks.max(1).min(group_cfg);
-        let use_group = group_cfg > 1 && group_cap > 1 && n > chunk;
-
         self.pld_drafter.seed(prompt_ids);
         self.last_prefill_logits.clear();
 
@@ -1769,6 +1727,8 @@ impl Engine {
 
         // ---------------- Prefill ----------------
         let t_prefill = Instant::now();
+        let (group_cap, mut host) = self.prefill_plan(n)?;
+        let use_group = group_cap > 1 && n > chunk;
         let mut last_chunk_start = 0usize;
         let mut last_chunk_m = 0usize;
         let mut start = 0usize;
@@ -1792,8 +1752,7 @@ impl Engine {
                     p += m;
                 }
                 if specs.len() >= 2 {
-                    self.ensure_group_host()?;
-                    self.run_main_forward_group(&specs, prompt_ids)?;
+                    self.run_main_forward_group(&specs, prompt_ids, host.as_mut())?;
                     self.finalize_group_prefill(&specs, prompt_ids, use_mtp, greedy)?;
                     self.main_pos = p;
                     if let Some(last) = specs.last() {
@@ -1834,6 +1793,7 @@ impl Engine {
             }
             start += m;
         }
+        drop(host);
         if self.capture_prefill_logits {
             self.last_prefill_logits = self.read_logits_row0()?;
         }
@@ -2877,6 +2837,55 @@ mod tests {
     }
 
     #[test]
+    fn ffn_relu2_matches_separate_bf16_rounding() -> EResult<()> {
+        use crate::weights::Int8Linear;
+        use nemochonk_model::codebooks::f32_to_bf16_bits;
+
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let x = upload(&(0..128 * DIM).map(|i| {
+            f32_to_bf16_bits(((i * 1337 + i / 37) % 509) as f32 / 119. - 2.)
+        }).collect::<Vec<_>>())?;
+        let q = cuda::DeviceBuf::alloc(128 * DIM)?;
+        let scale = cuda::DeviceBuf::alloc(DIM * 4)?;
+        gpu.quantize_bf16_to_int8_g128(x.ptr(), q.ptr(), scale.ptr(), 128, DIM)?;
+        for n in [4096, 12288] {
+            let weights = upload(&(0..n * DIM).map(|i| ((i * 101 ^ (i >> 9)) >> 3) as i8).collect::<Vec<_>>())?;
+            let sw = upload(&(0..n).map(|i| match i % 11 {
+                0 => 0., 1 => 0.5, 2 => 1e-8,
+                _ => (i % 239 + 1) as f32 / 65536.,
+            }).collect::<Vec<_>>())?;
+            let w = Int8Linear { w: weights.ptr(), scale: sw.ptr(), n, k: DIM };
+            for (m, verify) in [(1, false), (2, false), (3, false),
+                                (1, true), (2, true), (3, true), (4, true), (128, false)] {
+                let expected = cuda::DeviceBuf::alloc(m * n * 2)?;
+                let actual = cuda::DeviceBuf::alloc(expected.len())?;
+                if m > 4 {
+                    gpu.int8_gemm_imma_g128(w.w, w.scale, q.ptr(), scale.ptr(), expected.ptr(), m, n, DIM, false)?;
+                    gpu.ffn_imma(w, q.ptr(), scale.ptr(), actual.ptr(), m)?;
+                } else {
+                    if verify {
+                        gpu.verify_linear(w.w, w.scale, x.ptr(), expected.ptr(), m, n)?;
+                    } else {
+                        gpu.int8_linear(w.w, w.scale, x.ptr(), expected.ptr(), m, n, DIM, false)?;
+                    }
+                    gpu.ffn_decode(w, x.ptr(), actual.ptr(), m, verify)?;
+                }
+                gpu.clamped_relu2_inplace(expected.ptr(), m * n)?;
+                gpu.compute.synchronize()?;
+                let mut a = vec![0; expected.len()];
+                let mut b = vec![0; actual.len()];
+                expected.copy_to_host(&mut a)?;
+                actual.copy_to_host(&mut b)?;
+                assert!(a.iter().any(|&v| v != 0));
+                let first = a.iter().zip(&b).position(|(a, b)| a != b);
+                assert_eq!(first, None, "first differing byte: M={m}, N={n}, split_k={verify}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn moe_routed_and_mtp_match_ranked_multi_bits() -> EResult<()> {
         use crate::ops::{DecodeRoutes, DECODE_ROWS};
         use crate::scratch::{HIDDEN, LATENT, TOPK};
@@ -3183,6 +3192,96 @@ mod tests {
     }
 
     #[test]
+    fn graphs_match_eager_verify_snapshots_and_both_mtp_heads() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut eng = Engine::new(EngineConfig {
+            ram_gb: 4.0, ctx: 2048, chunk_size: 32, mtp: true, cuda_graphs: true,
+            profile_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp/graphs_parity.bin")),
+            ..EngineConfig::default()
+        })?;
+        eng.suppress_profile_save();
+        let lay = eng.scratch.layout;
+        let read = |e: &Engine, addr, n| -> EResult<Vec<u8>> {
+            let mut bytes = vec![0; n];
+            e.gpu.d2h(&mut bytes, addr, &e.gpu.compute)?;
+            e.gpu.compute.synchronize()?;
+            Ok(bytes)
+        };
+        let tokens = [447, 924, 13401, 815];
+        for rows in 1..=4 {
+            for greedy in [true, false] {
+                let snapshots = rows != 1;
+                let mut reference = None;
+                for enabled in [false, true] {
+                    eng.graphs.enabled = enabled;
+                    eng.reset_sequence(false)?;
+                    eng.gather_embed(&tokens[..rows], eng.scratch.p(lay.embed))?;
+                    eng.run_main_forward(rows, 0, snapshots, LogitsMode::AllRows { greedy }, false)?;
+                    assert_eq!(eng.graphs.blocks(rows, snapshots, greedy && rows < 4).is_some(), enabled);
+                    let logits = read(&eng, eng.scratch.p(lay.logits), rows * VOCAB * 4)?;
+                    if snapshots {
+                        eng.states.restore_gdp_snapshot(&eng.gpu, rows - 2)?;
+                    }
+                    let gdp = read(&eng, eng.states.raw_state().ptr(), eng.states.state_len_bytes())?;
+                    if let Some((expected, state)) = reference.take() {
+                        assert!(logits == expected, "logits M={rows} greedy={greedy}");
+                        assert!(gdp == state, "GDP M={rows} greedy={greedy}");
+                    } else {
+                        reference = Some((logits, gdp));
+                    }
+                }
+            }
+        }
+
+        let short = eng.shortlist.as_ref().unwrap().ids.len();
+        let h_final = eng.scratch.p(lay.h_final);
+        let h_in = eng.scratch.p(lay.mtp_h_in);
+        eng.gpu.d2d(h_in, h_final + (DIM * 2) as u64, DIM * 2, &eng.gpu.compute)?;
+        for vocab in [short, VOCAB] {
+            eng.draft_vocab = vocab;
+            for h in [h_final, h_in] {
+                for logits_only in [false, true] {
+                    let mut reference = None;
+                    for enabled in [false, true] {
+                        eng.graphs.enabled = enabled;
+                        eng.gpu.zero_f32(eng.scratch.p(lay.logits), VOCAB)?;
+                        eng.run_mtp_forward(1, 0, &tokens[..1], h, true, logits_only)?;
+                        assert_eq!(eng.mtp_argmax_done, enabled && !logits_only);
+                        if !eng.mtp_argmax_done {
+                            eng.gpu.argmax_margin(eng.scratch.p(lay.logits), vocab, eng.scratch.p(lay.sample_id))?;
+                        }
+                        let result = (
+                            read(&eng, eng.scratch.p(lay.logits), VOCAB * 4)?,
+                            read(&eng, eng.scratch.p(lay.mtp_h_out), DIM * 2)?,
+                            eng.read_draft()?,
+                        );
+                        if let Some(expected) = reference.take() {
+                            assert!(result == expected, "MTP vocab={vocab} h={h} logits_only={logits_only}");
+                        } else {
+                            reference = Some(result);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A server can alternate generation modes without reloading weights.
+        // Reusing the wrong split-K graph can change routing on the next turn.
+        for (temperature, prompt) in [(0., "Name two planets."), (0.8, "日本の首都は？"), (0., "Three plus five?")] {
+            let ids = eng.tokenizer().encode_ordinary(prompt);
+            let opts = GenOptions { max_tokens: 8, temperature, seed: 42, ..GenOptions::default() };
+            eng.graphs.enabled = false;
+            let eager = eng.generate_stream(&ids, &opts, &mut |_| true)?;
+            eng.graphs.enabled = true;
+            let captured = eng.generate_stream(&ids, &opts, &mut |_| true)?;
+            assert!(captured.used_mtp);
+            assert_eq!(eager.tokens, captured.tokens, "prompt={prompt}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mtp_cache_and_last_row_match_full_batch() -> EResult<()> {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut eng = Engine::new(EngineConfig {
@@ -3369,6 +3468,51 @@ mod tests {
     }
 
     #[test]
+    fn streamed_prefill_matches_resident_logits_and_mtp_across_turns() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut engine = Engine::new(EngineConfig {
+            ram_gb: 4.0, ctx: 2048, chunk_size: 32, mtp: true, imma_prefill: true,
+            prefill_group_chunks: 32, pld: false,
+            profile_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp/streamed_parity.bin")),
+            ..EngineConfig::default()
+        })?;
+        engine.suppress_profile_save();
+        engine.capture_prefill_logits = true;
+        let text = engine.tokenizer().encode_ordinary("Order matters for recurrent state, even between groups.");
+        // Partial last chunk, ring reuse across two streamed groups with a
+        // separate decode-size tail, then a short entirely resident turn.
+        let ids: Vec<_> = text.iter().copied().cycle().take(41 * 32 + 7).collect();
+        let opts = GenOptions { max_tokens: 7, temperature: 0.0, ..GenOptions::default() };
+        for (n, staged, imma) in [
+            (31 * 32 + 19, 31 * 32 + 19, true),
+            (ids.len(), 41 * 32, true),
+            (9 * 32, 9 * 32, false),
+            (8 * 32 + 8, 0, false),
+            (75, 0, true),
+        ] {
+            engine.config.imma_prefill = imma;
+            engine.config.prefill_group_chunks = 8;
+            let reference = engine.generate_stream(&ids[..n], &opts, &mut |_| true)?;
+            let logits = engine.last_prefill_logits.clone();
+            let old = engine.cache_stats.group_bytes_per_direction;
+            engine.config.prefill_group_chunks = 32;
+            let got = engine.generate_stream(&ids[..n], &opts, &mut |_| true)?;
+            assert_eq!(got.tokens, reference.tokens);
+            assert!(got.used_mtp);
+            assert_eq!(engine.last_prefill_logits.len(), VOCAB);
+            for (i, (a, b)) in logits.iter().zip(&engine.last_prefill_logits).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "prefill logit {i} at n={n}");
+            }
+            let transferred = engine.cache_stats.group_bytes_per_direction - old;
+            assert_eq!(transferred, (28 * staged * DIM * 14) as u64);
+            assert_eq!(engine.cache_stats.nvme_resubmits, 0);
+            assert!(engine.wave_pins.iter().all(RamPins::is_empty));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn group_prefill_imma_bit_parity_and_saliency() -> EResult<()> {
         let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let profile = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp")
@@ -3400,6 +3544,7 @@ mod tests {
         for (i, (&a, &b)) in reference.iter().zip(&eng.last_prefill_logits).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "IMMA grouped logit {i}: {a} vs {b}");
         }
+        assert_eq!(eng.cache_stats.max_group_chunks, 10);
         assert!(eng.read_reap_saliency()?.iter().all(|&v| v == 0.0));
         eng.prefill_tokens(&ids)?;
         for layer in eng.read_reap_saliency()?.chunks_exact(512) {

@@ -1,20 +1,20 @@
 //! Fixed-shape CUDA graph capture for the decode hot paths.
 //!
-//! Captured variants:
-//!   * rows=1, snapshots=false: plain decode and MTP draft main layers
-//!   * rows=4, snapshots=true:  MTP verify main layers (when --mtp)
-//! Per block: MoE router front (wide reads + gate + select), router post
+//! Greedy verify uses split-K even when its draft chain stops early. Plain
+//! decode and stochastic verify use GEMV below four rows. Keep those graphs
+//! distinct: changing the reduction order can change later expert routes.
+//! Per block: MoE router front (gate + select), router post
 //! (down projection + H256), and GDP mixer + wide-write + shared/dense FFN core
 //! (or for DSA blocks, the tail wide-write + FFN; the dynamic DSA mixer stays
 //! outside the graph because its KV position changes each token).
 //! Resident MTP routing stays on device. Only the position-dependent DSA
-//! operation separates the draft front and the three output-tail variants.
+//! operation separates the draft front from the full/shortlisted tails.
 
 use crate::ops::{EResult, Gpu};
-use crate::scratch::Scratch;
+use crate::scratch::{Scratch, LOGIT_ROWS};
 use crate::state::{GdpSnapPtrs, StateManager};
 use crate::weights::{
-    BlockWeights, DenseFfn, FfnWeights, GdpWeights, MixerWeights, ModelWeights,
+    BlockWeights, FfnWeights, GdpWeights, Int8Linear, MixerWeights, ModelWeights,
 };
 use nemochonk_cuda::{CaptureMode, GraphExec};
 use nemochonk_model::config::ExpertFormat;
@@ -27,33 +27,66 @@ pub const VOCAB: usize = 262144;
 pub struct BlockGraph {
     pub router_front: Option<GraphExec>,
     pub router_post: Option<GraphExec>,
-    pub core: Option<GraphExec>,
+    pub core: GraphExec,
 }
 
-pub struct BlockGraphPair {
-    pub rows1: BlockGraph,
-    pub rows4: Option<BlockGraph>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    rows: usize,
+    split_k: bool,
+}
+
+impl Shape {
+    fn project(self, gpu: &Gpu, w: Int8Linear, x: u64, out: u64) -> EResult<()> {
+        debug_assert_eq!(w.k, DIM);
+        if self.split_k {
+            gpu.verify_linear(w.w, w.scale, x, out, self.rows, w.n)
+        } else {
+            gpu.int8_linear(w.w, w.scale, x, out, self.rows, w.n, DIM, false)
+        }
+    }
+}
+
+pub struct MtpTail {
+    pub argmax: GraphExec,
+    pub logits: GraphExec,
 }
 
 pub struct MtpGraphs {
-    pub front: GraphExec,
-    pub tail_argmax: GraphExec,
-    pub tail_logits: GraphExec,
+    pub draft: GraphExec,
+    pub catchup: GraphExec,
+    pub full: MtpTail,
+    pub shortlist: Option<MtpTail>,
 }
 
 pub struct EngineGraphs {
     pub enabled: bool,
-    pub count: usize,
-    pub blocks: Vec<BlockGraphPair>,
+    // Only one reduction mode per row count is live at a time. Replacing
+    // that mode on a later turn keeps the cache inside the graph budget.
+    blocks: [Option<(Shape, Vec<BlockGraph>)>; LOGIT_ROWS],
     pub mtp: Option<MtpGraphs>,
 }
 
 impl EngineGraphs {
+    pub fn blocks(&self, rows: usize, snapshots: bool, short_verify: bool) -> Option<&[BlockGraph]> {
+        if !self.enabled || snapshots != (rows > 1) {
+            return None;
+        }
+        let (shape, blocks) = self.blocks.get(rows.checked_sub(1)?)?.as_ref()?;
+        (shape.split_k == (short_verify || rows == LOGIT_ROWS)).then_some(blocks)
+    }
+
+    pub fn count(&self) -> usize {
+        let tails = self.mtp.as_ref().map_or(0, |m| 4 + 2 * m.shortlist.is_some() as usize);
+        tails + self.blocks.iter().flatten().flat_map(|(_, blocks)| blocks)
+            .map(|b| 1 + b.router_front.is_some() as usize + b.router_post.is_some() as usize)
+            .sum::<usize>()
+    }
+
     pub fn disabled() -> EngineGraphs {
         EngineGraphs {
             enabled: false,
-            count: 0,
-            blocks: Vec::new(),
+            blocks: Default::default(),
             mtp: None,
         }
     }
@@ -69,7 +102,6 @@ fn capture<F>(gpu: &Gpu, f: F) -> EResult<GraphExec>
 where
     F: FnOnce() -> EResult<()>,
 {
-    gpu.compute.synchronize()?;
     gpu.compute.begin_capture(CaptureMode::ThreadLocal)?;
     if let Err(e) = f() {
         let _ = gpu.compute.end_capture();
@@ -77,8 +109,8 @@ where
     }
     let graph = gpu.compute.end_capture()?;
     let exec = graph.instantiate()?;
-    exec.upload(&gpu.compute)?;
-    gpu.compute.synchronize()?;
+    // Upload alongside the next capture. Fence the batch once before use.
+    exec.upload(&gpu.dma)?;
     Ok(exec)
 }
 
@@ -88,15 +120,16 @@ fn emit_gdp(
     states: &StateManager,
     gdp: &GdpWeights,
     gdp_idx: usize,
-    rows: usize,
-    save_snapshots: bool,
+    shape: Shape,
 ) -> EResult<()> {
     let lay = scratch.layout;
     let p = |off: u64| scratch.p(off);
-    gpu.int8_linear(gdp.wq.w, gdp.wq.scale, p(lay.x_attn), p(lay.gdp_q), rows, 3072, DIM, false)?;
-    gpu.int8_linear(gdp.wk.w, gdp.wk.scale, p(lay.x_attn), p(lay.gdp_k), rows, 9216, DIM, false)?;
-    gpu.int8_linear(gdp.wv.w, gdp.wv.scale, p(lay.x_attn), p(lay.gdp_v), rows, 4608, DIM, false)?;
-    gpu.int8_linear(gdp.wo_gate.w, gdp.wo_gate.scale, p(lay.x_attn), p(lay.gdp_gate), rows, 1536, DIM, false)?;
+    let rows = shape.rows;
+    let save_snapshots = rows > 1;
+    gpu.attention_decode(p(lay.x_attn), rows, shape.split_k, &[
+        (gdp.wq, p(lay.gdp_q)), (gdp.wk, p(lay.gdp_k)),
+        (gdp.wv, p(lay.gdp_v)), (gdp.wo_gate, p(lay.gdp_gate)),
+    ])?;
     gpu.gdp_decay_beta(p(lay.x_attn), gdp, p(lay.gdp_decay), p(lay.gdp_beta), rows)?;
     let gs = states.gdp_ptr(gdp_idx);
     let sp = if save_snapshots {
@@ -114,28 +147,20 @@ fn emit_gdp(
     Ok(())
 }
 
-fn emit_dense_ffn(gpu: &Gpu, scratch: &Scratch, df: &DenseFfn, rows: usize) -> EResult<()> {
-    let lay = scratch.layout;
-    let p = |off: u64| scratch.p(off);
-    gpu.int8_linear(df.w1.w, df.w1.scale, p(lay.x_ffn), p(lay.dense_h), rows, 12288, DIM, false)?;
-    gpu.clamped_relu2_inplace(p(lay.dense_h), rows * 12288)?;
-    gpu.int8_linear(df.w2.w, df.w2.scale, p(lay.dense_h), p(lay.trunk_out), rows, DIM, 12288, false)?;
-    Ok(())
-}
-
-fn emit_ffn_part(gpu: &Gpu, scratch: &Scratch, block: &BlockWeights, rows: usize) -> EResult<()> {
+fn emit_ffn_part(gpu: &Gpu, scratch: &Scratch, block: &BlockWeights, shape: Shape) -> EResult<()> {
+    let rows = shape.rows;
     let lay = scratch.layout;
     let p = |off: u64| scratch.p(off);
     match &block.ffn {
         FfnWeights::None => {}
         FfnWeights::Dense(df) => {
             let ffn = block.ffn_conn.ok_or("dense ffn_conn missing")?;
-            emit_dense_ffn(gpu, scratch, df, rows)?;
+            gpu.ffn_decode(df.w1, p(lay.x_ffn), p(lay.dense_h), rows, shape.split_k)?;
+            gpu.int8_linear(df.w2.w, df.w2.scale, p(lay.dense_h), p(lay.trunk_out), rows, DIM, 12288, false)?;
             gpu.wide_write_f32(p(lay.streams), ffn.conn.write, ffn.conn.retention, p(lay.trunk_out), 0, p(lay.streams), rows, DIM, 0.1)?;
         }
         FfnWeights::Moe(moe) => {
-            gpu.int8_linear(moe.shared_w1.w, moe.shared_w1.scale, p(lay.x_ffn), p(lay.moe_shared_h), rows, HIDDEN, DIM, false)?;
-            gpu.clamped_relu2_inplace(p(lay.moe_shared_h), rows * HIDDEN)?;
+            gpu.ffn_decode(moe.shared_w1, p(lay.x_ffn), p(lay.moe_shared_h), rows, shape.split_k)?;
             gpu.int8_linear(moe.shared_w2.w, moe.shared_w2.scale, p(lay.moe_shared_h), p(lay.moe_shared_out), rows, DIM, HIDDEN, false)?;
         }
     }
@@ -151,52 +176,39 @@ fn capture_block(
     router_ids_dev: u64,
     router_w_dev: u64,
     expert_masks: u64,
-    rows: usize,
-    save_snapshots: bool,
+    shape: Shape,
 ) -> EResult<BlockGraph> {
+    let rows = shape.rows;
     let lay = scratch.layout;
     let p = |off: u64| scratch.p(off);
     let mut router_front = None;
     let mut router_post = None;
     if let FfnWeights::Moe(moe) = &block.ffn {
         let moe_idx = block.moe_index.ok_or("moe block missing index")? as i32;
-        let moe_c = moe.clone();
         router_front = Some(capture(gpu, || {
-            gpu.bf16_linear(moe_c.gate.w, p(lay.x_sc), p(lay.router_logits), rows, 512, DIM, true)?;
+            gpu.bf16_linear(moe.gate.w, p(lay.x_sc), p(lay.router_logits), rows, 512, DIM, true)?;
             gpu.router_select_from_logits(
-                p(lay.router_logits), moe_c.router_biases, expert_masks, router_ids_dev,
+                p(lay.router_logits), moe.router_biases, expert_masks, router_ids_dev,
                 router_w_dev, scratch.counters(), rows, moe_idx, 3.16,
             )
         })?);
         let fmt = moe_w1_fmt.ok_or("missing w1 format")?;
         router_post = Some(capture(gpu, || {
-            gpu.int8_linear(
-                moe_c.down.w, moe_c.down.scale, p(lay.x_sc), p(lay.moe_z),
-                rows, LATENT, DIM, false,
-            )?;
+            shape.project(gpu, moe.down, p(lay.x_sc), p(lay.moe_z))?;
             if fmt != ExpertFormat::Mxfp4 {
                 gpu.fwht_256_vec(p(lay.moe_z), p(lay.moe_z_rot), rows, LATENT)?;
             }
             Ok(())
         })?);
     }
-    let core = match &block.mixer {
-        MixerWeights::Gdp(g) => {
-            let g = g.clone();
-            let gdp_idx = block.gdp_index.ok_or("gdp index missing")?;
-            Some(capture(gpu, || {
-                emit_gdp(gpu, scratch, states, &g, gdp_idx, rows, save_snapshots)?;
-                gpu.attention_residual(block, p(lay.streams), p(lay.trunk_out), p(lay.x_ffn), rows)?;
-                emit_ffn_part(gpu, scratch, block, rows)
-            })?)
+    let core = capture(gpu, || {
+        if let MixerWeights::Gdp(g) = &block.mixer {
+            let idx = block.gdp_index.ok_or("gdp index missing")?;
+            emit_gdp(gpu, scratch, states, g, idx, shape)?;
         }
-        MixerWeights::Dsa(_) => {
-            Some(capture(gpu, || {
-                gpu.attention_residual(block, p(lay.streams), p(lay.trunk_out), p(lay.x_ffn), rows)?;
-                emit_ffn_part(gpu, scratch, block, rows)
-            })?)
-        }
-    };
+        gpu.attention_residual(block, p(lay.streams), p(lay.trunk_out), p(lay.x_ffn), rows)?;
+        emit_ffn_part(gpu, scratch, block, shape)
+    })?;
     Ok(BlockGraph {
         router_front,
         router_post,
@@ -209,15 +221,16 @@ fn capture_mtp(
     scratch: &Scratch,
     weights: &ModelWeights,
     expert_masks: u64,
+    shortlist: Option<&crate::DraftShortlist>,
 ) -> EResult<MtpGraphs> {
     let lay = scratch.layout;
     let p = |off: u64| scratch.p(off);
     let mtp = &weights.mtp;
     let moe = &mtp.moe;
     let records = weights.mtp_record_ptr(0)?;
-    let front = capture(gpu, || {
+    let front = |hidden| capture(gpu, || {
         gpu.mtp_embed_concat_norm(
-            p(lay.embed), p(lay.mtp_h_in), mtp.mtp_norm_e, mtp.mtp_norm_h,
+            p(lay.embed), p(hidden), mtp.mtp_norm_e, mtp.mtp_norm_h,
             p(lay.mtp_concat), 1, DIM, 1e-5,
         )?;
         gpu.int8_linear(
@@ -236,17 +249,13 @@ fn capture_mtp(
             1, LATENT, DIM, false,
         )?;
         gpu.fwht_256_vec(p(lay.moe_z), p(lay.moe_z_rot), 1, LATENT)
-    })?;
+    });
     let out_w = weights.output;
-    let make_tail = |argmax: bool| -> EResult<GraphExec> {
+    let make_tail = |short: Option<&crate::DraftShortlist>, argmax: bool| {
         capture(gpu, || {
             gpu.vec_add_bf16(p(lay.mtp_h0), p(lay.trunk_out), p(lay.mtp_h1), DIM)?;
             gpu.rms_norm_bf16(p(lay.mtp_h1), mtp.ffn_norm, p(lay.x_ffn), 1, DIM, 1e-5)?;
-            gpu.int8_linear(
-                moe.shared_w1.w, moe.shared_w1.scale, p(lay.x_ffn),
-                p(lay.moe_shared_h), 1, HIDDEN, DIM, false,
-            )?;
-            gpu.clamped_relu2_inplace(p(lay.moe_shared_h), HIDDEN)?;
+            gpu.ffn_decode(moe.shared_w1, p(lay.x_ffn), p(lay.moe_shared_h), 1, false)?;
             gpu.int8_linear(
                 moe.shared_w2.w, moe.shared_w2.scale, p(lay.moe_shared_h),
                 p(lay.moe_shared_out), 1, DIM, HIDDEN, false,
@@ -267,72 +276,96 @@ fn capture_mtp(
                 p(lay.mtp_h2), DIM,
             )?;
             gpu.rms_norm_bf16(p(lay.mtp_h2), mtp.mtp_norm, p(lay.mtp_h_out), 1, DIM, 1e-5)?;
-            gpu.int8_linear(
-                out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
-                1, VOCAB, DIM, true,
-            )?;
+            if let Some(short) = short {
+                gpu.indexed_head(
+                    out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
+                    short.ids.len(), short.device_ids.ptr(),
+                )?;
+            } else {
+                gpu.int8_linear(
+                    out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
+                    1, VOCAB, DIM, true,
+                )?;
+            }
             if argmax {
-                gpu.argmax_margin(p(lay.logits), VOCAB, p(lay.sample_id))?;
+                let vocab = short.map_or(VOCAB, |s| s.ids.len());
+                gpu.argmax_margin(p(lay.logits), vocab, p(lay.sample_id))?;
             }
             Ok(())
         })
     };
+    let tails = |short| -> EResult<MtpTail> {
+        Ok(MtpTail { argmax: make_tail(short, true)?, logits: make_tail(short, false)? })
+    };
     Ok(MtpGraphs {
-        front,
-        tail_argmax: make_tail(true)?,
-        tail_logits: make_tail(false)?,
+        draft: front(lay.mtp_h_in)?,
+        catchup: front(lay.h_final)?,
+        full: tails(None)?,
+        shortlist: shortlist.map(|s| tails(Some(s))).transpose()?,
     })
 }
 
-pub fn capture_engine_graphs(
-    gpu: &Gpu,
-    scratch: &Scratch,
-    states: &StateManager,
-    weights: &ModelWeights,
-    store: &nemochonk_store::ExpertStore,
-    router_host_ids: &nemochonk_cuda::PinnedBuf,
-    router_host_weights: &nemochonk_cuda::PinnedBuf,
-    expert_masks: u64,
-    with_mtp: bool,
-) -> EResult<EngineGraphs> {
-    let r_ids = mapped_dev(router_host_ids)?;
-    let r_w = mapped_dev(router_host_weights)?;
-    let mut blocks = Vec::with_capacity(weights.blocks.len());
-    let mut count = 0usize;
-    for block in &weights.blocks {
-        let fmt = block
-            .moe_index
-            .map(|m| ExpertFormat::from_u32(store.header().layers[m].format_w1))
-            .transpose()?;
-        let rows1 =
-            capture_block(gpu, scratch, states, block, fmt, r_ids, r_w, expert_masks, 1, false)?;
-        count += rows1.router_front.is_some() as usize
-            + rows1.router_post.is_some() as usize
-            + rows1.core.is_some() as usize;
-        let rows4 = if with_mtp {
-            Some(capture_block(
-                gpu, scratch, states, block, fmt, r_ids, r_w, expert_masks, 4, true,
-            )?)
+impl crate::Engine {
+    fn capture_batch(&mut self, build: impl FnOnce(&mut Self) -> EResult<()>) -> EResult<()> {
+        self.gpu.compute.synchronize()?;
+        let before = if self.prof.enabled {
+            Some((nemochonk_cuda::mem_get_info()?.0, std::time::Instant::now()))
         } else {
             None
         };
-        if let Some(r4) = &rows4 {
-            count += r4.router_front.is_some() as usize
-                + r4.router_post.is_some() as usize
-                + r4.core.is_some() as usize;
+        let captured = build(self);
+        // Also fence the already uploaded graphs on a partial capture error.
+        let uploaded = self.gpu.dma.synchronize();
+        captured?;
+        uploaded?;
+        if let Some((free, start)) = before {
+            self.prof.graph_capture += start.elapsed();
+            self.prof.graph_vram_delta += free as i64 - nemochonk_cuda::mem_get_info()?.0 as i64;
         }
-        blocks.push(BlockGraphPair { rows1, rows4 });
+        Ok(())
     }
-    let mtp = if with_mtp {
-        count += 3;
-        Some(capture_mtp(gpu, scratch, weights, expert_masks)?)
-    } else {
-        None
-    };
-    Ok(EngineGraphs {
-        enabled: true,
-        count,
-        blocks,
-        mtp,
-    })
+
+    pub(super) fn init_graphs(&mut self) -> EResult<()> {
+        self.graphs.enabled = true;
+        if !self.config.mtp {
+            return Ok(());
+        }
+        self.capture_batch(|engine| {
+            engine.graphs.mtp = Some(capture_mtp(
+                &engine.gpu, &engine.scratch, &engine.weights, engine.expert_masks_dev.ptr(),
+                engine.shortlist.as_ref(),
+            )?);
+            Ok(())
+        })
+    }
+
+    /// Capture only the row counts and reduction modes actually used. Both
+    /// mapped router buffers and all block addresses are engine-lifetime.
+    pub(super) fn ensure_block_graphs(
+        &mut self, rows: usize, snapshots: bool, short_verify: bool,
+    ) -> EResult<()> {
+        if !self.graphs.enabled || !(1..=LOGIT_ROWS).contains(&rows) || snapshots != (rows > 1)
+            || self.graphs.blocks(rows, snapshots, short_verify).is_some()
+        {
+            return Ok(());
+        }
+        let shape = Shape { rows, split_k: short_verify || rows == LOGIT_ROWS };
+        self.capture_batch(|engine| {
+            engine.graphs.blocks[rows - 1] = None;
+            let r_ids = mapped_dev(&engine.router_host_ids)?;
+            let r_w = mapped_dev(&engine.router_host_weights)?;
+            let mut variant = Vec::with_capacity(engine.weights.blocks.len());
+            for block in &engine.weights.blocks {
+                let fmt = block.moe_index
+                    .map(|m| ExpertFormat::from_u32(engine.store.header().layers[m].format_w1))
+                    .transpose()?;
+                variant.push(capture_block(
+                    &engine.gpu, &engine.scratch, &engine.states, block, fmt,
+                    r_ids, r_w, engine.expert_masks_dev.ptr(), shape,
+                )?);
+            }
+            engine.graphs.blocks[rows - 1] = Some((shape, variant));
+            Ok(())
+        })
+    }
 }

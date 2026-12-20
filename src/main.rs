@@ -59,7 +59,7 @@ Defaults:
     model_dir = {DEFAULT_CHECKPOINT_DIR}
     cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
     prefill chunk_size = 512 (wave-streamed grouped MoE)
-    prefill_group_chunks = 8 (layer-major multi-chunk groups; 1 = chunk-major)
+    prefill_group_chunks = 32 (up to 8 device-resident, larger groups use spare host RAM; 1 = chunk-major)
     pld = on for greedy MTP decode (--no-pld disables prompt-lookup drafter)
     prefetch-ahead = off (E054: capped k=1 lookahead lost to the static hot set)
 "
@@ -127,7 +127,7 @@ impl Default for Common {
             imma_prefill: false,
             ram_only: false,
             prompt_file: None,
-            prefill_group_chunks: 8,
+            prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
             pld: true,
         }
     }
@@ -176,7 +176,7 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--imma-prefill" => c.imma_prefill = true,
             "--ram-only" => c.ram_only = true,
             "--prefill-group-chunks" => {
-                c.prefill_group_chunks = take(a)?.parse::<usize>()?.clamp(1, 16);
+                c.prefill_group_chunks = take(a)?.parse::<usize>()?;
             }
             "--pld" => c.pld = true,
             "--no-pld" => c.pld = false,
@@ -211,7 +211,7 @@ fn engine_config(c: &Common) -> EngineConfig {
         imma_prefill: c.imma_prefill,
         ram_only: c.ram_only,
         profile_path: c.profile_path.clone(),
-        prefill_group_chunks: c.prefill_group_chunks.clamp(1, 16),
+        prefill_group_chunks: c.prefill_group_chunks.clamp(1, nemochonk_engine::scratch::PREFILL_GROUP_MAX),
         pld: c.pld,
     }
 }
@@ -293,6 +293,14 @@ fn print_run_stats(stats: &EngineStats) {
         c.nvme_bytes as f64 / 1e9,
         c.nvme_resubmits
     );
+    if c.group_bytes_per_direction != 0 {
+        let gb = c.group_bytes_per_direction as f64 / 1e9;
+        println!("group_staging: H2D {gb:.3} GB D2H {gb:.3} GB max_chunks={}", c.max_group_chunks);
+    }
+    if !p.graph_capture.is_zero() {
+        println!("graph_capture: {:.3} ms {} bytes (net VRAM delta, {} graphs)",
+            p.graph_capture.as_secs_f64() * 1000., p.graph_vram_delta, stats.graph_count);
+    }
     if p.mtp_rounds > 0 || p.mtp_drafts > 0 {
         println!(
             "mtp: rounds={} drafted={} accepted={} accept_rate={:.1}%",
@@ -964,7 +972,7 @@ fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         imma_prefill: false,
         ram_only,
         profile_path: Some(profile_path.clone()),
-        prefill_group_chunks: 8,
+        prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
         pld: true,
     };
     let t_init = Instant::now();

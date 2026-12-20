@@ -26,6 +26,8 @@ use std::collections::HashSet;
 use smallvec::SmallVec;
 use std::time::Instant;
 
+mod streamed;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogitsMode {
     None,
@@ -54,33 +56,15 @@ pub struct GroupChunkSpec {
     pub is_last_prompt: bool,
 }
 
-/// Layer-major grouped prefill capacity marker. All grouped-prefill buffers
-/// (inter-block wide-residual streams, rotated MoE inputs, Q39.24 routed-slot
-/// accumulator, shared-FFN outputs) now live on GPU in ScratchLayout, so the
-/// grouped path needs ZERO persistent pinned host buffers (down from ~156 MiB
-/// at G=8; the ~132 MiB z_slots/combine bounce and 24 MiB shared-FFN bounce
-/// are both gone).
-pub struct GroupPrefillHost {
-    pub max_chunks: usize,
-    pub m_cap: usize,
-}
-
-impl GroupPrefillHost {
-    pub fn host_bytes(_max_chunks: usize, _m_cap: usize) -> usize {
-        0
-    }
-    pub fn new(max_chunks: usize, m_cap: usize) -> EResult<Self> {
-        if max_chunks == 0 || m_cap == 0 {
-            return Err("GroupPrefillHost bad capacity".into());
-        }
-        Ok(GroupPrefillHost {
-            max_chunks,
-            m_cap,
-        })
-    }
+#[derive(Clone, Copy)]
+struct UnionBuffers {
+    rot: u64,
+    acc: u64,
+    z: u64,
 }
 
 struct GroupPlan<'a> {
+    buffers: UnionBuffers,
     layer: usize,
     class: usize,
     rec_len: usize,
@@ -353,38 +337,41 @@ impl<'a> ForwardCtx<'a> {
             return self.gpu.verify_linear(w, scale, x, out, rows, n);
         }
         if self.imma_prefill && batch >= 32 && k % 128 == 0 && (x & 15) == 0 {
-            let lay = self.scratch.layout;
-            let key = (x, rows, k);
-            // Only grouped MoE projections exceed M; dense_h is dead there.
-            let scales = if rows > self.scratch.m_cap {
-                debug_assert!(rows <= PROJECTION_CHUNKS * self.scratch.m_cap && k <= HIDDEN);
-                self.p(lay.group_imma_scale)
-            } else {
-                self.p(lay.imma_x_scale)
-            };
-            if self.imma_cache.get() != Some(key) {
-                self.gpu.quantize_bf16_to_int8_g128(
-                    x,
-                    self.p(lay.imma_x_q),
-                    scales,
-                    rows,
-                    k,
-                )?;
-                self.imma_cache.set(Some(key));
-            }
-            return self.gpu.int8_gemm_imma_g128(
-                w,
-                scale,
-                self.p(lay.imma_x_q),
-                scales,
-                out,
-                rows,
-                n,
-                k,
-                out_f32,
-            );
+            let (q, scales) = self.imma_input(x, rows, k)?;
+            return self.gpu.int8_gemm_imma_g128(w, scale, q, scales, out, rows, n, k, out_f32);
         }
         self.gpu.int8_linear_batch(w, scale, x, out, rows, n, k, out_f32, batch)
+    }
+
+    fn imma_input(&self, x: u64, rows: usize, k: usize) -> EResult<(u64, u64)> {
+        let lay = self.scratch.layout;
+        let key = (x, rows, k);
+        let q = self.p(lay.imma_x_q);
+        // Only grouped MoE projections exceed M; dense_h is dead there.
+        let scales = if rows > self.scratch.m_cap {
+            debug_assert!(rows <= PROJECTION_CHUNKS * self.scratch.m_cap && k <= HIDDEN);
+            self.p(lay.group_imma_scale)
+        } else {
+            self.p(lay.imma_x_scale)
+        };
+        if self.imma_cache.get() != Some(key) {
+            self.gpu.quantize_bf16_to_int8_g128(x, q, scales, rows, k)?;
+            self.imma_cache.set(Some(key));
+        }
+        Ok((q, scales))
+    }
+
+    fn ffn_w1(&self, w: Int8Linear, x: u64, h: u64, rows: usize, batch: usize) -> EResult<()> {
+        self.imma_cache.set(None);
+        if batch <= 4 && x & 31 == 0 && w.w & 15 == 0 {
+            return self.gpu.ffn_decode(w, x, h, rows, self.short_verify || batch == 4);
+        }
+        if self.imma_prefill && Gpu::wide_imma(rows, w.n, w.k) && (x | h) & 15 == 0 {
+            let (q, scales) = self.imma_input(x, rows, w.k)?;
+            return self.gpu.ffn_imma(w, q, scales, h, rows);
+        }
+        self.int8_linear_batch(w.w, w.scale, x, h, rows, w.n, w.k, false, batch)?;
+        self.gpu.clamped_relu2_inplace(h, rows * w.n)
     }
 
     fn future_targets(&self, current_block: usize) -> Targets {
@@ -1122,10 +1109,7 @@ impl<'a> ForwardCtx<'a> {
 
     fn dense_ffn(&self, df: &DenseFfn, rows: usize) -> EResult<()> {
         let lay = self.scratch.layout;
-        self.int8_linear_opt(
-            df.w1.w, df.w1.scale, self.p(lay.x_ffn), self.p(lay.dense_h), rows, 12288, DIM, false,
-        )?;
-        self.gpu.clamped_relu2_inplace(self.p(lay.dense_h), rows * 12288)?;
+        self.ffn_w1(df.w1, self.p(lay.x_ffn), self.p(lay.dense_h), rows, rows)?;
         self.int8_linear_opt(
             df.w2.w, df.w2.scale, self.p(lay.dense_h), self.p(lay.trunk_out), rows, DIM, 12288, false,
         )?;
@@ -1893,13 +1877,20 @@ impl<'a> ForwardCtx<'a> {
     /// Run the wide readout for one grouped chunk's final post-block VRAM
     /// streams into `h_final`, and optionally compute logits (used for the
     /// final prompt chunk and MTP prefill seeding).
-    pub fn finalize_group_chunk(
+    pub(crate) fn finalize_group_chunk(
         &mut self,
         tok_off: usize,
         rows: usize,
         logits_mode: LogitsMode,
+        streamed: bool,
     ) -> EResult<()> {
         let lay = self.scratch.layout;
+        if streamed {
+            // The final streaming pass stored BF16 readouts, not full streams.
+            let src = self.p(lay.group_streams) + (tok_off * DIM * 2) as u64;
+            self.gpu.d2d(self.p(lay.h_final), src, rows * DIM * 2, &self.gpu.compute)?;
+            return self.compute_logits(rows, logits_mode);
+        }
         let streams_c = self.p(lay.group_streams) + (tok_off * 3 * DIM * 4) as u64;
         let ro = self.weights.readout;
         self.gpu.wide_read_f32(
@@ -1921,6 +1912,8 @@ impl<'a> ForwardCtx<'a> {
         rows: usize,
         w1_fmt: ExpertFormat,
         buckets: &'b mut [Vec<GroupEntry>],
+        buffers: UnionBuffers,
+        prefetched: &[u32; 16],
     ) -> EResult<GroupPlan<'b>> {
         // router_event has completed. The whole group is packed, including a
         // short last chunk. Bucket directly from the mapped buffers.
@@ -1955,7 +1948,11 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 match self.store.state(layer, e) {
                     ExpertState::Ram(_) => {
-                        self.stats.ram_hits += hits;
+                        if prefetched[e / 32] & (1 << (e % 32)) == 0 {
+                            self.stats.ram_hits += hits;
+                        } else {
+                            self.stats.nvme_misses += hits;
+                        }
                         ram.push(e as u32);
                     }
                     ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
@@ -1979,6 +1976,7 @@ impl<'a> ForwardCtx<'a> {
         let w2_weight = w1_scale + meta.w1_scale_bytes as u64;
         let capacity = self.scratch.m_cap * TOPK;
         Ok(GroupPlan {
+            buffers,
             layer,
             class: self.store.ledger().class_of_layer(layer),
             rec_len,
@@ -1998,8 +1996,8 @@ impl<'a> ForwardCtx<'a> {
         let lay = self.scratch.layout;
         let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
         let h = self.p(lay.moe_h_rot);
-        let x = self.p(lay.group_moe_x_rot);
-        let acc = self.p(lay.group_moe_z_acc_i64);
+        let x = plan.buffers.rot;
+        let acc = plan.buffers.acc;
         let batch = &wave.batch;
         match plan.w1_fmt {
             ExpertFormat::AbsVq4d256 => {
@@ -2099,7 +2097,6 @@ impl<'a> ForwardCtx<'a> {
         dense: impl FnOnce(&mut Self) -> EResult<()>,
     ) -> EResult<()> {
         let gpu = self.gpu;
-        let lay = self.scratch.layout;
         self.prefill_cold_waves(
             plan.layer, plan.class, plan.rec_len, &plan.ram, &plan.nvme,
             |this, pins| {
@@ -2108,7 +2105,7 @@ impl<'a> ForwardCtx<'a> {
                     staged[buf] = Some(this.stage_group_cold(plan, wave, buf, pins)?);
                 }
                 dense(this)?;
-                gpu.zero_i64(this.p(lay.group_moe_z_acc_i64), rows * LATENT)?;
+                gpu.zero_i64(plan.buffers.acc, rows * LATENT)?;
                 for (wi, wave) in plan.hot.iter().enumerate() {
                     let mut recs = [0u64; PREFILL_WAVE_SLOTS];
                     for (i, g) in wave.groups.iter().enumerate() {
@@ -2131,15 +2128,50 @@ impl<'a> ForwardCtx<'a> {
                 this.consume_group_cold(plan, batch, buf)
             },
         )?;
-        gpu.i64_to_f32_scale(
-            self.p(lay.group_moe_z_acc_i64), self.p(lay.group_moe_z_acc), rows * LATENT,
-        )
+        gpu.i64_to_f32_scale(plan.buffers.acc, plan.buffers.z, rows * LATENT)
     }
 
     fn group_linear(&self, w: Int8Linear, x: u64, out: u64, rows: usize) -> EResult<()> {
         // Each pointwise phase reuses dead storage, not cached data.
         self.imma_cache.set(None);
         self.int8_linear_opt(w.w, w.scale, x, out, rows, w.n, w.k, false)
+    }
+
+    fn prefill_mixer(&self, block: &BlockWeights, chunk: &GroupChunkSpec, x: u64) -> EResult<()> {
+        self.imma_cache.set(None);
+        match &block.mixer {
+            MixerWeights::Gdp(g) => self.forward_gdp(g, x, block.gdp_index.unwrap(), chunk.rows, false),
+            MixerWeights::Dsa(d) => self.forward_dsa(d, x, block.dsa_index.unwrap(), chunk.start, chunk.rows),
+        }
+    }
+
+    fn prefill_plain_block(
+        &self, block: &BlockWeights, chunk: &GroupChunkSpec, streams: u64,
+    ) -> EResult<()> {
+        let lay = self.scratch.layout;
+        let rows = chunk.rows;
+        self.gpu.wide_read_f32(
+            streams, block.attention.conn.read, block.attention.norm_w,
+            self.p(lay.x_attn), rows, DIM, 1e-5,
+        )?;
+        self.prefill_mixer(block, chunk, self.p(lay.x_attn))?;
+        self.gpu.attention_residual(
+            block, streams, self.p(lay.trunk_out), self.p(lay.x_ffn), rows,
+        )?;
+        if let FfnWeights::Dense(df) = &block.ffn {
+            let conn = block.ffn_conn.unwrap().conn;
+            self.dense_ffn(df, rows)?;
+            self.gpu.wide_write_f32(
+                streams, conn.write, conn.retention, self.p(lay.trunk_out),
+                0, streams, rows, DIM, 0.1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn shared_ffn(&self, moe: &MoeWeights, x: u64, h: u64, out: u64, rows: usize) -> EResult<()> {
+        self.ffn_w1(moe.shared_w1, x, h, rows, rows)?;
+        self.group_linear(moe.shared_w2, h, out, rows)
     }
 
     /// Per-chunk causal state, then independent pointwise projections. Both
@@ -2159,15 +2191,7 @@ impl<'a> ForwardCtx<'a> {
         let mut off = 0;
         for chunk in chunks {
             let x = shared + (off * DIM * 2) as u64;
-            self.imma_cache.set(None);
-            match &block.mixer {
-                MixerWeights::Gdp(g) => {
-                    self.forward_gdp(g, x, block.gdp_index.unwrap(), chunk.rows, false)?;
-                }
-                MixerWeights::Dsa(d) => {
-                    self.forward_dsa(d, x, block.dsa_index.unwrap(), chunk.start, chunk.rows)?;
-                }
-            }
+            self.prefill_mixer(block, chunk, x)?;
             let slice = streams + (off * 3 * DIM * 4) as u64;
             let dst = self.p(lay.group_moe_z_acc_i64) + (off * DIM * 2) as u64;
             gpu.attention_residual(block, slice, self.p(lay.trunk_out), dst, chunk.rows)?;
@@ -2179,9 +2203,7 @@ impl<'a> ForwardCtx<'a> {
         let h = self.p(lay.moe_h_rot);
         for &(off, n) in spans {
             let start = (off * DIM * 2) as u64;
-            self.group_linear(moe.shared_w1, x + start, h, n)?;
-            gpu.clamped_relu2_inplace(h, n * HIDDEN)?;
-            self.group_linear(moe.shared_w2, h, shared + start, n)?;
+            self.shared_ffn(moe, x + start, h, shared + start, n)?;
         }
         if let Some(s) = start {
             self.timers.end(Phase::DenseTrunk, s, &gpu.compute);
@@ -2204,7 +2226,6 @@ impl<'a> ForwardCtx<'a> {
         if g_len < 2 || g_len > self.scratch.group_cap_chunks {
             return Err("forward_main_group chunk count out of range".into());
         }
-        let mut rows_v = Vec::with_capacity(g_len);
         let mut tok_off = Vec::with_capacity(g_len);
         let mut total_rows = 0usize;
         for spec in chunks {
@@ -2214,7 +2235,6 @@ impl<'a> ForwardCtx<'a> {
             {
                 return Err("forward_main_group bad chunk spec".into());
             }
-            rows_v.push(spec.rows);
             tok_off.push(total_rows);
             total_rows += spec.rows;
         }
@@ -2301,7 +2321,8 @@ impl<'a> ForwardCtx<'a> {
                     self.prof.add(Phase::RouterHostWait, t.elapsed());
                 }
                 let prep = self.prof.enabled.then(Instant::now);
-                let plan = self.plan_group(layer, total_rows, w1_fmt, &mut buckets)?;
+                let plan = self.plan_group(layer, total_rows, w1_fmt, &mut buckets,
+                    UnionBuffers { rot, acc: shortcut, z }, &[0; 16])?;
                 if let Some(t) = prep {
                     self.prof.add(Phase::HostPrep, t.elapsed());
                 }
@@ -2325,53 +2346,10 @@ impl<'a> ForwardCtx<'a> {
                 }
             } else {
                 // Non-MoE block: strict causal order per chunk.
-                for c in 0..g_len {
-                    let rows = rows_v[c];
-                    let pos = chunks[c].start;
-                    let tok0 = tok_off[c];
-                    let streams_c =
-                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
-                    self.imma_cache.set(None);
-                    let d_start = if self.prof.enabled {
-                        self.timers.begin(&self.gpu.compute)
-                    } else {
-                        None
-                    };
-                    self.gpu.wide_read_f32(
-                        streams_c,
-                        block.attention.conn.read,
-                        block.attention.norm_w,
-                        self.p(lay.x_attn),
-                        rows,
-                        DIM,
-                        1e-5,
-                    )?;
-                    match &block.mixer {
-                        MixerWeights::Gdp(g) => {
-                            self.forward_gdp(g, self.p(lay.x_attn), block.gdp_index.unwrap_or(0), rows, false)?;
-                        }
-                        MixerWeights::Dsa(d) => {
-                            self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos, rows)?;
-                        }
-                    }
-                    self.gpu.attention_residual(
-                        block, streams_c, self.p(lay.trunk_out), self.p(lay.x_ffn), rows,
-                    )?;
-                    if let FfnWeights::Dense(df) = &block.ffn {
-                        let ffn = block.ffn_conn.unwrap();
-                        self.dense_ffn(df, rows)?;
-                        self.gpu.wide_write_f32(
-                            streams_c,
-                            ffn.conn.write,
-                            ffn.conn.retention,
-                            self.p(lay.trunk_out),
-                            0,
-                            streams_c,
-                            rows,
-                            DIM,
-                            0.1,
-                        )?;
-                    }
+                for (chunk, &tok0) in chunks.iter().zip(&tok_off) {
+                    let streams_c = streams + (tok0 * 3 * DIM * 4) as u64;
+                    let d_start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+                    self.prefill_plain_block(block, chunk, streams_c)?;
                     if let Some(s) = d_start {
                         self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
                     }
@@ -2410,23 +2388,14 @@ impl<'a> ForwardCtx<'a> {
             mapped_dev(&self.look_host_weights[1])?,
         ];
         let nblocks = self.weights.blocks.len();
+        let graphs = self.graphs.blocks(rows, save_gdp_snapshots, self.short_verify);
         for bi in 0..nblocks {
             let block = self.weights.blocks[bi].clone();
             // Invalidate cached quantized activation at block boundaries so
             // reuse only happens across consecutive projections reading the
             // same written buffer (GDP/DSA input tiles).
             self.imma_cache.set(None);
-            let block_graph = if self.graphs.enabled && !self.cpu_lane {
-                if rows == 1 && !save_gdp_snapshots && !self.short_verify {
-                    self.graphs.blocks.get(bi).map(|b| &b.rows1)
-                } else if rows == 4 && save_gdp_snapshots {
-                    self.graphs.blocks.get(bi).and_then(|b| b.rows4.as_ref())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let block_graph = graphs.map(|g| &g[bi]);
             let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
             let mut pending_opt: Option<PendingMoe> = None;
             let mut prefill_done = false;
@@ -2528,23 +2497,10 @@ impl<'a> ForwardCtx<'a> {
                 None
             };
             if let Some(bg) = block_graph {
-                match &block.mixer {
-                    MixerWeights::Gdp(_) => {
-                        if let Some(core) = bg.core.as_ref() {
-                            core.launch(&self.gpu.compute)?;
-                        } else {
-                            return Err("graph core missing for GDP block".into());
-                        }
-                    }
-                    MixerWeights::Dsa(d) => {
-                        self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
-                        if let Some(core) = bg.core.as_ref() {
-                            core.launch(&self.gpu.compute)?;
-                        } else {
-                            return Err("graph core missing for DSA block".into());
-                        }
-                    }
+                if let MixerWeights::Dsa(d) = &block.mixer {
+                    self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
                 }
+                bg.core.launch(&self.gpu.compute)?;
             } else {
                 match &block.mixer {
                     MixerWeights::Gdp(g) => {
@@ -2568,14 +2524,9 @@ impl<'a> ForwardCtx<'a> {
                         )?;
                     }
                     FfnWeights::Moe(moe) => {
-                        self.int8_linear_opt(
-                            moe.shared_w1.w, moe.shared_w1.scale, self.p(lay.x_ffn),
-                            self.p(lay.moe_shared_h), rows, HIDDEN, DIM, false,
-                        )?;
-                        self.gpu.clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
-                        self.int8_linear_opt(
-                            moe.shared_w2.w, moe.shared_w2.scale, self.p(lay.moe_shared_h),
-                            self.p(lay.moe_shared_out), rows, DIM, HIDDEN, false,
+                        self.shared_ffn(
+                            moe, self.p(lay.x_ffn), self.p(lay.moe_shared_h),
+                            self.p(lay.moe_shared_out), rows,
                         )?;
                     }
                 }
@@ -2711,20 +2662,22 @@ impl<'a> ForwardCtx<'a> {
         let mtp = self.weights.mtp.clone();
         self.weights
             .gather_embed(self.gpu, tokens, self.p(lay.embed), &self.gpu.compute)?;
-        let use_graph = query_rows == 1 && self.graphs.enabled
-            && rows == 1
-            && h_in == self.p(lay.mtp_h_in)
-            && !self.cpu_lane
-            && shortlist.is_none()
-            && self.graphs.mtp.is_some();
-        if use_graph {
-            let g = self.graphs.mtp.as_ref().unwrap();
-            g.front.launch(&self.gpu.compute)?;
+        if let Some(g) = self.graphs.mtp.as_ref().filter(|_| {
+            self.graphs.enabled && query_rows == 1 && rows == 1
+                && (h_in == self.p(lay.mtp_h_in) || h_in == self.p(lay.h_final))
+        }) {
+            let front = if h_in == self.p(lay.mtp_h_in) { &g.draft } else { &g.catchup };
+            let tail = if shortlist.is_some() {
+                g.shortlist.as_ref().ok_or("missing shortlisted MTP graph")?
+            } else {
+                &g.full
+            };
+            front.launch(&self.gpu.compute)?;
             self.forward_dsa(&mtp.dsa, self.p(lay.x_attn), crate::state::DSA_MTP_LAYER, mtp_pos0, 1)?;
             if logits_only {
-                g.tail_logits.launch(&self.gpu.compute)?;
+                tail.logits.launch(&self.gpu.compute)?;
             } else {
-                g.tail_argmax.launch(&self.gpu.compute)?;
+                tail.argmax.launch(&self.gpu.compute)?;
                 *self.mtp_argmax_done = true;
             }
             return Ok(());
@@ -2772,11 +2725,7 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.rms_norm_bf16(
             self.p(lay.mtp_h1), mtp.ffn_norm, self.p(lay.x_ffn), rows, DIM, 1e-5,
         )?;
-        self.int8_linear_batch(
-            moe.shared_w1.w, moe.shared_w1.scale, self.p(lay.x_ffn),
-            self.p(lay.moe_shared_h), rows, HIDDEN, DIM, false, batch,
-        )?;
-        self.gpu.clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
+        self.ffn_w1(moe.shared_w1, self.p(lay.x_ffn), self.p(lay.moe_shared_h), rows, batch)?;
         self.int8_linear_batch(
             moe.shared_w2.w, moe.shared_w2.scale, self.p(lay.moe_shared_h),
             self.p(lay.moe_shared_out), rows, DIM, HIDDEN, false, batch,

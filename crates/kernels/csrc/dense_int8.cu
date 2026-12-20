@@ -14,6 +14,34 @@ __device__ __forceinline__ void store_output(uint16_t* out, float v) {
     *out = bits;
 }
 
+// W1 is rounded to BF16 *before* the nonlinearity, and again before the
+// square. Match the two separate kernels, including BF16 round-to-nearest.
+__device__ __forceinline__ float clipped_tanh(uint16_t x) {
+    float t = bf16_to_f32_dev(x) * (1.f / 16.f);
+    return 16.f * fast_tanh(fminf(fmaxf(t, -10.f), 10.f));
+}
+
+template <bool Relu2, class Out>
+__device__ __forceinline__ void store_projection(Out* out, float v) {
+    if constexpr (Relu2) {
+        uint16_t bits, r;
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(v));
+        asm("cvt.rn.relu.bf16.f32 %0, %1;" : "=h"(r) : "f"(clipped_tanh(bits)));
+        asm("mul.rn.bf16 %0, %1, %1;" : "=h"(bits) : "h"(r));
+        *out = bits;
+    } else {
+        store_output(out, v);
+    }
+}
+
+__device__ __forceinline__ uint32_t activate_pair(uint32_t bits) {
+    uint32_t r;
+    asm("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(r)
+        : "f"(clipped_tanh(bits >> 16)), "f"(clipped_tanh(uint16_t(bits))));
+    asm("mul.rn.bf16x2 %0, %1, %1;" : "=r"(bits) : "r"(r));
+    return bits;
+}
+
 __device__ __forceinline__ float as_float(int8_t v) { return float(v); }
 __device__ __forceinline__ float as_float(uint16_t v) { return bf16_to_f32_dev(v); }
 
@@ -55,7 +83,7 @@ __device__ __forceinline__ uint4 activation_half(const uint16_t* x, int half) {
     return half ? hi : lo;
 }
 
-template <int ROWS, bool Stream = false, bool WideX = false, class W, class Out>
+template <int ROWS, bool Stream = false, bool WideX = false, bool Relu2 = false, class W, class Out>
 __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
                                           const float* __restrict__ scales,
                                           const uint16_t* __restrict__ x,
@@ -126,7 +154,7 @@ __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
     for (int m = 0; m < ROWS; ++m) {
         if (ROWS == 8 && m >= M) continue;
         float v = warp_sum(acc[m]);
-        if (lane == 0) store_output(out + (size_t)m * N + n, v * scale);
+        if (lane == 0) store_projection<Relu2>(out + (size_t)m * N + n, v * scale);
     }
 }
 
@@ -172,7 +200,7 @@ __device__ __forceinline__ bool aligned16(const void* a, const void* b) {
 // One 16x8 MMA tile per CTA, with eight disjoint K slices. No global partial
 // buffer or atomics. Put the longer output axis on the m16 operand: tokens
 // for BF16 gate/decay and channels for four-token INT8 decode.
-template <class A, class Out>
+template <bool Relu2 = false, class A, class Out>
 __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
                                            const float* scales, Out* out, int M, int N,
                                            int block = blockIdx.x) {
@@ -226,7 +254,7 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
             int c = (quant ? 0 : block * 8) + pair * 2 + j;
             if (c < cols) {
                 size_t idx = quant ? (size_t)c * N + r : (size_t)r * N + c;
-                store_output(out + idx, acc[2 * i + j] * scale);
+                store_projection<Relu2>(out + idx, acc[2 * i + j] * scale);
             }
         }
     }
@@ -269,6 +297,26 @@ int8_attention_bf16_kernel(
 extern "C" __global__ void int8_verify_bf16_kernel(
     const int8_t* w, const float* scales, const uint16_t* x, uint16_t* out, int M, int N) {
     narrow_mma(w, x, scales, out, M, N);
+}
+
+// K=3072, aligned FFN W1. Split-K must match the verifier even for M=1.
+extern "C" __global__ void __launch_bounds__(256, 4)
+int8_ffn_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                     uint16_t* out, int M, int N) {
+    if (M == 1) {
+        gemv_rows<1, false, true, true>(w, scales, x, out, M, N, 3072);
+    } else if (M == 2) {
+        gemv_rows<2, false, true, true>(w, scales, x, out, M, N, 3072);
+    } else {
+        gemv_rows<3, false, true, true>(w, scales, x, out, M, N, 3072);
+    }
+}
+
+// Keep verify separate: a 4096-channel grid needs six resident CTAs/SM.
+extern "C" __global__ void __launch_bounds__(256, 6)
+int8_verify_ffn_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
+                            uint16_t* out, int M, int N) {
+    narrow_mma<true>(w, x, scales, out, M, N);
 }
 
 template <class Out>
@@ -819,6 +867,7 @@ __device__ __forceinline__ void stage_imma(ImmaTile<BN>& tile, const int8_t* w,
 // A warp owns a 32x64 rectangle. STSM writes four 8x8 matrices per
 // instruction, swizzled so each row of eight BF16s hits different banks.
 // Read the same rectangle back as contiguous 128-bit global stores.
+template <bool Relu2>
 __device__ __forceinline__ void store_wide_bf16(
     uint16_t (*tmp)[128], const float (&sum)[2][8][4], const float* sw,
     uint16_t* out, int N, int wm, int wn) {
@@ -835,6 +884,7 @@ __device__ __forceinline__ void store_wide_bf16(
                 float lo = sum[i][j + t / 2][2 * (t % 2)] * (t < 2 ? a0 : b0);
                 float hi = sum[i][j + t / 2][2 * (t % 2) + 1] * (t < 2 ? a1 : b1);
                 v[t] = pack_bf16(lo, hi);
+                if constexpr (Relu2) v[t] = activate_pair(v[t]);
             }
             int row = wm + i * 16 + lane % 16;
             int col = wn + (j + lane / 16) * 8;
@@ -855,7 +905,7 @@ __device__ __forceinline__ void store_wide_bf16(
 
 // Four warps in a 2x2 grid. Each warp owns 32 rows and 32 or 64 columns.
 // The wide grid advances M first to reuse weights across neighboring CTAs.
-template <bool Full, int BN, int Stages, class Out>
+template <bool Full, bool Relu2 = false, int BN, int Stages, class Out>
 __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
     const int8_t* __restrict__ w, const float* __restrict__ sw,
     const int8_t* __restrict__ x, const float* __restrict__ sx,
@@ -928,28 +978,32 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
         // of stage zero and its final refill was empty. Each warp now
         // reuses its own disjoint region, so only a warp fence is needed.
         static_assert(Stages == 2);
-        if (((uintptr_t)out & 15) == 0) {
-            store_wide_bf16(reinterpret_cast<uint16_t (*)[128]>(tiles), sum, sw + n0,
+        if (Relu2 || ((uintptr_t)out & 15) == 0) {
+            store_wide_bf16<Relu2>(reinterpret_cast<uint16_t (*)[128]>(tiles), sum, sw + n0,
                             out + (size_t)m0 * N + n0, N, wm, wn);
             return;
         }
     }
-    #pragma unroll
-    for (int j = 0; j < WN / 8; ++j) {
-        int n = n0 + wn + lane % 4 * 2 + j * 8;
-        if (!Full && n >= N) continue;
-        float s0 = sw[n], s1 = sw[Full ? n + 1 : min(n + 1, N - 1)];
+    // The fused entry point only accepts complete, aligned wide tiles.
+    static_assert(!Relu2 || (Full && BN == 128 && sizeof(Out) == 2));
+    if constexpr (!Relu2) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int m = m0 + wm + lane / 4 + i * 8;
-            if (!Full && m >= M) continue;
-            float a = sum[i / 2][j][i % 2 * 2] * s0;
-            float b = sum[i / 2][j][i % 2 * 2 + 1] * s1;
-            Out* p = out + (size_t)m * N + n;
-            if (Full || N % 2 == 0) store_pair(p, a, b);
-            else {
-                store_output(p, a);
-                if (n + 1 < N) store_output(p + 1, b);
+        for (int j = 0; j < WN / 8; ++j) {
+            int n = n0 + wn + lane % 4 * 2 + j * 8;
+            if (!Full && n >= N) continue;
+            float s0 = sw[n], s1 = sw[Full ? n + 1 : min(n + 1, N - 1)];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int m = m0 + wm + lane / 4 + i * 8;
+                if (!Full && m >= M) continue;
+                float a = sum[i / 2][j][i % 2 * 2] * s0;
+                float b = sum[i / 2][j][i % 2 * 2 + 1] * s1;
+                Out* p = out + (size_t)m * N + n;
+                if (Full || N % 2 == 0) store_pair(p, a, b);
+                else {
+                    store_output(p, a);
+                    if (n + 1 < N) store_output(p + 1, b);
+                }
             }
         }
     }
@@ -982,6 +1036,13 @@ int8_gemm_imma_g128_bf16_wide_kernel(const int8_t* w, const float* sw, const int
                                      const float* sx, uint16_t* out, int M, int N, int K) {
     __shared__ ImmaTile<128> tiles[2];
     imma_tiles<true>(tiles, w, sw, x, sx, out, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+int8_ffn_imma_bf16_kernel(const int8_t* w, const float* sw, const int8_t* x,
+                          const float* sx, uint16_t* out, int M, int N, int K) {
+    __shared__ ImmaTile<128> tiles[2];
+    imma_tiles<true, true>(tiles, w, sw, x, sx, out, M, N, K);
 }
 
 extern "C" __global__ void __launch_bounds__(128)

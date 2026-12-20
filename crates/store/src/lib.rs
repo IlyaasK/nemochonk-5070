@@ -955,7 +955,10 @@ impl ExpertStore {
                 }
                 continue;
             }
-            if wait_one && self.pending_nvme > 0 && ready.is_empty() {
+            // `ready` is the optional store-owned DMA queue. When the engine
+            // drives DMA it stays empty even after successful reads. Return
+            // on actual I/O progress so those H2Ds overlap the slower CQEs.
+            if wait_one && self.pending_nvme > 0 && rep.nvme_completed == 0 && rep.nvme_failed == 0 {
                 let (ud, res) = self.uring.wait_cqe()?;
                 self.handle_nvme_cqe(ud, res, &mut rep, &mut ready);
                 continue;
@@ -1760,6 +1763,27 @@ mod tests {
                     assert_eq!(got, refbuf.as_slice(), "class1 expert 3");
                 }
                 other => panic!("layer 8 expert 3 not Ram: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn wait_without_store_dma_publishes_each_completed_read() {
+        let Some(path) = test_support::experts_path() else { return };
+        test_support::with_cuda(|| {
+            let mut store = ExpertStore::open(tiny_store_config(&path, None)).unwrap();
+            let ids = [13, 42];
+            store.submit_prefetch(0, &ids).unwrap();
+            let mut published = 0;
+            while published < ids.len() {
+                let report = store.wait_completions().unwrap();
+                assert_eq!(report.nvme_failed, 0);
+                assert!(report.nvme_completed > 0);
+                assert_eq!(report.dma_submitted, 0);
+                published += report.nvme_completed;
+                assert_eq!(store.pending_nvme(), ids.len() - published);
+                let ready = ids.iter().filter(|&&e| matches!(store.state(0, e as usize), ExpertState::Ram(_)));
+                assert_eq!(ready.count(), published);
             }
         });
     }
