@@ -39,7 +39,6 @@ pub struct MtpGraphs {
     pub front: GraphExec,
     pub tail_argmax: GraphExec,
     pub tail_logits: GraphExec,
-    pub tail_no_logits: GraphExec,
 }
 
 pub struct EngineGraphs {
@@ -98,17 +97,14 @@ fn emit_gdp(
     gpu.int8_linear(gdp.wk.w, gdp.wk.scale, p(lay.x_attn), p(lay.gdp_k), rows, 9216, DIM, false)?;
     gpu.int8_linear(gdp.wv.w, gdp.wv.scale, p(lay.x_attn), p(lay.gdp_v), rows, 4608, DIM, false)?;
     gpu.int8_linear(gdp.wo_gate.w, gdp.wo_gate.scale, p(lay.x_attn), p(lay.gdp_gate), rows, 1536, DIM, false)?;
-    gpu.bf16_linear(gdp.w_decay.w, p(lay.x_attn), p(lay.gdp_decay), rows, 24, DIM, true)?;
-    gpu.bf16_linear(gdp.w_beta.w, p(lay.x_attn), p(lay.gdp_beta), rows, 72, DIM, true)?;
+    gpu.gdp_decay_beta(p(lay.x_attn), gdp, p(lay.gdp_decay), p(lay.gdp_beta), rows)?;
     let gs = states.gdp_ptr(gdp_idx);
     let sp = if save_snapshots {
         states.snap_ptr(gdp_idx).ok_or("GDP snapshots not allocated")?
     } else {
         GdpSnapPtrs { s: 0, q_conv: 0, k_conv: 0, v_conv: 0 }
     };
-    gpu.gdp_conv1d_silu(p(lay.gdp_q), gdp.q_conv, p(lay.gdp_q_conv), gs.q_conv, if save_snapshots { sp.q_conv } else { 0 }, rows, 3072)?;
-    gpu.gdp_conv1d_silu(p(lay.gdp_k), gdp.k_conv, p(lay.gdp_k_conv), gs.k_conv, if save_snapshots { sp.k_conv } else { 0 }, rows, 9216)?;
-    gpu.gdp_conv1d_silu(p(lay.gdp_v), gdp.v_conv, p(lay.gdp_v_conv), gs.v_conv, if save_snapshots { sp.v_conv } else { 0 }, rows, 4608)?;
+    gpu.gdp_conv_qkv(scratch, gdp, gs, sp, rows)?;
     gpu.gdp_delta_h3_gate_norm(
         p(lay.gdp_q_conv), p(lay.gdp_k_conv), p(lay.gdp_v_conv), p(lay.gdp_gate),
         p(lay.gdp_decay), p(lay.gdp_beta), gdp.a_log, gdp.dt_bias, gdp.o_norm,
@@ -134,13 +130,10 @@ fn emit_ffn_part(gpu: &Gpu, scratch: &Scratch, block: &BlockWeights, rows: usize
         FfnWeights::None => {}
         FfnWeights::Dense(df) => {
             let ffn = block.ffn_conn.ok_or("dense ffn_conn missing")?;
-            gpu.wide_read_f32(p(lay.streams), ffn.conn.read, ffn.norm_w, p(lay.x_ffn), rows, DIM, 1e-5)?;
             emit_dense_ffn(gpu, scratch, df, rows)?;
             gpu.wide_write_f32(p(lay.streams), ffn.conn.write, ffn.conn.retention, p(lay.trunk_out), 0, p(lay.streams), rows, DIM, 0.1)?;
         }
         FfnWeights::Moe(moe) => {
-            let ffn = block.ffn_conn.ok_or("moe ffn_conn missing")?;
-            gpu.wide_read_f32(p(lay.streams), ffn.conn.read, ffn.norm_w, p(lay.x_ffn), rows, DIM, 1e-5)?;
             gpu.int8_linear(moe.shared_w1.w, moe.shared_w1.scale, p(lay.x_ffn), p(lay.moe_shared_h), rows, HIDDEN, DIM, false)?;
             gpu.clamped_relu2_inplace(p(lay.moe_shared_h), rows * HIDDEN)?;
             gpu.int8_linear(moe.shared_w2.w, moe.shared_w2.scale, p(lay.moe_shared_h), p(lay.moe_shared_out), rows, DIM, HIDDEN, false)?;
@@ -169,11 +162,6 @@ fn capture_block(
         let moe_idx = block.moe_index.ok_or("moe block missing index")? as i32;
         let moe_c = moe.clone();
         router_front = Some(capture(gpu, || {
-            gpu.wide_dual_read_f32(
-                p(lay.streams), block.attention.conn.read, block.attention.norm_w,
-                moe_c.shortcut_read_logit, moe_c.shortcut_pre_norm,
-                p(lay.x_attn), p(lay.x_sc), rows, DIM, 1e-5,
-            )?;
             gpu.bf16_linear(moe_c.gate.w, p(lay.x_sc), p(lay.router_logits), rows, 512, DIM, true)?;
             gpu.router_select_from_logits(
                 p(lay.router_logits), moe_c.router_biases, expert_masks, router_ids_dev,
@@ -196,23 +184,15 @@ fn capture_block(
         MixerWeights::Gdp(g) => {
             let g = g.clone();
             let gdp_idx = block.gdp_index.ok_or("gdp index missing")?;
-            let conn_a = block.attention.conn;
             Some(capture(gpu, || {
                 emit_gdp(gpu, scratch, states, &g, gdp_idx, rows, save_snapshots)?;
-                gpu.wide_write_f32(
-                    p(lay.streams), conn_a.write, conn_a.retention,
-                    p(lay.trunk_out), 0, p(lay.streams), rows, DIM, 0.1,
-                )?;
+                gpu.attention_residual(block, p(lay.streams), p(lay.trunk_out), p(lay.x_ffn), rows)?;
                 emit_ffn_part(gpu, scratch, block, rows)
             })?)
         }
         MixerWeights::Dsa(_) => {
-            let conn_a = block.attention.conn;
             Some(capture(gpu, || {
-                gpu.wide_write_f32(
-                    p(lay.streams), conn_a.write, conn_a.retention,
-                    p(lay.trunk_out), 0, p(lay.streams), rows, DIM, 0.1,
-                )?;
+                gpu.attention_residual(block, p(lay.streams), p(lay.trunk_out), p(lay.x_ffn), rows)?;
                 emit_ffn_part(gpu, scratch, block, rows)
             })?)
         }
@@ -258,7 +238,7 @@ fn capture_mtp(
         gpu.fwht_256_vec(p(lay.moe_z), p(lay.moe_z_rot), 1, LATENT)
     })?;
     let out_w = weights.output;
-    let make_tail = |logits: bool, argmax: bool| -> EResult<GraphExec> {
+    let make_tail = |argmax: bool| -> EResult<GraphExec> {
         capture(gpu, || {
             gpu.vec_add_bf16(p(lay.mtp_h0), p(lay.trunk_out), p(lay.mtp_h1), DIM)?;
             gpu.rms_norm_bf16(p(lay.mtp_h1), mtp.ffn_norm, p(lay.x_ffn), 1, DIM, 1e-5)?;
@@ -287,23 +267,20 @@ fn capture_mtp(
                 p(lay.mtp_h2), DIM,
             )?;
             gpu.rms_norm_bf16(p(lay.mtp_h2), mtp.mtp_norm, p(lay.mtp_h_out), 1, DIM, 1e-5)?;
-            if logits {
-                gpu.int8_linear(
-                    out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
-                    1, VOCAB, DIM, true,
-                )?;
-                if argmax {
-                    gpu.argmax_margin(p(lay.logits), VOCAB, p(lay.sample_id))?;
-                }
+            gpu.int8_linear(
+                out_w.w, out_w.scale, p(lay.mtp_h_out), p(lay.logits),
+                1, VOCAB, DIM, true,
+            )?;
+            if argmax {
+                gpu.argmax_margin(p(lay.logits), VOCAB, p(lay.sample_id))?;
             }
             Ok(())
         })
     };
     Ok(MtpGraphs {
         front,
-        tail_argmax: make_tail(true, true)?,
-        tail_logits: make_tail(true, false)?,
-        tail_no_logits: make_tail(false, false)?,
+        tail_argmax: make_tail(true)?,
+        tail_logits: make_tail(false)?,
     })
 }
 
@@ -347,7 +324,7 @@ pub fn capture_engine_graphs(
         blocks.push(BlockGraphPair { rows1, rows4 });
     }
     let mtp = if with_mtp {
-        count += 4;
+        count += 3;
         Some(capture_mtp(gpu, scratch, weights, expert_masks)?)
     } else {
         None

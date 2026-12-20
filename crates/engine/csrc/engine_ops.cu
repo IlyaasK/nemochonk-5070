@@ -179,20 +179,6 @@ extern "C" __global__ void add_f32_kernel(const float* __restrict__ a,
     for (; i < n; i += stride) out[i] = a[i] + b[i];
 }
 
-// DSA indexer concat: out [rows,132] = [wk [rows,128] | wp [rows,4]]
-extern "C" __global__ void concat_132_bf16_kernel(const uint16_t* __restrict__ wk,
-                                                  const uint16_t* __restrict__ wp,
-                                                  uint16_t* __restrict__ out, int rows) {
-    int r = blockIdx.x;
-    if (r >= rows) return;
-    int i = threadIdx.x;
-    if (i < 128) {
-        out[(size_t)r * 132 + i] = wk[(size_t)r * 128 + i];
-    } else if (i < 132) {
-        out[(size_t)r * 132 + i] = wp[(size_t)r * 4 + (i - 128)];
-    }
-}
-
 // Layer-major grouped prefill union-pass scatter: add each routed slot's
 // weighted expert output into the per-token group accumulator. Slots are
 // accumulated sequentially in a single block with one thread per column so

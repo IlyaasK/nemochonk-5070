@@ -87,8 +87,9 @@ extern "C" __global__ void dsa_kv_append_nvfp4_kernel(
 // k_fp8: [capacity, 128] u8; k_scale: [capacity] F32; k_norm_w/b [128] BF16.
 // ---------------------------------------------------------------------------
 // Cache row layout: 128 FP8 bytes + 4-byte F32 scale = 132 B/token/layer.
-extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
-    const uint16_t* __restrict__ kw,        // [rows, 132] BF16
+template<int Stride>
+__device__ __forceinline__ void append_index_key(
+    const uint16_t* __restrict__ kw,        // [rows, Stride] BF16
     const uint16_t* __restrict__ k_norm_w,  // [128] BF16
     const uint16_t* __restrict__ k_norm_b,  // [128] BF16
     uint8_t* __restrict__ k_cache,          // [capacity, 132] bytes
@@ -97,7 +98,7 @@ extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
     if (row >= rows) return;
     int lane = threadIdx.x & 31;
     int pos = pos0 + row;
-    const uint16_t* src = kw + (size_t)row * 132;
+    const uint16_t* src = kw + (size_t)row * Stride;
     float x[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) x[j] = bf16_to_f32_dev(src[lane * 4 + j]);
@@ -128,6 +129,17 @@ extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
     uint16_t hi = fp8_pair(y[2] / sc, y[3] / sc);
     reinterpret_cast<uint32_t*>(rowptr)[lane] = lo | ((uint32_t)hi << 16);
     if (lane == 0) *reinterpret_cast<float*>(rowptr + 128) = sc;
+}
+
+// Keep the original ABI for the public kernel and its reference tests.
+extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
+    const uint16_t* kw, const uint16_t* w, const uint16_t* b, uint8_t* cache, int pos, int rows) {
+    append_index_key<132>(kw, w, b, cache, pos, rows);
+}
+
+extern "C" __global__ void dsa_indexer_k_append_128_fp8_kernel(
+    const uint16_t* wk, const uint16_t* w, const uint16_t* b, uint8_t* cache, int pos, int rows) {
+    append_index_key<128>(wk, w, b, cache, pos, rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -265,14 +277,18 @@ extern "C" __global__ void dsa_indexer_scores_fp8_batched_kernel(
     const uint16_t* __restrict__ q_idx, const uint16_t* __restrict__ w_h,
     const uint8_t* __restrict__ k_cache, int n_keys, int pos0, int queries,
     int stride, float* __restrict__ scores) {
-    __shared__ uint32_t keys[32][68];
+    __shared__ __align__(16) uint32_t keys[32][68];
+    __shared__ float scales[32];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int base = blockIdx.x * 32, end = min(n_keys, pos0 + queries - 1);
+    if (warp == 0) {
+        scales[lane] = base + lane < end ?
+            *reinterpret_cast<const float*>(k_cache + (size_t)(base + lane)*132 + 128) : 0.f;
+    }
     for (int i = warp; i < 32; i += blockDim.x / 32) {
         uint32_t x = base + i < end ?
             reinterpret_cast<const uint32_t*>(k_cache + (size_t)(base + i) * 132)[lane] : 0;
-        keys[i][lane * 2] = expand_fp8(x);
-        keys[i][lane * 2 + 1] = expand_fp8(x >> 16);
+        reinterpret_cast<uint2*>(keys[i])[lane] = make_uint2(expand_fp8(x), expand_fp8(x >> 16));
     }
     __syncthreads();
     int r = lane / 4, p = lane % 4;
@@ -281,8 +297,12 @@ extern "C" __global__ void dsa_indexer_scores_fp8_batched_kernel(
     for (int k = 0; k < 8; ++k) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            auto src = keys[8*j+r] + 8*k+p;
-            b[k][j] = make_uint2(src[0], src[4]);
+            // Each eight-lane group supplies the row addresses for one
+            // 8x8 half of the HMMA B operand. The 68-word pitch rotates
+            // successive rows across all eight 16-byte bank groups.
+            unsigned addr = __cvta_generic_to_shared(&keys[8*j + lane%8][8*k + (lane/8%2)*4]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                : "=r"(b[k][j].x), "=r"(b[k][j].y) : "r"(addr) : "memory");
         }
     }
     for (int t = warp * 16; t < queries; t += blockDim.x / 2) {
@@ -307,6 +327,22 @@ extern "C" __global__ void dsa_indexer_scores_fp8_batched_kernel(
                 result[j].w += v * fmaxf(dot[j].w, 0.f);
             }
         }
+        // The interior is fully causal and aligned. Keep masked tails
+        // for arbitrary query counts and odd strides.
+        if (base + 32 <= pos0 + t && t + 16 <= queries && !(stride & 1) && !((uintptr_t)scores & 7)) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int col = j*8 + p*2;
+                float sx = scales[col], sy = scales[col+1];
+                float* dst = scores + (size_t)(t + r)*stride + base + col;
+                constexpr float scale = 0.044194173824159216f;
+                *reinterpret_cast<float2*>(dst) =
+                    make_float2(result[j].x * scale * sx, result[j].y * scale * sy);
+                *reinterpret_cast<float2*>(dst + 8*stride) =
+                    make_float2(result[j].z * scale * sx, result[j].w * scale * sy);
+            }
+            continue;
+        }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float vals[] = {result[j].x, result[j].y, result[j].z, result[j].w};
@@ -314,8 +350,7 @@ extern "C" __global__ void dsa_indexer_scores_fp8_batched_kernel(
             for (int i = 0; i < 4; ++i) {
                 int col = base + j*8 + p*2 + i%2, row = t + r + (i/2)*8;
                 if (row >= queries || col >= stride) continue;
-                float s = col < end ? *reinterpret_cast<const float*>(
-                    k_cache + (size_t)col * 132 + 128) : 0.f;
+                float s = scales[col - base];
                 scores[(size_t)row * stride + col] = col < pos0 + row ?
                     vals[i] * 0.044194173824159216f * s : col == pos0 + row ? FLT_MAX : -FLT_MAX;
             }

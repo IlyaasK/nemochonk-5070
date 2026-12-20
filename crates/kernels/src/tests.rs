@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
+mod fused;
+
 fn with_gpu() -> (std::sync::MutexGuard<'static, ()>, Kernels) {
     let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let k = Kernels::new().expect("Kernels::new");

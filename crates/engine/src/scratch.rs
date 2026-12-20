@@ -60,7 +60,6 @@ pub struct ScratchLayout {
     pub dsa_qidx: u64,         // [M,512] bf16
     pub dsa_idx_wk: u64,       // [M,128] bf16
     pub dsa_idx_wp: u64,       // [M,4] bf16
-    pub dsa_kw: u64,           // [M,132] bf16
     pub dsa_scores: u64,       // [ctx] f32
     pub dsa_scores_b: u64,     // [DSA_BATCH, ctx] f32 (batched FP8 indexer)
     pub dsa_topk: u64,         // [2048] i32
@@ -174,7 +173,6 @@ impl ScratchLayout {
         let dsa_qidx = b.a(m * 512 * 2);
         let dsa_idx_wk = b.a(m * 128 * 2);
         let dsa_idx_wp = b.a(m * 4 * 2);
-        let dsa_kw = b.a(m * 132 * 2);
         let dsa_scores = b.a(ctx * 4);
         let dsa_scores_b = b.a(DSA_BATCH * ctx * 4);
         let dsa_topk = b.a(2048 * 4);
@@ -272,7 +270,6 @@ impl ScratchLayout {
             dsa_qidx,
             dsa_idx_wk,
             dsa_idx_wp,
-            dsa_kw,
             dsa_scores,
             dsa_scores_b,
             dsa_topk,

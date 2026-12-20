@@ -138,6 +138,8 @@ kernels! {
         layer_norm_bf16_kernel,
         wide_residual_read_norm_f32_kernel,
         wide_residual_write_f32_kernel,
+        wide_residual_write_read_norm_f32_kernel,
+        wide_residual_write_dual_read_norm_f32_kernel,
         wide_residual_dual_read_norm_f32_kernel,
         clamped_relu2_inplace_kernel,
         mtp_embed_concat_norm_kernel,
@@ -158,6 +160,7 @@ kernels! {
         bf16_gemv_f32_kernel,
         bf16_gemv_bf16_kernel,
         bf16_gemm_narrow_f32_kernel,
+        gdp_decay_beta_kernel,
         bf16_gemm_f32_kernel,
         bf16_gemm_bf16_kernel,
     ],
@@ -175,7 +178,6 @@ kernels! {
         i64_to_f32_scale_kernel,
         vec_add_bf16_kernel,
         vec_add3_bf16_kernel,
-        concat_132_bf16_kernel,
     ],
     _moe: MOE_CUBIN => [
         moe_router_top10_kernel,
@@ -205,6 +207,8 @@ kernels! {
     ],
     _gdp: GDP_CUBIN => [
         gdp_conv1d_silu_kernel,
+        gdp_conv1d_silu_tiled_kernel,
+        gdp_conv1d_silu_qkv_kernel,
         gdp_delta_h3_wy_kernel,
         gdp_delta_h3_split_kernel,
         gdp_gate_norm_kernel,
@@ -213,6 +217,7 @@ kernels! {
     _dsa: DSA_CUBIN => [
         dsa_kv_append_nvfp4_kernel,
         dsa_indexer_k_append_fp8_kernel,
+        dsa_indexer_k_append_128_fp8_kernel,
         dsa_indexer_scores_fp8_kernel,
         dsa_indexer_scores_fp8_exact_kernel,
         dsa_indexer_scores_fp8_batched_kernel,
@@ -374,6 +379,36 @@ impl Gpu {
         )
     }
 
+    /// Fixed model dimension. Each CTA writes all three streams before
+    /// emitting the next normalized input(s), possibly over the old deltas.
+    pub(crate) fn wide_update(
+        &self, streams: u64, conn: crate::weights::WideConn, delta: u64, extra: u64,
+        rows: usize, read: crate::weights::WideNorm, out: u64, dual: Option<(u64, u64, u64)>,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(streams).p(conn.write).p(conn.retention).p(delta).p(extra)
+            .p(read.conn.read).p(read.norm_w).p(out);
+        let kernel = if let Some((logit, norm, dst)) = dual {
+            a.p(logit).p(norm).p(dst);
+            self.k.wide_residual_write_dual_read_norm_f32_kernel
+        } else {
+            self.k.wide_residual_write_read_norm_f32_kernel
+        };
+        self.go(kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute, &mut a)
+    }
+
+    pub(crate) fn attention_residual(
+        &self, block: &crate::weights::BlockWeights, streams: u64, delta: u64, x_ffn: u64, rows: usize,
+    ) -> EResult<()> {
+        let a = block.attention.conn;
+        if let Some(ffn) = block.ffn_conn {
+            self.wide_update(streams, a, delta, 0, rows, ffn, x_ffn, None)
+        } else {
+            self.wide_write_f32(streams, a.write, a.retention, delta, 0, streams,
+                                rows, crate::scratch::DIM, 0.1)
+        }
+    }
+
     pub fn wide_read_f32(
         &self,
         streams: u64,
@@ -471,7 +506,7 @@ impl Gpu {
         a.p(x).i(n as i32);
         self.go(
             self.k.clamped_relu2_inplace_kernel,
-            (ceil_div(n, 256), 1, 1),
+            (ceil_div(n, 2048), 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,
@@ -500,7 +535,7 @@ impl Gpu {
             .f(eps);
         self.go(
             self.k.mtp_embed_concat_norm_kernel,
-            (rows as u32, 1, 1),
+            (rows as u32, 2, 1),
             (32, 1, 1),
             &self.compute,
             &mut a,
@@ -513,7 +548,7 @@ impl Gpu {
     pub(crate) fn attention_decode(
         &self, x: u64, rows: usize, use_mma: bool, projections: &[(crate::weights::Int8Linear, u64)],
     ) -> EResult<()> {
-        assert!((3..=4).contains(&projections.len()));
+        assert!((2..=4).contains(&projections.len()));
         let mut a = Args::new();
         a.p(x).i(rows as i32).i(use_mma as i32);
         let mut channels = 0;
@@ -521,7 +556,7 @@ impl Gpu {
             a.p(w.w).p(w.scale).p(out).i(w.n as i32);
             channels += w.n;
         }
-        if projections.len() == 3 {
+        for _ in projections.len()..4 {
             a.p(0).p(0).p(0).i(0);
         }
         let blocks = channels / if use_mma { 16 } else { 8 };
@@ -563,9 +598,24 @@ impl Gpu {
         k: usize,
         out_f32: bool,
     ) -> EResult<()> {
+        self.int8_linear_batch(w, scale, x, out, m, n, k, out_f32, m)
+    }
+
+    pub(crate) fn int8_linear_batch(
+        &self,
+        w: u64,
+        scale: u64,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+        batch: usize,
+    ) -> EResult<()> {
         let mut a = Args::new();
         a.p(w).p(scale).p(x).p(out).i(m as i32).i(n as i32).i(k as i32);
-        if m <= 8 {
+        if batch <= 8 {
             let func = if out_f32 {
                 self.k.int8_gemv_f32_kernel
             } else {
@@ -652,9 +702,23 @@ impl Gpu {
         k: usize,
         out_f32: bool,
     ) -> EResult<()> {
+        self.bf16_linear_batch(w, x, out, m, n, k, out_f32, m)
+    }
+
+    pub(crate) fn bf16_linear_batch(
+        &self,
+        w: u64,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+        batch: usize,
+    ) -> EResult<()> {
         let mut a = Args::new();
         a.p(w).p(x).p(out).i(m as i32).i(n as i32).i(k as i32);
-        if m <= 8 {
+        if batch <= 8 {
             let func = if out_f32 {
                 self.k.bf16_gemv_f32_kernel
             } else {
@@ -1307,31 +1371,49 @@ impl Gpu {
     // ------------------------------------------------------------------
     // gdp
     // ------------------------------------------------------------------
-    pub fn gdp_conv1d_silu(
-        &self,
-        x: u64,
-        conv_w: u64,
-        out: u64,
-        state: u64,
-        snapshots: u64,
-        rows: usize,
-        channels: usize,
+    pub(crate) fn gdp_decay_beta(
+        &self, x: u64, gdp: &crate::weights::GdpWeights, decay: u64, beta: u64, rows: usize,
     ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(x)
-            .p(conv_w)
-            .p(out)
-            .p(state)
-            .p(snapshots)
-            .i(rows as i32)
-            .i(channels as i32);
         self.go(
-            self.k.gdp_conv1d_silu_kernel,
-            (ceil_div(channels, 256), 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
+            self.k.gdp_decay_beta_kernel, (12, ceil_div(rows, 16), 1), (256, 1, 1), &self.compute,
+            Args::new().p(x).p(gdp.w_decay.w).p(gdp.w_beta.w).p(decay).p(beta).i(rows as i32),
         )
+    }
+
+    pub fn gdp_conv1d_silu(
+        &self, x: u64, conv_w: u64, out: u64, state: u64, snapshots: u64,
+        rows: usize, channels: usize,
+    ) -> EResult<()> {
+        let (kernel, tiles) = if snapshots == 0 && rows > 16 && conv_w & 7 == 0 {
+            (self.k.gdp_conv1d_silu_tiled_kernel, ceil_div(rows, 16))
+        } else {
+            (self.k.gdp_conv1d_silu_kernel, 1)
+        };
+        self.go(
+            kernel, (ceil_div(channels, 256), tiles, 1),
+            (256, 1, 1), &self.compute,
+            Args::new().p(x).p(conv_w).p(out).p(state).p(snapshots)
+                .i(rows as i32).i(channels as i32),
+        )
+    }
+
+    pub(crate) fn gdp_conv_qkv(
+        &self, scratch: &crate::scratch::Scratch, gdp: &crate::weights::GdpWeights,
+        gs: crate::state::GdpPtrs, sp: crate::state::GdpSnapPtrs, rows: usize,
+    ) -> EResult<()> {
+        let lay = scratch.layout;
+        let mut a = Args::new();
+        for (input, weight, output, state, snap) in [
+            (lay.gdp_q, gdp.q_conv, lay.gdp_q_conv, gs.q_conv, sp.q_conv),
+            (lay.gdp_k, gdp.k_conv, lay.gdp_k_conv, gs.k_conv, sp.k_conv),
+            (lay.gdp_v, gdp.v_conv, lay.gdp_v_conv, gs.v_conv, sp.v_conv),
+        ] {
+            a.p(scratch.p(input)).p(weight).p(scratch.p(output)).p(state).p(snap);
+        }
+        a.i(rows as i32);
+        let tiles = if sp.q_conv == 0 { ceil_div(rows, 16) } else { 1 };
+        self.go(self.k.gdp_conv1d_silu_qkv_kernel, (66, tiles, 1), (256, 1, 1),
+                &self.compute, &mut a)
     }
 
     pub fn gdp_snapshot_restore(&self, src: u64, dst: u64, row: usize) -> EResult<()> {
@@ -1387,8 +1469,8 @@ impl Gpu {
                 self.go(self.k.gdp_delta_h3_split_kernel, (48, 1, 1), (256, 1, 1),
                         &self.compute, &mut a)?;
             }
-            return self.go(self.k.gdp_gate_norm_kernel, (24 * rows as u32, 1, 1),
-                           (32, 1, 1), &self.compute, Args::new().p(gated).p(o_norm).p(out));
+            return self.go(self.k.gdp_gate_norm_kernel, (6 * rows as u32, 1, 1),
+                           (128, 1, 1), &self.compute, Args::new().p(gated).p(o_norm).p(out));
         }
         a.p(o_norm)
             .p(state)
@@ -1437,7 +1519,17 @@ impl Gpu {
         )
     }
 
+    /// Original padded [rows, 132] BF16 input, including four unused columns.
     pub fn dsa_indexer_k_append(
+        &self, kw: u64, w: u64, b: u64, cache: u64, pos0: usize, rows: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_indexer_k_append_fp8_kernel, (rows as u32, 1, 1), (32, 1, 1), &self.compute,
+            Args::new().p(kw).p(w).p(b).p(cache).i(pos0 as i32).i(rows as i32),
+        )
+    }
+
+    pub(crate) fn dsa_indexer_k_append_128(
         &self,
         kw: u64,
         k_norm_w: u64,
@@ -1454,7 +1546,7 @@ impl Gpu {
             .i(pos0 as i32)
             .i(rows as i32);
         self.go(
-            self.k.dsa_indexer_k_append_fp8_kernel,
+            self.k.dsa_indexer_k_append_128_fp8_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
             &self.compute,
@@ -1489,6 +1581,15 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     pub fn dsa_indexer_scores_batched(
+        &self, q_idx: u64, w_h: u64, k_cache: u64, n_keys: usize,
+        pos0: usize, queries: usize, stride: usize, scores: u64,
+    ) -> EResult<()> {
+        self.dsa_indexer_score_tile(
+            q_idx, w_h, k_cache, n_keys, pos0, queries, stride, scores, queries,
+        )
+    }
+
+    pub(crate) fn dsa_indexer_score_tile(
         &self,
         q_idx: u64,
         w_h: u64,
@@ -1498,6 +1599,7 @@ impl Gpu {
         queries: usize,
         stride: usize,
         scores: u64,
+        batch_queries: usize,
     ) -> EResult<()> {
         let mut a = Args::new();
         a.p(q_idx)
@@ -1509,7 +1611,7 @@ impl Gpu {
             .i(stride as i32)
             .p(scores);
         self.go(
-            if queries <= 32 {
+            if batch_queries <= 32 {
                 self.k.dsa_indexer_scores_fp8_exact_kernel
             } else {
                 self.k.dsa_indexer_scores_fp8_batched_kernel
@@ -2031,18 +2133,6 @@ impl Gpu {
         self.go(
             self.k.vec_add3_bf16_kernel,
             (ceil_div(n, 256), 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
-    }
-
-    pub fn concat_132_bf16(&self, wk: u64, wp: u64, out: u64, rows: usize) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(wk).p(wp).p(out).i(rows as i32);
-        self.go(
-            self.k.concat_132_bf16_kernel,
-            (rows as u32, 1, 1),
             (256, 1, 1),
             &self.compute,
             &mut a,

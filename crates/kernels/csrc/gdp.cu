@@ -27,6 +27,47 @@ __device__ __forceinline__ float gdp_row_dot(const float4 (&s)[8],
 // mixed_qkv [M, C] BF16, conv_w [C, 4] BF16, out [M, C] BF16,
 // state [C, 3] F32 in/out, snapshots [M, C, 3] F32 (nullable, post-token state).
 // ---------------------------------------------------------------------------
+// Tile zero owns the state for both reads and writes. In a multi-tile
+// launch other CTAs read only the immutable input, including their halo.
+// A last-tile store to state would race tile zero across CTAs.
+__device__ __forceinline__ void conv_channel(
+    const uint16_t* x, const uint16_t* weight, uint16_t* out, float* state,
+    float* snapshots, int M, int C, int c) {
+    const ushort4 w = reinterpret_cast<const ushort4*>(weight)[c];
+    float w0 = bf16_to_f32_dev(w.x), w1 = bf16_to_f32_dev(w.y);
+    float w2 = bf16_to_f32_dev(w.z), w3 = bf16_to_f32_dev(w.w);
+    int first = blockIdx.y * 16, end = gridDim.y == 1 ? M : min(M, first + 16);
+    state += 3 * c;
+    x += c;
+    out += c;
+    float s0 = first ? bf16_to_f32_dev(x[(first-3)*C]) : state[0];
+    float s1 = first ? bf16_to_f32_dev(x[(first-2)*C]) : state[1];
+    float s2 = first ? bf16_to_f32_dev(x[(first-1)*C]) : state[2];
+    #pragma unroll 4
+    for (int t = first; t < end; ++t) {
+        float v = bf16_to_f32_dev(x[t*C]);
+        float y = fmaf(s1, w1, s0 * w0);
+        y = fmaf(s2, w2, y);
+        y = fmaf(v, w3, y);
+        out[t*C] = f32_to_bf16_bits_dev(y * fast_sigmoid(y));
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        if (snapshots) {
+            float* snap = snapshots + ((size_t)t * C + c) * 3;
+            snap[0] = s0;
+            snap[1] = s1;
+            snap[2] = s2;
+        }
+    }
+    if (!first) {
+        state[0] = end == M ? s0 : bf16_to_f32_dev(x[(M-3)*C]);
+        state[1] = end == M ? s1 : bf16_to_f32_dev(x[(M-2)*C]);
+        state[2] = end == M ? s2 : bf16_to_f32_dev(x[(M-1)*C]);
+    }
+}
+
+// Keep the short and snapshot ABI on its original serial implementation.
 extern "C" __global__ void gdp_conv1d_silu_kernel(
     const uint16_t* __restrict__ mixed_qkv,
     const uint16_t* __restrict__ conv_w,
@@ -67,6 +108,25 @@ extern "C" __global__ void gdp_conv1d_silu_kernel(
     state[(size_t)c * 3 + 0] = s0;
     state[(size_t)c * 3 + 1] = s1;
     state[(size_t)c * 3 + 2] = s2;
+}
+
+extern "C" __global__ void gdp_conv1d_silu_tiled_kernel(
+    const uint16_t* x, const uint16_t* w, uint16_t* out, float* state, float* snapshots,
+    int M, int C) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < C) conv_channel(x, w, out, state, snapshots, M, C, c);
+}
+
+extern "C" __global__ void gdp_conv1d_silu_qkv_kernel(
+    const uint16_t* q, const uint16_t* qw, uint16_t* qo, float* qs, float* q_snap,
+    const uint16_t* k, const uint16_t* kw, uint16_t* ko, float* ks, float* k_snap,
+    const uint16_t* v, const uint16_t* vw, uint16_t* vo, float* vs, float* v_snap, int M) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    bool is_q = c < 3072, is_v = c >= 12288;
+    conv_channel(is_q ? q : is_v ? v : k, is_q ? qw : is_v ? vw : kw,
+                 is_q ? qo : is_v ? vo : ko, is_q ? qs : is_v ? vs : ks,
+                 is_q ? q_snap : is_v ? v_snap : k_snap, M,
+                 is_q ? 3072 : is_v ? 4608 : 9216, c - (is_q ? 0 : is_v ? 12288 : 3072));
 }
 
 // Generic copy for MTP state snapshot/restore (F32 arrays).
@@ -502,7 +562,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
 
 extern "C" __global__ void gdp_gate_norm_kernel(
     const float* gated, const uint16_t* norm, uint16_t* out) {
-    int head = blockIdx.x, lane = threadIdx.x;
+    int head = blockIdx.x * (blockDim.x/32) + threadIdx.x/32, lane = threadIdx.x % 32;
     gated += head * DV;
     norm += (head % HEADS) * DV;
     normalize_head(gated[lane], gated[lane + 32], bf16_to_f32_dev(norm[lane]),

@@ -181,7 +181,7 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int group = lane / 4, pair = lane % 4;
     int row = (quant ? block : int(blockIdx.y)) * 16 + group;
-    int col = quant ? group % 4 : blockIdx.x * 8 + group;
+    int col = quant ? group % 4 : block * 8 + group;
     int rows = quant ? N : M, cols = quant ? M : N;
     const A* a0 = a + (size_t)min(row, rows - 1) * K + pair * 8;
     const A* a1 = a + (size_t)min(row + 8, rows - 1) * K + pair * 8;
@@ -223,7 +223,7 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
         float scale = quant ? scales[r] : 1.0f;
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            int c = (quant ? 0 : blockIdx.x * 8) + pair * 2 + j;
+            int c = (quant ? 0 : block * 8) + pair * 2 + j;
             if (c < cols) {
                 size_t idx = quant ? (size_t)c * N + r : (size_t)r * N + c;
                 store_output(out + idx, acc[2 * i + j] * scale);
@@ -659,6 +659,28 @@ extern "C" __global__ void __launch_bounds__(256, 4)
 bf16_gemm_narrow_f32_kernel(const uint16_t* w, const uint16_t* x,
                             float* out, int M, int N, int K) {
     narrow_mma(x, w, nullptr, out, M, N);
+}
+
+// Grid.x covers the three decay tiles then the nine beta tiles.
+extern "C" __global__ void gdp_decay_beta_kernel(
+    const uint16_t* x, const uint16_t* wd, const uint16_t* wb,
+    float* decay, float* beta, int M) {
+    bool first = blockIdx.x < 3;
+    int block = first ? blockIdx.x : blockIdx.x - 3;
+    const uint16_t* w = first ? wd : wb;
+    float* out = first ? decay : beta;
+    int n = first ? 24 : 72;
+    if (M > 8) {
+        narrow_mma(x, w, nullptr, out, M, n, block);
+    } else {
+        switch (M) {
+            case 1: return gemv_rows<1>(w, nullptr, x, out, M, n, 3072, nullptr, block);
+            case 2: return gemv_rows<2>(w, nullptr, x, out, M, n, 3072, nullptr, block);
+            case 3: return gemv_rows<3>(w, nullptr, x, out, M, n, 3072, nullptr, block);
+            case 4: return gemv_rows<4>(w, nullptr, x, out, M, n, 3072, nullptr, block);
+            default: return gemv_rows<8>(w, nullptr, x, out, M, n, 3072, nullptr, block);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

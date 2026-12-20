@@ -136,11 +136,13 @@ __device__ __forceinline__ float mix_streams(const float* gates, float a, float 
     return bf16_to_f32_dev(bits);
 }
 
-template<int Outputs, typename S>
+template<int Outputs, bool Update = false, typename S>
 __device__ __forceinline__ void wide_read(
     const S* streams, const uint16_t* logit0, const uint16_t* norm0, uint16_t* out0,
     const uint16_t* logit1, const uint16_t* norm1, uint16_t* out1,
-    int rows, int dim, float eps) {
+    int rows, int dim, float eps, float* updated = nullptr,
+    const uint16_t* write = nullptr, const uint16_t* retention = nullptr,
+    const uint16_t* delta = nullptr, const uint16_t* extra = nullptr) {
     int row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     size_t off = (size_t)row * dim;
@@ -156,22 +158,41 @@ __device__ __forceinline__ void wide_read(
             gate[p][i] = sizeof(S) == 2 ? round_bf16_dev(g) : g;
         }
     }
-    bool vector = dim == blockDim.x * 8 &&
+    bool vector = Update || (dim == blockDim.x * 8 &&
         !(((uintptr_t)src | (uintptr_t)norm0 | (uintptr_t)norm1 |
-           (uintptr_t)out0 | (uintptr_t)out1) & 15);
+           (uintptr_t)out0 | (uintptr_t)out1) & 15));
     float ss[Outputs] = {}, mix[Outputs][8], weights[Outputs][8];
     if (vector) {
-        float a[8], b[8], c[8];
-        load_vec(src + tid * 8, a);
-        load_vec(src + tid * 8 + dim, b);
-        load_vec(src + tid * 8 + 2 * dim, c);
+        float streams_v[3][8], upd[8];
+        if constexpr (Update) {
+            load_vec(delta + off + tid * 8, upd);
+            if (extra) {
+                float add[8];
+                load_vec(extra + off + tid * 8, add);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) upd[j] += add[j];
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            int col = i * dim + tid * 8;
+            float* v = streams_v[i];
+            load_vec(src + col, v);
+            if constexpr (Update) {
+                float beta = 2.f * fast_sigmoid(bf16_to_f32_dev(write[i]));
+                float rho = 1.f - 0.1f * fast_sigmoid(-bf16_to_f32_dev(retention[i]));
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = fmaf(upd[j], beta, rho * v[j]);
+                store_vec(updated + 3 * off + col, v);
+            }
+        }
         #pragma unroll
         for (int p = 0; p < Outputs; ++p) load_vec(norm[p] + tid * 8, weights[p]);
         #pragma unroll
         for (int p = 0; p < Outputs; ++p) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float o = mix_streams(gate[p], a[i], b[i], c[i]);
+                float o = mix_streams(gate[p], streams_v[0][i], streams_v[1][i], streams_v[2][i]);
                 mix[p][i] = o;
                 ss[p] = fmaf(o, o, ss[p]);
             }
@@ -243,6 +264,47 @@ extern "C" __global__ void wide_residual_dual_read_norm_f32_kernel(
     wide_read<2>(streams, attn_logit, attn_norm, attn, sc_logit, sc_norm, sc, rows, dim, eps);
 }
 
+// Engine specialization. One CTA owns a 3072-wide row. The grouped path
+// can recycle delta/extra for the two outputs after the reduction barrier.
+extern "C" __global__ void wide_residual_write_read_norm_f32_kernel(
+    float* streams, const uint16_t* write, const uint16_t* retention,
+    const uint16_t* delta, const uint16_t* extra,
+    const uint16_t* logit, const uint16_t* norm, uint16_t* out) {
+    wide_read<1, true>(streams, logit, norm, out, nullptr, nullptr, nullptr,
+                       gridDim.x, 3072, 1e-5f, streams, write, retention, delta, extra);
+}
+
+extern "C" __global__ void wide_residual_write_dual_read_norm_f32_kernel(
+    float* streams, const uint16_t* write, const uint16_t* retention,
+    const uint16_t* delta, const uint16_t* extra,
+    const uint16_t* logit, const uint16_t* norm, uint16_t* out,
+    const uint16_t* logit1, const uint16_t* norm1, uint16_t* out1) {
+    wide_read<2, true>(streams, logit, norm, out, logit1, norm1, out1,
+                       gridDim.x, 3072, 1e-5f, streams, write, retention, delta, extra);
+}
+
+// Preserve the lane-strided reduction order of the scalar reference. Only
+// vectorize the second pass so BF16 rounding stays identical at midpoints.
+template<class T>
+__device__ __forceinline__ void rms_aligned(
+    const T* x, const uint16_t* w, uint16_t* out, int dim, float eps, int lane) {
+    float ss = 0;
+    #pragma unroll 8
+    for (int i = lane; i < dim; i += 32) {
+        float v = stream_value(x[i]);
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rms_inv_dev(warp_sum_xor(ss), eps, dim);
+    for (int i = lane * 8; i < dim; i += 256) {
+        float v[8], weight[8];
+        load_vec(x + i, v);
+        load_vec(w + i, weight);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = (v[j] * inv) * weight[j];
+        store_vec(out + i, v);
+    }
+}
+
 // F32 activation -> BF16 output RMSNorm (used for routed_expert_norm over F32 z_out [768]).
 extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__ x,
                                                        const uint16_t* __restrict__ w,
@@ -252,6 +314,10 @@ extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__
     if (row >= rows) return;
     const float* xr = x + (size_t)row * dim;
     int lane = threadIdx.x & 31;
+    if (!(dim & 7) && !(((uintptr_t)xr | (uintptr_t)w | (uintptr_t)out) & 15)) {
+        rms_aligned(xr, w, out + (size_t)row * dim, dim, eps, lane);
+        return;
+    }
     float ss = 0.0f;
     for (int i = lane; i < dim; i += 32) {
         float v = xr[i];
@@ -344,6 +410,26 @@ extern "C" __global__ void wide_residual_write_kernel(
 extern "C" __global__ void clamped_relu2_inplace_kernel(uint16_t* __restrict__ x, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = blockDim.x * gridDim.x;
+    if (!((uintptr_t)x & 15)) {
+        int bulk = n / 8;
+        for (int j = i; j < bulk; j += stride) {
+            float v[8];
+            load_vec(x + 8*j, v);
+            uint32_t pairs[4];
+            #pragma unroll
+            for (int t = 0; t < 8; ++t)
+                v[t] = 16.f * fast_tanh(fminf(fmaxf(v[t] / 16.f, -10.f), 10.f));
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                uint32_t r;
+                asm("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(r)
+                    : "f"(v[2*t+1]), "f"(v[2*t]));
+                asm("mul.rn.bf16x2 %0, %1, %1;" : "=r"(pairs[t]) : "r"(r));
+            }
+            reinterpret_cast<uint4*>(x)[j] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+        }
+        i += 8 * bulk;
+    }
     for (; i < n; i += stride) {
         float v = bf16_to_f32_dev(x[i]);
         x[i] = f32_to_bf16_bits_dev(clamped_relu2_dev(v));
@@ -364,6 +450,13 @@ extern "C" __global__ void mtp_embed_concat_norm_kernel(
     const uint16_t* e = embed + (size_t)row * dim;
     const uint16_t* h = target + (size_t)row * dim;
     uint16_t* o = out + (size_t)row * 2 * dim;
-    rms_norm_row_warp(e, w_e, o, dim, eps, lane);
-    rms_norm_row_warp(h, w_h, o + dim, dim, eps, lane);
+    for (int i = blockIdx.y; i < 2; i += gridDim.y) {
+        const uint16_t* x = i ? h : e;
+        const uint16_t* w = i ? w_h : w_e;
+        uint16_t* dst = o + i * dim;
+        if (!(dim & 7) && !(((uintptr_t)x | (uintptr_t)w | (uintptr_t)dst) & 15))
+            rms_aligned(x, w, dst, dim, eps, lane);
+        else
+            rms_norm_row_warp(x, w, dst, dim, eps, lane);
+    }
 }

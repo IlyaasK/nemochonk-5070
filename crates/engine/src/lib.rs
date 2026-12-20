@@ -1487,6 +1487,13 @@ impl Engine {
         compute_logits: bool,
         logits_only: bool,
     ) -> EResult<()> {
+        self.run_mtp_suffix(rows, mtp_pos0, tokens, h_in, usize::from(compute_logits), logits_only)
+    }
+
+    fn run_mtp_suffix(
+        &mut self, rows: usize, mtp_pos0: usize, tokens: &[u32], h_in: u64,
+        query_rows: usize, logits_only: bool,
+    ) -> EResult<()> {
         self.mtp_argmax_done = false;
         let mut ctx = ForwardCtx {
             gpu: &self.gpu,
@@ -1526,7 +1533,7 @@ impl Engine {
             imma_cache: std::cell::Cell::new(None),
         };
         let short = self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB);
-        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, compute_logits, logits_only, short)
+        ctx.forward_mtp(rows, mtp_pos0, tokens, h_in, query_rows, logits_only, short)
     }
 
     fn read_u32_device(&self, ptr: u64) -> EResult<u32> {
@@ -3173,6 +3180,62 @@ mod tests {
             assert_eq!(raw, raw0, "i64 accumulator not bit-identical under {name} slot order");
             assert_eq!(out, out0, "F32 output not bit-identical under {name} slot order");
         }
+    }
+
+    #[test]
+    fn mtp_cache_and_last_row_match_full_batch() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut eng = Engine::new(EngineConfig {
+            ram_gb: 4.0, ctx: 4096, mtp: true, imma_prefill: true,
+            profile_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp/mtp_parity.bin")),
+            ..EngineConfig::default()
+        })?;
+        let lay = eng.scratch.layout;
+        let h = eng.scratch.p(lay.h_final);
+        let cp = eng.states.kv_ptr(crate::state::DSA_MTP_LAYER);
+        let tokens: Vec<u32> = (0..512).map(|i| 1000 + 31 * i).collect();
+        let input: Vec<u8> = (0..512 * DIM).flat_map(|i| {
+            let v = ((i * 71 % 193) as f32 - 96.) / 64.;
+            ((v.to_bits() >> 16) as u16).to_ne_bytes()
+        }).collect();
+        eng.gpu.h2d(h, &input, &eng.gpu.compute)?;
+        // Populate a real prefix for the first sparse query.
+        for pos in (0..2048).step_by(512) {
+            eng.run_mtp_forward(512, pos, &tokens, h, false, true)?;
+        }
+        for (pos, rows) in [(0, 1), (5, 2), (10, 3), (20, 4), (0, 13), (0, 512),
+                            (2044, 4), (2045, 4), (2048, 65), (2048, 512)] {
+            let mut regions = Vec::new();
+            for (base, width) in [(cp.k_q, 128), (cp.k_s, 32), (cp.v_q, 128),
+                                  (cp.v_s, 32), (cp.idx, 132)] {
+                regions.push((base + (pos * width) as u64, rows * width));
+            }
+            regions.push((eng.scratch.p(lay.mtp_h_out) + ((rows-1)*DIM*2) as u64, DIM*2));
+            regions.push((eng.scratch.p(lay.logits), VOCAB*4));
+            let mut reference = Vec::new();
+            for (pass, queries) in [rows, 0, 1].into_iter().enumerate() {
+                for &(ptr, size) in &regions {
+                    eng.gpu.zero_f32(ptr, size / 4)?;
+                }
+                eng.run_mtp_suffix(rows, pos, &tokens[..rows], h, queries, true)?;
+                eng.gpu.compute.synchronize()?;
+                for (i, &(ptr, size)) in regions.iter().enumerate() {
+                    let mut bytes = vec![0; size];
+                    eng.gpu.d2h(&mut bytes, ptr, &eng.gpu.compute)?;
+                    eng.gpu.compute.synchronize()?;
+                    if pass == 0 {
+                        reference.push(bytes);
+                    } else if queries == 0 && i >= 5 {
+                        assert!(bytes.iter().all(|&b| b == 0));
+                    } else {
+                        let diff = bytes.iter().zip(&reference[i]).filter(|(a, b)| a != b).count();
+                        assert_eq!(diff, 0, "pos={pos} M={rows} queries={queries} region={i}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

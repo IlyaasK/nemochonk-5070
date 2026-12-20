@@ -236,6 +236,13 @@ impl Kernels {
         // Keep the original launch ABI for callers. The wide kernels
         // assign eight values per thread at the model width of 3072.
         let (grid, block) = match (module, name, args) {
+            (RawModule::Gdp, "gdp_conv1d_silu_kernel",
+             [_, RawArg::Ptr(w), _, _, RawArg::Ptr(0), RawArg::I32(rows), _])
+                if *rows > 16 && w & 7 == 0 => {
+                let mut params = KernelArgs::from_raw(args);
+                return self.run(m, "gdp_conv1d_silu_tiled_kernel",
+                    (grid.0, ceil_div(*rows as usize, 16), 1), block, &mut params);
+            }
             (
                 RawModule::Gdp,
                 "gdp_delta_h3_gate_norm_kernel",
@@ -259,7 +266,7 @@ impl Kernels {
                 merge.push_ptr(gated);
                 merge.push_ptr(*norm);
                 merge.push_ptr(*out);
-                return self.run(m, "gdp_gate_norm_kernel", (24 * *rows as u32, 1, 1), (32, 1, 1), &mut merge);
+                return self.run(m, "gdp_gate_norm_kernel", (6 * *rows as u32, 1, 1), (128, 1, 1), &mut merge);
             }
             (
                 RawModule::Sample,
@@ -705,7 +712,7 @@ impl Kernels {
         self.run(
             &self.m_norm,
             "clamped_relu2_inplace_kernel",
-            (ceil_div(x.len(), 256), 1, 1),
+            (ceil_div(x.len(), 2048), 1, 1),
             (256, 1, 1),
             &mut a,
         )?;
@@ -749,7 +756,7 @@ impl Kernels {
         self.run(
             &self.m_norm,
             "mtp_embed_concat_norm_kernel",
-            (rows as u32, 1, 1),
+            (rows as u32, 2, 1),
             (32, 1, 1),
             &mut a,
         )?;
@@ -1834,10 +1841,15 @@ impl Kernels {
         a.push_ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr()));
         a.push_i32(rows as i32);
         a.push_i32(channels as i32);
+        let (kernel, tiles) = if snap.is_none() && rows > 16 {
+            ("gdp_conv1d_silu_tiled_kernel", ceil_div(rows, 16))
+        } else {
+            ("gdp_conv1d_silu_kernel", 1)
+        };
         self.run(
             &self.m_gdp,
-            "gdp_conv1d_silu_kernel",
-            (ceil_div(channels, 256), 1, 1),
+            kernel,
+            (ceil_div(channels, 256), tiles, 1),
             (256, 1, 1),
             &mut a,
         )?;
