@@ -76,8 +76,7 @@ pub struct HotCache {
     map: Vec<u16>,
     slot_owner: [Vec<u32>; 2],
     slot_tick: [Vec<u64>; 2],
-    /// `ram_only` protection: experts loaded into VRAM at prewarm without a
-    /// backing RAM copy must never be evicted by runtime RAM->VRAM staging.
+    /// When the two tiers cover a class, preserve its VRAM-only records.
     protected: [Vec<bool>; 2],
     free: [Vec<usize>; 2],
     /// Saturating LFU score per (layer, expert), decimated by halving every
@@ -107,8 +106,7 @@ impl HotCache {
         requested_chunk: usize,
         mtp: bool,
     ) -> EResult<HotCache> {
-        let target_c1 = (requested_chunk.max(1) * 10).min(384);
-        let [c0, c1] = Self::slab_slots(budget_bytes, target_c1, mtp)?;
+        let [c0, c1] = Self::capacity(budget_bytes, requested_chunk, mtp)?;
         let buf0 = DeviceBuf::alloc(c0 * RECORD_SIZE_ABSVQ)?;
         let buf1 = DeviceBuf::alloc(c1 * RECORD_SIZE_MXFP4)?;
         let bases = [buf0.ptr() as u64, buf1.ptr() as u64];
@@ -124,6 +122,10 @@ impl HotCache {
             cache.free[class] = (0..slots[class]).rev().collect();
         }
         Ok(cache)
+    }
+
+    pub(crate) fn capacity(budget_bytes: usize, chunk: usize, mtp: bool) -> EResult<[usize; 2]> {
+        Self::slab_slots(budget_bytes, (chunk.max(1) * 10).min(384), mtp)
     }
 
     fn slab_slots(budget_bytes: usize, target_c1: usize, mtp: bool) -> EResult<[usize; 2]> {
@@ -213,8 +215,7 @@ impl HotCache {
         mapped_slot(self.map[lfu_key_index(layer, expert)])
     }
 
-    /// Mark a resident hot expert as non-evictable (used by `--ram-only`
-    /// prewarm for experts whose RAM slot was released after H2D).
+    /// Protect the sole copy of a prewarmed expert.
     pub fn protect(&mut self, layer: usize, expert: usize) -> bool {
         let class = self.class_of_layer(layer);
         let Some(slot) = self.get(layer, expert) else {

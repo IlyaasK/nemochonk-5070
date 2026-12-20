@@ -5,11 +5,15 @@ use crate::cache::{CacheStats, HotCache, RamPins, RECORD_SIZE_MXFP4};
 use crate::graphs::EngineGraphs;
 use crate::ops::{EResult, Gpu};
 use crate::profiler::{GpuTimers, Phase, Profiler};
-use crate::scratch::{Scratch, DIM, HIDDEN, LATENT, LOGIT_ROWS, TOPK, VOCAB};
-use crate::staging::PrefillStaging;
+use crate::scratch::{
+    Scratch, DIM, HIDDEN, LATENT, LOGIT_ROWS, PREFILL_FIFO_WAVES, PREFILL_READ_WAVES,
+    PREFILL_WAVE_SLOTS, PROJECTION_CHUNKS, TOPK, VOCAB,
+};
+use crate::staging::{GroupEntry, GroupWave, PrefillGroup, PrefillStaging, WaveBatch};
 use crate::state::{StateManager, MAX_VERIFY};
 use crate::weights::{
-    DenseFfn, DsaWeights, FfnWeights, GdpWeights, MixerWeights, ModelWeights, MoeWeights,
+    BlockWeights, DenseFfn, DsaWeights, FfnWeights, GdpWeights, Int8Linear, MixerWeights,
+    ModelWeights, MoeWeights,
     MTP_W2_SCALE_OFF, MTP_W2_WEIGHT_OFF,
 };
 use nemochonk_cuda as cuda;
@@ -42,13 +46,6 @@ struct LookTarget {
 struct CpuEntry {
     expert: u32,
     weight: f32,
-}
-
-#[derive(Clone, Copy)]
-struct PrefillGroup {
-    expert: u32,
-    off: usize,
-    len: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,85 +81,87 @@ impl GroupPrefillHost {
     }
 }
 
-#[derive(Clone, Copy)]
-struct GroupEntry {
-    tok: i32,
-    weight: f32,
-    rank: u8,
+struct GroupPlan<'a> {
+    layer: usize,
+    class: usize,
+    rec_len: usize,
+    w1_fmt: ExpertFormat,
+    w1_scale: u64,
+    w2_weight: u64,
+    w2_scale: u64,
+    buckets: &'a [Vec<GroupEntry>],
+    hot: Vec<GroupWave>,
+    ram: Vec<GroupWave>,
+    nvme: Vec<GroupWave>,
 }
 
-#[derive(Default)]
-struct GroupWave {
-    groups: Vec<PrefillGroup>,
-    tok_ids: Vec<i32>,
-    weights: Vec<f32>,
-    expert_ids: Vec<i32>,
-    ranks: Vec<i32>,
-    host_base: usize,
-    nslots: usize,
-}
-
+/// Each input slot occurs once in its expert's bucket. Only the first group
+/// in a wave can continue a bucket; no host-side inverse permutation is needed
+/// for the order-independent Q39.24 sum.
 fn build_group_waves(
     experts: &[u32],
     buckets: &[Vec<GroupEntry>],
-    max_wave_slots: usize,
-    slot_cursor: &mut usize,
-    rank_pos: &mut [usize],
-) -> EResult<Vec<GroupWave>> {
-    let mut waves: Vec<GroupWave> = Vec::new();
-    let mut cur = GroupWave::default();
-    for &e in experts {
-        let list = &buckets[e as usize];
-        let mut pos = 0usize;
-        while pos < list.len() {
-            if cur.groups.len() >= crate::scratch::PREFILL_WAVE_SLOTS
-                || cur.nslots >= max_wave_slots
-            {
-                waves.push(std::mem::take(&mut cur));
+    capacity: usize,
+) -> Vec<GroupWave> {
+    let mut waves = Vec::with_capacity(experts.len().div_ceil(PREFILL_WAVE_SLOTS));
+    let mut wave = GroupWave::default();
+    for &expert in experts {
+        let n = buckets[expert as usize].len();
+        // Don't split a record across two DMAs just to fill the last
+        // few rows. Only a bucket larger than a whole bank needs splitting.
+        if wave.nslots != 0 && wave.nslots + n > capacity {
+            waves.push(std::mem::take(&mut wave));
+        }
+        let mut pos = 0;
+        while pos < n {
+            if wave.groups.len() == PREFILL_WAVE_SLOTS || wave.nslots == capacity {
+                waves.push(std::mem::take(&mut wave));
             }
-            if cur.nslots == 0 {
-                cur.host_base = *slot_cursor;
+            if wave.nslots == 0 {
+                wave.first_skip = pos;
             }
-            let cap = max_wave_slots - cur.nslots;
-            let take = (list.len() - pos).min(cap);
-            let off = cur.nslots;
-            for (j, entry) in list[pos..pos + take].iter().enumerate() {
-                let tok = entry.tok;
-                let rank = entry.rank as usize;
-                let slot_idx = tok as usize * TOPK + rank;
-                if slot_idx >= rank_pos.len() || rank_pos[slot_idx] != usize::MAX {
-                    return Err("grouped prefill duplicate/invalid slot mapping".into());
-                }
-                if cur.host_base + off + j >= rank_pos.len() {
-                    return Err("grouped prefill host slot overflow".into());
-                }
-                rank_pos[slot_idx] = cur.host_base + off + j;
-                cur.tok_ids.push(tok);
-                cur.weights.push(entry.weight);
-                cur.expert_ids.push(e as i32);
-                cur.ranks.push(entry.rank as i32);
-            }
-            cur.groups.push(PrefillGroup {
-                expert: e,
-                off,
-                len: take,
-            });
-            cur.nslots += take;
-            *slot_cursor += take;
-            pos += take;
-            if pos < list.len() {
-                // Never repeat the same expert in one wave: split the bucket.
-                waves.push(std::mem::take(&mut cur));
-            }
+            let len = (n - pos).min(capacity - wave.nslots);
+            wave.groups.push(PrefillGroup { expert, off: wave.nslots, len });
+            wave.nslots += len;
+            pos += len;
         }
     }
-    if cur.nslots > 0 {
-        waves.push(cur);
+    if wave.nslots != 0 {
+        waves.push(wave);
     }
-    Ok(waves)
+    waves
 }
 
-const PREFILL_PIN_RESERVE: usize = 48;
+/// Preserve the original dispatch for short tails. W8A8 reduces independent
+/// 128-column groups in the same order for every M. Exact W8A16 may instead
+/// split K across warps for short grids; only merge complete 256-row multiples.
+fn projection_spans(chunks: &[GroupChunkSpec], imma: bool) -> SmallVec<[(usize, usize); 16]> {
+    let mut spans = SmallVec::new();
+    let mut offset = 0;
+    let mut pending = chunks;
+    while let Some(first) = pending.first() {
+        let count = pending.iter().take(PROJECTION_CHUNKS)
+            .take_while(|c| if imma { c.rows >= 32 } else { c.rows % 256 == 0 })
+            .count();
+        let n = count.max(1);
+        let rows = if n == 1 { first.rows } else { pending[..n].iter().map(|c| c.rows).sum() };
+        spans.push((offset, rows));
+        offset += rows;
+        pending = &pending[n..];
+    }
+    spans
+}
+
+const PREFILL_PIN_RESERVE: usize = PREFILL_READ_WAVES * PREFILL_WAVE_SLOTS;
+
+/// One ordered NVMe queue per layer, shared by chunk and union prefill.
+struct PrefillReads<'a, W> {
+    layer: usize,
+    rec_len: usize,
+    waves: &'a [W],
+    next: usize,
+    seen: HashSet<u32>,
+}
 
 /// Bounded per-layer RAM pin set for prefill. Keeps at least
 /// `PREFILL_PIN_RESERVE` RAM slots unpinned for in-flight NVMe reads so a
@@ -170,7 +169,6 @@ const PREFILL_PIN_RESERVE: usize = 48;
 struct LayerPins {
     class: usize,
     budget: usize,
-    slots: Vec<u32>,
     owned: HashSet<u32>,
 }
 
@@ -179,13 +177,8 @@ impl LayerPins {
         Self {
             class,
             budget: ram_slots.saturating_sub(PREFILL_PIN_RESERVE),
-            slots: Vec::new(),
             owned: HashSet::new(),
         }
-    }
-
-    fn len(&self) -> usize {
-        self.owned.len()
     }
 
     fn try_pin_slot(&mut self, store: &mut ExpertStore, slot: u32) -> EResult<bool> {
@@ -204,41 +197,19 @@ impl LayerPins {
             return Ok(false);
         }
         self.owned.insert(slot);
-        self.slots.push(slot);
         Ok(true)
-    }
-
-    fn try_pin_expert(
-        &mut self,
-        store: &mut ExpertStore,
-        layer: usize,
-        expert: u32,
-    ) -> EResult<bool> {
-        match store.state(layer, expert as usize) {
-            ExpertState::Ram(slot) => self.try_pin_slot(store, slot),
-            _ => Ok(false),
-        }
     }
 
     /// Remove ownership of a pinned slot without unpinning it (ownership is
     /// transferred to the stage buffer's RamPins batch).
     fn disown_take(&mut self, slot: u32) -> bool {
-        if self.owned.remove(&slot) {
-            if let Some(pos) = self.slots.iter().position(|&s| s == slot) {
-                self.slots.swap_remove(pos);
-            }
-            true
-        } else {
-            false
-        }
+        self.owned.remove(&slot)
     }
 
     fn release_all(&mut self, store: &mut ExpertStore) -> EResult<()> {
-        for slot in self.slots.drain(..) {
-            self.owned.remove(&slot);
+        for slot in self.owned.drain() {
             store.unpin_ram_slot(self.class, slot)?;
         }
-        self.owned.clear();
         Ok(())
     }
 }
@@ -323,39 +294,9 @@ fn read_host_i32(buf: &PinnedBuf, n: usize) -> EResult<Routes<i32>> {
     Ok(bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect())
 }
 
-fn read_host_i32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Vec<i32>> {
-    let start = start_elems * 4;
-    let end = start + n * 4;
-    let slice = buf.as_slice();
-    if end > slice.len() {
-        return Err("pinned router read exceeds buffer".into());
-    }
-    let bytes = &slice[start..end];
-    let mut out = Vec::with_capacity(n);
-    for c in bytes.chunks_exact(4) {
-        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32);
-    }
-    Ok(out)
-}
-
 fn read_host_f32(buf: &PinnedBuf, n: usize) -> EResult<Routes<f32>> {
     let bytes = buf.as_slice().get(..n * 4).ok_or("router weight overflow")?;
     Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
-}
-
-fn read_host_f32_at(buf: &PinnedBuf, start_elems: usize, n: usize) -> EResult<Vec<f32>> {
-    let start = start_elems * 4;
-    let end = start + n * 4;
-    let slice = buf.as_slice();
-    if end > slice.len() {
-        return Err("pinned router read exceeds buffer".into());
-    }
-    let bytes = &slice[start..end];
-    let mut out = Vec::with_capacity(n);
-    for c in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-    }
-    Ok(out)
 }
 
 impl<'a> ForwardCtx<'a> {
@@ -385,11 +326,18 @@ impl<'a> ForwardCtx<'a> {
         if self.imma_prefill && rows >= 32 && k % 128 == 0 && (x & 15) == 0 {
             let lay = self.scratch.layout;
             let key = (x, rows, k);
+            // Only grouped MoE projections exceed M; dense_h is dead there.
+            let scales = if rows > self.scratch.m_cap {
+                debug_assert!(rows <= PROJECTION_CHUNKS * self.scratch.m_cap && k <= HIDDEN);
+                self.p(lay.group_imma_scale)
+            } else {
+                self.p(lay.imma_x_scale)
+            };
             if self.imma_cache.get() != Some(key) {
                 self.gpu.quantize_bf16_to_int8_g128(
                     x,
                     self.p(lay.imma_x_q),
-                    self.p(lay.imma_x_scale),
+                    scales,
                     rows,
                     k,
                 )?;
@@ -399,7 +347,7 @@ impl<'a> ForwardCtx<'a> {
                 w,
                 scale,
                 self.p(lay.imma_x_q),
-                self.p(lay.imma_x_scale),
+                scales,
                 out,
                 rows,
                 n,
@@ -923,6 +871,7 @@ impl<'a> ForwardCtx<'a> {
                 }
                 let eu = e as usize;
                 if !std::mem::replace(&mut seen[eu], true)
+                    && self.hot.get(target.moe_idx, eu).is_none()
                     && matches!(self.store.state(target.moe_idx, eu), ExpertState::NvmeOnly)
                 {
                     candidates.push((ws[i], e as u32));
@@ -1026,6 +975,7 @@ impl<'a> ForwardCtx<'a> {
     fn forward_dsa(
         &self,
         dsa: &DsaWeights,
+        x_attn: u64,
         cache_idx: usize,
         pos0: usize,
         rows: usize,
@@ -1035,25 +985,25 @@ impl<'a> ForwardCtx<'a> {
             return Err("context capacity exceeded in DSA append".into());
         }
         self.int8_linear_opt(
-            dsa.wq.w, dsa.wq.scale, self.p(lay.x_attn), self.p(lay.dsa_q), rows, 4096, DIM, false,
+            dsa.wq.w, dsa.wq.scale, x_attn, self.p(lay.dsa_q), rows, 4096, DIM, false,
         )?;
         self.int8_linear_opt(
-            dsa.wk.w, dsa.wk.scale, self.p(lay.x_attn), self.p(lay.dsa_k), rows, 256, DIM, false,
+            dsa.wk.w, dsa.wk.scale, x_attn, self.p(lay.dsa_k), rows, 256, DIM, false,
         )?;
         self.int8_linear_opt(
-            dsa.wv.w, dsa.wv.scale, self.p(lay.x_attn), self.p(lay.dsa_v), rows, 256, DIM, false,
+            dsa.wv.w, dsa.wv.scale, x_attn, self.p(lay.dsa_v), rows, 256, DIM, false,
         )?;
         self.gpu.layer_norm_bf16(
-            self.p(lay.x_attn), dsa.q_norm_w, dsa.q_norm_b, self.p(lay.x_aux), rows, DIM, 1e-6,
+            x_attn, dsa.q_norm_w, dsa.q_norm_b, self.p(lay.x_aux), rows, DIM, 1e-6,
         )?;
         self.int8_linear_opt(
             dsa.wq_b.w, dsa.wq_b.scale, self.p(lay.x_aux), self.p(lay.dsa_qidx), rows, 512, DIM, false,
         )?;
         self.gpu.bf16_linear(
-            dsa.wk_idx.w, self.p(lay.x_attn), self.p(lay.dsa_idx_wk), rows, 128, DIM, false,
+            dsa.wk_idx.w, x_attn, self.p(lay.dsa_idx_wk), rows, 128, DIM, false,
         )?;
         self.gpu.bf16_linear(
-            dsa.wproj.w, self.p(lay.x_attn), self.p(lay.dsa_idx_wp), rows, 4, DIM, false,
+            dsa.wproj.w, x_attn, self.p(lay.dsa_idx_wp), rows, 4, DIM, false,
         )?;
         self.gpu.concat_132_bf16(
             self.p(lay.dsa_idx_wk), self.p(lay.dsa_idx_wp), self.p(lay.dsa_kw), rows,
@@ -1094,7 +1044,7 @@ impl<'a> ForwardCtx<'a> {
             let total_keys = pos0 + rows;
             let batch = self.scratch.indexer_batch(rows, total_keys);
             let (scores_base, topk_base) = if batch > DSA_BATCH {
-                (self.p(lay.pf_stage), self.p(lay.moe_h_rot))
+                (self.p(lay.dense_h), self.p(lay.gdp_k))
             } else {
                 (self.p(lay.dsa_scores_b), self.p(lay.dsa_topk_b))
             };
@@ -1129,13 +1079,6 @@ impl<'a> ForwardCtx<'a> {
                 }
                 q_off += qn;
             }
-            if batch > DSA_BATCH {
-                // The DMA stream can start staging this same block's MoE
-                // before its dense trunk finishes. Fence both halves.
-                for done in self.stage_compute_done {
-                    done.record(&self.gpu.compute)?;
-                }
-            }
         }
         self.int8_linear_opt(
             dsa.wo.w, dsa.wo.scale, self.p(lay.dsa_attn), self.p(lay.trunk_out), rows, DIM, 4096, false,
@@ -1146,28 +1089,29 @@ impl<'a> ForwardCtx<'a> {
     fn forward_gdp(
         &self,
         gdp: &GdpWeights,
+        x_attn: u64,
         gdp_idx: usize,
         rows: usize,
         save_snapshots: bool,
     ) -> EResult<()> {
         let lay = self.scratch.layout;
         self.int8_linear_opt(
-            gdp.wq.w, gdp.wq.scale, self.p(lay.x_attn), self.p(lay.gdp_q), rows, 3072, DIM, false,
+            gdp.wq.w, gdp.wq.scale, x_attn, self.p(lay.gdp_q), rows, 3072, DIM, false,
         )?;
         self.int8_linear_opt(
-            gdp.wk.w, gdp.wk.scale, self.p(lay.x_attn), self.p(lay.gdp_k), rows, 9216, DIM, false,
+            gdp.wk.w, gdp.wk.scale, x_attn, self.p(lay.gdp_k), rows, 9216, DIM, false,
         )?;
         self.int8_linear_opt(
-            gdp.wv.w, gdp.wv.scale, self.p(lay.x_attn), self.p(lay.gdp_v), rows, 4608, DIM, false,
+            gdp.wv.w, gdp.wv.scale, x_attn, self.p(lay.gdp_v), rows, 4608, DIM, false,
         )?;
         self.int8_linear_opt(
-            gdp.wo_gate.w, gdp.wo_gate.scale, self.p(lay.x_attn), self.p(lay.gdp_gate), rows, 1536, DIM, false,
+            gdp.wo_gate.w, gdp.wo_gate.scale, x_attn, self.p(lay.gdp_gate), rows, 1536, DIM, false,
         )?;
         self.gpu.bf16_linear(
-            gdp.w_decay.w, self.p(lay.x_attn), self.p(lay.gdp_decay), rows, 24, DIM, true,
+            gdp.w_decay.w, x_attn, self.p(lay.gdp_decay), rows, 24, DIM, true,
         )?;
         self.gpu.bf16_linear(
-            gdp.w_beta.w, self.p(lay.x_attn), self.p(lay.gdp_beta), rows, 72, DIM, true,
+            gdp.w_beta.w, x_attn, self.p(lay.gdp_beta), rows, 72, DIM, true,
         )?;
         let gs = self.states.gdp_ptr(gdp_idx);
         let sp = if save_snapshots {
@@ -1460,7 +1404,7 @@ impl<'a> ForwardCtx<'a> {
             )
             .into());
         }
-        let mut to_submit = Vec::new();
+        let mut to_submit = SmallVec::<[u32; PREFILL_WAVE_SLOTS]>::new();
         for g in wave {
             match self.store.state(moe_idx, g.expert as usize) {
                 ExpertState::NvmeOnly => {
@@ -1502,12 +1446,12 @@ impl<'a> ForwardCtx<'a> {
     fn pin_pending_wave_rams(
         &mut self,
         moe_idx: usize,
-        pending: &[Vec<PrefillGroup>],
+        pending: &[impl AsRef<[PrefillGroup]>],
         layer_pins: &mut LayerPins,
     ) -> EResult<usize> {
         let mut unpinned = 0usize;
         for wave in pending {
-            for g in wave {
+            for g in wave.as_ref() {
                 let st = self.store.state(moe_idx, g.expert as usize);
                 if let ExpertState::Ram(slot) = st {
                     if !layer_pins.try_pin_slot(&mut self.store, slot)? {
@@ -1538,16 +1482,18 @@ impl<'a> ForwardCtx<'a> {
 
     fn wait_prefill_wave_ram(
         &mut self,
-        moe_idx: usize,
-        wave: &[PrefillGroup],
-        rec_len: usize,
+        reads: &mut PrefillReads<'_, impl AsRef<[PrefillGroup]>>,
+        wi: usize,
         layer_pins: &mut LayerPins,
-        pending: &[Vec<PrefillGroup>],
-        seen: &mut HashSet<u32>,
     ) -> EResult<()> {
+        let moe_idx = reads.layer;
+        let rec_len = reads.rec_len;
+        let pending = &reads.waves[wi..];
+        let wave = pending[0].as_ref();
+        let seen = &mut reads.seen;
         let mut guard = 0usize;
         loop {
-            let mut pending_submit = Vec::new();
+            let mut pending_submit = SmallVec::<[u32; PREFILL_WAVE_SLOTS]>::new();
             let mut all_ram = true;
             for g in wave {
                 match self.store.state(moe_idx, g.expert as usize) {
@@ -1649,9 +1595,9 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.dma.wait_event(&self.stage_compute_done[buf])?;
         let stage_base = self.p(lay.pf_stage)
             + (buf * crate::scratch::PREFILL_WAVE_SLOTS * RECORD_SIZE_MXFP4) as u64;
-        let mut rec_ptrs = Vec::with_capacity(wave.len());
-        let mut offs = Vec::with_capacity(wave.len());
-        let mut lens = Vec::with_capacity(wave.len());
+        let mut rec_ptrs = SmallVec::<[u64; PREFILL_WAVE_SLOTS]>::new();
+        let mut offs = SmallVec::<[i32; PREFILL_WAVE_SLOTS]>::new();
+        let mut lens = SmallVec::<[i32; PREFILL_WAVE_SLOTS]>::new();
         for (slot, g) in wave.iter().enumerate() {
             let ram_slot = match self.store.state(moe_idx, g.expert as usize) {
                 ExpertState::Ram(s) => s,
@@ -1740,147 +1686,98 @@ impl<'a> ForwardCtx<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prefill_cold_waves_inner(
+    /// Reap without blocking while the GPU works. Protect completed records
+    /// before reserving slots, and never skip an earlier wave at the QD limit.
+    fn fill_prefill_reads(
         &mut self,
-        moe_idx: usize,
-        w1_fmt: ExpertFormat,
-        class: usize,
-        w1_weights: u64,
-        w2_weights: u64,
-        w2_scales: u64,
-        rec_len: usize,
-        ram_waves: &[Vec<PrefillGroup>],
-        nvme_waves: &[Vec<PrefillGroup>],
-        tok_ids_dev: u64,
-        slot_ids_dev: u64,
-        weights_dev: u64,
-        h_slots: u64,
-        z_slots: u64,
-        layer_pins: &mut LayerPins,
-        seen: &mut HashSet<u32>,
+        reads: &mut PrefillReads<'_, impl AsRef<[PrefillGroup]>>,
+        window: std::ops::Range<usize>,
+        pins: &mut LayerPins,
     ) -> EResult<()> {
-        let ram_slots = self.store.ledger().ram_slots(class);
-        for (wi, wave) in ram_waves.iter().enumerate() {
-            if wave.is_empty() {
-                continue;
-            }
-            self.run_prefill_cold_wave(
-                moe_idx, wave, wi & 1, w1_fmt, class, rec_len,
-                w1_weights, w2_weights, w2_scales,
-                tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots,
-                layer_pins,
-            )?;
-        }
-        // All RAM-resident cold groups have been DSM'ed (or are in the last
-        // ping-pong buffers). Release their pins before any NVMe allocation so
-        // those slots become eviction candidates, and so >=48 slots are free
-        // for NVMe waves even on class-1 (312 slots < 512 experts).
-        for buf in 0..2 {
-            self.release_stage_buffer_pins(buf)?;
-        }
-        layer_pins.release_all(self.store)?;
-        if nvme_waves.is_empty() {
+        let end = window.end.min(reads.waves.len());
+        if reads.next >= end {
             return Ok(());
         }
-        if self.ram_only {
-            return Err(format!(
-                "ram-only mode: refusing {} NVMe prefill wave(s) for layer {moe_idx}",
-                nvme_waves.len()
-            )
-            .into());
+        if self.store.pending_nvme() > 0 {
+            let rep = self.store.poll_completions()?;
+            self.stats.nvme_bytes += (rep.nvme_completed * reads.rec_len) as u64;
         }
-        // Pre-submit first two NVMe waves only when there are enough unpinned
-        // RAM slots (>= PREFILL_PIN_RESERVE) for in-flight reads.
-        for wave in nvme_waves.iter().take(2) {
-            let unpinned = self.pin_pending_wave_rams(moe_idx, nvme_waves, layer_pins)?;
-            if unpinned == 0
-                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
-            {
-                self.submit_prefill_wave(moe_idx, wave, seen)?;
-            }
+        if self.pin_pending_wave_rams(reads.layer, &reads.waves[window.start..end], pins)? != 0 {
+            return Ok(());
         }
-        // Triple-overlapped cold waves with 2x16 ping-pong staging:
-        // NVMe(wi+2) || DMA(wi) || Compute(wi-2).
-        for (wi, wave) in nvme_waves.iter().enumerate() {
-            if wave.is_empty() {
-                continue;
+        while reads.next < end {
+            let wave = reads.waves[reads.next].as_ref();
+            if self.store.pending_nvme() + wave.len() > self.store.io_queue_depth() {
+                break;
             }
-            let pending = &nvme_waves[wi..];
-            let unpinned = self.pin_pending_wave_rams(moe_idx, pending, layer_pins)?;
-            if wi + 2 < nvme_waves.len()
-                && unpinned == 0
-                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
-            {
-                self.submit_prefill_wave(moe_idx, &nvme_waves[wi + 2], seen)?;
+            self.submit_prefill_wave(reads.layer, wave, &mut reads.seen)?;
+            if wave.iter().any(|g| matches!(
+                self.store.state(reads.layer, g.expert as usize), ExpertState::NvmeOnly
+            )) {
+                break;
             }
-            self.wait_prefill_wave_ram(
-                moe_idx, wave, rec_len, layer_pins, pending, seen,
-            )?;
-            self.run_prefill_cold_wave(
-                moe_idx, wave, wi & 1, w1_fmt, class, rec_len,
-                w1_weights, w2_weights, w2_scales,
-                tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots,
-                layer_pins,
-            )?;
+            reads.next += 1;
         }
         Ok(())
     }
 
+    /// Start reads before `prepare` queues independent GPU work. Only union
+    /// prefill also primes the two DMA banks there. The same FIFO, pin budget
+    /// and error cleanup apply to either layout.
     #[allow(clippy::too_many_arguments)]
-    fn prefill_cold_waves(
+    fn prefill_cold_waves<W: AsRef<[PrefillGroup]>, T>(
         &mut self,
-        moe_idx: usize,
-        w1_fmt: ExpertFormat,
+        layer: usize,
         class: usize,
-        w1_weights: u64,
-        w2_weights: u64,
-        w2_scales: u64,
         rec_len: usize,
-        ram_waves: &[Vec<PrefillGroup>],
-        nvme_waves: &[Vec<PrefillGroup>],
-        tok_ids_dev: u64,
-        slot_ids_dev: u64,
-        weights_dev: u64,
-        h_slots: u64,
-        z_slots: u64,
+        ram: &[W],
+        nvme: &[W],
+        prepare: impl FnOnce(&mut Self, &mut LayerPins) -> EResult<T>,
+        mut run: impl FnMut(&mut Self, &W, usize, &mut LayerPins, &mut T) -> EResult<()>,
     ) -> EResult<()> {
-        let ram_slots = self.store.ledger().ram_slots(class);
-        let mut layer_pins = LayerPins::new(class, ram_slots);
-        let mut seen: HashSet<u32> = HashSet::new();
-        // Pin RAM-resident cold groups immediately (up to budget) so no new
-        // allocation can evict them while queued for DMA.
-        for wave in ram_waves {
-            for g in wave {
-                let _ = layer_pins.try_pin_expert(self.store, moe_idx, g.expert)?;
+        let mut pins = LayerPins::new(class, self.store.ledger().ram_slots(class));
+        let mut reads = PrefillReads { layer, rec_len, waves: nvme, next: 0, seen: HashSet::new() };
+        let result = (|| -> EResult<()> {
+            // If not all RAM hits can be protected, defer *all* reads until
+            // the RAM pass drains. Nothing may evict a queued RAM source.
+            let early = !nvme.is_empty() && self.pin_pending_wave_rams(layer, ram, &mut pins)? == 0;
+            if early {
+                self.fill_prefill_reads(&mut reads, 0..2, &mut pins)?;
             }
-        }
-        let res = self.prefill_cold_waves_inner(
-            moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
-            ram_waves, nvme_waves,
-            tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots,
-            &mut layer_pins, &mut seen,
-        );
-        // Guaranteed cleanup on every normal/error path: zero leaked pins.
-        let mut cleanup_err: Option<Box<dyn std::error::Error>> = None;
-        for buf in 0..2 {
-            if let Err(e) = self.release_stage_buffer_pins(buf) {
-                if cleanup_err.is_none() {
-                    cleanup_err = Some(e);
+            let mut staged = prepare(self, &mut pins)?;
+            for (wi, wave) in ram.iter().enumerate() {
+                run(self, wave, wi & 1, &mut pins, &mut staged)?;
+                if early {
+                    self.fill_prefill_reads(&mut reads, 0..PREFILL_FIFO_WAVES, &mut pins)?;
                 }
             }
-        }
-        if let Err(e) = layer_pins.release_all(self.store) {
-            if cleanup_err.is_none() {
-                cleanup_err = Some(e);
+            if !early && !nvme.is_empty() {
+                self.release_stage_buffer_pins(0)?;
+                self.release_stage_buffer_pins(1)?;
+                pins.release_all(self.store)?;
             }
-        }
-        if let Some(e) = cleanup_err {
-            if res.is_ok() {
-                return Err(e);
+            for (wi, wave) in nvme.iter().enumerate() {
+                // Continue alternating across the RAM -> NVMe boundary.
+                // Two FIFO waves can be in DMA, leaving three for reads.
+                let buf = (ram.len() + wi) & 1;
+                self.release_stage_buffer_pins(buf)?;
+                let window = wi..wi + PREFILL_READ_WAVES;
+                self.fill_prefill_reads(&mut reads, window.clone(), &mut pins)?;
+                self.wait_prefill_wave_ram(&mut reads, wi, &mut pins)?;
+                reads.next = reads.next.max(wi + 1);
+                self.fill_prefill_reads(&mut reads, window, &mut pins)?;
+                run(self, wave, buf, &mut pins, &mut staged)?;
             }
+            Ok(())
+        })();
+        if result.is_err() {
+            // A failed H2D can precede the new bank event. Drain partial
+            // submissions before returning the corresponding host slots.
+            let _ = self.gpu.dma.synchronize();
         }
-        res
+        result.and(self.release_stage_buffer_pins(0))
+            .and(self.release_stage_buffer_pins(1))
+            .and(pins.release_all(self.store))
     }
 
     fn prefill_moe_grouped(
@@ -1977,33 +1874,17 @@ impl<'a> ForwardCtx<'a> {
         // weighted EMA without decay let early/large groups lock in RAM slots
         // and doubled NVMe traffic on 32K prefill.
         self.store.record_access(moe_idx, &unique_ids);
-        let ram_waves: Vec<Vec<PrefillGroup>> = ram_cold
-            .chunks(crate::scratch::PREFILL_WAVE_SLOTS)
-            .map(|s| s.to_vec())
-            .collect();
-        let nvme_waves: Vec<Vec<PrefillGroup>> = nvme_cold
-            .chunks(crate::scratch::PREFILL_WAVE_SLOTS)
-            .map(|s| s.to_vec())
-            .collect();
-        if self.ram_only && !nvme_waves.is_empty() {
-            return Err(format!(
-                "ram-only mode: layer {moe_idx} has {} experts missing from HotCache/RAM (refusing NVMe waves)",
-                nvme_cold.len()
-            )
-            .into());
-        }
-        // RAM-resident cold groups are processed first and NVMe groups only
-        // after; this prevents NVMe slot allocation from evicting RAM experts
-        // queued in later waves of the same layer (self-eviction).
-        // Nothing is pre-submitted here; the cold phase starts NVMe reads only
-        // after all RAM waves are consumed and their pins released.
+        let ram_waves: SmallVec<[&[PrefillGroup]; 32]> = ram_cold.chunks(PREFILL_WAVE_SLOTS).collect();
+        let nvme_waves: SmallVec<[&[PrefillGroup]; 32]> = nvme_cold.chunks(PREFILL_WAVE_SLOTS).collect();
 
         // Stage flat routing arrays through persistent pinned buffers, then
         // H2D on the compute stream for all batched W1/W2 launches.
         self.staging.uploads.pf_tok_ids.upload(self.gpu, &flat_ids)?;
         self.staging.uploads.pf_slot_ids.upload(self.gpu, &flat_slots)?;
         self.staging.uploads.pf_weights.upload(self.gpu, &flat_weights)?;
-        self.staging.uploads.pf_expert_ids.upload(self.gpu, ids_h)?;
+        if self.prof.collect_saliency {
+            self.staging.uploads.pf_expert_ids.upload(self.gpu, ids_h)?;
+        }
         let tok_ids_dev = self.p(lay.pf_tok_ids);
         let slot_ids_dev = self.p(lay.pf_slot_ids);
         let weights_dev = self.p(lay.pf_weights);
@@ -2057,26 +1938,16 @@ impl<'a> ForwardCtx<'a> {
 
         if !ram_waves.is_empty() || !nvme_waves.is_empty() {
             self.prefill_cold_waves(
-                moe_idx,
-                w1_fmt,
-                class,
-                w1_weights,
-                w2_weights,
-                w2_scales,
-                rec_len,
-                &ram_waves,
-                &nvme_waves,
-                tok_ids_dev,
-                slot_ids_dev,
-                weights_dev,
-                h_slots,
-                z_slots,
+                moe_idx, class, rec_len, &ram_waves, &nvme_waves,
+                |_, _| Ok(()),
+                |this, wave, buf, pins, _| this.run_prefill_cold_wave(
+                    moe_idx, wave, buf, w1_fmt, class, rec_len, w1_weights, w2_weights, w2_scales,
+                    tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots, pins,
+                ),
             )?;
         }
 
-        if self.prof.enabled {
-            // Prefill profiling also accumulates REAP saliency (g_e * f_e per
-            // routed slot is already in moe_z_slots before combine).
+        if self.prof.collect_saliency {
             self.gpu.reap_saliency_accum(
                 self.p(lay.moe_z_slots),
                 self.p(lay.pf_expert_ids),
@@ -2137,512 +2008,289 @@ impl<'a> ForwardCtx<'a> {
         Ok(())
     }
 
-    fn launch_group_w1(
-        &self,
-        w1_fmt: ExpertFormat,
-        batch: &crate::ops::MoeBatch,
-        w1_weights: u64,
-        tok_ids_dev: u64,
-        h_slots: u64,
-    ) -> EResult<()> {
-        let z = self.p(self.scratch.layout.group_moe_x_rot);
-        match w1_fmt {
-            ExpertFormat::AbsVq4d256 => self.gpu.w1_batched_absvq4d_bf16(
-                z,
-                tok_ids_dev,
-                batch,
-                w1_weights,
-                h_slots,
-            ),
-            ExpertFormat::Mxfp4 => {
-                self.gpu
-                    .w1_batched_mxfp4_bf16(z, tok_ids_dev, batch, w1_weights, h_slots)
-            }
-            other => Err(format!("unsupported prefill W1 format {other:?}").into()),
-        }
-    }
-
-    fn upload_group_wave_arrays(&mut self, wave: &GroupWave) -> EResult<()> {
-        if wave.nslots == 0 {
-            return Ok(());
-        }
-        if wave.tok_ids.len() != wave.nslots
-            || wave.weights.len() != wave.nslots
-            || wave.expert_ids.len() != wave.nslots
-        {
-            return Err("group wave arrays malformed".into());
-        }
-        self.staging.uploads.pf_tok_ids.upload(self.gpu, &wave.tok_ids)?;
-        self.staging.uploads.pf_weights.upload(self.gpu, &wave.weights)?;
-        if self.prof.enabled {
-            self.staging.uploads.pf_expert_ids.upload(self.gpu, &wave.expert_ids)?;
-        }
-        Ok(())
-    }
-
-    fn run_group_hot_wave(
+    fn plan_group<'b>(
         &mut self,
-        moe_idx: usize,
+        layer: usize,
+        rows: usize,
         w1_fmt: ExpertFormat,
-        w1_weights: u64,
-        w2_weights: u64,
-        w2_scales: u64,
-        wave: &GroupWave,
-    ) -> EResult<()> {
-        if wave.nslots == 0 {
-            return Ok(());
+        buckets: &'b mut [Vec<GroupEntry>],
+    ) -> EResult<GroupPlan<'b>> {
+        // router_event has completed. The whole group is packed, including a
+        // short last chunk. Bucket directly from the mapped buffers.
+        let n = rows * TOPK;
+        let (ids, _) = self.group_router_host_ids.as_slice()[..4 * n].as_chunks::<4>();
+        let (weights, _) = self.group_router_host_weights.as_slice()[..4 * n].as_chunks::<4>();
+        for bucket in buckets.iter_mut() {
+            bucket.clear();
         }
-        let lay = self.scratch.layout;
-        self.upload_group_wave_arrays(wave)?;
-        let mut recs = Vec::with_capacity(wave.groups.len());
-        let mut offs = Vec::with_capacity(wave.groups.len());
-        let mut lens = Vec::with_capacity(wave.groups.len());
-        for g in &wave.groups {
-            let slot = self
-                .hot
-                .get(moe_idx, g.expert as usize)
-                .ok_or("grouped hot expert missing HotCache slot")?;
-            recs.push(self.hot.slot_ptr(moe_idx, slot));
-            offs.push(g.off as i32);
-            lens.push(g.len as i32);
+        for (i, (&id, &w)) in ids.iter().zip(weights).enumerate() {
+            let expert = u32::from_ne_bytes(id) as usize;
+            let bucket = buckets.get_mut(expert).ok_or("invalid grouped router expert")?;
+            bucket.push(GroupEntry { tok: (i / TOPK) as i32, weight: f32::from_ne_bytes(w) });
         }
-        let gpu = self.gpu;
-        self.staging
-            .hot
-            .upload(gpu, &recs, &offs, &lens, &gpu.compute)?;
-        let batch = self
-            .staging
-            .hot
-            .batch(self.p(lay.pf_slot_ids), wave.groups.len());
-        let v_start = if self.prof.enabled {
-            self.timers.begin(&gpu.compute)
-        } else {
-            None
-        };
-        self.launch_group_w1(
-            w1_fmt,
-            &batch,
-            w1_weights,
-            self.p(lay.pf_tok_ids),
-            self.p(lay.moe_h_rot),
-        )?;
-        gpu.w2_batched_absvq8d16_slots_bf16(
-            self.p(lay.moe_h_rot),
-            self.p(lay.pf_weights),
-            &batch,
-            w2_weights,
-            w2_scales,
-            self.p(lay.moe_z_slots),
-        )?;
-        if self.prof.enabled {
-            gpu.reap_saliency_accum(
-                self.p(lay.moe_z_slots),
-                self.p(lay.pf_expert_ids),
-                wave.nslots,
-                moe_idx as i32,
-                self.p(lay.reap_saliency),
-                LATENT,
-            )?;
-        }
-        gpu.scatter_add_slots_i64(
-            self.p(lay.moe_z_slots),
-            self.p(lay.pf_tok_ids),
-            wave.nslots,
-            self.p(lay.group_moe_z_acc_i64),
-            LATENT,
-        )?;
-        if let Some(s) = v_start {
-            self.timers.end(Phase::VramMoe, s, &gpu.compute);
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_group_cold_wave(
-        &mut self,
-        moe_idx: usize,
-        wave: &GroupWave,
-        buf: usize,
-        w1_fmt: ExpertFormat,
-        class: usize,
-        rec_len: usize,
-        w1_weights: u64,
-        w2_weights: u64,
-        w2_scales: u64,
-        layer_pins: &mut LayerPins,
-    ) -> EResult<()> {
-        let lay = self.scratch.layout;
-        self.release_stage_buffer_pins(buf)?;
-        self.gpu.dma.wait_event(&self.stage_compute_done[buf])?;
-        let stage_base = self.p(lay.pf_stage)
-            + (buf * crate::scratch::PREFILL_WAVE_SLOTS * RECORD_SIZE_MXFP4) as u64;
-        self.upload_group_wave_arrays(wave)?;
-        let mut rec_ptrs = Vec::with_capacity(wave.groups.len());
-        let mut offs = Vec::with_capacity(wave.groups.len());
-        let mut lens = Vec::with_capacity(wave.groups.len());
-        for (slot, g) in wave.groups.iter().enumerate() {
-            let ram_slot = match self.store.state(moe_idx, g.expert as usize) {
-                ExpertState::Ram(s) => s,
-                other => {
-                    return Err(format!(
-                        "grouped prefill expert {} not RAM-resident: {other:?}",
-                        g.expert
-                    )
-                    .into());
-                }
-            };
-            let owned = layer_pins.disown_take(ram_slot);
-            if owned {
-                self.wave_pins[buf].add(class, ram_slot);
-            } else {
-                let already = self.store.ledger().is_ram_slot_pinned(class, ram_slot);
-                if !already {
-                    if !self.store.pin_ram_slot(class, ram_slot)? {
-                        return Err("failed to pin RAM slot for grouped prefill DMA".into());
-                    }
-                    self.wave_pins[buf].add(class, ram_slot);
-                }
-            }
-            let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
-            let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
-            let dst = self.hot.prefill_destination(self.store, moe_idx, g.expert as usize)
-                .unwrap_or(stage_base + (slot * RECORD_SIZE_MXFP4) as u64);
-            self.gpu.h2d(dst, src, &self.gpu.dma)?;
-            self.stats.dma_bytes += rec_len as u64;
-            rec_ptrs.push(dst);
-            offs.push(g.off as i32);
-            lens.push(g.len as i32);
-        }
-        self.stage_dma_done[buf].record(&self.gpu.dma)?;
-        self.wave_pins[buf].arm(&self.gpu.dma)?;
-        let dma_start = if self.prof.enabled {
-            self.timers.begin(&self.gpu.compute)
-        } else {
-            None
-        };
-        self.gpu.compute.wait_event(&self.stage_dma_done[buf])?;
-        if let Some(s) = dma_start {
-            self.timers.end(Phase::PcieDmaWait, s, &self.gpu.compute);
-        }
-        let gpu = self.gpu;
-        self.staging.cold[buf].upload(gpu, &rec_ptrs, &offs, &lens, &gpu.compute)?;
-        let batch = self
-            .staging
-            .cold[buf]
-            .batch(self.p(lay.pf_slot_ids), wave.groups.len());
-        let v_start = if self.prof.enabled {
-            self.timers.begin(&gpu.compute)
-        } else {
-            None
-        };
-        self.launch_group_w1(
-            w1_fmt,
-            &batch,
-            w1_weights,
-            self.p(lay.pf_tok_ids),
-            self.p(lay.moe_h_rot),
-        )?;
-        gpu.w2_batched_absvq8d16_slots_bf16(
-            self.p(lay.moe_h_rot),
-            self.p(lay.pf_weights),
-            &batch,
-            w2_weights,
-            w2_scales,
-            self.p(lay.moe_z_slots),
-        )?;
-        if self.prof.enabled {
-            gpu.reap_saliency_accum(
-                self.p(lay.moe_z_slots),
-                self.p(lay.pf_expert_ids),
-                wave.nslots,
-                moe_idx as i32,
-                self.p(lay.reap_saliency),
-                LATENT,
-            )?;
-        }
-        gpu.scatter_add_slots_i64(
-            self.p(lay.moe_z_slots),
-            self.p(lay.pf_tok_ids),
-            wave.nslots,
-            self.p(lay.group_moe_z_acc_i64),
-            LATENT,
-        )?;
-        if let Some(s) = v_start {
-            self.timers.end(Phase::VramMoe, s, &gpu.compute);
-        }
-        self.stage_compute_done[buf].record(&gpu.compute)?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn group_cold_waves_inner(
-        &mut self,
-        moe_idx: usize,
-        w1_fmt: ExpertFormat,
-        class: usize,
-        w1_weights: u64,
-        w2_weights: u64,
-        w2_scales: u64,
-        rec_len: usize,
-        ram_waves: &[GroupWave],
-        nvme_waves: &[GroupWave],
-        layer_pins: &mut LayerPins,
-        seen: &mut HashSet<u32>,
-    ) -> EResult<()> {
-        let ram_slots = self.store.ledger().ram_slots(class);
-        for (wi, wave) in ram_waves.iter().enumerate() {
-            if wave.nslots == 0 {
+        // Plan before taking any destination: only non-routed, same-layer
+        // victims can be replaced by early DMA, never a queued hot reader.
+        self.hot.plan_prefill(self.store.ledger(), layer, buckets);
+        let mut all = SmallVec::<[u32; 512]>::new();
+        let mut hot = SmallVec::<[u32; 512]>::new();
+        let mut ram = SmallVec::<[u32; 512]>::new();
+        let mut nvme = SmallVec::<[u32; 512]>::new();
+        self.stats.requests += n as u64;
+        for (e, routes) in buckets.iter().enumerate() {
+            if routes.is_empty() {
                 continue;
             }
-            self.run_group_cold_wave(
-                moe_idx, wave, wi & 1, w1_fmt, class, rec_len, w1_weights, w2_weights,
-                w2_scales, layer_pins,
-            )?;
-        }
-        for buf in 0..2 {
-            self.release_stage_buffer_pins(buf)?;
-        }
-        layer_pins.release_all(self.store)?;
-        if nvme_waves.is_empty() {
-            return Ok(());
-        }
-        if self.ram_only {
-            return Err(format!(
-                "ram-only mode: refusing {} NVMe grouped prefill wave(s) for layer {moe_idx}",
-                nvme_waves.len()
-            )
-            .into());
-        }
-        let nvme_groups: Vec<Vec<PrefillGroup>> =
-            nvme_waves.iter().map(|w| w.groups.clone()).collect();
-        for wave in nvme_waves.iter().take(2) {
-            let unpinned = self.pin_pending_wave_rams(moe_idx, &nvme_groups, layer_pins)?;
-            if unpinned == 0
-                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
-            {
-                self.submit_prefill_wave(moe_idx, &wave.groups, seen)?;
-            }
-        }
-        for (wi, wave) in nvme_waves.iter().enumerate() {
-            if wave.nslots == 0 {
-                continue;
-            }
-            let pending = &nvme_groups[wi..];
-            let unpinned = self.pin_pending_wave_rams(moe_idx, pending, layer_pins)?;
-            if wi + 2 < nvme_waves.len()
-                && unpinned == 0
-                && ram_slots.saturating_sub(layer_pins.len()) >= PREFILL_PIN_RESERVE
-            {
-                self.submit_prefill_wave(moe_idx, &nvme_waves[wi + 2].groups, seen)?;
-            }
-            self.wait_prefill_wave_ram(
-                moe_idx, &wave.groups, rec_len, layer_pins, pending, seen,
-            )?;
-            self.run_group_cold_wave(
-                moe_idx, wave, wi & 1, w1_fmt, class, rec_len, w1_weights, w2_weights,
-                w2_scales, layer_pins,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn group_cold_waves(
-        &mut self,
-        moe_idx: usize,
-        w1_fmt: ExpertFormat,
-        class: usize,
-        w1_weights: u64,
-        w2_weights: u64,
-        w2_scales: u64,
-        rec_len: usize,
-        ram_waves: &[GroupWave],
-        nvme_waves: &[GroupWave],
-    ) -> EResult<()> {
-        let ram_slots = self.store.ledger().ram_slots(class);
-        let mut layer_pins = LayerPins::new(class, ram_slots);
-        let mut seen: HashSet<u32> = HashSet::new();
-        for wave in ram_waves {
-            for g in &wave.groups {
-                let _ = layer_pins.try_pin_expert(self.store, moe_idx, g.expert)?;
-            }
-        }
-        let res = self.group_cold_waves_inner(
-            moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
-            ram_waves, nvme_waves, &mut layer_pins, &mut seen,
-        );
-        let mut cleanup_err: Option<Box<dyn std::error::Error>> = None;
-        for buf in 0..2 {
-            if let Err(e) = self.release_stage_buffer_pins(buf) {
-                if cleanup_err.is_none() {
-                    cleanup_err = Some(e);
-                }
-            }
-        }
-        if let Err(e) = layer_pins.release_all(self.store) {
-            if cleanup_err.is_none() {
-                cleanup_err = Some(e);
-            }
-        }
-        if let Some(e) = cleanup_err {
-            if res.is_ok() {
-                return Err(e);
-            }
-        }
-        res
-    }
-
-    /// Phase 2 of layer-major grouped prefill: a single unioned MoE pass over
-    /// all tokens of the group, grouped by expert and split into waves that
-    /// respect both `PREFILL_WAVE_SLOTS` experts and the existing
-    /// `moe_h_rot`/`moe_z_slots` slot capacity.
-    #[allow(clippy::too_many_arguments)]
-    fn prefill_moe_grouped_union(
-        &mut self,
-        moe_idx: usize,
-        chunk_ids: &[Vec<i32>],
-        chunk_weights: &[Vec<f32>],
-        chunk_rows: &[usize],
-        chunk_tok_off: &[usize],
-        total_rows: usize,
-    ) -> EResult<()> {
-        let lay = self.scratch.layout;
-        let meta = self.store.header().layers[moe_idx].clone();
-        let w1_fmt = ExpertFormat::from_u32(meta.format_w1)?;
-        match w1_fmt {
-            ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 => {}
-            other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
-        }
-        let rec_len = meta.record_size as usize;
-        let class = self.store.ledger().class_of_layer(moe_idx);
-        let w1_weights = meta.w1_weight_bytes as u64;
-        let w1_scales = meta.w1_scale_bytes as u64;
-        let w2_weights = w1_weights + w1_scales;
-        let w2_scales = w2_weights + meta.w2_weight_bytes as u64;
-        if rec_len > crate::cache::RECORD_SIZE_MXFP4 {
-            return Err("expert record exceeds prefill staging slot capacity".into());
-        }
-        let max_wave_slots = self.scratch.m_cap * TOPK;
-        if max_wave_slots == 0 {
-            return Err("grouped prefill has zero wave slot capacity".into());
-        }
-        let mut buckets: Vec<Vec<GroupEntry>> = (0..512).map(|_| Vec::new()).collect();
-        for c in 0..chunk_ids.len() {
-            let rows = chunk_rows[c];
-            let ids = &chunk_ids[c];
-            let ws = &chunk_weights[c];
-            if ids.len() != rows * TOPK || ws.len() != rows * TOPK {
-                return Err("grouped prefill routing arrays malformed".into());
-            }
-            let tok0 = chunk_tok_off[c];
-            for m in 0..rows {
-                for t in 0..TOPK {
-                    let idx = m * TOPK + t;
-                    let e = ids[idx];
-                    if e < 0 || e as usize >= 512 {
-                        return Err(format!("router produced invalid expert id {e}").into());
-                    }
-                    buckets[e as usize].push(GroupEntry {
-                        tok: (tok0 + m) as i32,
-                        weight: ws[idx],
-                        rank: t as u8,
-                    });
-                }
-            }
-        }
-        let mut unique_ids = Vec::new();
-        self.hot.plan_prefill(self.store.ledger(), moe_idx, &buckets);
-        for (e, b) in buckets.iter().enumerate() {
-            if !b.is_empty() {
-                unique_ids.push(e as u32);
-            }
-        }
-        self.stats.requests += (total_rows * TOPK) as u64;
-        let mut hot_experts: Vec<u32> = Vec::new();
-        let mut ram_experts: Vec<u32> = Vec::new();
-        let mut nvme_experts: Vec<u32> = Vec::new();
-        for &e in &unique_ids {
-            let len = buckets[e as usize].len();
-            if self.hot.get(moe_idx, e as usize).is_some() {
-                self.stats.vram_hits += len as u64;
-                hot_experts.push(e);
+            all.push(e as u32);
+            let hits = routes.len() as u64;
+            if self.hot.get(layer, e).is_some() {
+                self.stats.vram_hits += hits;
+                hot.push(e as u32);
             } else {
-                match self.store.state(moe_idx, e as usize) {
+                match self.store.state(layer, e) {
                     ExpertState::Ram(_) => {
-                        self.stats.ram_hits += len as u64;
-                        ram_experts.push(e);
+                        self.stats.ram_hits += hits;
+                        ram.push(e as u32);
                     }
                     ExpertState::NvmeOnly | ExpertState::InFlightNvme(_) => {
                         if self.ram_only {
-                            return Err(format!(
-                                "ram-only mode: routed expert layer {moe_idx} expert {e} is missing from HotCache/RAM; refusing NVMe fetch"
-                            )
-                            .into());
+                            return Err(format!("ram-only: missing expert {layer}:{e} in grouped prefill").into());
                         }
-                        self.stats.nvme_misses += len as u64;
-                        nvme_experts.push(e);
+                        self.stats.nvme_misses += hits;
+                        nvme.push(e as u32);
                     }
-                    ExpertState::Vram(_) | ExpertState::InFlightDma(_) => {
-                        return Err(format!(
-                            "unexpected store state for layer {moe_idx} expert {e}"
-                        )
-                        .into());
-                    }
+                    other => return Err(format!("unexpected grouped expert state {other:?}").into()),
                 }
             }
         }
-        self.store.record_access(moe_idx, &unique_ids);
-        let identity: Vec<i32> = (0..max_wave_slots as i32).collect();
-        self.staging.uploads.pf_slot_ids.upload(self.gpu, &identity)?;
-        let mut rank_pos = vec![usize::MAX; total_rows * TOPK];
-        let mut slot_cursor = 0usize;
-        let hot_waves =
-            build_group_waves(&hot_experts, &buckets, max_wave_slots, &mut slot_cursor, &mut rank_pos)?;
-        let ram_waves =
-            build_group_waves(&ram_experts, &buckets, max_wave_slots, &mut slot_cursor, &mut rank_pos)?;
-        let nvme_waves =
-            build_group_waves(&nvme_experts, &buckets, max_wave_slots, &mut slot_cursor, &mut rank_pos)?;
-        if slot_cursor != rank_pos.len() || rank_pos.iter().any(|&x| x == usize::MAX) {
-            return Err("grouped prefill incomplete slot mapping".into());
+        self.store.record_access(layer, &all);
+        let meta = &self.store.header().layers[layer];
+        let rec_len = meta.record_size as usize;
+        if rec_len > RECORD_SIZE_MXFP4 {
+            return Err("expert record exceeds prefill staging slot capacity".into());
         }
-        if self.ram_only && !nvme_waves.is_empty() {
-            return Err(format!(
-                "ram-only mode: layer {moe_idx} has {} experts missing from HotCache/RAM (refusing NVMe waves)",
-                nvme_experts.len()
-            )
-            .into());
+        let w1_scale = meta.w1_weight_bytes as u64;
+        let w2_weight = w1_scale + meta.w1_scale_bytes as u64;
+        let capacity = self.scratch.m_cap * TOPK;
+        Ok(GroupPlan {
+            layer,
+            class: self.store.ledger().class_of_layer(layer),
+            rec_len,
+            w1_fmt,
+            w1_scale,
+            w2_weight,
+            w2_scale: w2_weight + meta.w2_weight_bytes as u64,
+            hot: build_group_waves(&hot, buckets, capacity),
+            ram: build_group_waves(&ram, buckets, capacity),
+            nvme: build_group_waves(&nvme, buckets, capacity),
+            buckets,
+        })
+    }
+
+    fn run_group_wave(&mut self, plan: &GroupPlan, wave: WaveBatch) -> EResult<()> {
+        let gpu = self.gpu;
+        let lay = self.scratch.layout;
+        let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+        let h = self.p(lay.moe_h_rot);
+        let x = self.p(lay.group_moe_x_rot);
+        let acc = self.p(lay.group_moe_z_acc_i64);
+        let batch = &wave.batch;
+        match plan.w1_fmt {
+            ExpertFormat::AbsVq4d256 => {
+                gpu.w1_batched_absvq4d_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+            }
+            ExpertFormat::Mxfp4 => {
+                gpu.w1_batched_mxfp4_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+            }
+            other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
         }
-        // Zero the per-token Q39.24 int64 accumulator once per MoE block on
-        // GPU, then scatter-add every wave's slot outputs with 64-bit atomics
-        // (order-invariant, zero D2H/CPU combine/H2D, no host sync).
-        self.gpu.zero_i64(
-            self.p(lay.group_moe_z_acc_i64),
-            total_rows * LATENT,
-        )?;
-        for wave in &hot_waves {
-            self.run_group_hot_wave(
-                moe_idx, w1_fmt, w1_weights, w2_weights, w2_scales, wave,
+        if self.prof.collect_saliency {
+            let z = self.p(lay.moe_z_slots);
+            gpu.w2_batched_absvq8d16_slots_bf16(
+                h, wave.weights, batch, plan.w2_weight, plan.w2_scale, z,
+            )?;
+            gpu.reap_saliency_accum(
+                z, wave.expert_ids, wave.nslots, plan.layer as i32, self.p(lay.reap_saliency), LATENT,
+            )?;
+            gpu.scatter_add_slots_i64(z, wave.tok_ids, wave.nslots, acc, LATENT)?;
+        } else {
+            gpu.w2_batched_absvq8d16_q39_bf16(
+                h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc,
             )?;
         }
-        if !ram_waves.is_empty() || !nvme_waves.is_empty() {
-            self.group_cold_waves(
-                moe_idx, w1_fmt, class, w1_weights, w2_weights, w2_scales, rec_len,
-                &ram_waves, &nvme_waves,
-            )?;
+        if let Some(s) = start {
+            self.timers.end(Phase::VramMoe, s, &gpu.compute);
         }
-        // Convert the exact Q39.24 accumulator back to F32 once for Phase 3.
-        self.gpu.i64_to_f32_scale(
-            self.p(lay.group_moe_z_acc_i64),
-            self.p(lay.group_moe_z_acc),
-            total_rows * LATENT,
+        Ok(())
+    }
+
+    /// No compute-stream uploads here: both the records and packed metadata
+    /// for wave i depend only on the previous use of this bank (i - 2).
+    fn stage_group_cold(
+        &mut self,
+        plan: &GroupPlan,
+        wave: &GroupWave,
+        buf: usize,
+        pins: &mut LayerPins,
+    ) -> EResult<WaveBatch> {
+        let gpu = self.gpu;
+        self.release_stage_buffer_pins(buf)?;
+        gpu.dma.wait_event(&self.stage_compute_done[buf])?;
+        let stage = self.p(self.scratch.layout.pf_stage)
+            + (buf * PREFILL_WAVE_SLOTS * RECORD_SIZE_MXFP4) as u64;
+        let class = plan.class;
+        let mut recs = [0u64; PREFILL_WAVE_SLOTS];
+        for (i, g) in wave.groups.iter().enumerate() {
+            let e = g.expert as usize;
+            let ExpertState::Ram(slot) = self.store.state(plan.layer, e) else {
+                return Err(format!("grouped prefill expert {}:{e} not in RAM", plan.layer).into());
+            };
+            if !pins.disown_take(slot) {
+                // A split bucket can read the same record in consecutive
+                // waves. Transfer its pin to the *later* DMA fence.
+                let prev = &mut self.wave_pins[buf ^ 1].slots[class];
+                if let Some(j) = prev.iter().position(|&s| s == slot) {
+                    prev.swap_remove(j);
+                } else if self.store.ledger().is_ram_slot_pinned(class, slot)
+                    || !self.store.pin_ram_slot(class, slot)?
+                {
+                    return Err("grouped prefill could not acquire DMA pin".into());
+                }
+            }
+            self.wave_pins[buf].add(class, slot);
+            let src = self.store.ram_slot_addr(class, slot)? as *const u8;
+            let dst = self.hot.prefill_destination(self.store, plan.layer, e)
+                .unwrap_or(stage + (i * RECORD_SIZE_MXFP4) as u64);
+            gpu.h2d(dst, unsafe { std::slice::from_raw_parts(src, plan.rec_len) }, &gpu.dma)?;
+            recs[i] = dst;
+            self.stats.dma_bytes += plan.rec_len as u64;
+        }
+        let batch = self.staging.group.as_mut().unwrap().cold[buf].upload(
+            gpu, &gpu.dma, wave, plan.buckets, &recs, self.prof.collect_saliency,
         )?;
+        self.stage_dma_done[buf].record(&gpu.dma)?;
+        self.wave_pins[buf].arm(&gpu.dma)?;
+        Ok(batch)
+    }
+
+    fn consume_group_cold(&mut self, plan: &GroupPlan, batch: WaveBatch, buf: usize) -> EResult<()> {
+        let stream = &self.gpu.compute;
+        let start = self.prof.enabled.then(|| self.timers.begin(stream)).flatten();
+        stream.wait_event(&self.stage_dma_done[buf])?;
+        if let Some(s) = start {
+            self.timers.end(Phase::PcieDmaWait, s, stream);
+        }
+        self.run_group_wave(plan, batch)?;
+        self.stage_compute_done[buf].record(stream)?;
+        Ok(())
+    }
+
+    /// Schedule storage and both PCIe banks before the causal mixer and shared FFN.
+    fn prefill_moe_grouped_union(
+        &mut self,
+        plan: &GroupPlan,
+        rows: usize,
+        dense: impl FnOnce(&mut Self) -> EResult<()>,
+    ) -> EResult<()> {
+        let gpu = self.gpu;
+        let lay = self.scratch.layout;
+        self.prefill_cold_waves(
+            plan.layer, plan.class, plan.rec_len, &plan.ram, &plan.nvme,
+            |this, pins| {
+                let mut staged = [None, None];
+                for (buf, wave) in plan.ram.iter().take(2).enumerate() {
+                    staged[buf] = Some(this.stage_group_cold(plan, wave, buf, pins)?);
+                }
+                dense(this)?;
+                gpu.zero_i64(this.p(lay.group_moe_z_acc_i64), rows * LATENT)?;
+                for (wi, wave) in plan.hot.iter().enumerate() {
+                    let mut recs = [0u64; PREFILL_WAVE_SLOTS];
+                    for (i, g) in wave.groups.iter().enumerate() {
+                        let slot = this.hot.get(plan.layer, g.expert as usize)
+                            .ok_or("grouped hot expert missing HotCache slot")?;
+                        recs[i] = this.hot.slot_ptr(plan.layer, slot);
+                    }
+                    let batch = this.staging.group.as_mut().unwrap().hot[wi & 1].upload(
+                        gpu, &gpu.compute, wave, plan.buckets, &recs, this.prof.collect_saliency,
+                    )?;
+                    this.run_group_wave(plan, batch)?;
+                }
+                Ok(staged)
+            },
+            |this, wave, buf, pins, staged| {
+                let batch = match staged[buf].take() {
+                    Some(batch) => batch,
+                    None => this.stage_group_cold(plan, wave, buf, pins)?,
+                };
+                this.consume_group_cold(plan, batch, buf)
+            },
+        )?;
+        gpu.i64_to_f32_scale(
+            self.p(lay.group_moe_z_acc_i64), self.p(lay.group_moe_z_acc), rows * LATENT,
+        )
+    }
+
+    fn group_linear(&self, w: Int8Linear, x: u64, out: u64, rows: usize) -> EResult<()> {
+        // Each pointwise phase reuses dead storage, not cached data.
+        self.imma_cache.set(None);
+        self.int8_linear_opt(w.w, w.scale, x, out, rows, w.n, w.k, false)
+    }
+
+    /// Per-chunk causal state, then independent pointwise projections. Both
+    /// saved norms are dead by the time the shared FFN reuses their storage.
+    fn group_dense_trunk(
+        &mut self,
+        block: &BlockWeights,
+        moe: &MoeWeights,
+        chunks: &[GroupChunkSpec],
+        spans: &[(usize, usize)],
+        rows: usize,
+    ) -> EResult<()> {
+        let gpu = self.gpu;
+        let lay = self.scratch.layout;
+        let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+        let streams = self.p(lay.group_streams);
+        let shared = self.p(lay.group_shared_out);
+        let mut off = 0;
+        for chunk in chunks {
+            let x = shared + (off * DIM * 2) as u64;
+            self.imma_cache.set(None);
+            match &block.mixer {
+                MixerWeights::Gdp(g) => {
+                    self.forward_gdp(g, x, block.gdp_index.unwrap(), chunk.rows, false)?;
+                }
+                MixerWeights::Dsa(d) => {
+                    self.forward_dsa(d, x, block.dsa_index.unwrap(), chunk.start, chunk.rows)?;
+                }
+            }
+            let slice = streams + (off * 3 * DIM * 4) as u64;
+            let a = block.attention.conn;
+            gpu.wide_write_f32(
+                slice, a.write, a.retention, self.p(lay.trunk_out), 0, slice, chunk.rows, DIM, 0.1,
+            )?;
+            off += chunk.rows;
+        }
+        let ffn = block.ffn_conn.unwrap();
+        let x = self.p(lay.group_moe_z_acc_i64);
+        gpu.wide_read_f32(streams, ffn.conn.read, ffn.norm_w, x, rows, DIM, 1e-5)?;
+        // W1/W2 expert waves haven't started. Their BF16 h buffer fits
+        // TOPK chunks, more than a projection span (at most eight).
+        let h = self.p(lay.moe_h_rot);
+        for &(off, n) in spans {
+            let start = (off * DIM * 2) as u64;
+            self.group_linear(moe.shared_w1, x + start, h, n)?;
+            gpu.clamped_relu2_inplace(h, n * HIDDEN)?;
+            self.group_linear(moe.shared_w2, h, shared + start, n)?;
+        }
+        if let Some(s) = start {
+            self.timers.end(Phase::DenseTrunk, s, &gpu.compute);
+        }
         Ok(())
     }
 
     /// Layer-major multi-chunk prefill across all 40 blocks. Each block runs
     /// all chunks in strict causal order so GDP/DSA state is updated exactly
     /// like chunk-major; MoE blocks split attention/shared/router (Phase 1),
-    /// one unioned expert pass over the whole group (Phase 2), and per-chunk
+    /// one unioned expert pass over the whole group (Phase 2), and batched
     /// FFN finish + wide residual write (Phase 3). Final readout, logits, and
     /// MTP prefill are performed by the Engine after all blocks finish.
     pub fn forward_main_group(
@@ -2695,278 +2343,85 @@ impl<'a> ForwardCtx<'a> {
         }
         let group_ids_dev = mapped_dev(self.group_router_host_ids)?;
         let group_w_dev = mapped_dev(self.group_router_host_weights)?;
-        let router_slice = self.scratch.m_cap * TOPK;
-        let nblocks = self.weights.blocks.len();
-        for bi in 0..nblocks {
-            let block = self.weights.blocks[bi].clone();
+        let spans = projection_spans(chunks, self.imma_prefill);
+        let mut buckets = vec![Vec::<GroupEntry>::new(); 512];
+        let streams = self.p(lay.group_streams);
+        let gpu = self.gpu;
+        for block in &self.weights.blocks {
             self.imma_cache.set(None);
-            let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
-            if has_moe {
-                let moe = match &block.ffn {
-                    FfnWeights::Moe(m) => m.clone(),
-                    _ => unreachable!(),
-                };
-                let moe_idx = block.moe_index.unwrap_or(0);
-                let w1_fmt =
-                    ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?;
-                let mut chunk_ids: Vec<Vec<i32>> = Vec::with_capacity(g_len);
-                let mut chunk_weights: Vec<Vec<f32>> = Vec::with_capacity(g_len);
-                // Phase 1a: light router pre-pass for ALL chunks back-to-back.
-                // Each chunk writes its router ids/weights into its OWN slice
-                // of the group pinned buffer; ONE router_event sync covers the
-                // whole MoE block. Keeping this pass light (wide read + gate +
-                // router only) lets the host read all routes early and start
-                // Phase-2 NVMe prep while the GPU runs Phase-1b dense trunk
-                // work (attention/mixer/shared FFN) for the chunks.
-                for c in 0..g_len {
-                    let rows = rows_v[c];
-                    let tok0 = tok_off[c];
-                    let streams_c =
-                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
-                    let ids_dev_c =
-                        group_ids_dev + (c * router_slice * 4) as u64;
-                    let w_dev_c =
-                        group_w_dev + (c * router_slice * 4) as u64;
-                    // Keep each chunk's dual-norm outputs in already-allocated
-                    // group scratch (exact same byte size: DIM*2 == LATENT*8)
-                    // so Phase 1b never needs to recompute the dual read.
-                    let x_attn_saved =
-                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
-                    let x_sc_saved =
-                        self.p(lay.group_moe_z_acc_i64) + (tok0 * DIM * 2) as u64;
-                    let r_start = if self.prof.enabled {
-                        self.timers.begin(&self.gpu.compute)
-                    } else {
-                        None
-                    };
-                    self.gpu.wide_dual_read_f32(
-                        streams_c,
-                        block.attention.conn.read,
-                        block.attention.norm_w,
-                        moe.shortcut_read_logit,
-                        moe.shortcut_pre_norm,
-                        x_attn_saved,
-                        x_sc_saved,
-                        rows,
-                        DIM,
-                        1e-5,
-                    )?;
-                    self.gpu.bf16_linear(
-                        moe.gate.w,
-                        x_sc_saved,
-                        self.p(lay.router_logits),
-                        rows,
-                        512,
-                        DIM,
-                        true,
-                    )?;
-                    self.gpu.router_select_from_logits(
-                        self.p(lay.router_logits),
-                        moe.router_biases,
-                        self.expert_masks,
-                        ids_dev_c,
-                        w_dev_c,
-                        self.scratch.counters(),
-                        rows,
-                        moe_idx as i32,
-                        3.16,
-                    )?;
-                    if let Some(s) = r_start {
-                        self.timers.end(Phase::RouterNorm, s, &self.gpu.compute);
-                    }
-                    if c + 1 == g_len {
-                        self.router_event.record(&self.gpu.compute)?;
-                    }
-                }
-                if self.prof.enabled {
-                    let t = Instant::now();
-                    self.router_event.synchronize()?;
-                    self.prof.add(Phase::RouterHostWait, t.elapsed());
-                } else {
-                    self.router_event.synchronize()?;
-                }
-                for c in 0..g_len {
-                    let start_elems = c * router_slice;
-                    let n = rows_v[c] * TOPK;
-                    let ids_h =
-                        read_host_i32_at(self.group_router_host_ids, start_elems, n)?;
-                    let ws_h =
-                        read_host_f32_at(self.group_router_host_weights, start_elems, n)?;
-                    chunk_ids.push(ids_h);
-                    chunk_weights.push(ws_h);
-                }
-                // Phase 1b: per-chunk causal down/fwht + attention/mixer +
-                // shared FFN, queued back-to-back on the compute stream.
-                for c in 0..g_len {
-                    let rows = rows_v[c];
-                    let pos = chunks[c].start;
-                    let tok0 = tok_off[c];
-                    let streams_c =
-                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
-                    let x_attn_saved =
-                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
-                    let x_sc_saved =
-                        self.p(lay.group_moe_z_acc_i64) + (tok0 * DIM * 2) as u64;
-                    self.imma_cache.set(None);
-                    let d_start = if self.prof.enabled {
-                        self.timers.begin(&self.gpu.compute)
-                    } else {
-                        None
-                    };
-                    // Restore the chunk's attention-norm input into the single
-                    // x_attn scratch used by the mixer; x_sc_saved is read
-                    // directly by down_proj/fwht.
-                    self.gpu.d2d(
-                        self.p(lay.x_attn),
-                        x_attn_saved,
-                        rows * DIM * 2,
-                        &self.gpu.compute,
-                    )?;
-                    self.int8_linear_opt(
-                        moe.down.w,
-                        moe.down.scale,
-                        x_sc_saved,
-                        self.p(lay.moe_z),
-                        rows,
-                        LATENT,
-                        DIM,
-                        false,
-                    )?;
-                    if w1_fmt != ExpertFormat::Mxfp4 {
-                        let xrot_dst =
-                            self.p(lay.group_moe_x_rot) + (tok0 * LATENT * 4) as u64;
-                        self.gpu.fwht_256_vec(
-                            self.p(lay.moe_z),
-                            xrot_dst,
-                            rows,
-                            LATENT,
-                        )?;
-                    } else {
-                        let xrot_dst =
-                            self.p(lay.group_moe_x_rot) + (tok0 * LATENT * 2) as u64;
-                        self.gpu.d2d(
-                            xrot_dst,
-                            self.p(lay.moe_z),
-                            rows * LATENT * 2,
-                            &self.gpu.compute,
-                        )?;
-                    }
-                    match &block.mixer {
-                        MixerWeights::Gdp(g) => {
-                            self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, false)?;
-                        }
-                        MixerWeights::Dsa(d) => {
-                            self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos, rows)?;
-                        }
-                    }
-                    let conn_a = block.attention.conn;
-                    self.gpu.wide_write_f32(
-                        streams_c,
-                        conn_a.write,
-                        conn_a.retention,
-                        self.p(lay.trunk_out),
-                        0,
-                        streams_c,
-                        rows,
-                        DIM,
-                        0.1,
-                    )?;
-                    let ffn = block.ffn_conn.unwrap();
-                    self.gpu.wide_read_f32(
-                        streams_c,
-                        ffn.conn.read,
-                        ffn.norm_w,
-                        self.p(lay.x_ffn),
-                        rows,
-                        DIM,
-                        1e-5,
-                    )?;
-                    self.int8_linear_opt(
-                        moe.shared_w1.w,
-                        moe.shared_w1.scale,
-                        self.p(lay.x_ffn),
-                        self.p(lay.moe_shared_h),
-                        rows,
-                        HIDDEN,
-                        DIM,
-                        false,
-                    )?;
-                    self.gpu
-                        .clamped_relu2_inplace(self.p(lay.moe_shared_h), rows * HIDDEN)?;
-                    let shared_dst =
-                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
-                    self.int8_linear_opt(
-                        moe.shared_w2.w,
-                        moe.shared_w2.scale,
-                        self.p(lay.moe_shared_h),
-                        shared_dst,
-                        rows,
-                        DIM,
-                        HIDDEN,
-                        false,
-                    )?;
-                    if let Some(s) = d_start {
-                        self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
-                    }
-                }
-                // Phase 2: single unioned MoE pass over the entire group.
-                self.prefill_moe_grouped_union(
-                    moe_idx,
-                    &chunk_ids,
-                    &chunk_weights,
-                    &rows_v,
-                    &tok_off,
-                    total_rows,
+            if let FfnWeights::Moe(moe) = &block.ffn {
+                let layer = block.moe_index.unwrap();
+                let w1_fmt = ExpertFormat::from_u32(self.store.header().layers[layer].format_w1)?;
+                // Phase 1a. DIM BF16 values occupy exactly LATENT i64s.
+                // Reuse the FP32 accumulator for 512 logits per row, then
+                // for the down projection until its FWHT has consumed it.
+                let shared = self.p(lay.group_shared_out);
+                let shortcut = self.p(lay.group_moe_z_acc_i64);
+                let z = self.p(lay.group_moe_z_acc);
+                let rot = self.p(lay.group_moe_x_rot);
+                let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+                gpu.wide_dual_read_f32(
+                    streams, block.attention.conn.read, block.attention.norm_w,
+                    moe.shortcut_read_logit, moe.shortcut_pre_norm,
+                    shared, shortcut, total_rows, DIM, 1e-5,
                 )?;
-                // Phase 3: per-chunk FFN finish + wide residual write.
-                for c in 0..g_len {
-                    let rows = rows_v[c];
-                    let tok0 = tok_off[c];
-                    let streams_c =
-                        self.p(lay.group_streams) + (tok0 * 3 * DIM * 4) as u64;
-                    self.imma_cache.set(None);
-                    let d_start = if self.prof.enabled {
-                        self.timers.begin(&self.gpu.compute)
-                    } else {
-                        None
-                    };
-                    let z_src =
-                        self.p(lay.group_moe_z_acc) + (tok0 * LATENT * 4) as u64;
-                    self.gpu.rms_norm_f32_to_bf16(
-                        z_src,
-                        moe.routed_norm,
-                        self.p(lay.moe_z_norm),
-                        rows,
-                        LATENT,
-                        1e-5,
+                gpu.bf16_linear(moe.gate.w, shortcut, z, total_rows, 512, DIM, true)?;
+                gpu.router_select_from_logits(
+                    z, moe.router_biases, self.expert_masks, group_ids_dev, group_w_dev,
+                    self.scratch.counters(), total_rows, layer as i32, 3.16,
+                )?;
+                self.router_event.record(&gpu.compute)?;
+                if let Some(s) = start {
+                    self.timers.end(Phase::RouterNorm, s, &gpu.compute);
+                }
+
+                // Queue the independent shortcut while the host waits for
+                // routing, not after it has walked every expert bucket.
+                let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+                let down = if w1_fmt == ExpertFormat::Mxfp4 { rot } else { z };
+                for &(off, n) in &spans {
+                    self.group_linear(
+                        moe.down, shortcut + (off * DIM * 2) as u64,
+                        down + (off * LATENT * 2) as u64, n,
                     )?;
-                    self.int8_linear_opt(
-                        moe.up.w,
-                        moe.up.scale,
-                        self.p(lay.moe_z_norm),
-                        self.p(lay.moe_routed_out),
-                        rows,
-                        DIM,
-                        LATENT,
-                        false,
+                }
+                if w1_fmt != ExpertFormat::Mxfp4 {
+                    gpu.fwht_256_vec(z, rot, total_rows, LATENT)?;
+                }
+                if let Some(s) = start {
+                    self.timers.end(Phase::DenseTrunk, s, &gpu.compute);
+                }
+                let wait = self.prof.enabled.then(Instant::now);
+                self.router_event.synchronize()?;
+                if let Some(t) = wait {
+                    self.prof.add(Phase::RouterHostWait, t.elapsed());
+                }
+                let prep = self.prof.enabled.then(Instant::now);
+                let plan = self.plan_group(layer, total_rows, w1_fmt, &mut buckets)?;
+                if let Some(t) = prep {
+                    self.prof.add(Phase::HostPrep, t.elapsed());
+                }
+                self.prefill_moe_grouped_union(&plan, total_rows, |ctx| {
+                    ctx.group_dense_trunk(block, moe, chunks, &spans, total_rows)
+                })?;
+
+                // Phase 3. W1 no longer reads rot, and the Q39 sum has
+                // already been converted to z. Both buffers can be reused.
+                let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+                gpu.rms_norm_f32_to_bf16(z, moe.routed_norm, rot, total_rows, LATENT, 1e-5)?;
+                for &(off, n) in &spans {
+                    self.group_linear(
+                        moe.up, rot + (off * LATENT * 2) as u64,
+                        shortcut + (off * DIM * 2) as u64, n,
                     )?;
-                    let conn = block.ffn_conn.unwrap().conn;
-                    let shared_src =
-                        self.p(lay.group_shared_out) + (tok0 * DIM * 2) as u64;
-                    self.gpu.wide_write_f32(
-                        streams_c,
-                        conn.write,
-                        conn.retention,
-                        self.p(lay.moe_routed_out),
-                        shared_src,
-                        streams_c,
-                        rows,
-                        DIM,
-                        0.1,
-                    )?;
-                    if let Some(s) = d_start {
-                        self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
-                    }
+                }
+                let conn = block.ffn_conn.unwrap().conn;
+                gpu.wide_write_f32(
+                    streams, conn.write, conn.retention, shortcut, shared,
+                    streams, total_rows, DIM, 0.1,
+                )?;
+                if let Some(s) = start {
+                    self.timers.end(Phase::DenseTrunk, s, &gpu.compute);
                 }
             } else {
                 // Non-MoE block: strict causal order per chunk.
@@ -2993,10 +2448,10 @@ impl<'a> ForwardCtx<'a> {
                     )?;
                     match &block.mixer {
                         MixerWeights::Gdp(g) => {
-                            self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, false)?;
+                            self.forward_gdp(g, self.p(lay.x_attn), block.gdp_index.unwrap_or(0), rows, false)?;
                         }
                         MixerWeights::Dsa(d) => {
-                            self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos, rows)?;
+                            self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos, rows)?;
                         }
                     }
                     let conn_a = block.attention.conn;
@@ -3197,7 +2652,7 @@ impl<'a> ForwardCtx<'a> {
                         }
                     }
                     MixerWeights::Dsa(d) => {
-                        self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos0, rows)?;
+                        self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
                         if let Some(core) = bg.core.as_ref() {
                             core.launch(&self.gpu.compute)?;
                         } else {
@@ -3208,10 +2663,10 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 match &block.mixer {
                     MixerWeights::Gdp(g) => {
-                        self.forward_gdp(g, block.gdp_index.unwrap_or(0), rows, save_gdp_snapshots)?;
+                        self.forward_gdp(g, self.p(lay.x_attn), block.gdp_index.unwrap_or(0), rows, save_gdp_snapshots)?;
                     }
                     MixerWeights::Dsa(d) => {
-                        self.forward_dsa(d, block.dsa_index.unwrap_or(0), pos0, rows)?;
+                        self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
                     }
                 }
                 let conn_a = block.attention.conn;
@@ -3393,7 +2848,7 @@ impl<'a> ForwardCtx<'a> {
             self.staging.uploads.moe_record_addrs.upload(self.gpu, &rec_addrs)?;
             self.staging.uploads.moe_h_addrs.upload(self.gpu, &h_addrs)?;
             self.staging.uploads.moe_weights_dev.upload(self.gpu, &weights_h)?;
-            self.forward_dsa(&mtp.dsa, crate::state::DSA_MTP_LAYER, mtp_pos0, 1)?;
+            self.forward_dsa(&mtp.dsa, self.p(lay.x_attn), crate::state::DSA_MTP_LAYER, mtp_pos0, 1)?;
             g.tail_a.launch(&self.gpu.compute)?;
             if compute_logits {
                 if logits_only {
@@ -3454,7 +2909,7 @@ impl<'a> ForwardCtx<'a> {
         self.staging.uploads.moe_record_addrs.upload(self.gpu, &rec_addrs)?;
         self.staging.uploads.moe_h_addrs.upload(self.gpu, &h_addrs)?;
         self.staging.uploads.moe_weights_dev.upload(self.gpu, &weights_h)?;
-        self.forward_dsa(&mtp.dsa, crate::state::DSA_MTP_LAYER, mtp_pos0, rows)?;
+        self.forward_dsa(&mtp.dsa, self.p(lay.x_attn), crate::state::DSA_MTP_LAYER, mtp_pos0, rows)?;
         self.gpu.vec_add_bf16(
             self.p(lay.mtp_h0), self.p(lay.trunk_out), self.p(lay.mtp_h1), rows * DIM,
         )?;

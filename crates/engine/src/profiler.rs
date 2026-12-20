@@ -28,6 +28,8 @@ pub enum Stage {
 #[derive(Debug, Clone)]
 pub struct Profiler {
     pub enabled: bool,
+    /// Only calibration needs per-slot latents; timing alone must not change the measured path.
+    pub(crate) collect_saliency: bool,
     ms: [[f64; NUM_PHASES]; 2],
     stage: Stage,
     pub mtp_drafts: u64,
@@ -48,6 +50,7 @@ impl Profiler {
         let ram = nemochonk_cuda::mem_available_bytes().unwrap_or(0) as u64;
         Profiler {
             enabled,
+            collect_saliency: false,
             ms: [[0.0; NUM_PHASES]; 2],
             stage: Stage::Prefill,
             mtp_drafts: 0,

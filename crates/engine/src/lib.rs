@@ -489,6 +489,116 @@ fn fetch_experts_to_ram(store: &mut ExpertStore, batch: &[(usize, usize)]) -> ER
     Ok(())
 }
 
+/// Distinct records take priority over mirrors. In streaming mode the FIFO
+/// still needs two DMA banks, the current wave and two lookahead waves.
+fn prewarm_capacity(
+    kept: usize,
+    hot: usize,
+    ram_slots: usize,
+    ram_only: bool,
+    max_routed_rows: usize,
+) -> (usize, usize) {
+    let rest = kept - hot;
+    // No scan FIFO is necessary when all records fit across the two
+    // tiers and even the largest simultaneous decode batch can be staged.
+    let covered = ram_slots >= rest + hot.min(max_routed_rows * TOPK);
+    let reserve = if !ram_only && !covered {
+        (scratch::PREFILL_FIFO_WAVES * scratch::PREFILL_WAVE_SLOTS).max(max_routed_rows * TOPK)
+    } else {
+        0
+    };
+    let usable = ram_slots.saturating_sub(reserve);
+    (rest.min(usable), usable.saturating_sub(rest).min(hot))
+}
+
+fn prewarm_class(
+    gpu: &Gpu,
+    store: &mut ExpertStore,
+    hot: &mut HotCache,
+    profile: Option<&HotProfile>,
+    ranked: &[(usize, usize)],
+    ram_only: bool,
+    max_routed_rows: usize,
+) -> EResult<(usize, usize)> {
+    let Some(&(layer, _)) = ranked.first() else { return Ok((0, 0)) };
+    let class = store.ledger().class_of_layer(layer);
+    let ram_slots = store.ledger().ram_slots(class);
+    let hot_slots = hot.slots_class(class);
+    // RAM-only needs one replaceable staging slot unless everything is hot.
+    let hot_count = if ram_only && ranked.len() > hot_slots {
+        hot_slots.saturating_sub(1)
+    } else {
+        hot_slots.min(ranked.len())
+    };
+    let (ram_count, mirrors) =
+        prewarm_capacity(ranked.len(), hot_count, ram_slots, ram_only, max_routed_rows);
+    let (hot_set, rest) = ranked.split_at(hot_count);
+    if ram_only && ram_count != rest.len() {
+        return Err(format!(
+            "--ram-only prewarm: class {class} needs {} RAM experts but only {ram_slots} RAM slots",
+            rest.len()
+        ).into());
+    }
+
+    // Keep the least popular (first to be evicted) hot records. Once the
+    // suffix starts, all remaining hot records together fit in RAM, including
+    // when it straddles a batch boundary. No re-read or VRAM->RAM copy.
+    let release_count = hot_count - mirrors;
+    let streaming = ram_count < rest.len();
+    let rec_len = HotCache::record_size_for_class(class);
+    for (i, batch) in hot_set.chunks(ram_slots).enumerate() {
+        fetch_experts_to_ram(store, batch)?;
+        let release = release_count.saturating_sub(i * ram_slots);
+        for (j, &(layer, expert)) in batch.iter().enumerate() {
+            let ExpertState::Ram(s) = store.state(layer, expert) else {
+                return Err(format!("prewarm hot expert {layer}:{expert} is not resident").into());
+            };
+            let src = store.ram_slot_addr(class, s)? as *const u8;
+            let slot = hot.reserve(layer, expert)?;
+            if let Some(profile) = profile {
+                if streaming {
+                    // Evicting the last copy costs an NVMe read.
+                    hot.seed_lfu_profile(layer, expert, profile.score(layer, expert));
+                } else {
+                    // Mirrors cost only a RAM hit. Count preloading as one
+                    // observation; normal 3x LFU admission still applies.
+                    hot.seed_lfu(layer, expert, 1);
+                }
+            }
+            gpu.h2d(hot.slot_ptr(layer, slot), unsafe {
+                std::slice::from_raw_parts(src, rec_len)
+            }, &gpu.dma)?;
+            if !streaming && j < release && !hot.protect(layer, expert) {
+                return Err("failed to protect VRAM-only prewarm record".into());
+            }
+        }
+        gpu.dma.synchronize()?;
+        for &(layer, expert) in batch.iter().take(release) {
+            if !store.release_ram_expert(layer, expert) {
+                return Err(format!("failed to release prewarmed hot expert {layer}:{expert}").into());
+            }
+        }
+    }
+    if ram_count != 0 {
+        fetch_experts_to_ram(store, &rest[..ram_count])?;
+    }
+    if streaming {
+        store.reserve_streaming(class, &rest[..ram_count]);
+    } else {
+        // A VRAM-only record must not be a future admission victim.
+        for &(layer, expert) in ranked {
+            if !matches!(store.state(layer, expert), ExpertState::Ram(_))
+                && !hot.is_protected(layer, expert)
+            {
+                return Err(format!(
+                    "prewarm lost coverage for layer {layer} expert {expert}"
+                ).into());
+            }
+        }
+    }
+    Ok((ram_count + mirrors, hot_count))
+}
+
 fn prewarm_store(
     gpu: &Gpu,
     store: &mut ExpertStore,
@@ -501,141 +611,21 @@ fn prewarm_store(
     if cold {
         hot.begin_cold_prefill();
     }
-    let layers = 28usize;
-    let mut by_class: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    for l in 0..layers {
-        by_class[store.ledger().class_of_layer(l)].push(l);
-    }
-    // Rank kept experts only (REAP-masked experts are never queued).
-    let mut ranked_by_class: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+    let mut total_ram = 0;
+    let mut total_hot = 0;
     for class in 0..2 {
-        if by_class[class].is_empty() {
-            continue;
-        }
-        let ranked = profile.rank_for_layers(&by_class[class]);
-        let header = store.header();
-        ranked_by_class[class] = ranked
-            .into_iter()
-            .filter(|&(layer, expert)| {
-                mask_contains(&header.layers[layer].subset_mask, expert as u32)
-            })
+        let layers: Vec<_> = (0..28)
+            .filter(|&l| store.ledger().class_of_layer(l) == class)
             .collect();
-    }
-    let mut total_ram = 0usize;
-    let mut total_hot = 0usize;
-    let mut hot_counts = [0usize; 2];
-
-    // Phase A: load the hot set into VRAM in RAM-sized batches, synchronize the
-    // H2D copies, then release each RAM slot so the same pinned memory is
-    // available for distinct non-hot experts in Phase B.
-    for class in 0..2 {
-        let ranked = &ranked_by_class[class];
-        if ranked.is_empty() {
-            continue;
+        let mut ranked = profile.rank_for_layers(&layers);
+        if store.header().flags & FLAG_REAP_SUBSET != 0 {
+            ranked.retain(|&(l, e)| mask_contains(&store.header().layers[l].subset_mask, e as u32));
         }
-        let hot_slots = hot.slots_class(class);
-        let ram_slots = store.ledger().ram_slots(class);
-        let kept = ranked.len();
-        let hot_count = if ram_only {
-            // Keep one working hot slot for runtime RAM->VRAM staging so
-            // protected (RAM-released) hot experts never need a swap.
-            if kept <= hot_slots {
-                kept
-            } else {
-                hot_slots.saturating_sub(1)
-            }
-        } else {
-            hot_slots.min(kept)
-        };
-        hot_counts[class] = hot_count;
-        if hot_count == 0 {
-            continue;
-        }
-        let batch_cap = ram_slots.max(1);
-        for batch in ranked[..hot_count].chunks(batch_cap) {
-            fetch_experts_to_ram(store, batch)?;
-            for &(layer, expert) in batch {
-                let class_of = store.ledger().class_of_layer(layer);
-                let ram_slot = match store.state(layer, expert) {
-                    ExpertState::Ram(s) => s,
-                    other => {
-                        return Err(format!(
-                            "prewarm hot expert layer {layer} expert {expert} not Ram: {other:?}"
-                        )
-                        .into())
-                    }
-                };
-                let src_addr = store.ram_slot_addr(class_of, ram_slot)? as u64;
-                let rec_len = HotCache::record_size_for_class(class_of);
-                let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, rec_len) };
-                let slot = hot.reserve(layer, expert)?;
-                if !cold {
-                    hot.seed_lfu_profile(layer, expert, profile.score(layer, expert));
-                }
-                let dst = hot.slot_ptr(layer, slot);
-                gpu.h2d(dst, src, &gpu.dma)?;
-                if ram_only && !hot.protect(layer, expert) {
-                    return Err("failed to protect ram-only hot expert".into());
-                }
-            }
-            // Wait for H2D copies before freeing/reusing their RAM sources.
-            gpu.dma.synchronize()?;
-            for &(layer, expert) in batch {
-                if !store.release_ram_expert(layer, expert) {
-                    return Err(format!(
-                        "failed to release prewarmed hot expert layer {layer} expert {expert}"
-                    )
-                    .into());
-                }
-            }
-            total_hot += batch.len();
-        }
-    }
-
-    // Phase B: fill available RAM slots with the next distinct non-hot kept
-    // experts (all remaining kept experts in --ram-only mode).
-    for class in 0..2 {
-        let ranked = &ranked_by_class[class];
-        if ranked.is_empty() {
-            continue;
-        }
-        let ram_slots = store.ledger().ram_slots(class);
-        let hot_count = hot_counts[class];
-        let rest = &ranked[hot_count..];
-        // Two DMA buffers plus current and two lookahead waves. Decode
-        // may also need 8 * TOPK distinct records before releasing pins.
-        let streaming = !ram_only && ranked.len() > ram_slots;
-        let ram_count = if streaming {
-            let reserve = (5 * scratch::PREFILL_WAVE_SLOTS).max(max_routed_rows * TOPK);
-            rest.len().min(ram_slots.saturating_sub(reserve))
-        } else {
-            rest.len()
-        };
-        if ram_only && ram_count > ram_slots {
-            return Err(format!(
-                "--ram-only prewarm: class {class} needs {ram_count} RAM experts but only {ram_slots} RAM slots"
-            )
-            .into());
-        }
-        if ram_count != 0 {
-            fetch_experts_to_ram(store, &rest[..ram_count])?;
-            total_ram += ram_count;
-        }
-        if streaming {
-            store.reserve_streaming(class, &rest[..ram_count]);
-        }
-        if ram_only {
-            for &(layer, expert) in ranked {
-                if hot.get(layer, expert).is_none()
-                    && !matches!(store.state(layer, expert), ExpertState::Ram(_))
-                {
-                    return Err(format!(
-                        "--ram-only prewarm invariant failed: layer {layer} expert {expert} is in neither HotCache nor RAM"
-                    )
-                    .into());
-                }
-            }
-        }
+        let (ram_count, hot_count) = prewarm_class(
+            gpu, store, hot, (!cold).then_some(profile), &ranked, ram_only, max_routed_rows,
+        )?;
+        total_ram += ram_count;
+        total_hot += hot_count;
     }
     if store.pending_nvme() != 0 {
         return Err(format!(
@@ -740,7 +730,11 @@ impl Engine {
         let scratch_b = scratch::scratch_bytes(m_cap, config.ctx, host_group_chunks);
         let kv_b = state::kv_bytes(config.ctx, config.mtp);
         let state_b = state::state_bytes();
-        let snap_b = if config.mtp { state::snapshot_bytes() } else { 0 };
+        let snap_b = if config.mtp && !scratch::fits_snapshots(m_cap, host_group_chunks) {
+            state::snapshot_bytes()
+        } else {
+            0
+        };
         let mtp_b = if config.mtp { 512 * MTP_RECORD_SIZE } else { 0 };
         let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
         // Graph instantiation happens after hot-slab sizing.
@@ -760,13 +754,21 @@ impl Engine {
         }
         drop(ckpt);
 
-        let states = StateManager::new(&gpu, config.ctx, config.mtp)?;
         let scratch = Scratch::alloc(m_cap, config.ctx, host_group_chunks)?;
+        let states = StateManager::allocate(&gpu, config.ctx, config.mtp, Some(&scratch))?;
         {
-            let zeros = vec![0u8; 28 * 512 * 4];
-            gpu.h2d(scratch.counters(), &zeros, &gpu.compute)?;
-            gpu.h2d(scratch.reap_saliency(), &zeros, &gpu.compute)?;
-            gpu.compute.synchronize()?;
+            gpu.zero_f32(scratch.counters(), 28 * 512)?;
+            gpu.zero_f32(scratch.reap_saliency(), 28 * 512)?;
+            if scratch.layout.group_tokens > 0 {
+                // Chunk-major routing overwrites pf_slot_ids. The union pass
+                // always addresses compact slots 0..n and never rewrites this table.
+                let mut ids = PinnedBuf::alloc(m_cap * TOPK * 4)?;
+                for (i, word) in ids.as_mut_slice().chunks_exact_mut(4).enumerate() {
+                    word.copy_from_slice(&(i as i32).to_ne_bytes());
+                }
+                gpu.h2d(scratch.p(scratch.layout.group_slot_ids), ids.as_slice(), &gpu.compute)?;
+                gpu.compute.synchronize()?;
+            }
         }
 
         // Pinned RAM budget: min(cli_ram_gb, MemAvailable - 4.5 GiB), or
@@ -777,7 +779,7 @@ impl Engine {
             .saturating_sub(ram_floor)
             .saturating_sub(host_group_reserve);
         let requested_ram = if config.ram_gb_auto {
-            (24.0 * (GIB as f64)) as u64
+            24 * GIB
         } else {
             (config.ram_gb.max(0.0) * (GIB as f64)) as u64
         };
@@ -793,7 +795,15 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| model_dir.join("experts.nchk"));
         let store_cfg = StoreConfig::new(&nchk_path).with_budgets(ram_budget, 0);
-        let mut store = ExpertStore::open(store_cfg)?;
+        // Size RAM before pinning. The final hot allocation below still uses
+        // a fresh free-memory sample, and prewarm checks actual slot counts.
+        let mut store = if config.ram_gb_auto && !config.cpu_lane && !config.ram_only {
+            let (free, _) = cuda::mem_get_info()?;
+            let hot = HotCache::capacity(free.saturating_sub(reserve), config.chunk_size, config.mtp)?;
+            ExpertStore::open_with_hot_coverage(store_cfg, hot.map(|n| n.saturating_sub(8 * TOPK)))?
+        } else {
+            ExpertStore::open(store_cfg)?
+        };
         let avail_after = cuda::mem_available_bytes()?;
         if avail_after < 4 * GIB {
             return Err(format!(
@@ -924,7 +934,9 @@ impl Engine {
             .into());
         }
         let pins = RamPins::new()?;
-        let timers = GpuTimers::new(1024)?;
+        // Up to two intervals per cold wave across all 28 MoE layers.
+        // The old 1024-pair cap silently dropped late-layer timings.
+        let timers = GpuTimers::new(if config.profile && host_group_chunks > 1 { 4096 } else { 1024 })?;
         let router_event = Event::new_sync()?;
         let lookahead_event = Event::new_sync()?;
         let down_event = Event::new_sync()?;
@@ -1152,7 +1164,7 @@ impl Engine {
             return Err("prefill prompt exceeds context capacity".into());
         }
         let _affinity = InferenceAffinity::enter();
-        self.reset_sequence()?;
+        self.reset_sequence(true)?;
         if !self.prof.enabled {
             self.prof.sample_headroom();
         }
@@ -1207,7 +1219,8 @@ impl Engine {
         Ok(n)
     }
 
-    fn reset_sequence(&mut self) -> EResult<()> {
+    fn reset_sequence(&mut self, calibration: bool) -> EResult<()> {
+        self.prof.collect_saliency = calibration && self.prof.enabled;
         self.gpu.make_current()?;
         self.pins.release(&mut self.store, true)?;
         self.store.set_decoding(false);
@@ -1722,7 +1735,7 @@ impl Engine {
                 stats: self.stats(),
             });
         }
-        self.reset_sequence()?;
+        self.reset_sequence(false)?;
         self.prof.set_stage(Stage::Prefill);
         let n = prompt_ids.len();
         let use_mtp = self.config.mtp
@@ -2174,6 +2187,79 @@ mod tests {
     use std::sync::Mutex;
 
     pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn prewarm_preserves_streaming_reserve_before_mirroring() {
+        assert_eq!(prewarm_capacity(9984, 1329, 9984, false, 8), (8655, 1329));
+        assert_eq!(prewarm_capacity(9984, 1329, 9778, false, 8), (8655, 1123));
+        assert_eq!(prewarm_capacity(768, 384, 753, false, 8), (384, 369));
+        assert_eq!(prewarm_capacity(768, 384, 463, false, 8), (383, 0));
+        assert_eq!(prewarm_capacity(1024, 384, 312, false, 8), (232, 0));
+        assert_eq!(prewarm_capacity(1024, 384, 312, false, 16), (152, 0));
+        assert_eq!(prewarm_capacity(768, 383, 385, true, 8), (385, 0));
+    }
+
+    #[test]
+    fn mirrored_hot_eviction_requires_no_nvme_read() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let path = PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR).join("experts.nchk");
+        let mut store = ExpertStore::open(
+            StoreConfig::new(path).with_slots([12, 1], [0, 0]).with_budgets(32 * MIB, 0),
+        )?;
+        let classes = std::array::from_fn(|l| store.ledger().class_of_layer(l) as u8);
+        let layer = classes.iter().position(|&c| c == 0).unwrap();
+        let mut hot = HotCache::new(&gpu, 10 * cache::RECORD_SIZES.iter().sum::<usize>(), &classes, 1, false)?;
+        let ranked: Vec<_> = (0..12).map(|e| (layer, e)).collect();
+        assert_eq!(prewarm_class(&gpu, &mut store, &mut hot, None, &ranked, false, 8)?, (12, 10));
+        hot.begin_decode_block();
+        hot.seed_lfu(layer, 10, 12);
+        let slot = hot.try_admit(layer, 10, true).expect("must replace a hot expert");
+        assert_eq!(hot.get(layer, 10), Some(slot));
+        let victim = (0..10).find(|&e| hot.get(layer, e).is_none()).unwrap();
+        assert!(matches!(store.state(layer, victim), ExpertState::Ram(_)));
+        let rep = store.submit_prefetch(layer, &[victim as u32])?;
+        assert_eq!((rep.skipped_resident, rep.nvme_submitted, store.pending_nvme()), (1, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_mirrors_protect_only_the_sole_copies() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let path = PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR).join("experts.nchk");
+        let mut store = ExpertStore::open(
+            StoreConfig::new(path).with_slots([12, 1], [0, 0]).with_budgets(32 * MIB, 0),
+        )?;
+        let classes = std::array::from_fn(|l| store.ledger().class_of_layer(l) as u8);
+        let layer = classes.iter().position(|&c| c == 0).unwrap();
+        let budget = 14 * cache::RECORD_SIZE_ABSVQ + 10 * cache::RECORD_SIZE_MXFP4;
+        let mut hot = HotCache::new(&gpu, budget, &classes, 1, false)?;
+        // Two prewarm batches, two non-hot records and ten mirrored records.
+        let ranked: Vec<_> = (0..16).map(|e| (layer, e)).collect();
+        let profile = HotProfile {
+            scores: vec![100.0; hot_profile::PROFILE_N],
+            path: PathBuf::new(),
+        };
+        let counts = prewarm_class(&gpu, &mut store, &mut hot, Some(&profile), &ranked, false, 1)?;
+        assert_eq!(counts, (12, 14));
+        for e in 0..16 {
+            assert_eq!(hot.is_protected(layer, e), e < 4);
+            assert_eq!(matches!(store.state(layer, e), ExpertState::Ram(_)), e >= 4);
+        }
+        hot.begin_decode_block();
+        for _ in 0..2 {
+            hot.bump_lfu(layer, 14);
+            assert!(hot.try_admit(layer, 14, true).is_none());
+            hot.begin_decode_block();
+        }
+        hot.bump_lfu(layer, 14);
+        assert!(hot.try_admit(layer, 14, true).is_some());
+        for e in 0..16 {
+            assert!(hot.get(layer, e).is_some() || matches!(store.state(layer, e), ExpertState::Ram(_)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn greedy_verify_matches_sequential_argmax() -> EResult<()> {
@@ -2777,6 +2863,91 @@ mod tests {
     }
 
     #[test]
+    fn fused_q39_w2_matches_slots_scatter() -> EResult<()> {
+        use crate::scratch::{HIDDEN, LATENT};
+        use nemochonk_model::codebooks::f32_to_bf16_bits;
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        fn upload<T: Copy>(data: &[T]) -> EResult<cuda::DeviceBuf> {
+            let bytes = std::mem::size_of_val(data);
+            let d = cuda::DeviceBuf::alloc(bytes)?;
+            d.copy_from_host(unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), bytes) })?;
+            Ok(d)
+        }
+
+        // All three panel widths, tails, a second grid-stride iteration,
+        // repeated tokens across CTAs/groups and two independent reductions.
+        let lengths = [0i32, 1, 1, 8, 9, 16, 17, 31, 32, 33, 130];
+        let mut n = 0;
+        let offsets = lengths.map(|len| { let off = n; n += len; off });
+        let n = n as usize;
+        let wo = 256;
+        let so = wo + LATENT * 16 * 48;
+        let mut record = vec![0u8; so + LATENT * 16 * 2];
+        for (i, b) in record[wo..so].iter_mut().enumerate() {
+            *b = (i * 37 + i / 31) as u8;
+        }
+        record[wo..wo + 48].fill(0);
+        for scale in record[so..].chunks_exact_mut(2) {
+            scale.copy_from_slice(&0x2000u16.to_le_bytes()); // 2^-7
+        }
+        let rec = upload(&record)?;
+        let records = upload(&lengths.map(|_| rec.ptr()))?;
+        let offsets = upload(&offsets)?;
+        let lens = upload(&lengths)?;
+        let slots = upload(&(0..n as i32).rev().collect::<Vec<_>>())?;
+        let batch = ops::MoeBatch {
+            rec_ptrs: records.ptr(), group_offs: offsets.ptr(), group_lens: lens.ptr(),
+            slot_ids: slots.ptr(), num_groups: lengths.len(),
+        };
+        let mut h: Vec<_> = (0..n * HIDDEN)
+            .map(|i| f32_to_bf16_bits(((i * 43 % 131) as f32 - 65.0) / 256.0))
+            .collect();
+        let mut weights: Vec<_> = (0..n).map(|i| (i % 13) as f32 * 0.037 - 0.21).collect();
+        let mut tokens: Vec<i32> = (0..n).map(|i| {
+            if i % 17 == 0 { -1 } else { 2 + (i % 23) as i32 }
+        }).collect();
+        // The first two reversed slots isolate +/-13.5 Q units:
+        // codebook[0] = 108/64, scale = 2^-7 and input = 2^-14.
+        for i in 0..2 {
+            let slot = n - 1 - i;
+            h[slot * HIDDEN..(slot + 1) * HIDDEN].fill(0);
+            h[slot * HIDDEN] = f32_to_bf16_bits(1.0 / 16384.0);
+            weights[i] = if i == 0 { 1.0 } else { -1.0 };
+            tokens[slot] = i as i32;
+        }
+        let h = upload(&h)?;
+        let w = upload(&weights)?;
+        let tok = upload(&tokens)?;
+        let z = cuda::DeviceBuf::alloc(n * LATENT * 4)?;
+        let count = 25 * LATENT;
+        let expected = cuda::DeviceBuf::alloc(count * 8)?;
+        let got = cuda::DeviceBuf::alloc(count * 8)?;
+        gpu.zero_i64(expected.ptr(), count)?;
+        gpu.zero_i64(got.ptr(), count)?;
+        gpu.w2_batched_absvq8d16_slots_bf16(
+            h.ptr(), w.ptr(), &batch, wo as u64, so as u64, z.ptr(),
+        )?;
+        for _ in 0..2 {
+            gpu.scatter_add_slots_i64(z.ptr(), tok.ptr(), n, expected.ptr(), LATENT)?;
+            gpu.w2_batched_absvq8d16_q39_bf16(
+                h.ptr(), w.ptr(), &batch, wo as u64, so as u64, tok.ptr(), got.ptr(),
+            )?;
+        }
+        gpu.compute.synchronize()?;
+        let mut a = vec![0; count * 8];
+        let mut b = vec![0; count * 8];
+        expected.copy_to_host(&mut a)?;
+        got.copy_to_host(&mut b)?;
+        for (i, (x, y)) in a.chunks_exact(8).zip(b.chunks_exact(8)).enumerate() {
+            assert_eq!(x, y, "Q39.24 mismatch at token {} col {}", i / LATENT, i % LATENT);
+        }
+        assert_eq!(&b[..8], &28i64.to_le_bytes());
+        assert_eq!(&b[LATENT * 8..][..8], &(-28i64).to_le_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn moe_scatter_add_slots_i64_kernel_matches_cpu_and_order_invariant() {
         let gpu = Gpu::new().expect("gpu");
         let num_slots = 101usize;
@@ -3024,6 +3195,49 @@ mod tests {
         assert_eq!(stats.pld_proposed, eng.pld_proposed);
         assert_eq!(stats.pld_accepted, eng.pld_accepted);
         let _ = std::fs::remove_file(&profile);
+    }
+
+    #[test]
+    fn group_prefill_imma_bit_parity_and_saliency() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp")
+            .join(format!("group_imma_{}.bin", std::process::id()));
+        let mut eng = Engine::new(EngineConfig {
+            ram_gb: 4.0,
+            ctx: 2048,
+            chunk_size: 32,
+            prefill_group_chunks: 16,
+            imma_prefill: true,
+            profile: true,
+            profile_path: Some(profile),
+            ..EngineConfig::default()
+        })?;
+        eng.suppress_profile_save();
+        eng.capture_prefill_logits = true;
+        // Cross the eight-chunk IMMA workspace boundary and end on an
+        // exact (<32 row) tail that must not be folded into a quantized tile.
+        let text = eng.tokenizer().encode_ordinary("Batched work must preserve token order.");
+        let ids: Vec<_> = text.iter().copied().cycle().take(9 * 32 + 17).collect();
+        let opts = GenOptions { max_tokens: 1, temperature: 0.0, ..GenOptions::default() };
+        eng.config.prefill_group_chunks = 1;
+        eng.generate_stream(&ids, &opts, &mut |_| true)?;
+        let reference = eng.last_prefill_logits.clone();
+        assert_eq!(reference.len(), VOCAB);
+        eng.config.prefill_group_chunks = 16;
+        eng.generate_stream(&ids, &opts, &mut |_| true)?;
+        assert_eq!(eng.last_prefill_logits.len(), VOCAB);
+        for (i, (&a, &b)) in reference.iter().zip(&eng.last_prefill_logits).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "IMMA grouped logit {i}: {a} vs {b}");
+        }
+        assert!(eng.read_reap_saliency()?.iter().all(|&v| v == 0.0));
+        eng.prefill_tokens(&ids)?;
+        for layer in eng.read_reap_saliency()?.chunks_exact(512) {
+            assert!(layer.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(layer.iter().any(|&v| v > 0.0));
+        }
+        assert!(eng.wave_pins.iter().all(RamPins::is_empty));
+        assert_eq!(eng.cache_stats.nvme_resubmits, 0);
+        Ok(())
     }
 
     #[test]

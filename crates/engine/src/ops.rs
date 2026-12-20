@@ -159,6 +159,7 @@ kernels! {
         moe_w1_mxfp4_batched_bf16_kernel,
         moe_w2_absvq8d16_batched_slots_kernel,
         moe_w2_absvq8d16_batched_slots_bf16_kernel,
+        moe_w2_absvq8d16_batched_q39_bf16_kernel,
         moe_w1_absvq4d256_grouped_kernel,
         moe_w1_mxfp4_grouped_kernel,
         moe_w2_absvq8d16_grouped_slots_kernel,
@@ -1052,6 +1053,41 @@ impl Gpu {
             .p(z_slots);
         self.go(
             self.k.moe_w2_absvq8d16_batched_slots_bf16_kernel,
+            (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Fused grouped-prefill W2: reduce to the token selected by each slot.
+    pub fn w2_batched_absvq8d16_q39_bf16(
+        &self,
+        h_slots: u64,
+        weights: u64,
+        batch: &MoeBatch,
+        weight_off: u64,
+        scale_off: u64,
+        tok_ids: u64,
+        acc: u64,
+    ) -> EResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(h_slots)
+            .p(batch.slot_ids)
+            .p(weights)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(weight_off)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(tok_ids)
+            .p(acc);
+        self.go(
+            self.k.moe_w2_absvq8d16_batched_q39_bf16_kernel,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &self.compute,

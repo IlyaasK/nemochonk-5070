@@ -324,6 +324,30 @@ fn slots_for_budget(
     slots
 }
 
+/// Preserve the traffic-proportional split unless it would duplicate one
+/// class while leaving a hole in the other that fits in the same budget.
+fn ram_slots_with_coverage(
+    budget: u64,
+    sizes: [usize; NUM_CLASSES],
+    kept: [usize; NUM_CLASSES],
+    hot: [usize; NUM_CLASSES],
+) -> [u32; NUM_CLASSES] {
+    let slots = slots_for_budget(budget, sizes, kept, kept);
+    let need: [usize; NUM_CLASSES] =
+        std::array::from_fn(|c| kept[c].saturating_sub(hot[c]).max(1));
+    if (0..NUM_CLASSES).any(|c| (slots[c] as usize) < need[c])
+        && (need[0] * sizes[0] + need[1] * sizes[1]) as u64 <= budget
+    {
+        let c = if (slots[0] as usize) < need[0] { 0 } else { 1 };
+        let mut balanced = slots;
+        balanced[c] = need[c] as u32;
+        let left = budget - (need[c] * sizes[c]) as u64;
+        balanced[1 - c] = (left / sizes[1 - c] as u64).min(kept[1 - c] as u64) as u32;
+        return balanced;
+    }
+    slots
+}
+
 /// 3-tier expert store and prefetcher.
 pub struct ExpertStore {
     // Field order matters for Drop: ring/registered buffers must be released
@@ -383,18 +407,18 @@ pub fn poll_backoff() {
 
 impl ExpertStore {
     pub fn open(config: StoreConfig) -> Result<Self> {
+        Self::open_with_hot_coverage(config, [0; NUM_CLASSES])
+    }
+
+    /// `hot` excludes GPU slots needed as replaceable working space.
+    pub fn open_with_hot_coverage(config: StoreConfig, hot: [usize; NUM_CLASSES]) -> Result<Self> {
         cuda::init()?;
         let header = read_header(&config.nchk_path)?;
         let (record_sizes, kept_class) = derive_layer_layout(&header)?;
 
         let ram_slots = match config.ram_slots {
             Some(s) => s,
-            None => slots_for_budget(
-                config.ram_budget_bytes,
-                record_sizes,
-                kept_class,
-                kept_class,
-            ),
+            None => ram_slots_with_coverage(config.ram_budget_bytes, record_sizes, kept_class, hot),
         };
         if ram_slots.iter().any(|&s| s == 0) {
             return Err(StoreError::Invalid(format!(
@@ -2179,6 +2203,22 @@ mod tests {
             assert_eq!(store.state(0, 12), ExpertState::NvmeOnly);
             assert_eq!(store.resident_counts().ram, 1);
         });
+    }
+
+    #[test]
+    fn prewarm_covers_both_classes_before_mirroring() {
+        let sizes = [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4];
+        let kept = [9984, 768];
+        let hot = [1081, 304];
+        let budget = (8741 * sizes[0] + 673 * sizes[1]) as u64;
+        let slots = ram_slots_with_coverage(budget, sizes, kept, hot);
+        for c in 0..2 {
+            assert!(slots[c] as usize + hot[c] >= kept[c]);
+        }
+        assert!((slots[0] as usize * sizes[0] + slots[1] as usize * sizes[1]) as u64 <= budget);
+        let streaming = 10 << 30;
+        assert_eq!(ram_slots_with_coverage(streaming, sizes, kept, hot),
+                   slots_for_budget(streaming, sizes, kept, kept));
     }
 
     #[test]

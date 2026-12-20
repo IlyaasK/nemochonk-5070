@@ -940,10 +940,41 @@ __device__ __forceinline__ void stage_down(const Input* h, const int (&slot)[Til
     if constexpr (sizeof(Input) == 2) asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template<int Tiles, class Input>
+struct DownSlots {
+    float* slots;
+
+    __device__ __forceinline__ void store(int slot, int row, float lo, float hi) const {
+        float* dst = slots + (size_t)slot * 768 + row;
+        dst[0] = lo;
+        dst[8] = hi;
+    }
+};
+
+struct DownQ39 {
+    const int* tok_ids;
+    unsigned long long* acc;
+
+    // Match moe_scatter_add_slots_i64_kernel: round the already weighted
+    // FP32 value, ties away from zero, then add modulo 2^64.
+    __device__ __forceinline__ static void add(unsigned long long* dst, float v) {
+        long long q = llroundf(v * 16777216.0f);
+        asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;"
+                     :: "l"(dst), "l"((unsigned long long)q) : "memory");
+    }
+
+    __device__ __forceinline__ void store(int slot, int row, float lo, float hi) const {
+        int token = tok_ids[slot];
+        if (token < 0) return;
+        unsigned long long* dst = acc + (size_t)token * 768 + row;
+        add(dst, lo);
+        add(dst + 8, hi);
+    }
+};
+
+template<int Tiles, class Input, class Output>
 __device__ __forceinline__ void down_panel(
     const Input* h, const int* slots, const float* weights, const uint8_t* bytes,
-    const uint8_t* scales, const uint2* table, uint4 (*stage)[32], int count, float* out) {
+    const uint8_t* scales, const uint2* table, uint4 (*stage)[32], int count, Output out) {
     int warp = threadIdx.x / 32, pair = threadIdx.x % 4;
     int row = blockIdx.x * 128 + warp * 16 + threadIdx.x % 32 / 4;
     // Tail lanes may duplicate the first slot: no MMA mixes token columns.
@@ -965,18 +996,16 @@ __device__ __forceinline__ void down_panel(
         for (int j = 0; j < 2; ++j) {
             int t = i * 8 + 2 * pair + j;
             if (t < count) {
-                float* dst = out + (size_t)slots[t] * 768 + row;
-                dst[0] = weights[t] * acc[i][j];
-                dst[8] = weights[t] * acc[i][j + 2];
+                out.store(slots[t], row, weights[t] * acc[i][j], weights[t] * acc[i][j + 2]);
             }
         }
     }
 }
 
-template<class Input>
+template<class Input, class Output>
 __device__ __forceinline__ void down_batch(
     const Input* h, const int* slots, const float* weights, const uint64_t* records,
-    const int* offsets, const int* lengths, uint64_t wo, uint64_t so, int groups, float* out) {
+    const int* offsets, const int* lengths, uint64_t wo, uint64_t so, int groups, Output out) {
     int g = blockIdx.y;
     if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
     __shared__ uint2 table[32];
@@ -1322,12 +1351,21 @@ extern "C" __global__ void __launch_bounds__(512) moe_w1_mxfp4_batched_kernel(
              w1_scale_off, num_groups, h_slots_out);
 }
 
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_q39_bf16_kernel(
+    const uint16_t* h_slots, const int32_t* slot_ids, const float* weights,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups,
+    const int32_t* tok_ids, unsigned long long* z_acc) {
+    down_batch(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
+               w2_weight_off, w2_scale_off, num_groups, DownQ39{tok_ids, z_acc});
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_slots_bf16_kernel(
     const uint16_t* h_slots, const int32_t* slot_ids, const float* weights,
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups, float* z_slots_out) {
     down_batch(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
-               w2_weight_off, w2_scale_off, num_groups, z_slots_out);
+               w2_weight_off, w2_scale_off, num_groups, DownSlots{z_slots_out});
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_slots_kernel(
@@ -1335,7 +1373,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_sl
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups, float* z_slots_out) {
     down_batch(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
-               w2_weight_off, w2_scale_off, num_groups, z_slots_out);
+               w2_weight_off, w2_scale_off, num_groups, DownSlots{z_slots_out});
 }
 
 // Each warp computes 16 output rows. MXFP4 uses BF16 inputs directly.
