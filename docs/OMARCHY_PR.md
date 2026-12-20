@@ -100,7 +100,7 @@ Use a frozen host launch (not a template engine profile): `nemochonk` is a host 
     "--profile-path",
     "omarchy-hot_profile.bin"
   ],
-  "install": "git clone https://github.com/IlyaasK/nemochonk-5070 nemochonk-repo && git -C nemochonk-repo checkout 8f5ce71411d5c6facef9bc47adad95fa250463d3 && cargo build --release --manifest-path nemochonk-repo/Cargo.toml && mkdir -p target/release && ln -sf ../../nemochonk-repo/target/release/nemochonk target/release/nemochonk",
+  "install": "git clone https://github.com/IlyaasK/nemochonk-5070 nemochonk-repo && git -C nemochonk-repo checkout 4fe27221a1282e9ece10614967ea740b440c4f91 && cargo build --release --manifest-path nemochonk-repo/Cargo.toml && mkdir -p target/release && ln -sf ../../nemochonk-repo/target/release/nemochonk target/release/nemochonk",
   "env": {},
   "port": 8080,
   "ctx": 131072,
@@ -115,7 +115,7 @@ Use a frozen host launch (not a template engine profile): `nemochonk` is a host 
       "layout": "dir"
     }
   ],
-  "source": "https://github.com/IlyaasK/nemochonk-5070/tree/8f5ce71411d5c6facef9bc47adad95fa250463d3",
+  "source": "https://github.com/IlyaasK/nemochonk-5070/tree/4fe27221a1282e9ece10614967ea740b440c4f91",
   "setup": "One RTX 5070 12GB (sm_120a, PCIe 5.0 x16), 32GB system RAM, local NVMe SSD. Weights are the text-only Siphon-5090 checkpoint. After downloading weights, build the expert pack on the host: target/release/nemochonk pack models/nemochonk-nano-siphon-5090-8d90b7b0 models/nemochonk-nano-siphon-5090-8d90b7b0/experts.nchk (~26.55 GB, counted in needs.disk_gb). Safety floors: >=1 GiB free VRAM and >=4 GiB MemAvailable at all times.",
   "needs": {
     "host_ram_gb": 10.0,
@@ -126,8 +126,8 @@ Use a frozen host launch (not a template engine profile): `nemochonk` is a host 
 ```
 
 Notes for reviewers:
-- `needs.host_ram_gb` is **10.0** (measured candidates 8.81 / 7.70 GiB plus >=1.19 GiB headroom; matches the exact passing launch). Host `pin()` does **not** include `needs`, but `proof.launch_sha256` hashes the rendered launch including `needs`; keep the launch unchanged after the final gate run as registry rules require.
-- Both final passing runs gated exact clean code commit **`8f5ce71411d5c6facef9bc47adad95fa250463d3`** (binary SHA-256 `e866f1cd830024629f90df05b2672856b6d8174b8c060ccd739091632dd0ac49`), with identical `launch.json`, host pin `nemochonk-nano-siphon-5090-128k@d8cb8fe9f28d`, and `launch_sha256` **`fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed`**. Subsequent documentation-only commits do not modify any Rust/CUDA source or the compiled binary; keep `8f5ce71411d5c6facef9bc47adad95fa250463d3` in `install`/`source` so the registry PR matches the proved `launch_sha256` verbatim.
+- `needs.host_ram_gb` is **10.0** (measured candidates 7.62 / 8.47 GiB plus >=1.53 GiB headroom; matches the exact passing launch). Host `pin()` does **not** include `needs`, but `proof.launch_sha256` hashes the rendered launch including `needs`; keep the launch unchanged after the final gate run as registry rules require.
+- Both final passing runs gated exact clean code commit **`4fe27221a1282e9ece10614967ea740b440c4f91`** (binary SHA-256 `3fe55cbb70c7b9b86a65fb4fbcc8aa32b145faa99c557cc38303b0ac2d211990`), with identical `launch.json`, host pin `nemochonk-nano-siphon-5090-128k@75a4e1c71484`, and `launch_sha256` **`e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae`**. Subsequent documentation-only commits do not modify any Rust/CUDA source or the compiled binary; keep `4fe27221a1282e9ece10614967ea740b440c4f91` in `install`/`source` so the registry PR matches the proved `launch_sha256` verbatim.
 - `--profile-path omarchy-hot_profile.bin` keeps adaptive hotness persistence out of the shared model directory; it is written in the launch working directory.
 - The `install` string above creates a `target/release/nemochonk` symlink so the command is cwd-relative; `scripts/run-omarchy-gates.sh` reproduces this cwd/relative layout privately under `OUT_DIR/run-cwd` without touching the registry checkout.
 - If maintainers prefer `--host 0.0.0.0` for host-launch parity with existing examples, that changes the host `pin()` hash: set `HOST=0.0.0.0` before gating and use the same command in the launch file; keep the endpoint `http://127.0.0.1:8080`.
@@ -195,7 +195,7 @@ Checklist before opening the PR:
 
 ## 7. Local gate run workflow (EXECUTED — two consecutive 6-gate SAFE passes; final evidence below)
 
-`scripts/run-omarchy-gates.sh` was executed twice consecutively on final code commit `8f5ce71411d5c6facef9bc47adad95fa250463d3` with `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, `SERVE_FLAGS="--mtp --imma-prefill"`; the final evidence section below supersedes earlier Round 5 passes. It:
+`scripts/run-omarchy-gates.sh` was executed twice consecutively on final code commit `4fe27221a1282e9ece10614967ea740b440c4f91` with `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, `SERVE_FLAGS="--mtp --imma-prefill"`; the final evidence section below supersedes earlier Round 16 (`8f5ce71`) and Round 5 passes. It:
 
 - Preflights `nvidia-smi`, `curl`, `python3`, `awk`, `timeout`, `du`, registry checkout, model (`tekken.json`, `experts.nchk`), binary, and baseline floors (**free VRAM >= 1024 MiB, MemAvailable >= 4096 MiB**); refuses to start if floors are already below.
 - Builds a private `registry-shadow` under `OUT_DIR` (copies `lab/lab.py` and the card JSON read-only; creates the candidate host launch JSON) and a private `run-cwd` with symlinks `target/release/nemochonk` and `models/nemochonk-nano-siphon-5090-8d90b7b0`, so the canonical launch command/pin matches the registry candidate while the external checkout stays untouched.
@@ -209,62 +209,64 @@ After the builder releases the GPU: build release (`cargo build --release`), ver
 
 ---
 
-## FINAL QUALIFICATION EVIDENCE — 2/2 Omarchy 6-gate SAFE passes (Final Astra 16 binary, `8f5ce71`)
+## FINAL QUALIFICATION EVIDENCE — 2/2 Omarchy 6-gate SAFE passes (Final Astra A23 binary, `4fe2722`)
 
-These are the authoritative final numbers for clean commit **`8f5ce71411d5c6facef9bc47adad95fa250463d3`** (binary SHA-256 `e866f1cd830024629f90df05b2672856b6d8174b8c060ccd739091632dd0ac49`), incorporating Rounds 6–16 (W8A8 IMMA g128 prefill, Tensor-Core HMMA DSA + Chunked-WY GDP, Layer-Major G=8 prefill with GPU Q39.24 deterministic combine, Scan-Resistant RAM, exact `max(q)`-gated stochastic adaptive MTP, 100%-exact 55,300-row Pure-ASCII+Special shortlist MTP, multi-turn cold-profile cache promotion, and Astra 15 HFT ultra-low-latency super-pass; 154/154 workspace tests, 36/36 `bench_kernels`, 0 register spills across all cubins, memcheck/racecheck clean).
+These are the authoritative final numbers for clean code commit **`4fe27221a1282e9ece10614967ea740b440c4f91`** (binary SHA-256 `3fe55cbb70c7b9b86a65fb4fbcc8aa32b145faa99c557cc38303b0ac2d211990`), incorporating Rounds A17–A23 on top of Rounds 6–16 (zero-VRAM `G=64` host-backed wide groups on unpruned packs, continuous asynchronous same-layer NVMe prefix prefetch, fused `moe_rotate_pack_w1` + `moe_w1_packed`, fused Q39.24 W2, native PTX 9.2 `s2f6x2` / `STSM.16.MT88` / `e2m1x2` / `0x1.8p23f` quantize / `ldmatrix.x4.trans` 80-row MQA + zero-SMEM `merge12`, 6× faster 64-reg bulk router, tiled HMMA GDP decay/beta, paired-scale interleaved-retire IMMA `g128`, eliminated dead MTP prefill and short-context DSA indexer work, and decode mirror-reclaiming RAM eviction; **194/194 workspace tests**, **36/36 `bench_kernels`**, **0 register spills across all 288 cubin functions**, `memcheck`/`racecheck` clean).
 
 ### Final launch configuration
 
 - Command invocation: `RAM_GB=7.5 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omarchy-gates.sh`
 - Parameters: `RAM_GB=7.5`, `NEEDS_HOST_RAM_GB=10.0`, `CTX=131072`, `SERVE_FLAGS="--mtp --imma-prefill"` (no `--prefetch-ahead`, no deprecated flags).
 - Canonical command: `target/release/nemochonk serve --ctx 131072 --model-dir models/nemochonk-nano-siphon-5090-8d90b7b0 --ram-gb 7.5 --mtp --imma-prefill --host 127.0.0.1 --port 8080 --profile-path omarchy-hot_profile.bin`.
-- Exact generated launch JSON: `scripts/omarchy-runs/20261219T164123Z/launch.json` (byte-identical in Pass 2). `needs`: `host_ram_gb: 10.0`, `disk_gb: 59.82`, `fast_storage: "nvme"`.
-- Host pin (both passes): **`nemochonk-nano-siphon-5090-128k@d8cb8fe9f28d`**.
-- **`launch_sha256` (both passes): `fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed`**.
+- Exact generated launch JSON: `scripts/omarchy-runs/20261220T171722Z/launch.json` (byte-identical in Pass 2). `needs`: `host_ram_gb: 10.0`, `disk_gb: 59.82`, `fast_storage: "nvme"`.
+- Host pin (both passes): **`nemochonk-nano-siphon-5090-128k@75a4e1c71484`**.
+- **`launch_sha256` (both passes): `e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae`**.
 
-### Pass 1 — `scripts/omarchy-runs/20261219T164123Z`
+### Pass 1 — `scripts/omarchy-runs/20261220T171722Z`
 
 - Gates: `{'load': True, 'chat': True, 'reasoning': True, 'tools': True, 'context': True, 'speed': True}` — **6/6 PASS**.
-- Context gate: `prompt_tokens=87244`, `seconds=63.7`, content **`"58213"`**.
-- Prefill: `87244 / 63.7s` = **1,370 tok/s** (**4.11×** over Round 5's `333 tok/s`).
-- Speed gate: `1,278 tokens / 30.0s` = **42.6 tok/s** (**+47.9%** over Round 5's `28.8 tok/s`); `tokens_total=10830`, `seconds_total=237.4` (whole-answer **45.6 tok/s**); `counted=tokenizer`.
-- Headroom: VRAM peak `10,287 MiB`, **min_free `1,540 MiB`** (`free_headroom_above_floor=516`, `+71 MiB` safer than Round 5); MemAvailable before `23,452 MiB`, **min `14,433 MiB`**, drop `9,019 MiB` = **8.81 GiB** (`host_ram_gb_candidate=8.81`); `samples=605`; `watchdog_killed=no`; **`floor_verdict=SAFE`**.
-- Chat/reasoning/tools: `"red, yellow, blue"` (`stop`); thinking `110` chars, content `"391"`; tool `get_weather({"city": "Paris"})` then ``The code is `0999a007`.``, `stop`, `calls_again=0`, `994` thinking chars.
+- Context gate: `prompt_tokens=87244`, `seconds=15.5`, content **`"58213"`**.
+- Prefill: `87244 / 15.5s` = **5,629 tok/s** (**4.11×** over Round 16's `1,370 tok/s`, **16.9×** over Round 5's `333 tok/s`, **23.4×** over M6's `240 tok/s`).
+- Speed gate: `2,014 tokens / 30.0s` = **67.1 tok/s** (**+57.5%** over Round 16's `42.6 tok/s`); `tokens_total=5227`, `seconds_total=77.4` (whole-answer **67.5 tok/s**); `counted=tokenizer`.
+- Headroom: VRAM peak `10,307 MiB`, **min_free `1,520 MiB`** (`free_headroom_above_floor=496`); MemAvailable before `18,257 MiB`, **min `10,453 MiB`**, drop `7,804 MiB` = **7.62 GiB** (`host_ram_gb_candidate=7.62`); `samples=207`; `watchdog_killed=no`; **`floor_verdict=SAFE`**.
+- Chat/reasoning/tools: `"Red, yellow, blue"` (`stop`); thinking `90` chars, content `"391"`; tool `get_weather({"city": "Paris"})` then `Paris is currently **17°C** with **overcast** skies.  \nCode: **e8f66d17**`, `stop`, `calls_again=0`.
 - Recipe (**520 bytes**, exact):
 ```json
-{"model":"nemochonk-nano-siphon-5090","weights":"hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf","engine":"nemochonk-nano-siphon-5090-128k@d8cb8fe9f28d","set":{},"card":"rtx-5070-12gb","proof":[{"at":"2026-12-19","on":"owner","gpu":"RTX 5070","launch_sha256":"fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed","gates":"load chat reasoning tools context speed","tps":42.6,"prefill":1370,"served":"nemochonk-nano-95b-a7b-siphon-5090","log":"sha256:4d2ae87594452c0c"}]}
+{"model":"nemochonk-nano-siphon-5090","weights":"hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf","engine":"nemochonk-nano-siphon-5090-128k@75a4e1c71484","set":{},"card":"rtx-5070-12gb","proof":[{"at":"2026-12-20","on":"owner","gpu":"RTX 5070","launch_sha256":"e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae","gates":"load chat reasoning tools context speed","tps":67.1,"prefill":5629,"served":"nemochonk-nano-95b-a7b-siphon-5090","log":"sha256:85858edfe3b9437e"}]}
 ```
-- Run evidence file: `rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261219T164644.json` (also `gates-evidence.json`, `gates.log`, `serve.log`, `memory.csv`, `summary.txt`).
+- Run evidence file: `rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261220T171912.json` (also `gates-evidence.json`, `gates.log`, `serve.log`, `memory.csv`, `summary.txt`).
 
-### Pass 2 — `scripts/omarchy-runs/20261219T164645Z`
+### Pass 2 — `scripts/omarchy-runs/20261220T171923Z`
 
-- Gates: all six `True` — **6/6 PASS**, identical `launch_sha256` `fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed`.
-- Context gate: `prompt_tokens=87244`, `seconds=61.6`, content **`"58213"`**.
-- Prefill: `87244 / 61.6s` = **1,416 tok/s** (**4.20×** over Round 5's `337 tok/s`).
-- Speed gate: `1,326 tokens / 30.0s` = **44.1 tok/s** (**+84.5%** over Round 5's `23.9 tok/s`); `tokens_total=6253`, `seconds_total=129.7` (whole-answer **48.2 tok/s**); `counted=tokenizer`.
-- Headroom: VRAM peak `10,287 MiB`, **min_free `1,540 MiB`** (`free_headroom_above_floor=516`); MemAvailable before `22,555 MiB`, **min `14,670 MiB`**, drop `7,885 MiB` = **7.70 GiB** (`host_ram_gb_candidate=7.70`); `samples=390`; `watchdog_killed=no`; **`floor_verdict=SAFE`**.
-- Chat/reasoning/tools: `"Red, yellow, blue"` (`stop`); thinking `127` chars, content `"391"`; tool `get_weather({"city": "Paris"})` then `Paris is currently **17°C** with **overcast** skies.  \nCode: **e5064169**`, `stop`, `calls_again=0`, `422` thinking chars.
+- Gates: all six `True` — **6/6 PASS**, identical `launch_sha256` `e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae`.
+- Context gate: `prompt_tokens=87244`, `seconds=16.5`, content **`"58213"`**.
+- Prefill: `87244 / 16.5s` = **5,288 tok/s** (**3.73×** over Round 16's `1,416 tok/s`, **15.7×** over Round 5's `337 tok/s`).
+- Speed gate: `1,820 tokens / 30.0s` = **60.6 tok/s** (**+37.4%** over Round 16's `44.1 tok/s`); `tokens_total=6998`, `seconds_total=102.5` (whole-answer **68.3 tok/s**); `counted=tokenizer`.
+- Headroom: VRAM peak `10,307 MiB`, **min_free `1,520 MiB`** (`free_headroom_above_floor=496`); MemAvailable before `18,438 MiB`, **min `9,765 MiB`**, drop `8,673 MiB` = **8.47 GiB** (`host_ram_gb_candidate=8.47`); `samples=252`; `watchdog_killed=no`; **`floor_verdict=SAFE`**.
+- Chat/reasoning/tools: `"Red, yellow, blue"` (`stop`); thinking `100` chars, content `"391"`; tool `get_weather({"city": "Paris"})` then `In Paris right now: **17°C**, **overcast**.\n\nCode: **7339bf45**`, `stop`, `calls_again=0`.
 - Recipe (**520 bytes**, exact):
 ```json
-{"model":"nemochonk-nano-siphon-5090","weights":"hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf","engine":"nemochonk-nano-siphon-5090-128k@d8cb8fe9f28d","set":{},"card":"rtx-5070-12gb","proof":[{"at":"2026-12-19","on":"owner","gpu":"RTX 5070","launch_sha256":"fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed","gates":"load chat reasoning tools context speed","tps":44.1,"prefill":1416,"served":"nemochonk-nano-95b-a7b-siphon-5090","log":"sha256:4f09d31fb3222c4e"}]}
+{"model":"nemochonk-nano-siphon-5090","weights":"hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf","engine":"nemochonk-nano-siphon-5090-128k@75a4e1c71484","set":{},"card":"rtx-5070-12gb","proof":[{"at":"2026-12-20","on":"owner","gpu":"RTX 5070","launch_sha256":"e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae","gates":"load chat reasoning tools context speed","tps":60.6,"prefill":5288,"served":"nemochonk-nano-95b-a7b-siphon-5090","log":"sha256:d426de348381f630"}]}
 ```
-- Run evidence file: `rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261219T165012.json`.
+- Run evidence file: `rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261220T172137.json`.
 
 ### Hill-climb progression summary (separate from `lab.py` gate numbers)
 
-- **Unpruned 512-expert (7.5 GiB / 10 GiB RAM, `--mtp --imma-prefill`)**:
-  - 28.8K prefill: **`2,033 tok/s`** (Layer-Major G=8 + Q39.24 + IMMA g128 + Scan-Resistant RAM; up from `386.8 tok/s` baseline).
-  - Greedy decode: **`49.3 / 59.0 tok/s`** fresh, **`67.0 / 81.6 tok/s`** repeat chat.
-  - Stochastic decode (`T=0.8`, exact `max(q)`-gated shortlist MTP): **`50.9 / 58.2 tok/s`** fresh (empty-profile 7.5G **`52.2 tok/s`**).
-- **REAP-384 (`experts_reap384.nchk`, 18.545 GiB, `--ram-gb auto --mtp --imma-prefill`)**:
-  - 28.8K prefill: **`3,491 tok/s`** (Zero-NVMe).
-  - Fresh decode: **`89.7 tok/s`** greedy / **`90.2 tok/s`** stochastic.
-  - Repeat chat decode: **`110.2 tok/s`** median (**`112.8 tok/s`** peak = **90% of the 125.5 tok/s all-VRAM M=1 plain roofline!**).
-- **Superseded Round 5 reference** (`20261218T232609Z` / `20261218T233414Z`): cold 30s decode `28.8 / 23.9 tok/s`, 87K prefill `333 / 337 tok/s`, VRAM `min_free 1,469 MiB`.
+- **Unpruned 512-expert (`--mtp --imma-prefill`, bit-exact parity across all 8 cases)**:
+  - 86K prefill (`u75_87k`, 7.5 GiB RAM): **`5,783–5,789 tok/s`** (`14.90 s`; up from `1,416 tok/s` / `61.6 s` in R16 — **`4.09×` faster**, `92%` pure GPU compute, `nvme_wait = 80 ms`).
+  - 28.8K prefill (`u10_28k`, 10 GiB RAM): **`5,806–5,858 tok/s`** (`4.91 s`; up from `2,087 tok/s` in R16 — **`2.81×` faster**).
+  - Stochastic decode (`u75_stoch`, 7.5 GiB RAM, `T=0.8`): **`54.27–55.57 tok/s`** (`NVMe 20.8 → 17.4 GB`).
+  - Greedy decode (`u10_greedy`, 10 GiB RAM): **`64.71–65.39 tok/s`** (`NVMe 12.1 → 11.0 GB`).
+- **REAP-384 (`experts_reap384.nchk`, 12 GiB RAM, `--mtp --imma-prefill`)**:
+  - 28.8K prefill (`reap_28k`): **`5,916 tok/s`** (`4.86 s`; up from `3,754 tok/s` in R16).
+  - Fresh decode (`reap_greedy` / `reap_stoch` / `reap_graphs`): **`85.3–88.4`** / **`86.3`** / **`87.1 tok/s`** (`NVMe 4.4–4.6 → 3.7–3.9 GB`; repeat chat **`103.6–112.8 tok/s`**).
+- **Superseded references**:
+  - Round 16 (`8f5ce71`, `20261219T164123Z` / `20261219T164645Z`): 30s decode `42.6 / 44.1 tok/s`, 87K prefill `1,370 / 1,416 tok/s` (`63.7 / 61.6 s`), VRAM `min_free 1,540 MiB`.
+  - Round 5 (`20261218T232609Z` / `20261218T233414Z`): 30s decode `28.8 / 23.9 tok/s`, 87K prefill `333 / 337 tok/s` (`262.1 / 258.7 s`), VRAM `min_free 1,469 MiB`.
 
 ### Copy into `sybil-solutions/local-ai-registry`
 
 1. Add `models.json` model `nemochonk-nano-siphon-5090` and build key `hxyulin/NemoChonk-Nano-95B-A7B-Siphon-5090@8d90b7b0b6c396599487fa00c046d01451cd57bf` (`size_gb: 33.26`, format above; text-only `vision: false`).
-2. Add `registry/launches/nemochonk-nano-siphon-5090-128k.json` verbatim from `scripts/omarchy-runs/20261219T164123Z/launch.json` (pins clean code commit `8f5ce71411d5c6facef9bc47adad95fa250463d3`, `--ram-gb 7.5 --mtp --imma-prefill`, `needs.host_ram_gb: 10.0`, `disk_gb: 59.82`, `fast_storage: "nvme"`, `launch_sha256: fc73ee41fee67b0838525b2967388332f18aeccfbefbc174809e227759e62aed`).
-3. Add `registry/recipes/nvidia/rtx-5070-12gb/nemochonk-nano-siphon-5090.nemochonk.128k.json` using the compact 520-byte recipe from Pass 2 (`20261219T164645Z/recipe.json`, or Pass 1 `20261219T164123Z/recipe.json`; both <= 1,024 B). Copy the matching run evidence JSON from the same run directory (`rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261219T165012.json` for Pass 2) unmodified into `lab/runs/` so `proof.log` matches its SHA-256 prefix.
+2. Add `registry/launches/nemochonk-nano-siphon-5090-128k.json` verbatim from `scripts/omarchy-runs/20261220T171722Z/launch.json` (pins clean code commit `4fe27221a1282e9ece10614967ea740b440c4f91`, `--ram-gb 7.5 --mtp --imma-prefill`, `needs.host_ram_gb: 10.0`, `disk_gb: 59.82`, `fast_storage: "nvme"`, `launch_sha256: e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae`).
+3. Add `registry/recipes/nvidia/rtx-5070-12gb/nemochonk-nano-siphon-5090.nemochonk.128k.json` using the compact 520-byte recipe from Pass 1 (`20261220T171722Z/recipe.json`, or Pass 2 `20261220T171923Z/recipe.json`; both <= 1,024 B). Copy the matching run evidence JSON from the same run directory (`rtx-5070-12gb.nemochonk-nano-siphon-5090.nemochonk-nano-siphon-5090-128k.128k.20261220T171912.json` for Pass 1) unmodified into `lab/runs/` so `proof.log` matches its SHA-256 prefix.
 4. Run `make && make check` in the registry checkout (regenerate `dist/catalog.json`, `plugin/v{2,3}/recipes.json`, etc.), confirm all unit tests and recipe checks pass; host launch appears in catalog/SDK and is excluded from plugin exports as intended.

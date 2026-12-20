@@ -240,3 +240,34 @@ checkpoint and silicon:
 6. **Host CPU compiler constraint (Arrow Lake, Intel Core Ultra 9 285)**: `rustc 1.96` lowers
    `_mm256_dpbusd_epi32` to EVEX-encoded `vpdpbusd`, which traps with `SIGILL` (`exit 132`) on
    Arrow Lake (AVX2/AVX-VNNI only, no AVX-512/EVEX). Keep CPU paths strictly VEX-encoded.
+
+## 8. Final post-Round-A23 silicon ceilings and plateau audit (`4fe2722`, 2026-12-20)
+
+Ultra-persistent Blackwell `sm_120a` hill-climb Rounds A17–A23 (`11bda58` through `4fe2722`,
+**0 spills / 0 stack / 0 local across all 288 functions in all 22 cubins**, 194/194 workspace tests,
+36/36 `bench_kernels`, `memcheck`/`racecheck` clean, 100% bit-exact parity across all 8 workloads)
+pushed 87K long-context prefill on a 12 GB RTX 5070 (7.5 GiB pinned RAM) from I/O-bound (`61.6 s`,
+`1,416 tok/s`) to **92% pure GPU compute-bound (`14.90 s`, `5,786 tok/s`, `nvme_wait = 80 ms`)**:
+
+| Kernel / path | Final A23 achieved | Physical ceiling | % of ceiling / gain vs R16 (`8f5ce71`) |
+|---|---:|---:|---:|
+| `int8_gemm_imma_g128_bf16_wide` + `int8_ffn_imma` | **205.7 TOPS** (paired `LDG.E.64`, interleaved scale retire) | 287.62 TOPS IMMA / 250 W TDP | `71.5%` peak (FP32 group-scale ceiling) |
+| `moe_w2_absvq8d16_batched_q39_bf16` (127 regs, fused Q39.24) | **59.4 TF** (`2.56 s` on 87K vs `2.11 s` hard TC floor) | 72.02 TF BF16 TC | **82.4%** incl. 8D-VQ dequant + i64 scatter |
+| `moe_w1_mxfp4_batched_bf16` (`OMMA.SF` + `LDS.64`) | **70.3 TF** (`+3.35%` over A22) | 72.02 TF BF16-eq / 572 TF OMMA | **97.6%** BF16-eq; routing/dequant-bound |
+| `moe_w1_packed` + fused `moe_rotate_pack_w1` (24 regs) | **-280 ms** (A22) + **-120 ms** (A23), `+208%` pack | 287.62 TOPS IMMA | eliminates FP32 intermediate & inline quant |
+| `dsa_mqa_top2048_split` (`ldmatrix.x4.trans`) + `merge12` | **`+29.3%` MQA / `+57.1%` merge** (80-row waves, 0 SMEM) | 72.02 TF / 48 MiB L2 | `5×` fewer launches, bit-exact 12-split tree |
+| `router_select_bulk` / `from_logits` / `moe_router_top10` | **64 regs** (`LOP3 524→137`, `+440%` prefill / `+25%` dec) | 642.7 GB/s GDDR7 | eliminates fragmented 40 B mapped PCIe writes |
+| `gdp_decay_beta_tiled` (32×32 HMMA) | **`+60–95%` prefill** (`HMMA 8→64`, `FFMA 298→0`) | 72.02 TF BF16 TC | exact 8-slice split-K FP32 order |
+| `int8_attention_bf16` (L2 streaming >48 MiB GDP) | **`+4.55%` warm / `+2.36%` cold** (`LDG.E.ENL2.256`) | 642.7 GB/s GDDR7 | keeps `x` resident while streaming GDP weights |
+| 87K prefill (`u75_87k`, `RAM=7.5 GiB`, `G=64` + prefix NVMe) | **`5,786 tok/s` (`14.90 s`)** (`nvme_wait = 80 ms`) | `13.71 s` GPU compute (`92.0%`) | **`4.09×` vs R16 (`1,416`); `24.1×` vs M6 (`240`)** |
+| Official Omarchy `context` (87,244 tok) / `speed` (30s) | **`5,629 / 5,288 tok/s`** (`15.5 / 16.5 s`); **`67.1 / 60.6 tok/s`** | `67.5 / 68.3 tok/s` whole-answer | **`4.04×` prefill / `+52%` decode vs R16** |
+
+### Dead-neuron compaction audit (NemoChonk-Nano vs Flash-422B)
+
+Exhaustive scan across all 58.72M routed neurons, 28 shared experts, MTP, and 4 dense FFN layers on
+`/home/ilyaas/models/nemochonk-nano-siphon-5090-8d90b7b0/` confirmed the same qualitative Clamped-ReLU²
+dead-neuron signature in early layers (`L05` `w1=0` `10.19%`, outlier expert `78.4%`; `L03` dense `w2`
+`8.50%`; `L12` shared `w2` `9.01%`; `0.000–0.002%` all-dead 32-blocks), **but sparsity collapses to `<1%`
+across `L21`–`L66`** (21 of 28 MoE layers). Total model-wide dead neurons are only **~1.8–2.2% (~0.5 GiB)**,
+and Siphon-5090's `H_256`-rotated `w2` prevents exact `cos=1.0` neuron compaction without raw BF16 weights.
+Ruled out as non-viable for NemoChonk-Nano.

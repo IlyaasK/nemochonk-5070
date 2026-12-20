@@ -474,3 +474,50 @@ Invocation: `RAM_GB=7.5 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omar
 | `host_ram_gb_candidate` | **8.81 GiB** (`needs.host_ram_gb=10.0`) | **7.70 GiB** (`needs.host_ram_gb=10.0`) |
 | `watchdog_killed` / `floor_verdict` | `no` / **SAFE** | `no` / **SAFE** |
 | Recipe | **520 B** (`<= 1,024 B`), `log: sha256:4d2ae87594452c0c` | **520 B** (`<= 1,024 B`), `log: sha256:4f09d31fb3222c4e` |
+
+---
+
+## Milestone 9 — Rounds A17–A23 Ultra-Persistent Silicon Hill-Climb and Final 2/2 Omarchy SAFE (`4fe2722`, 2026-12-20)
+
+Host: RTX 5070 12,227 MiB (`sm_120a`), Intel Core Ultra 9 285 (24c Arrow Lake), 31.03 GiB DDR5, PM9F1 2 TB NVMe (`6.44 GB/s`), CUDA 13.5, Driver 620.85.02. Desktop safety floors (`free VRAM >= 1,024 MiB`, `MemAvailable >= 4,096 MiB`) held across every experiment and qualification run.
+
+### Complete `KEEP` commit progression (`11bda58` → `4fe2722`)
+
+Every commit passed `cuobjdump --dump-resource-usage` (**0 spills / `STACK:0 LOCAL:0`** across all cubins), `cargo test --release --workspace` (ending at **194/194**), `bench_kernels` (**36/36 `ALL_KERNELS_PASSED`**), `compute-sanitizer` `memcheck`/`racecheck` (**0 errors / 0 hazards**), and interleaved `A -> B -> A` qualification with **100% bit-exact output SHA-256 parity** and `resubmits=0`.
+
+| Commit | Round | Key change | Verified measured delta | Verdict |
+|---|---|---|---|---|
+| `11bda58` | A17 | Zero-NVMe `prewarm_store` mirroring + sole-copy protection, ping-pong prefill wave overlap + batched `PROJECTION_CHUNKS=8`, fused Q39.24 `moe_w2_absvq8d16_batched_q39_bf16` (127 regs), `-171 MiB` scratch/snapshot alias | `u10_28k 2,087 → 2,969` (`+42.3%`), `reap_28k 3,754 → 4,167` (`+11.0%`) | KEEP |
+| `e4f06cd` | A18 | Native Blackwell PTX 9.2 `cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2`, 256-bit `LDG.E.256` `WideX`, fused `int8_attention_bf16`, zero-`CALL` `quantize_bf16_to_int8_g128`, `store_wide_bf16` + `.L2::256B` IMMA | `-28–35%` DSA / `-13–14%` GDP cold; `reap_28k → 4,242` | KEEP |
+| `ac5baf1` | A19 | SM120 `STSM.16.MT88` + `F2FP.RELU.BF16` + `HMUL2` in `finish_w1`, native `cvt.rn.bf16x2.e2m1x2` + `FHFMA.BF16`, pre-rounded FP16 decode/MTP `h` + `LDG.E.256`, 1040 B `__grid_constant__ DecodeRoutes` single-launch W1/W2 + 3-phase overlap, 100% resident MTP routing | `reap_stoch 93.46 → 97.53`, `reap_graphs 96.01 → 103.55` (peak `104.97`), `u10_greedy 53.47 → 55.79`, `u10_28k → 3,075` | KEEP |
+| `d4ecd69` | A20 | Eliminated 100% of dead MTP prefill/catch-up work (`606.7 → 0.42 ms`, `-99.9%`) and short-context (`<=2048`) DSA indexer work; direct stride-128 `dsa_indexer_k_append_128_fp8`; LDSM `dsa_indexer_scores` (`+28–35%`); fused 2D time-tiled `gdp_conv1d_silu_qkv` (`-62%`), `gdp_decay_beta`, 4-warp `gdp_gate_norm`; fused `wide_residual_write_{read,dual_read}_norm` (`-24%`, `-20.4%` decode launches) | `reap_28k 4,312 → 5,080` (`+17.6%`), `u10_28k 3,000 → 3,391` (`+13.1%`), `u75_87k 2,137 → 2,347` (`+9.7%`), decode dense `-53 ms` | KEEP |
+| `d7dd8ad` | A21 | Zero-extra-VRAM adaptive `G=32` host-backed prefill (triple-buffered full-duplex staging under live `5.0 GiB` host floor, identical `0.435 GiB` VRAM scratch), incremental NVMe completion wakeup fix (`store/src/lib.rs`), bit-exact fused FFN ReLU² epilogues (`dense_int8.cu`), upgraded opt-in CUDA graphs | `u75_87k 2,315 → 4,372` (**`+87.1%`**, `37.2 → 19.7 s`), `u10_28k 3,444 → 5,113` (`+48.5%`), `reap_28k 5,092 → 5,599` (`+10.0%`), `u75_stoch 42.57 → 46.09` (`+8.3%`), `u10_greedy 55.82 → 59.09` (`+5.9%`) | KEEP |
+| `68671eb` | A22 | Zero-VRAM `G=64` wide groups on unpruned packs (REAP capped at `G=32`), continuous asynchronous same-layer NVMe prefix prefetch (every 4 chunks, bitset dedup, 12-wave probation borrow), pre-packed W1 activations (`moe_pack_w1` 18 regs + `moe_w1_packed` 128 regs, killing `WARPSYNC`/`IDP.4A`/`REDUX` in `up_panel`) | `u75_87k 4,406 → 5,570` (**`+26.4%`**, `19.57 → 15.48 s`, `NVMe 67.9 → 39.7 GB`, **`nvme_wait 6,567 → 87 ms`**), `u10_28k 5,187 → 5,619` (`+8.3%`), `reap_28k → 5,677` (`+3.0%`) | KEEP |
+| `4fe2722` | A23 | Decode mirror-reclaiming RAM eviction (`record_decode` zeroes VRAM-hot EMA + bounded 128-slot `decode_victim`), 64-reg bulk/single router (`+440%` prefill / `+25%` dec), 80-row `dsa_mqa_top2048_split` (`ldmatrix.x4.trans`) + zero-SMEM `merge12` (`+29.3%` / `+57.1%`), `dsa_indexer_topk2048_medium` (`+11.7%`), fused `moe_rotate_pack_w1` (`24` regs, `+208%`), `moe_w1_packed` (`+3.3%`), `moe_w1_mxfp4_batched` `LDS.64` (`70.3 TF`, `+3.4%`), tiled HMMA `gdp_decay_beta_tiled` (`+60–95%` prefill), `0x1.8p23f` quantize (`F2I 8→0`), paired-scale interleaved-retire IMMA `g128` (`205.7 TOPS`), L2-streaming `int8_attention_bf16` (`+4.6%` decode) | **`u75_87k 5,550 → 5,786` (`+4.3%`, `14.90 s`)**, **`u10_28k 5,613 → 5,832` (`+4.0%`, `4.91 s`)**, **`reap_28k 5,549 → 5,916` (`+6.6%`, `4.86 s`)**, **`u75_stoch 48.85 → 54.27–55.57` (`+11.1–13.9%`, NVMe `20.7 → 17.4 GB`)**, **`u10_greedy 61.71 → 64.71–65.39` (`+4.9–6.0%`)**, **`reap_greedy 84.0 → 85.3–88.4` (`+3.3%`)**, **`reap_stoch 82.0 → 86.3` (`+5.2%`)**, **`reap_graphs 83.9 → 87.1` (`+3.9%`)** | KEEP |
+
+### Proven dead ends / rejected experiments in A20–A23 (`REVERT` / `REJECT`)
+
+| Round | Hypothesis tested | Measured outcome | Verdict |
+|---|---|---|---|
+| A20 | FP8 `QMMA.16832` DSA indexer; `match.any.sync` warp-aggregated TopK; evict-first TopK loads | `QMMA` fast (`511 → 231 µs`) but failed Top-2048 recall (`1,025,697/1,048,576`); `match.any` (`210 → 288 µs`) and evict-first (`189 → 269 µs`) slower on GB205 | REJECT |
+| A21 | Fused decode router gate+selector; `CUaccessPolicyWindow` L2 persistence; default-on CUDA graphs | Negative/mixed end-to-end decode; graphs kept opt-in (`--cuda-graphs`) | REJECT |
+| A22 | W2 3-signed IMMA (`im3`); W1/W2 6/8-tile (`u6/u8/pq6/pq8/d8*`) & async copies (`cp/dcp/pqa`); GDP WY (`g112/g96/gu4/gu2`); CDF aligned search (`C`); decode incremental W1 (`D`); `G>32` or packed W1 on REAP (`T`) | `im3` slower (`457 → 620 µs`) and failed exactness (`max_abs 3.1e-4`); 6/8-tile spilled `8–72 B`; async copies slower; `C` lost `-1.87%` `u75_stoch`; `D` noisy/regressed; `G>32` lost `-1.09%` and `T` lost `-2.30%` on REAP 28K | REJECT |
+| A23 | `HostGroup` parallel `rayon` first-touch + `PinnedBuf::from_vec` (`cuMemHostRegister`) | Coordinator A/B proved 2.5–3× worse `pcie_dma_wait` (`192 → 487–734 ms` on `u75_87k`) and a `1.4 s` `mmap_lock` tail stall on `u10_28k` (`5,959 → 4,598 tok/s`); reverted `staging.rs` to `cuMemHostAlloc` | REVERT |
+| Side | NemoChonk-Nano Flash-422B-style ragged dead-neuron compaction | Only `~1.8–2.2%` (`~0.5 GiB`) model-wide (`<1%` across `L21–L66`) and blocked by Siphon `H_256`-rotated `w2` without raw BF16 weights | REJECT |
+
+### Final Official Omarchy Local AI 6-gate SAFE proof (`4fe2722`, supersedes Milestone 8)
+
+Invocation: `RAM_GB=7.5 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omarchy-gates.sh` (run twice back-to-back on binary SHA-256 `3fe55cbb70c7b9b86a65fb4fbcc8aa32b145faa99c557cc38303b0ac2d211990`). Identical `launch_sha256` both passes: **`e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae`** (host pin `nemochonk-nano-siphon-5090-128k@75a4e1c71484`).
+
+| Metric | Pass 1 | Pass 2 |
+|---|---:|---:|
+| Run dir | `scripts/omarchy-runs/20261220T171722Z` | `scripts/omarchy-runs/20261220T171923Z` |
+| Gates `load/chat/reasoning/tools/context/speed` | all **True** | all **True** |
+| Launch SHA-256 | `e93b5d9081bd6a0dcef837221845bd1d9a74ef6fc8fe6afd7748f084dabcbdae` | identical |
+| Speed gate (`lab.py`, 30 s tokenizer) | **67.1 tok/s** (2,014 / 30.0 s; total 5,227 / 77.4 s = **67.5 tok/s**) | **60.6 tok/s** (1,820 / 30.0 s; total 6,998 / 102.5 s = **68.3 tok/s**) |
+| Prefill (`context` gate, 87,244 tok) | **5,629 tok/s** (`15.5 s`, exact `"58213"`) | **5,288 tok/s** (`16.5 s`, exact `"58213"`) |
+| VRAM `min_free` | **1,520 MiB** (peak `10,307 MiB`, `+496 MiB` above floor) | **1,520 MiB** (peak `10,307 MiB`, `+496 MiB` above floor) |
+| `MemAvailable` min | **10,453 MiB** (`before=18,257`, drop `7.62 GiB`) | **9,765 MiB** (`before=18,438`, drop `8.47 GiB`) |
+| `host_ram_gb_candidate` | **7.62 GiB** (`needs.host_ram_gb=10.0`) | **8.47 GiB** (`needs.host_ram_gb=10.0`) |
+| `watchdog_killed` / `floor_verdict` | `no` / **SAFE** | `no` / **SAFE** |
+| Recipe | **520 B** (`<= 1,024 B`), `log: sha256:85858edfe3b9437e` | **520 B** (`<= 1,024 B`), `log: sha256:d426de348381f630` |
