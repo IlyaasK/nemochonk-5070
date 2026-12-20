@@ -164,11 +164,13 @@ kernels! {
         bf16_gemv_bf16_kernel,
         bf16_gemm_narrow_f32_kernel,
         gdp_decay_beta_kernel,
+        gdp_decay_beta_tiled_kernel,
         bf16_gemm_f32_kernel,
         bf16_gemm_bf16_kernel,
     ],
     _ops: OPS_CUBIN => [
         router_select_from_logits_kernel,
+        router_select_bulk_kernel,
         zero_f32_kernel,
         add_f32_kernel,
         gdp_snapshot_restore_kernel,
@@ -199,7 +201,7 @@ kernels! {
         moe_w1_absvq4d256_batched_f32_kernel,
         moe_w1_mxfp4_batched_kernel,
         moe_w1_absvq4d256_batched_bf16_kernel,
-        moe_pack_w1_kernel,
+        moe_rotate_pack_w1_kernel,
         moe_w1_packed_kernel,
         moe_w1_absvq4d256_batched_bf16in_bf16_kernel,
         moe_w1_mxfp4_batched_bf16_kernel,
@@ -230,6 +232,9 @@ kernels! {
         dsa_topk_finish_kernel,
         dsa_indexer_topk2048_kernel,
         dsa_indexer_topk2048_batched_kernel,
+        dsa_indexer_topk2048_medium_kernel,
+        dsa_mqa_top2048_split_kernel,
+        dsa_mqa_merge12_kernel,
         dsa_mqa_attn_nvfp4_batched_split_kernel,
         dsa_mqa_attn_nvfp4_batched_merge_kernel,
         dsa_mqa_split_kernel,
@@ -554,6 +559,7 @@ impl Gpu {
         &self, x: u64, rows: usize, use_mma: bool, projections: &[(crate::weights::Int8Linear, u64)],
     ) -> EResult<()> {
         assert!((2..=4).contains(&projections.len()));
+        debug_assert!(use_mma || x & 31 == 0);
         let mut a = Args::new();
         a.p(x).i(rows as i32).i(use_mma as i32);
         let mut channels = 0;
@@ -716,7 +722,7 @@ impl Gpu {
         let mut a = Args::new();
         a.p(w).p(w_scale).p(x_q).p(x_scale).p(out)
             .i(m.try_into()?).i(n.try_into()?).i(k.try_into()?);
-        let wide = Self::wide_imma(m, n, k);
+        let wide = Self::wide_imma(m, n, k) && (out_f32 || x_scale % 8 == 0);
         let func = match (wide, out_f32) {
             (true, true) => self.k.int8_gemm_imma_g128_f32_wide_kernel,
             (true, false) => self.k.int8_gemm_imma_g128_bf16_wide_kernel,
@@ -820,13 +826,12 @@ impl Gpu {
             .i(m as i32)
             .i(layer)
             .f(routed_scale);
-        self.go(
-            self.k.router_select_from_logits_kernel,
-            (m as u32, 1, 1),
-            (32, 1, 1),
-            &self.compute,
-            &mut a,
-        )
+        let (kernel, warps) = if m >= 32 {
+            (self.k.router_select_bulk_kernel, 8)
+        } else {
+            (self.k.router_select_from_logits_kernel, 1)
+        };
+        self.go(kernel, (ceil_div(m, warps), 1, 1), (32 * warps as u32, 1, 1), &self.compute, &mut a)
     }
 
     pub fn zero_f32(&self, x: u64, n: usize) -> EResult<()> {
@@ -1157,10 +1162,19 @@ impl Gpu {
         )
     }
 
+    pub(crate) fn rotate_pack_w1(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
+        self.go(
+            self.k.moe_rotate_pack_w1_kernel, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(x).p(packed).i(rows as i32),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn pack_w1(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
         let mut a = Args::new();
         a.p(x).p(packed).i(rows as i32);
-        self.go(self.k.moe_pack_w1_kernel, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1), &self.compute, &mut a)
+        let reference = self.k._moe.function("moe_pack_w1_kernel")?;
+        self.go(reference, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1), &self.compute, &mut a)
     }
 
     pub(crate) fn w1_packed(
@@ -1425,8 +1439,14 @@ impl Gpu {
     pub(crate) fn gdp_decay_beta(
         &self, x: u64, gdp: &crate::weights::GdpWeights, decay: u64, beta: u64, rows: usize,
     ) -> EResult<()> {
+        // The 32x32 tile needs a full SM wave to amortize its reduction.
+        let (kernel, grid) = if rows > 15 * 32 {
+            (self.k.gdp_decay_beta_tiled_kernel, (3, ceil_div(rows, 32), 1))
+        } else {
+            (self.k.gdp_decay_beta_kernel, (12, ceil_div(rows, 16), 1))
+        };
         self.go(
-            self.k.gdp_decay_beta_kernel, (12, ceil_div(rows, 16), 1), (256, 1, 1), &self.compute,
+            kernel, grid, (256, 1, 1), &self.compute,
             Args::new().p(x).p(gdp.w_decay.w).p(gdp.w_beta.w).p(decay).p(beta).i(rows as i32),
         )
     }
@@ -1718,12 +1738,27 @@ impl Gpu {
         let mut a = Args::new();
         a.p(scores).i(stride as i32).i(pos0 as i32).i(queries as i32)
             .i(topk as i32).p(out_indices);
+        let (kernel, threads) = if queries >= 128 && stride <= 65536 {
+            (self.k.dsa_indexer_topk2048_medium_kernel, 512)
+        } else {
+            (self.k.dsa_indexer_topk2048_batched_kernel, 1024)
+        };
+        self.go(kernel, (queries as u32, 1, 1), (threads, 1, 1), &self.compute, &mut a)
+    }
+
+    /// Complete causal top-k rows from the engine selector, never padded.
+    /// Keep the same 12-way softmax tree as a 16-row prefill wave.
+    pub(crate) fn dsa_mqa_top2048(
+        &self, q: u64, k_q: u64, k_s: u64, v_q: u64, v_s: u64, topk: u64,
+        queries: usize, out: u64, partials: u64,
+    ) -> EResult<()> {
         self.go(
-            self.k.dsa_indexer_topk2048_batched_kernel,
-            (queries as u32, 1, 1),
-            (1024, 1, 1),
-            &self.compute,
-            &mut a,
+            self.k.dsa_mqa_top2048_split_kernel, (12, queries as u32, 1), (128, 1, 1),
+            &self.compute, Args::new().p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(topk).p(partials),
+        )?;
+        self.go(
+            self.k.dsa_mqa_merge12_kernel, (16, queries as u32, 1), (128, 1, 1),
+            &self.compute, Args::new().p(partials).p(out),
         )
     }
 
@@ -1744,8 +1779,10 @@ impl Gpu {
         out: u64,
         partials: u64,
     ) -> EResult<()> {
-        if !(1..=16).contains(&queries) || !(1..=48).contains(&splits)
-            || queries * splits > crate::scratch::DSA_BATCH * 12 || pos0 >= i32::MAX as usize / 32
+        let bulk = queries <= crate::scratch::MQA_BATCH && splits == 12;
+        if queries == 0 || !(1..=48).contains(&splits)
+            || (!bulk && (queries > crate::scratch::DSA_BATCH || queries * splits > 192))
+            || pos0 >= i32::MAX as usize / 32
             || (pos0 + queries > 2048 && indices == 0)
         {
             return Err("invalid DSA MQA batch".into());

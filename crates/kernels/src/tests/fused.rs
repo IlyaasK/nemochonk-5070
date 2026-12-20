@@ -311,6 +311,103 @@ fn decay_beta_and_gate_match_separate_launches() -> KResult<()> {
 }
 
 #[test]
+fn tiled_decay_beta_preserves_split_k_bits() -> KResult<()> {
+    let (_guard, k) = with_gpu();
+    let weights = k.upload(&rand_bf16_vec(214, 96 * 3072, 0.2))?;
+    for rows in [256, 273, 511, 512] {
+        let x = k.upload(&rand_bf16_vec(215, rows * 3072, 0.7))?;
+        let run = |name, nx, tile| -> KResult<Vec<u32>> {
+            let out = k.alloc_device(rows * 96 * 4)?;
+            k.raw_launch(
+                RawModule::Dense, name,
+                &[
+                    Ptr(x.ptr()), Ptr(weights.ptr()), Ptr(weights.ptr() + 24 * 3072 * 2),
+                    Ptr(out.ptr()), Ptr(out.ptr() + (rows * 24 * 4) as u64), I32(rows as i32),
+                ],
+                (nx, ceil_div(rows, tile), 1), (256, 1, 1),
+            )?;
+            k.sync_stream()?;
+            k.read(&out, rows * 96)
+        };
+        let expected = run("gdp_decay_beta_kernel", 12, 16)?;
+        assert!(expected == run("gdp_decay_beta_tiled_kernel", 3, 32)?, "M={rows}");
+    }
+    Ok(())
+}
+
+#[test]
+fn medium_topk_preserves_dense_rows_compaction_and_cutoff_order() -> KResult<()> {
+    let (_guard, k) = with_gpu();
+    let mut rng = Rng::new(812);
+    for (pos, stride) in [(2045, 2063), (8189, 8208), (65520, 65536)] {
+        let mut scores = vec![f32::MAX; 16 * stride];
+        for (i, row) in scores.chunks_exact_mut(stride).enumerate() {
+            for v in &mut row[..pos + i] {
+                *v = match i % 4 {
+                    0 => 0.,
+                    1 => rng.range(-10, 10) as f32,
+                    2 => rng.f32(),
+                    _ => if rng.u8() & 1 == 0 { 0. } else { -0. },
+                };
+            }
+        }
+        let expected = k.dsa_indexer_topk2048_batched(&scores, stride, pos, 16, 2048)?;
+        let x = k.upload(&scores)?;
+        let out = k.upload(&vec![-1i32; expected.len()])?;
+        k.raw_launch(
+            RawModule::Dsa, "dsa_indexer_topk2048_medium_kernel",
+            &[Ptr(x.ptr()), I32(stride as i32), I32(pos as i32), I32(16), I32(2048), Ptr(out.ptr())],
+            (16, 1, 1), (512, 1, 1),
+        )?;
+        k.sync_stream()?;
+        assert!(expected == k.read::<i32>(&out, expected.len())?, "position={pos}");
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_attention_reads_complete_gdp_weights() -> KResult<()> {
+    // One logical 54 MiB projection, backed by four disjoint matrices.
+    let (_guard, k) = with_gpu();
+    let mut rng = Rng::new(813);
+    let n = 18432;
+    let w: Vec<_> = (0..n * 3072).map(|_| rng.u8() as i8).collect();
+    let scales = rand_f32_vec(814, n, 0.02);
+    let wd = k.upload(&w)?;
+    let sw = k.upload(&scales)?;
+    for m in [1, 2, 3] {
+        let x = rand_bf16_vec(815, m * 3072, 0.25);
+        let xd = k.upload(&x)?;
+        let dst = k.alloc_device(m * n * 2)?;
+        let mut args = vec![Ptr(xd.ptr()), I32(m as i32), I32(0)];
+        let mut offset = 0usize;
+        for width in [3072, 9216, 4608, 1536] {
+            args.extend([
+                Ptr(wd.ptr() + (offset * 3072) as u64),
+                Ptr(sw.ptr() + (offset * 4) as u64),
+                Ptr(dst.ptr() + (offset * m * 2) as u64), I32(width as i32),
+            ]);
+            offset += width;
+        }
+        k.raw_launch(RawModule::Dense, "int8_attention_bf16_kernel",
+                     &args, (n as u32 / 8, 1, 1), (256, 1, 1))?;
+        k.sync_stream()?;
+        let got = k.read::<u16>(&dst, m * n)?;
+        let reference = k.int8_gemv_bf16(&w, &scales, &x, m, n, 3072)?;
+        let mut offset = 0;
+        for width in [3072, 9216, 4608, 1536] {
+            for row in 0..m {
+                let a = offset * m + row * width;
+                let b = row * n + offset;
+                assert!(got[a..a + width] == reference[b..b + width], "M={m} row={row} offset={offset}");
+            }
+            offset += width;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn indexer_causal_pairs_match_unaligned_tail() -> KResult<()> {
     let (_guard, k) = with_gpu();
     let rows = 49;

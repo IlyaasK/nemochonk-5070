@@ -290,7 +290,7 @@ impl<'a> ForwardCtx<'a> {
     fn attention_projections(
         &self, x: u64, rows: usize, projections: &[(Int8Linear, u64)],
     ) -> EResult<()> {
-        if (1..=4).contains(&rows) && x & 15 == 0
+        if (1..=4).contains(&rows) && x & 31 == 0
             && projections.iter().all(|(w, _)| {
                 w.k == DIM && w.n < 16384 && w.n % 16 == 0 && w.w & 15 == 0
             })
@@ -430,7 +430,6 @@ impl<'a> ForwardCtx<'a> {
         // Query previous block's DMA event; finalize waits only after current
         // NVMe reads have already been submitted.
         self.pins.release(self.store, false)?;
-        self.store.record_access(moe_idx, &ids_u32);
         let class = self.store.ledger().class_of_layer(moe_idx);
         let rec_len = self.store.header().layers[moe_idx].record_size as usize;
         let h_rot_base = self.p(lay.moe_h_rot);
@@ -546,6 +545,12 @@ impl<'a> ForwardCtx<'a> {
                     .into());
                 }
             }
+        }
+        if self.prof.stage() == crate::profiler::Stage::Decode {
+            let hot = &self.hot;
+            self.store.record_decode(moe_idx, &ids_u32, |e| hot.get(moe_idx, e).is_some());
+        } else {
+            self.store.record_access(moe_idx, &ids_u32);
         }
         routes.order[hot_end..ram_end].copy_from_slice(&ram_order);
         Ok(PendingMoe {
@@ -1018,20 +1023,31 @@ impl<'a> ForwardCtx<'a> {
                         scores_base, stride, base, qn, 2048, topk_base,
                     )?;
                 }
-                // Partials hold 192 query/split pairs, not a full score tile.
-                for i in (0..qn).step_by(DSA_BATCH) {
-                    let n = (qn - i).min(DSA_BATCH);
+                // Only combine whole waves: the last 1..4 rows may use a
+                // different softmax tree. Index lists live outside scores.
+                let bulk = self.scratch.mqa_batch();
+                let mut i = 0;
+                while i < qn {
+                    let full = (qn - i).min(bulk) / DSA_BATCH * DSA_BATCH;
+                    let n = if full > 0 { full } else { (qn - i).min(DSA_BATCH) };
                     let offset = ((q_off + i) * 4096 * 2) as u64;
+                    let q = self.p(lay.dsa_q) + offset;
+                    let out = self.p(lay.dsa_attn) + offset;
                     let idx = if base + i + n > 2048 {
                         topk_base + (i * 2048 * 4) as u64
                     } else { 0 };
-                    // Preserve the original final wave's softmax reduction.
-                    let wave_rows = skip % DSA_BATCH + n;
-                    self.gpu.dsa_mqa_attn_nvfp4_batched(
-                        self.p(lay.dsa_q) + offset, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx,
-                        base + i, n, if wave_rows <= 4 { 48 } else { 12 },
-                        self.p(lay.dsa_attn) + offset, self.p(lay.dsa_partials_b),
-                    )?;
+                    let partials = self.p(if n > DSA_BATCH { lay.dense_h } else { lay.dsa_partials_b });
+                    if n >= DSA_BATCH && base + i >= 2048 {
+                        self.gpu.dsa_mqa_top2048(
+                            q, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx, n, out, partials,
+                        )?;
+                    } else {
+                        let splits = if skip % DSA_BATCH + n <= 4 { 48 } else { 12 };
+                        self.gpu.dsa_mqa_attn_nvfp4_batched(
+                            q, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx, base + i, n, splits, out, partials,
+                        )?;
+                    }
+                    i += n;
                 }
                 q_off += qn;
             }

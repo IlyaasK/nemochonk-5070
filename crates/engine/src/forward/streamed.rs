@@ -127,10 +127,9 @@ impl ForwardCtx<'_> {
         let mut buckets = vec![Vec::<GroupEntry>::new(); 512];
         self.stats.max_group_chunks = self.stats.max_group_chunks.max(chunks.len());
 
-        // Wide groups compact the next W1 inputs behind the residual reader
-        // (at most 4 bytes per latent consumed at 8 bytes per latent).
-        // At the union boundary move them past Q39, into dead mixer/FFN
-        // storage. W1 outputs and optional saliency use the saved banks.
+        // Wide groups compact the BF16 down projection behind the residual
+        // reader. At the union boundary rotate and pack it past Q39 into
+        // dead mixer/FFN storage. W1 and saliency reuse the saved banks.
         let m = self.scratch.m_cap;
         let wide = rows > INLINE_CHUNKS * m;
         // Borrow up to twelve additional waves from existing probation
@@ -218,9 +217,9 @@ impl ForwardCtx<'_> {
                 }
                 let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
                 let mx = fmt == ExpertFormat::Mxfp4;
-                let down = if mx { input + (off * LATENT * 2) as u64 } else { self.p(lay.moe_z) };
+                let down = if mx || wide { input + (off * LATENT * 2) as u64 } else { self.p(lay.moe_z) };
                 self.group_linear(moe.down, self.p(lay.x_sc), down, n)?;
-                if !mx {
+                if !mx && !wide {
                     gpu.fwht_256_vec(down, input + (off * LATENT * 4) as u64, n, LATENT)?;
                 }
                 self.prefill_mixer(block, chunk, self.p(lay.x_attn))?;
@@ -238,7 +237,7 @@ impl ForwardCtx<'_> {
             let Some((_, moe, layer, fmt)) = next else { break };
             if wide {
                 if fmt == ExpertFormat::AbsVq4d256 {
-                    gpu.pack_w1(input, rot, rows)?;
+                    gpu.rotate_pack_w1(input, rot, rows)?;
                 } else {
                     gpu.d2d(rot, input, rows * LATENT * 2, &gpu.compute)?;
                 }

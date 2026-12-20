@@ -390,6 +390,30 @@ impl ExpertLedger {
         }
     }
 
+    /// Score demand on the RAM tier, not total router traffic. A VRAM
+    /// admission leaves a redundant copy that can be reclaimed at no I/O
+    /// cost. Never change residency here: the current batch still owns DMA.
+    pub(crate) fn record_decode(
+        &mut self, layer: usize, experts: &[u32], is_hot: impl Fn(usize) -> bool,
+    ) {
+        if self.probation[self.class_of_layer(layer)].is_empty() {
+            self.record_access_batch(layer, experts);
+            return;
+        }
+        let i = expert_eid(layer, 0);
+        let scores = &mut self.ema[i..i + NUM_EXPERTS];
+        // One decay per visit, independent of layer count and batch depth.
+        for s in scores.iter_mut() {
+            *s *= self.settings.hotness_decay;
+        }
+        for &e in experts {
+            let e = e as usize;
+            if let Some(s) = scores.get_mut(e) {
+                *s = if is_hot(e) { 0.0 } else { *s + 1.0 };
+            }
+        }
+    }
+
     pub fn record_prefetch_hint(&mut self, layer: usize, expert: usize) {
         let w = self.settings.prefetch_hint_weight;
         if w > 0.0 {
@@ -505,14 +529,47 @@ impl ExpertLedger {
     }
 
     pub(crate) fn alloc_stream_slot(&mut self, class: usize) -> Option<u32> {
-        if self.decoding {
-            return self.alloc_ram_slot(class, None);
-        }
         let n = self.scan_slots[class];
         if n == 0 || !self.ram_free[class].is_empty() {
             return self.alloc_ram_slot(class, None);
         }
+        if self.decoding {
+            return self.decode_victim(class);
+        }
         self.scan_victim(class, n, None)
+    }
+
+    /// Rotate over a bounded sample instead of scanning the entire slab
+    /// on every miss. If a window is all pinned or in flight, continue
+    /// until a valid victim is found or the whole slab has been visited.
+    fn decode_victim(&mut self, class: usize) -> Option<u32> {
+        const SAMPLE: usize = 128;
+        let owners = &self.ram_owner[class];
+        let mut i = self.hand[class] % owners.len();
+        let mut best = None;
+        for visited in 1..=owners.len() {
+            let s = i;
+            i += 1;
+            if i == owners.len() { i = 0; }
+            if let Some(eid) = owner_id(owners[s]) {
+                if !self.ram_pinned[class][s] && self.states[eid] == ExpertState::Ram(s as u32) {
+                    // On ties spend the probationary slot first. Keep the
+                    // decision deterministic regardless of CQE ordering.
+                    let protected = self.probation_index[class][s] == usize::MAX;
+                    let key = (self.ema[eid], protected, eid, s);
+                    if best.is_none_or(|old| key < old) {
+                        best = Some(key);
+                    }
+                }
+            }
+            if visited >= SAMPLE && best.is_some() { break; }
+        }
+        let (_, _, eid, s) = best?;
+        self.hand[class] = i;
+        self.states[eid] = ExpertState::NvmeOnly;
+        self.ram_owner[class][s] = NO_OWNER;
+        self.last_change[eid] = self.tick;
+        Some(s as u32)
     }
 
     /// The only allocator running before the final router fence. Exclude

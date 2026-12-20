@@ -47,14 +47,13 @@ extern "C" __global__ void moe_router_top10_kernel(
     __syncthreads();
     if (warp == 0) {
         uint32_t keys[16];
-        float sig[16];
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             int e = lane + 32 * j;
-            sig[j] = router_sigmoid(logits[e]);
-            keys[j] = router_key(sig[j] + (router_biases ? router_biases[e] : 0.f));
+            logits[e] = router_sigmoid(logits[e]);
+            keys[j] = router_key(logits[e] + (router_biases ? router_biases[e] : 0.f));
         }
-        router_top10(keys, sig, out_ids + m * TOPK, out_weights + m * TOPK,
+        router_top10(keys, logits, out_ids + m * TOPK, out_weights + m * TOPK,
                      hit_counters, layer, routed_scale);
     }
 }
@@ -1208,13 +1207,19 @@ struct PackedW1 {
 };
 static_assert(sizeof(PackedW1) <= 768 * sizeof(float));
 
-template<class Input>
+template<bool Rotate = false, class Input>
 __device__ __forceinline__ uint4 pack_w1_block(const Input* p, float2& scale) {
     float4 a, b;
     if constexpr (sizeof(Input) == 2) {
         uint4 v = *reinterpret_cast<const uint4*>(p);
         a = unpack_four(v.x, v.y);
         b = unpack_four(v.z, v.w);
+        if constexpr (Rotate) {
+            float r[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            warp_fwht_256(r, threadIdx.x % 32);
+            a = make_float4(r[0], r[1], r[2], r[3]);
+            b = make_float4(r[4], r[5], r[6], r[7]);
+        }
     } else {
         load_eight(p, a, b);
     }
@@ -1228,13 +1233,25 @@ __device__ __forceinline__ uint4 pack_w1_block(const Input* p, float2& scale) {
     return make_uint4(lo.x, hi.x, lo.y, hi.y);
 }
 
-extern "C" __global__ void moe_pack_w1_kernel(const float* x, PackedW1* packed, int rows) {
+template<class Input>
+__device__ __forceinline__ void pack_w1(const Input* x, PackedW1* packed, int rows) {
     int t = (blockIdx.x * 256 + threadIdx.x) / 32;
     if (t >= rows * 3) return;
     int lane = threadIdx.x % 32;
     float2 scale;
-    packed[t / 3].digits[t % 3][lane] = pack_w1_block(x + t * 256 + lane * 8, scale);
+    packed[t / 3].digits[t % 3][lane] =
+        pack_w1_block<sizeof(Input) == 2>(x + t * 256 + lane * 8, scale);
     if (lane == 0) packed[t / 3].scale[t % 3] = scale;
+}
+
+extern "C" __global__ void moe_pack_w1_kernel(const float* rotated, PackedW1* packed, int rows) {
+    pack_w1(rotated, packed, rows);
+}
+
+// Wide groups retain the BF16 down projection, not a full FP32 rotation.
+extern "C" __global__ void moe_rotate_pack_w1_kernel(
+    const uint16_t* x, PackedW1* packed, int rows) {
+    pack_w1(x, packed, rows);
 }
 
 template<int Tiles, class Input, class Output>
@@ -1245,11 +1262,16 @@ __device__ __forceinline__ void up_panel(
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 256 + warp * 16 + q;
     __shared__ float norm[32], correction[32];
-    // Stage each output index once, ahead of the K loop. Only the largest
-    // panel has two input indices per warp worth caching across all three K.
+    // Packed panels have room for both token indices in registers. Keep
+    // shared staging for the inline quantizer's higher register pressure.
+    constexpr bool Packed = std::is_same_v<Input, PackedW1>;
     __shared__ int dest[32], input_id[32];
     if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
-    if constexpr (Tiles == 4) {
+    int id0, id1;
+    if constexpr (Packed) {
+        id0 = ids[min(warp, count - 1)];
+        id1 = Tiles == 4 ? ids[min(warp + 16, count - 1)] : id0;
+    } else if constexpr (Tiles == 4) {
         if (threadIdx.x < 32) input_id[threadIdx.x] = ids[min(int(threadIdx.x), count - 1)];
         __syncthreads();
     }
@@ -1258,13 +1280,14 @@ __device__ __forceinline__ void up_panel(
     for (int c = 0; c < 3; ++c) {
         #pragma unroll
         for (int t = warp; t < Tiles * 8; t += 16) {
-            int id = Tiles == 4 ? input_id[t] : ids[min(t, count - 1)];
             float2 scale;
             uint4 digits;
-            if constexpr (std::is_same_v<Input, PackedW1>) {
+            if constexpr (Packed) {
+                int id = t < 16 ? id0 : id1;
                 scale = x[id].scale[c];
                 digits = x[id].digits[c][lane];
             } else {
+                int id = Tiles == 4 ? input_id[t] : ids[min(t, count - 1)];
                 digits = pack_w1_block(x + (size_t)id * 768 + c * 256 + lane * 8, scale);
             }
             if (lane == 0) {
@@ -1317,7 +1340,11 @@ __device__ __forceinline__ void up_panel(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int t = i * 8 + 2 * pair + j % 2;
-                float sum = float(high[i][j] * 512 + low[i][j] * 2) + correction[t];
+                // Multiplication by two commutes with INT32 -> FP32
+                // rounding here. Fold it into the packed path's FFMA.
+                float sum = Packed
+                    ? float(high[i][j] * 256 + low[i][j]) * 2.f + correction[t]
+                    : float(high[i][j] * 512 + low[i][j] * 2) + correction[t];
                 acc[i][j] = fmaf(sum, sc[j / 2] * norm[t], acc[i][j]);
             }
         }
@@ -1478,7 +1505,8 @@ __device__ __forceinline__ void mx_panel(
                 int t = i * 8 + q;
                 int j = (k * 8 + pair) ^ ((q & 1) * 4);
                 uint4 lo = stage[t][j], hi = stage[t][j ^ 4];
-                uint32_t sb = bs[t][2 * k] | (bs[t][2 * k + 1] << 8);
+                uint2 sv = reinterpret_cast<const uint2*>(bs[t])[k];
+                uint32_t sb = sv.x | (sv.y << 8);
                 mma_mxf4_dev(acc[i], a, lo.x, hi.x, as, sb);
                 mma_mxf4_dev(acc[i], a, lo.y, hi.y, as, sb - 0x0303);
                 mma_mxf4_dev(acc[i], a, lo.z, hi.z, as, sb - 0x0606);
@@ -1497,7 +1525,7 @@ __device__ __forceinline__ void mx_batch(
     int g = blockIdx.y;
     if (g >= groups || lengths[g] <= blockIdx.z * 64) return;
     __shared__ uint4 stage[64][32];
-    __shared__ uint32_t bs[64][8];
+    __shared__ __align__(8) uint32_t bs[64][8];
     const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
     for (int t = blockIdx.z * 64; t < lengths[g]; t += gridDim.z * 64) {
         int off = offsets[g] + t, count = min(64, lengths[g] - t);

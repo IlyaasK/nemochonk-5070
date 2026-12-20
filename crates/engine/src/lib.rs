@@ -2842,6 +2842,116 @@ mod tests {
     }
 
     #[test]
+    fn bulk_router_matches_single_warps_in_mapped_memory() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let m = 79;
+        let logits = upload(&(0..m * 512).map(|i| {
+            if i / 512 == 0 { -1000. } else { (i % 37) as f32 * 0.25 - 6.5 }
+        }).collect::<Vec<_>>())?;
+        let bias = upload(&(0..512).map(|i| -((i % 7) as f32) / 8.).collect::<Vec<_>>())?;
+        let masks = upload(&[0x3faaa555u32; 16])?;
+        let run = |bulk: bool| -> EResult<(Vec<u8>, Vec<u8>)> {
+            let out = cuda::PinnedBuf::alloc(m * 80)?;
+            let ptr = out.device_mapped_ptr().unwrap().ptr;
+            let counts = upload(&[0u32; 512])?;
+            let batch = if bulk { m } else { 1 };
+            for row in (0..m).step_by(batch) {
+                let ids = ptr + (row * 40) as u64;
+                gpu.router_select_from_logits(
+                    logits.ptr() + (row * 512 * 4) as u64, bias.ptr(), masks.ptr(),
+                    ids, ids + (m * 40) as u64, counts.ptr(), batch, 0, 3.16,
+                )?;
+            }
+            gpu.compute.synchronize()?;
+            let mut hits = vec![0; counts.len()];
+            counts.copy_to_host(&mut hits)?;
+            Ok((out.as_slice().to_vec(), hits))
+        };
+        assert!(run(true)? == run(false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_mqa_matches_causal_waves_bitwise() -> EResult<()> {
+        use nemochonk_model::codebooks::{f32_to_bf16_bits, f32_to_f16_bits};
+        use crate::scratch::{DSA_BATCH, MQA_BATCH};
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let m = MQA_BATCH;
+        let scratch = Scratch::alloc(512, 4096, 1)?;
+        let lay = scratch.layout;
+        assert_eq!(scratch.mqa_batch(), m);
+        assert!(m * 16 * 12 * 260 * 4 <= lay.indexer_bytes);
+        let q = upload(&(0..m * 4096).map(|j| {
+            f32_to_bf16_bits(((j * 811 % 997) as f32 - 498.) / 450.)
+        }).collect::<Vec<_>>())?;
+        let kv = upload(&(0..4096 * 128 * 2).map(|j| ((j * 31 + j / 7) % 256) as u8).collect::<Vec<_>>())?;
+        let scales = upload(&(0..4096 * 16 * 2).map(|j| {
+            f32_to_f16_bits(0.1 + (j % 19) as f32 * 0.01)
+        }).collect::<Vec<_>>())?;
+        let (kq, vq) = (kv.ptr(), kv.ptr() + 4096 * 128);
+        let (ks, vs) = (scales.ptr(), scales.ptr() + 4096 * 16 * 2);
+        let partials = scratch.p(lay.dense_h);
+        let out = scratch.p(lay.dsa_attn);
+        for pos in [0, 2019, 2048, 4000] {
+            let ids = upload(&(0..m * 2048).map(|i| {
+                let t = pos + i / 2048;
+                if t < 2048 { -1 } else { (t - i % 2048 * t / 2048) as i32 }
+            }).collect::<Vec<_>>())?;
+            let run = |bulk: bool| -> EResult<Vec<u8>> {
+                if bulk && pos >= 2048 {
+                    gpu.dsa_mqa_top2048(q.ptr(), kq, ks, vq, vs, ids.ptr(), m, out, partials)?;
+                } else {
+                    let n = if bulk { m } else { DSA_BATCH };
+                    for i in (0..m).step_by(n) {
+                        let off = (i * 4096 * 2) as u64;
+                        gpu.dsa_mqa_attn_nvfp4_batched(
+                            q.ptr() + off, kq, ks, vq, vs, ids.ptr() + off,
+                            pos + i, n, 12, out + off, partials,
+                        )?;
+                    }
+                }
+                let mut bytes = vec![0; m * 4096 * 2];
+                gpu.d2h(&mut bytes, out, &gpu.compute)?;
+                gpu.compute.synchronize()?;
+                Ok(bytes)
+            };
+            let reference = run(false)?;
+            assert!(reference.iter().any(|&v| v != 0));
+            gpu.zero_f32(out, reference.len() / 4)?;
+            assert!(run(true)? == reference, "position={pos}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_pack_w1_matches_fp32_rotation_and_quantization() -> EResult<()> {
+        use nemochonk_model::codebooks::f32_to_bf16_bits;
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let rows = 131;
+        let x = upload(&(0..rows * 768).map(|i| {
+            if i < 256 { 0 } else { f32_to_bf16_bits(((i * 371 % 503) as f32 - 251.) / 256.) }
+        }).collect::<Vec<_>>())?;
+        let rot = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
+        // Initialize the 8 padding bytes at the end of each PackedW1.
+        let a = upload(&vec![0u8; rows * 1568])?;
+        let b = upload(&vec![0u8; rows * 1568])?;
+        gpu.fwht_256_vec(x.ptr(), rot.ptr(), rows, 768)?;
+        gpu.pack_w1(rot.ptr(), a.ptr(), rows)?;
+        gpu.rotate_pack_w1(x.ptr(), b.ptr(), rows)?;
+        gpu.compute.synchronize()?;
+        let mut reference = vec![0; a.len()];
+        let mut got = vec![0; b.len()];
+        a.copy_to_host(&mut reference)?;
+        b.copy_to_host(&mut got)?;
+        assert!(reference.iter().any(|&v| v != 0));
+        assert!(got == reference);
+        Ok(())
+    }
+
+    #[test]
     fn ffn_relu2_matches_separate_bf16_rounding() -> EResult<()> {
         use crate::weights::Int8Linear;
         use nemochonk_model::codebooks::f32_to_bf16_bits;

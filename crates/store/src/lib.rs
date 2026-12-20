@@ -713,6 +713,12 @@ impl ExpertStore {
         self.ledger.record_access_batch(layer, experts);
     }
 
+    pub fn record_decode(
+        &mut self, layer: usize, experts: &[u32], is_hot: impl Fn(usize) -> bool,
+    ) {
+        self.ledger.record_decode(layer, experts, is_hot);
+    }
+
     pub fn seed_ema(&mut self, layer: usize, expert: usize, score: f32) {
         self.ledger.seed_ema(layer, expert, score);
     }
@@ -2019,6 +2025,39 @@ mod tests {
             assert!(ledger.unpin_ram_slot(0, new));
             assert_eq!(fetch(&mut ledger, 3), old);
         }
+    }
+
+    #[test]
+    fn decode_reclaims_mirrors_and_skips_pinned_windows() {
+        let mut l = ExpertLedger::new(
+            [0; NUM_LAYERS], [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+            [257, 0], [0; 2], LedgerSettings::default(),
+        );
+        l.reserve_streaming(0, &[]);
+        for e in 0..257 {
+            let s = l.alloc_stream_slot(0).unwrap();
+            assert!(l.begin_nvme_read(0, e, s));
+            assert!(l.complete_nvme_read(0, e, s));
+            l.seed_ema(0, e, 1.0);
+        }
+        l.set_decoding(true);
+        l.record_decode(0, &[7, 7, 8, 8, 9], |e| e == 8);
+        let decay = LedgerSettings::default().hotness_decay;
+        assert_eq!(l.ema_score(0, 7), decay + 2.);
+        assert_eq!(l.ema_score(0, 8), 0.);
+        assert_eq!(l.ema_score(0, 9), decay + 1.);
+        assert_eq!(l.ema_score(0, 10), decay);
+        let s = l.alloc_stream_slot(0).unwrap();
+        assert_eq!(l.state(0, 8), ExpertState::NvmeOnly);
+        assert!(l.begin_nvme_read(0, 300, s)); // in flight
+        for i in 0..257 {
+            if i != s { assert!(l.pin_ram_slot(0, i)); }
+        }
+        assert_eq!(l.alloc_stream_slot(0), None);
+        let ExpertState::Ram(slot) = l.state(0, 7) else { panic!() };
+        assert!(l.unpin_ram_slot(0, slot));
+        assert_eq!(l.alloc_stream_slot(0), Some(slot));
+        assert!(l.complete_nvme_read(0, 300, s));
     }
 
     #[test]

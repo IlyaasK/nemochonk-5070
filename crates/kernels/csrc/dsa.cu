@@ -398,18 +398,18 @@ extern "C" __global__ void dsa_topk_hist_kernel(
     dst[blockIdx.x * 256 + tid] = hist[tid];
 }
 
-template<int Threads, bool Split = false>
+template<int Threads, bool Split = false, int Items = 16>
 __device__ __forceinline__ void select_topk(
     const float* __restrict__ scores,
     int n_keys, int topk, int32_t* __restrict__ out_indices) {
     if (n_keys <= topk || topk <= 0) return;
-    constexpr int Items = 16, Warps = Threads / 32, Bins = 2048 / Threads;
+    constexpr int Warps = Threads / 32, Bins = 2048 / Threads;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ int hist[2048];
     __shared__ int totals[Warps], ties[Warps];
     __shared__ uint32_t chosen;
     __shared__ int residual, population;
-    constexpr int Capacity = Threads == 1024 ? 3968 : 1;
+    constexpr int Capacity = Threads >= 512 ? 3968 : 1;
     __shared__ int2 candidates[Capacity];
     bool compact = false;
     uint32_t prefix = 0, mask = 0;
@@ -498,7 +498,7 @@ __device__ __forceinline__ void select_topk(
         // compaction keeps ties in index order. Broad bins (e.g. all equal)
         // continue through the full radix path without a capacity assumption.
         int keep = topk - rank + population;
-        if (Threads == 1024 && shift == 21 && n_keys >= 8192 && keep <= Capacity) {
+        if (Threads >= 512 && shift == 21 && n_keys >= 8192 && keep <= Capacity) {
             constexpr int Chunk = 16;
             int offset = 0;
             for (int start = 0; start < n_keys; start += Threads * Chunk) {
@@ -604,6 +604,17 @@ extern "C" __global__ __launch_bounds__(1024) void dsa_indexer_topk2048_batched_
     if (t >= queries || pos0 + t < topk) return;
     select_topk<1024>(scores_base + (size_t)t * stride, pos0 + t + 1, topk,
                       out_indices_base + (size_t)t * topk);
+}
+
+// Medium prefixes: two rows can reside on an SM. One float4 per lane
+// avoids a long scalar tail; the same stable radix selection resolves ties.
+extern "C" __global__ __launch_bounds__(512, 2) void dsa_indexer_topk2048_medium_kernel(
+    const float* __restrict__ scores_base, int stride, int pos0, int queries,
+    int topk, int32_t* __restrict__ out_indices_base) {
+    int t = blockIdx.x;
+    if (t >= queries || pos0 + t < topk) return;
+    select_topk<512, false, 4>(scores_base + (size_t)t * stride, pos0 + t + 1, topk,
+                                out_indices_base + (size_t)t * topk);
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +772,9 @@ __device__ __forceinline__ uint4 decode_block(uint32_t packed, uint16_t scale) {
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
+// Full is the engine's complete causal top-2048 with twelve splits.
+// The generic path also accepts short rows and -1 padding.
+template<bool Full = false>
 __device__ __forceinline__ void split_attention(
     const uint16_t* q, const uint8_t* k_q, const uint16_t* k_s,
     const uint8_t* v_q, const uint16_t* v_s, const int32_t* indices,
@@ -771,7 +785,7 @@ __device__ __forceinline__ void split_attention(
     partials += blockIdx.y * 16 * gridDim.x * PartialStride;
     // Very short dense prefixes need full precision: a single value may
     // account for the entire output. Divide keys directly among splits.
-    if (count <= 128) {
+    if (!Full && count <= 128) {
         for (int h = warp; h < 16; h += 4) {
             float query[8];
             load_query(q + h*256 + lane*8, query);
@@ -807,31 +821,70 @@ __device__ __forceinline__ void split_attention(
     }
     float4 acc[8] = {};
     float maximum[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {};
-    int step = gridDim.x * 16;
-    int positions = 0;
+    int step = Full ? 12 * 16 : gridDim.x * 16;
+    int positions = 0, first = 0, last = 0;
+    uint32_t kq[4], vq[4];
+    uint16_t ks[4], vs[4];
+    // A warp supplies four cache rows per iteration. Distribute up to
+    // eleven iterations of indices over lanes and prefetch one tile ahead.
+    auto issue = [&](int it) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int pos = __shfl_sync(0xffffffffu, it < 8 ? first : last, (it % 8) * 4 + i);
+            int d = pos * 32 + lane;
+            kq[i] = reinterpret_cast<const uint32_t*>(k_q)[d];
+            vq[i] = reinterpret_cast<const uint32_t*>(v_q)[d];
+            ks[i] = k_s[d / 2];
+            vs[i] = v_s[d / 2];
+        }
+    };
+    if constexpr (Full) {
+        int addr = blockIdx.x * 16 + r * step + warp + p * 4;
+        first = indices[addr];
+        last = indices[min(addr + 8 * step, 2047)];
+        issue(0);
+    }
     for (int base = blockIdx.x*16, it = 0; base < count; base += step, ++it) {
-        if (!(it & 7)) {
+        if (!Full && !(it & 7)) {
             int j = base + (lane/4)*step + warp + (lane%4)*4;
             positions = j < count ? (indices ? indices[j] : j) : -1;
         }
-        // Each warp stages four cache rows for the entire CTA.
         __syncthreads();
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            int pos = __shfl_sync(0xffffffffu, positions, (it%8)*4+i);
-            int d = max(pos, 0)*32 + lane, t = warp + i*4;
-            if (!lane) valid[t] = pos >= 0;
-            keys[t][lane] = decode_block(reinterpret_cast<const uint32_t*>(k_q)[d], k_s[d/2]);
-            values[t][lane] = decode_block(reinterpret_cast<const uint32_t*>(v_q)[d], v_s[d/2]);
+            int t = warp + i*4;
+            if constexpr (Full) {
+                keys[t][lane] = decode_block(kq[i], ks[i]);
+                values[t][lane] = decode_block(vq[i], vs[i]);
+            } else {
+                int pos = __shfl_sync(0xffffffffu, positions, (it%8)*4+i);
+                int d = max(pos, 0)*32 + lane;
+                if (!lane) valid[t] = pos >= 0;
+                keys[t][lane] = decode_block(reinterpret_cast<const uint32_t*>(k_q)[d], k_s[d/2]);
+                values[t][lane] = decode_block(reinterpret_cast<const uint32_t*>(v_q)[d], v_s[d/2]);
+            }
         }
+        if (Full && base + step < count) issue(it + 1);
         __syncthreads();
         float4 dot[2] = {};
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                auto k = reinterpret_cast<const uint32_t*>(&keys[r+j*8][warp*8+i*2]);
-                mma16(dot[j], query[i], make_uint2(k[p], k[p+4]));
+            if constexpr (Full) {
+                // The four groups of eight addresses describe two
+                // adjacent K fragments for each of the two score tiles.
+                int row = (lane & 7) + (lane / 16) * 8;
+                unsigned addr = __cvta_generic_to_shared(&keys[row][warp*8 + 2*i + (lane/8)%2]);
+                uint4 k;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(k.x), "=r"(k.y), "=r"(k.z), "=r"(k.w) : "r"(addr) : "memory");
+                mma16(dot[0], query[i], make_uint2(k.x, k.y));
+                mma16(dot[1], query[i], make_uint2(k.z, k.w));
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    auto k = reinterpret_cast<const uint32_t*>(&keys[r+j*8][warp*8+i*2]);
+                    mma16(dot[j], query[i], make_uint2(k[p], k[p+4]));
+                }
             }
         }
         logits[warp][0][lane] = dot[0];
@@ -846,10 +899,11 @@ __device__ __forceinline__ void split_attention(
                 float4 a = logits[w][j][lane];
                 s.x += a.x; s.y += a.y; s.z += a.z; s.w += a.w;
             }
-            scores[0][2*j]   = valid[j*8+2*p]   ? s.x*0.0625f : -INFINITY;
-            scores[0][2*j+1] = valid[j*8+2*p+1] ? s.y*0.0625f : -INFINITY;
-            scores[1][2*j]   = valid[j*8+2*p]   ? s.z*0.0625f : -INFINITY;
-            scores[1][2*j+1] = valid[j*8+2*p+1] ? s.w*0.0625f : -INFINITY;
+            bool lo = Full || valid[j*8+2*p], hi = Full || valid[j*8+2*p+1];
+            scores[0][2*j]   = lo ? s.x*0.0625f : -INFINITY;
+            scores[0][2*j+1] = hi ? s.y*0.0625f : -INFINITY;
+            scores[1][2*j]   = lo ? s.z*0.0625f : -INFINITY;
+            scores[1][2*j+1] = hi ? s.w*0.0625f : -INFINITY;
         }
         float alpha[2];
         #pragma unroll
@@ -874,15 +928,25 @@ __device__ __forceinline__ void split_attention(
                                 pack_bf16(scores[1][0], scores[1][1]),
                                 pack_bf16(scores[0][2], scores[0][3]),
                                 pack_bf16(scores[1][2], scores[1][3]));
+        constexpr int Group = Full ? 2 : 1;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            uint2 v;
-            unsigned addr = __cvta_generic_to_shared(&values[lane%16][warp*8+j]);
-            asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-                : "=r"(v.x), "=r"(v.y) : "r"(addr) : "memory");
-            acc[j].x *= alpha[0]; acc[j].y *= alpha[0];
-            acc[j].z *= alpha[1]; acc[j].w *= alpha[1];
-            mma16(acc[j], prob, v);
+        for (int j = 0; j < 8; j += Group) {
+            uint4 v;
+            unsigned addr = __cvta_generic_to_shared(&values[lane%16][warp*8+j+(Full ? lane/16 : 0)]);
+            if constexpr (Full) {
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
+            } else {
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                    : "=r"(v.x), "=r"(v.y) : "r"(addr) : "memory");
+            }
+            #pragma unroll
+            for (int u = 0; u < Group; ++u) {
+                auto& a = acc[j + u];
+                a.x *= alpha[0]; a.y *= alpha[0];
+                a.z *= alpha[1]; a.w *= alpha[1];
+                mma16(a, prob, u ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y));
+            }
         }
     }
     #pragma unroll
@@ -914,6 +978,34 @@ extern "C" __global__ void dsa_mqa_attn_nvfp4_batched_split_kernel(
     int n = pos0 + blockIdx.y + 1;
     const int32_t* indices = n > 2048 ? topk_base + blockIdx.y * 2048 : nullptr;
     split_attention(q, k_q, k_s, v_q, v_s, indices, min(n, 2048), partials);
+}
+
+// Only for full rows produced by the causal selector (no padding).
+extern "C" __global__ void dsa_mqa_top2048_split_kernel(
+    const uint16_t* q, const uint8_t* k_q, const uint16_t* k_s,
+    const uint8_t* v_q, const uint16_t* v_s, const int32_t* topk, float* partials) {
+    split_attention<true>(q, k_q, k_s, v_q, v_s, topk + blockIdx.y * 2048, 2048, partials);
+}
+
+// One warp reduction per 64 channels and one ordered FMA per split.
+// Grouping the adjacent channels does not reassociate either sum.
+extern "C" __global__ void dsa_mqa_merge12_kernel(const float* partials, uint16_t* out) {
+    int head = blockIdx.y * 16 + blockIdx.x, lane = threadIdx.x % 32;
+    const float* src = partials + head * 12 * PartialStride;
+    auto stats = reinterpret_cast<const float2*>(src + 12 * 256);
+    float2 ml = lane < 12 ? stats[lane] : make_float2(-INFINITY, 0.f);
+    float weight = expf(ml.x - warp_max_all(ml.x));
+    float sum = warp_sum_all(ml.y * weight);
+    float2 num = {};
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) {
+        float w = __shfl_sync(0xffffffffu, weight, i);
+        float2 v = reinterpret_cast<const float2*>(src + i * 256)[threadIdx.x];
+        num.x = fmaf(w, v.x, num.x);
+        num.y = fmaf(w, v.y, num.y);
+    }
+    reinterpret_cast<uint32_t*>(out + head * 256)[threadIdx.x] =
+        sum > 0 ? pack_bf16(num.x / sum, num.y / sum) : 0;
 }
 
 // Rescale both numerator and denominator to the same global maximum.

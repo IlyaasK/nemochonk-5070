@@ -135,39 +135,37 @@ __device__ __forceinline__ uint32_t router_key(float score) {
     return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
 }
 
+// sig is a warp-private shared row indexed by expert. Gather the winning
+// sigmoid once per rank lane, then normalize in the original rank order.
 __device__ __forceinline__ void router_top10(
-    uint32_t keys[16], const float sig[16], int32_t* ids, float* weights,
+    uint32_t keys[16], const float* sig, int32_t* ids, float* weights,
     uint32_t* hits, int layer, float scale) {
     constexpr unsigned all = 0xffffffffu;
     int lane = threadIdx.x & 31;
     int id = 0;
-    float weight = 0, sum = 0;
+    __syncwarp();
     #pragma unroll
     for (int rank = 0; rank < 10; ++rank) {
         unsigned best = 0;
         #pragma unroll
         for (int j = 0; j < 16; ++j) best = max(best, keys[j]);
         best = __reduce_max_sync(all, best);
-        unsigned tie = 0;
-        float value = 0;
+        // Four independent chains. Descending j leaves the lowest ID
+        // in each chain, and the inverted ID wins the unsigned max.
+        unsigned tie[4] = {};
         #pragma unroll
-        for (int j = 15; j >= 0; --j) {
-            if (keys[j] == best) {
-                tie = 65535u - (lane + 32 * j);
-                value = sig[j];
-            }
-        }
-        int winner = 65535u - __reduce_max_sync(all, tie);
-        value = __shfl_sync(all, value, winner & 31);
+        for (int j = 15; j >= 0; --j)
+            if (keys[j] == best) tie[j % 4] = 65535u - (lane + 32 * j);
+        unsigned local = max(max(tie[0], tie[1]), max(tie[2], tie[3]));
+        int winner = 65535u - __reduce_max_sync(all, local);
         #pragma unroll
         for (int j = 0; j < 16; ++j)
             if (winner == lane + j * 32) keys[j] = 0;
-        if (lane == rank) {
-            id = winner;
-            weight = value;
-        }
-        sum += value;
+        if (lane == rank) id = winner;
     }
+    float weight = sig[id], sum = 0;
+    #pragma unroll
+    for (int rank = 0; rank < 10; ++rank) sum += __shfl_sync(all, weight, rank);
     if (lane < 10) {
         ids[lane] = id;
         weights[lane] = sum != 0 ? __fdividef(scale * weight, sum) : 0;

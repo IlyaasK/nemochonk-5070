@@ -897,6 +897,23 @@ fn dense_quantize_bf16_to_int8_g128_bits() {
 }
 
 #[test]
+fn dense_quantize_keeps_half_warp_peaks_and_signed_ties_independent() {
+    let (_guard, gpu) = with_gpu();
+    // Put the peak in each possible lane, adjacent to a group with a
+    // different exponent. End with just the low half of the last warp.
+    let mut x = Vec::new();
+    for g in 0..33 {
+        let scale = if g % 2 == 0 { 0.125 } else { 64.0 };
+        for j in 0..128 {
+            let mag = if j == (g / 2 % 16) * 8 + g % 8 { 127.0 } else { j as f32 - 63.5 };
+            x.push(f32_to_bf16_bits(scale * mag));
+        }
+    }
+    let actual = gpu.quantize_bf16_to_int8_g128(&x, 11, 384).unwrap();
+    assert_eq!(actual, ref_quantize_g128(&x));
+}
+
+#[test]
 fn dense_quantize_bf16_to_int8_g128_peak_sweep() {
     let (_guard, gpu) = with_gpu();
     // Every finite magnitude as the group peak, including the transition
@@ -970,6 +987,13 @@ fn dense_imma_g128_tiles() {
         (128, 128, 768),
         (448, 896, 512), // 49 wide CTAs, two complete rotations.
     ]);
+}
+
+#[test]
+fn dense_imma_wide_paired_scales_preserve_fp32_group_order() {
+    // A non-power-of-two number of two-stage rotations and a full row
+    // stride of 24 distinct scales. Check the final BF16 bits, not an L2 norm.
+    check_imma_tiles([(512, 896, 768), (128, 3200, 3072)]);
 }
 
 #[test]
@@ -1146,6 +1170,29 @@ fn dense_bf16_kernels_match_cpu_and_real_gate() {
 // ---------------------------------------------------------------------------
 // Tests: MoE router / fwht / real expert weights
 // ---------------------------------------------------------------------------
+
+#[test]
+fn moe_router_top10_resolves_ties_across_lanes_and_chains() {
+    let (_guard, gpu) = with_gpu();
+    let mut biases = vec![0.0; 512];
+    // More than ten equal winners, including j=0,4,8,12 in lane 0.
+    let tied = [0, 1, 31, 32, 64, 96, 128, 160, 192, 224, 256, 384, 511];
+    for &e in &tied {
+        biases[e] = 1.0;
+    }
+    let (ids, weights, hits) = gpu.moe_router_top10(
+        &vec![0; 512 * 3072], &biases, &vec![0; 3 * 3072], 3, 5, 5.0,
+    ).unwrap();
+    let mut expected = vec![0; 28 * 512];
+    for (rank, &id) in tied[..10].iter().enumerate() {
+        for row in 0..3 {
+            assert_eq!(ids[10 * row + rank] as usize, id);
+            assert_eq!(weights[10 * row + rank].to_bits(), 0.5f32.to_bits());
+        }
+        expected[5 * 512 + id] = 3;
+    }
+    assert_eq!(hits, expected);
+}
 
 #[test]
 fn moe_router_top10_matches_cpu() {

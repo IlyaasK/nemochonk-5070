@@ -200,7 +200,7 @@ __device__ __forceinline__ bool aligned16(const void* a, const void* b) {
 // One 16x8 MMA tile per CTA, with eight disjoint K slices. No global partial
 // buffer or atomics. Put the longer output axis on the m16 operand: tokens
 // for BF16 gate/decay and channels for four-token INT8 decode.
-template <bool Relu2 = false, class A, class Out>
+template <bool Relu2 = false, bool Attention = false, class A, class Out>
 __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
                                            const float* scales, Out* out, int M, int N,
                                            int block = blockIdx.x) {
@@ -215,12 +215,20 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
     const A* a1 = a + (size_t)min(row + 8, rows - 1) * K + pair * 8;
     b += (size_t)min(col, cols - 1) * K + pair * 8;
     float acc[4] = {};
-    #pragma unroll (quant ? 2 : 3)
+    #pragma unroll (quant && !Attention ? 2 : 3)
     for (int k = warp * 32; k < K; k += 8 * 32) {
         uint4 v = *reinterpret_cast<const uint4*>(b + k);
         if constexpr (quant) {
-            uint2 u = *reinterpret_cast<const uint2*>(a0 + k);
-            uint2 w = *reinterpret_cast<const uint2*>(a1 + k);
+            uint2 u, w;
+            if constexpr (Attention) {
+                asm("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+                    : "=r"(u.x), "=r"(u.y) : "l"(a0 + k));
+                asm("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+                    : "=r"(w.x), "=r"(w.y) : "l"(a1 + k));
+            } else {
+                u = *reinterpret_cast<const uint2*>(a0 + k);
+                w = *reinterpret_cast<const uint2*>(a1 + k);
+            }
             mma_bf16(acc, int8_pair<0>(u.x), int8_pair<0>(w.x),
                      int8_pair<2>(u.x), int8_pair<2>(w.x), v.x, v.y);
             mma_bf16(acc, int8_pair<0>(u.y), int8_pair<0>(w.y),
@@ -260,6 +268,17 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
     }
 }
 
+template<bool Stream>
+__device__ __forceinline__ void attention_gemv(
+    const int8_t* w, const float* scale, const uint16_t* x, uint16_t* out, int M, int N, int block) {
+    if (M == 1)
+        gemv_rows<1, Stream, true>(w, scale, x, out, M, N, 3072, nullptr, block);
+    else if (M == 2)
+        gemv_rows<2, Stream, true>(w, scale, x, out, M, N, 3072, nullptr, block);
+    else
+        gemv_rows<3, Stream, true>(w, scale, x, out, M, N, 3072, nullptr, block);
+}
+
 // The GDP and DSA projections share x and K. Each block owns a complete
 // channel tile of one projection, with the original per-token output stride.
 extern "C" __global__ void __launch_bounds__(256, 4)
@@ -282,13 +301,12 @@ int8_attention_bf16_kernel(
         w = wk; scale = sk; out = k; N = nk;
     }
     if (use_mma) {
-        narrow_mma(w, x, scale, out, M, N, first / 16);
-    } else if (M == 1) {
-        gemv_rows<1>(w, scale, x, out, M, N, 3072, nullptr, first / 8);
-    } else if (M == 2) {
-        gemv_rows<2>(w, scale, x, out, M, N, 3072, nullptr, first / 8);
+        narrow_mma<false, true>(w, x, scale, out, M, N, first / 16);
+    } else if (gridDim.x * 8 * 3072 > (48 << 20)) {
+        // GDP's four projections exceed L2. Stream the weights but keep x.
+        attention_gemv<true>(w, scale, x, out, M, N, first / 8);
     } else {
-        gemv_rows<3>(w, scale, x, out, M, N, 3072, nullptr, first / 8);
+        attention_gemv<false>(w, scale, x, out, M, N, first / 8);
     }
 }
 
@@ -732,6 +750,65 @@ extern "C" __global__ void gdp_decay_beta_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Prefill: each CTA reuses two 16-row X tiles across four 8-channel
+// projections. The first CTA straddles the decay/beta boundary. Each
+// accumulator follows narrow_mma's eight K slices and ordered FP32 merge.
+extern "C" __global__ void gdp_decay_beta_tiled_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ wd,
+    const uint16_t* __restrict__ wb, float* __restrict__ decay,
+    float* __restrict__ beta, int M) {
+    constexpr int K = 3072;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int p = lane % 4, q = lane / 4;
+    int row = blockIdx.y * 32, base = blockIdx.x * 4;
+    const uint16_t* w[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int y = base + j;
+        w[j] = (y < 3 ? wd : wb) + (8 * (y < 3 ? y : y - 3) + q) * K + p * 8;
+    }
+    float acc[2][4][4] = {};
+    #pragma unroll 3
+    for (int k = warp * 32; k < K; k += 8 * 32) {
+        uint4 v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = *reinterpret_cast<const uint4*>(w[j] + k);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int r = row + 16 * i + q;
+            auto a = *reinterpret_cast<const uint4*>(x + min(r, M - 1) * K + p * 8 + k);
+            auto b = *reinterpret_cast<const uint4*>(x + min(r + 8, M - 1) * K + p * 8 + k);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                mma_bf16(acc[i][j], a.x, b.x, a.y, b.y, v[j].x, v[j].y);
+                mma_bf16(acc[i][j], a.z, b.z, a.w, b.w, v[j].z, v[j].w);
+            }
+        }
+    }
+    __shared__ float4 partial[8][8][32];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            auto c = acc[i][j];
+            partial[warp][i * 4 + j][lane] = make_float4(c[0], c[1], c[2], c[3]);
+        }
+    }
+    __syncthreads();
+    float4 v = partial[0][warp][lane];
+    #pragma unroll
+    for (int j = 1; j < 8; ++j) {
+        float4 t = partial[j][warp][lane];
+        v.x += t.x; v.y += t.y; v.z += t.z; v.w += t.w;
+    }
+    int r = row + 16 * (warp / 4) + q, y = base + warp % 4;
+    int n = y < 3 ? 24 : 72;
+    float* out = (y < 3 ? decay : beta) + (y < 3 ? y : y - 3) * 8 + p * 2;
+    if (r < M) *reinterpret_cast<float2*>(out + r * n) = make_float2(v.x, v.y);
+    if (r + 8 < M) *reinterpret_cast<float2*>(out + (r + 8) * n) = make_float2(v.z, v.w);
+}
+
+// ---------------------------------------------------------------------------
 // Optional W8A8 prefill. The row-major quantized activations and group scales
 // can be reused by multiple projections; the exact BF16 path never calls this.
 // ---------------------------------------------------------------------------
@@ -749,7 +826,10 @@ extern "C" __global__ void quantize_bf16_to_int8_g128_kernel(
     unsigned b = __vmaxu2(v.z & 0x7fff7fff, v.w & 0x7fff7fff);
     unsigned c = __vmaxu2(a, b);
     unsigned mask = 0xffffu << (t & 16);
-    unsigned mx = __reduce_max_sync(mask, max(c & 0x7fffu, c >> 16));
+    unsigned mx = max(c & 0x7fffu, c >> 16);
+    // Two independent 16-lane groups; avoid serializing their REDUX masks.
+    #pragma unroll
+    for (int i = 8; i; i >>= 1) mx = max(mx, __shfl_xor_sync(mask, mx, i));
     // Refine the product with the exact residual. The divisor is odd,
     // so the exact quotient cannot be a binary halfway case.
     constexpr float r = 1.0f / 127.0f;
@@ -785,7 +865,10 @@ extern "C" __global__ void quantize_bf16_to_int8_g128_kernel(
         float a = values[i];
         float q0 = a * inv;
         float ratio = fmaf(fmaf(-s, q0, a), inv, q0);
-        z[i] = __float2int_rn(ratio);
+        // At 1.5 * 2^23 the FP32 spacing is one on both sides and the
+        // low byte is zero. RN-even addition therefore gives exactly the
+        // signed byte needed by PRMT, including negative half-integers.
+        z[i] = __float_as_uint(__fadd_rn(0x1.8p23f, ratio));
     }
     uint2 bits;
     bits.x = __byte_perm(__byte_perm(z[0], z[1], 0x40), __byte_perm(z[2], z[3], 0x40), 0x5410);
@@ -928,6 +1011,17 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
     // loop. Only the general path needs bounds checks on the last rotation.
     #pragma unroll 1
     for (int start = 0; start < groups; start += Stages) {
+        constexpr bool WideBF16 = Full && BN == 128 && sizeof(Out) == 2;
+        // A wide rotation consumes two adjacent scales per row.
+        float2 pair[4];
+        if constexpr (WideBF16) {
+            static_assert(Stages == 2);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int row = wm + lane / 4 + 8 * i;
+                pair[i] = *reinterpret_cast<const float2*>(sx + row * groups + start);
+            }
+        }
         #pragma unroll
         for (int s = 0; s < Stages; ++s) {
             int g = start + s;
@@ -935,9 +1029,13 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
             float scale[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                int row = wm + lane / 4 + 8 * i;
-                if (!Full) row = min(row, M - m0 - 1);
-                scale[i] = sx[row * groups + g];
+                if constexpr (WideBF16) {
+                    scale[i] = s ? pair[i].y : pair[i].x;
+                } else {
+                    int row = wm + lane / 4 + 8 * i;
+                    if (!Full) row = min(row, M - m0 - 1);
+                    scale[i] = sx[row * groups + g];
+                }
             }
             await_stage<Stages>();
             stage_imma<Full>(tiles[(s + Stages - 1) % Stages], w, x,
@@ -959,16 +1057,28 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
                     for (int i = 0; i < 2; ++i) {
                         mma_s8(dot[i][2 * j], a[i], b.x, b.y);
                         mma_s8(dot[i][2 * j + 1], a[i], b.z, b.w);
+                        // Retire each finished pair while other fragments
+                        // still execute IMMA. Do not change the order over g.
+                        if (WideBF16 && k == 96) {
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) {
+                                float& dst = sum[i][2 * j + e / 4][e % 4];
+                                int v = dot[i][2 * j + e / 4][e % 4];
+                                dst = fmaf(float(v), scale[2 * i + e % 4 / 2], dst);
+                            }
+                        }
                     }
                 }
             }
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            if constexpr (!WideBF16) {
                 #pragma unroll
-                for (int j = 0; j < WN / 8; ++j) {
+                for (int i = 0; i < 2; ++i) {
                     #pragma unroll
-                    for (int d = 0; d < 4; ++d)
-                        sum[i][j][d] = fmaf(float(dot[i][j][d]), scale[2 * i + d / 2], sum[i][j][d]);
+                    for (int j = 0; j < WN / 8; ++j) {
+                        #pragma unroll
+                        for (int d = 0; d < 4; ++d)
+                            sum[i][j][d] = fmaf(float(dot[i][j][d]), scale[2 * i + d / 2], sum[i][j][d]);
+                    }
                 }
             }
         }

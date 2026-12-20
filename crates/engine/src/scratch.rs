@@ -11,6 +11,9 @@ pub const TOPK: usize = 10;
 pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
+// 80 x 12 x 16 x 260 floats of partials occupy 15.2 MiB. Larger
+// launches start displacing KV cache traffic on the 48 MiB L2.
+pub(crate) const MQA_BATCH: usize = 80;
 pub const PREFILL_WAVE_SLOTS: usize = 16;
 /// Eight sets of streams also fit 32 chunks of (Q39, FP32) latents
 /// or 48 chunks of BF16 readouts. Wider unions borrow the idle mixer.
@@ -376,6 +379,12 @@ impl Scratch {
         }
         let cap = (self.layout.indexer_bytes / (keys * 4)).min(self.m_cap) & !15;
         if cap >= 32 { cap } else { DSA_BATCH }
+    }
+
+    /// After top-k, reuse dead score storage for complete 12-split waves.
+    pub(crate) fn mqa_batch(&self) -> usize {
+        let rows = self.layout.indexer_bytes / (16 * 12 * 260 * 4);
+        rows.min(MQA_BATCH) / DSA_BATCH * DSA_BATCH
     }
 
     pub fn alloc(m_cap: usize, ctx: usize, group_chunks: usize) -> EResult<Scratch> {

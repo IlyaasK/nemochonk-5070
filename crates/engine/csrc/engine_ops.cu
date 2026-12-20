@@ -59,42 +59,53 @@ extern "C" __global__ void vec_add3_bf16_kernel(const uint16_t* __restrict__ a,
     }
 }
 
-// Fast router selection from precomputed gate logits [M,512] F32.
-// Identical math/tie-break to moe_router_top10_kernel; gate GEMV is parallel
-// (bf16_gemv_f32/bf16_gemm_f32) instead of one warp-starved block per token.
+__device__ __forceinline__ void router_row(
+    const float* __restrict__ logits, const float* __restrict__ biases,
+    const uint32_t* __restrict__ masks, float* sig,
+    int32_t* ids, float* weights, uint32_t* hits, int layer, float scale) {
+    int lane = threadIdx.x & 31;
+    uint32_t keys[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int e = lane + j * 32;
+        float value = router_sigmoid(logits[e]);
+        sig[e] = value;
+        bool keep = !masks || layer < 0 || ((masks[layer * 16 + j] >> lane) & 1);
+        keys[j] = keep ? router_key(value + (biases ? biases[e] : 0.f)) : 0;
+    }
+    router_top10(keys, sig, ids, weights, hits, layer, scale);
+}
+
 extern "C" __global__ void router_select_from_logits_kernel(
-    const float* __restrict__ logits,
-    const float* __restrict__ biases,
-    const uint32_t* __restrict__ expert_masks,
-    int32_t* __restrict__ out_ids,
-    float* __restrict__ out_weights,
-    uint32_t* __restrict__ hit_counters,
-    int M, int layer, float routed_scale) {
+    const float* __restrict__ logits, const float* __restrict__ biases,
+    const uint32_t* __restrict__ masks,
+    int32_t* ids, float* weights, uint32_t* hits, int M, int layer, float scale) {
     int m = blockIdx.x;
     if (m >= M) return;
-    constexpr int N = 512, TOPK = 10;
-    int lane = threadIdx.x;
-    uint32_t keys[N / 32];
-    float sig[N / 32];
-    #pragma unroll
-    for (int j = 0; j < N / 32; ++j) {
-        int e = lane + j * 32;
-        sig[j] = router_sigmoid(logits[(size_t)m * N + e]);
-        bool masked = false;
-        if (expert_masks != nullptr && layer >= 0) {
-            uint32_t word = expert_masks[(size_t)layer * 16 + (e >> 5)];
-            masked = ((word >> (e & 31)) & 1u) == 0u;
-        }
-        if (masked) {
-            // Pruned REAP experts use the unused sentinel key 0.
-            keys[j] = 0;
-        } else {
-            float score = sig[j] + (biases ? biases[e] : 0.0f);
-            keys[j] = router_key(score);
-        }
+    __shared__ float sig[512];
+    router_row(logits + m * 512, biases, masks, sig, ids + m * 10, weights + m * 10,
+               hits, layer, scale);
+}
+
+// Eight rows give 80 contiguous IDs and weights, avoiding a pair of
+// fragmented 40-byte PCIe writes per token to the mapped router buffers.
+extern "C" __global__ void router_select_bulk_kernel(
+    const float* __restrict__ logits, const float* __restrict__ biases,
+    const uint32_t* __restrict__ masks,
+    int32_t* ids, float* weights, uint32_t* hits, int M, int layer, float scale) {
+    __shared__ float sig[8][512], values[80];
+    __shared__ int32_t indices[80];
+    int warp = threadIdx.x / 32;
+    int m = blockIdx.x * 8 + warp;
+    if (m < M)
+        router_row(logits + m * 512, biases, masks, sig[warp], indices + warp * 10,
+                   values + warp * 10, hits, layer, scale);
+    __syncthreads();
+    int off = blockIdx.x * 80 + threadIdx.x;
+    if (threadIdx.x < 80 && off < M * 10) {
+        ids[off] = indices[threadIdx.x];
+        weights[off] = values[threadIdx.x];
     }
-    router_top10(keys, sig, out_ids + m * TOPK, out_weights + m * TOPK,
-                 hit_counters, layer, routed_scale);
 }
 
 extern "C" __global__ void zero_f32_kernel(float* __restrict__ x, int n) {
