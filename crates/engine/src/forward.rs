@@ -61,6 +61,9 @@ struct UnionBuffers {
     rot: u64,
     acc: u64,
     z: u64,
+    h: u64,
+    slots: u64,
+    packed: bool,
 }
 
 struct GroupPlan<'a> {
@@ -1600,7 +1603,8 @@ impl<'a> ForwardCtx<'a> {
             let rep = self.store.poll_completions()?;
             self.stats.nvme_bytes += (rep.nvme_completed * reads.rec_len) as u64;
         }
-        if self.pin_pending_wave_rams(reads.layer, &reads.waves[window.start..end], pins)? != 0 {
+        // A streamed prefix can have outstanding reads beyond this window.
+        if self.pin_pending_wave_rams(reads.layer, &reads.waves[window.start..], pins)? != 0 {
             return Ok(());
         }
         while reads.next < end {
@@ -1887,7 +1891,7 @@ impl<'a> ForwardCtx<'a> {
         let lay = self.scratch.layout;
         if streamed {
             // The final streaming pass stored BF16 readouts, not full streams.
-            let src = self.p(lay.group_streams) + (tok_off * DIM * 2) as u64;
+            let src = self.scratch.streamed_output(tok_off, rows);
             self.gpu.d2d(self.p(lay.h_final), src, rows * DIM * 2, &self.gpu.compute)?;
             return self.compute_logits(rows, logits_mode);
         }
@@ -1967,6 +1971,9 @@ impl<'a> ForwardCtx<'a> {
             }
         }
         self.store.record_access(layer, &all);
+        if self.store.pending_nvme() != 0 {
+            nvme.sort_by_key(|&e| !matches!(self.store.state(layer, e as usize), ExpertState::InFlightNvme(_)));
+        }
         let meta = &self.store.header().layers[layer];
         let rec_len = meta.record_size as usize;
         if rec_len > RECORD_SIZE_MXFP4 {
@@ -1995,11 +2002,14 @@ impl<'a> ForwardCtx<'a> {
         let gpu = self.gpu;
         let lay = self.scratch.layout;
         let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
-        let h = self.p(lay.moe_h_rot);
+        let h = plan.buffers.h;
         let x = plan.buffers.rot;
         let acc = plan.buffers.acc;
         let batch = &wave.batch;
         match plan.w1_fmt {
+            ExpertFormat::AbsVq4d256 if plan.buffers.packed => {
+                gpu.w1_packed(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+            }
             ExpertFormat::AbsVq4d256 => {
                 gpu.w1_batched_absvq4d_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
             }
@@ -2009,7 +2019,7 @@ impl<'a> ForwardCtx<'a> {
             other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
         }
         if self.prof.collect_saliency {
-            let z = self.p(lay.moe_z_slots);
+            let z = plan.buffers.slots;
             gpu.w2_batched_absvq8d16_slots_bf16(
                 h, wave.weights, batch, plan.w2_weight, plan.w2_scale, z,
             )?;
@@ -2322,7 +2332,10 @@ impl<'a> ForwardCtx<'a> {
                 }
                 let prep = self.prof.enabled.then(Instant::now);
                 let plan = self.plan_group(layer, total_rows, w1_fmt, &mut buckets,
-                    UnionBuffers { rot, acc: shortcut, z }, &[0; 16])?;
+                    UnionBuffers {
+                        rot, acc: shortcut, z, packed: false,
+                        h: self.p(lay.moe_h_rot), slots: self.p(lay.moe_z_slots),
+                    }, &[0; 16])?;
                 if let Some(t) = prep {
                     self.prof.add(Phase::HostPrep, t.elapsed());
                 }

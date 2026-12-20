@@ -1,5 +1,6 @@
 // MoE router top-10, activation H_256, AbsVQ/MXFP4 W1 + clamped_relu2 + H_256, W2 accumulation.
 #include "common.cuh"
+#include <type_traits>
 
 // ---------------------------------------------------------------------------
 // Router top-10 (gate [512, 3072] BF16 -> F32 logits -> sigmoid + bias -> top10)
@@ -1198,6 +1199,44 @@ __device__ __forceinline__ void vq_imma(int (&acc)[4], uint4 w, uint32_t x, uint
         : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(x), "r"(y));
 }
 
+// In a wide union, each token feeds ten experts and sixteen row CTAs
+// per expert. Quantize the three rotated blocks once on the way from
+// dense scratch to the union input. The padding keeps vector loads aligned.
+struct PackedW1 {
+    uint4 digits[3][32];
+    float2 scale[3];
+};
+static_assert(sizeof(PackedW1) <= 768 * sizeof(float));
+
+template<class Input>
+__device__ __forceinline__ uint4 pack_w1_block(const Input* p, float2& scale) {
+    float4 a, b;
+    if constexpr (sizeof(Input) == 2) {
+        uint4 v = *reinterpret_cast<const uint4*>(p);
+        a = unpack_four(v.x, v.y);
+        b = unpack_four(v.z, v.w);
+    } else {
+        load_eight(p, a, b);
+    }
+    float peak = vq_absmax(a, b);
+    float inv = __fdividef(32512.f, fmaxf(peak, 1.e-20f));
+    uint2 lo = vq_quantize(a, inv), hi = vq_quantize(b, inv);
+    // Center the omitted parity term using this token's low bytes.
+    int total = __dp4a((int)hi.y, 0x01010101, __dp4a((int)lo.y, 0x01010101, 0));
+    int sum = __reduce_add_sync(0xffffffffu, total);
+    scale = make_float2(peak * (1.f / (32512.f * 64.f)), -0.5f * sum);
+    return make_uint4(lo.x, hi.x, lo.y, hi.y);
+}
+
+extern "C" __global__ void moe_pack_w1_kernel(const float* x, PackedW1* packed, int rows) {
+    int t = (blockIdx.x * 256 + threadIdx.x) / 32;
+    if (t >= rows * 3) return;
+    int lane = threadIdx.x % 32;
+    float2 scale;
+    packed[t / 3].digits[t % 3][lane] = pack_w1_block(x + t * 256 + lane * 8, scale);
+    if (lane == 0) packed[t / 3].scale[t % 3] = scale;
+}
+
 template<int Tiles, class Input, class Output>
 __device__ __forceinline__ void up_panel(
     const Input* x, const int* ids, const int* slots, const uint8_t* bytes, const uint8_t* scales,
@@ -1220,27 +1259,21 @@ __device__ __forceinline__ void up_panel(
         #pragma unroll
         for (int t = warp; t < Tiles * 8; t += 16) {
             int id = Tiles == 4 ? input_id[t] : ids[min(t, count - 1)];
-            const Input* p = x + (size_t)id * 768 + c * 256 + lane * 8;
-            float4 a, b;
-            if constexpr (sizeof(Input) == 2) {
-                uint4 v = *reinterpret_cast<const uint4*>(p);
-                a = unpack_four(v.x, v.y);
-                b = unpack_four(v.z, v.w);
+            float2 scale;
+            uint4 digits;
+            if constexpr (std::is_same_v<Input, PackedW1>) {
+                scale = x[id].scale[c];
+                digits = x[id].digits[c][lane];
             } else {
-                load_eight(p, a, b);
+                digits = pack_w1_block(x + (size_t)id * 768 + c * 256 + lane * 8, scale);
             }
-            float peak = vq_absmax(a, b);
-            float inv = __fdividef(32512.f, fmaxf(peak, 1.e-20f));
-            uint2 lo = vq_quantize(a, inv), hi = vq_quantize(b, inv);
-            // Center the omitted parity term using this token's low bytes.
-            int total = __dp4a((int)hi.y, 0x01010101, __dp4a((int)lo.y, 0x01010101, 0));
-            int sum = __reduce_add_sync(0xffffffffu, total);
             if (lane == 0) {
-                correction[t] = -0.5f * sum;
-                norm[t] = peak * (1.f / (32512.f * 64.f));
+                correction[t] = scale.y;
+                norm[t] = scale.x;
             }
-            stage[t][stage_col(t, lane)] = make_uint4(lo.x, hi.x, lo.y, hi.y);
+            stage[t][stage_col(t, lane)] = digits;
         }
+
         uint4 codes[2];
         uint2 signs[2];
         float sc[2];
@@ -1336,6 +1369,14 @@ extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq4d256_batched_bf16
     const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
     uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out) {
     up_batch(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+             w1_scale_off, num_groups, h_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_packed_kernel(
+    const PackedW1* x, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out) {
+    up_batch(x, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
              w1_scale_off, num_groups, h_slots_out);
 }
 

@@ -59,7 +59,7 @@ Defaults:
     model_dir = {DEFAULT_CHECKPOINT_DIR}
     cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
     prefill chunk_size = 512 (wave-streamed grouped MoE)
-    prefill_group_chunks = 32 (up to 8 device-resident, larger groups use spare host RAM; 1 = chunk-major)
+    prefill_group_chunks = 64 (REAP caps at 32, up to 8 device-resident, larger groups use spare host RAM, 1 = chunk-major)
     pld = on for greedy MTP decode (--no-pld disables prompt-lookup drafter)
     prefetch-ahead = off (E054: capped k=1 lookahead lost to the static hot set)
 "

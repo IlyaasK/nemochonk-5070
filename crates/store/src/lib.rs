@@ -731,6 +731,17 @@ impl ExpertStore {
         layer: usize,
         experts: &[(u32, f32)],
     ) -> Result<PrefetchReport> {
+        self.submit_reads(layer, experts, None)
+    }
+
+    pub fn submit_prefix(&mut self, layer: usize, experts: &[u32], extra: usize) -> Result<PrefetchReport> {
+        let weighted: smallvec::SmallVec<[_; 80]> = experts.iter().map(|&e| (e, 1.0)).collect();
+        self.submit_reads(layer, &weighted, Some(extra))
+    }
+
+    fn submit_reads(
+        &mut self, layer: usize, experts: &[(u32, f32)], prefix: Option<usize>,
+    ) -> Result<PrefetchReport> {
         if layer >= NUM_LAYERS {
             return Err(StoreError::Invalid(format!("bad layer {layer}")));
         }
@@ -777,7 +788,11 @@ impl ExpertStore {
                         continue;
                     };
                     let class = self.ledger.class_of_layer(layer);
-                    let Some(ram_slot) = self.ledger.alloc_stream_slot(class) else {
+                    let slot = match prefix {
+                        Some(extra) => self.ledger.alloc_prefix_slot(layer, extra),
+                        None => self.ledger.alloc_stream_slot(class),
+                    };
+                    let Some(ram_slot) = slot else {
                         rep.nvme_deferred += 1;
                         continue;
                     };
@@ -2050,6 +2065,43 @@ mod tests {
             fetch(&mut ledger, 1, e);
         }
         assert!(matches!(ledger.state(25, 511), ExpertState::Ram(_)));
+    }
+
+    #[test]
+    fn prefix_protects_future_routes_and_yields_to_normal_scan() {
+        let mut l = ExpertLedger::new(
+            [0; NUM_LAYERS], [RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4],
+            [5, 0], [0; 2], LedgerSettings::default(),
+        );
+        let publish = |l: &mut ExpertLedger, layer, e, slot| {
+            assert!(l.begin_nvme_read(layer, e, slot));
+            assert!(l.complete_nvme_read(layer, e, slot));
+        };
+        for (layer, e) in [(2, 11), (3, 13), (1, 17)] {
+            let slot = l.alloc_stream_slot(0).unwrap();
+            publish(&mut l, layer, e, slot);
+        }
+        l.reserve_streaming(0, &[(2, 11), (3, 13), (1, 17)]);
+        let ExpertState::Ram(pinned) = l.state(3, 13) else { panic!() };
+        assert!(l.pin_ram_slot(0, pinned));
+        let a = l.alloc_prefix_slot(2, 0).unwrap();
+        let b = l.alloc_prefix_slot(2, 0).unwrap();
+        assert!(l.begin_nvme_read(2, 20, a));
+        publish(&mut l, 2, 21, b);
+        assert_eq!(l.alloc_prefix_slot(2, 0), None);
+        let c = l.alloc_prefix_slot(2, 3).unwrap();
+        assert_eq!(l.state(1, 17), ExpertState::NvmeOnly);
+        assert!(l.complete_nvme_read(2, 20, a));
+        publish(&mut l, 2, 22, c);
+        assert_eq!(l.alloc_prefix_slot(2, 3), None);
+        for e in [11, 20, 21, 22] {
+            assert!(matches!(l.state(2, e), ExpertState::Ram(_)));
+        }
+        assert!(l.is_ram_slot_pinned(0, pinned));
+        assert!(l.unpin_ram_slot(0, pinned));
+        assert!([a, b].contains(&l.alloc_stream_slot(0).unwrap()));
+        l.set_decoding(true);
+        assert_eq!(l.alloc_prefix_slot(2, 3), None);
     }
 
     #[test]

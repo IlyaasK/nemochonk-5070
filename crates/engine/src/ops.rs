@@ -199,6 +199,8 @@ kernels! {
         moe_w1_absvq4d256_batched_f32_kernel,
         moe_w1_mxfp4_batched_kernel,
         moe_w1_absvq4d256_batched_bf16_kernel,
+        moe_pack_w1_kernel,
+        moe_w1_packed_kernel,
         moe_w1_absvq4d256_batched_bf16in_bf16_kernel,
         moe_w1_mxfp4_batched_bf16_kernel,
         moe_w2_absvq8d16_batched_slots_kernel,
@@ -1153,6 +1155,18 @@ impl Gpu {
             scale_off,
             h_slots_bf16,
         )
+    }
+
+    pub(crate) fn pack_w1(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).p(packed).i(rows as i32);
+        self.go(self.k.moe_pack_w1_kernel, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1), &self.compute, &mut a)
+    }
+
+    pub(crate) fn w1_packed(
+        &self, packed: u64, tok_ids: u64, batch: &MoeBatch, scale_off: u64, h: u64,
+    ) -> EResult<()> {
+        self.batched_w1(self.k.moe_w1_packed_kernel, packed, tok_ids, batch, scale_off, h)
     }
 
     /// AbsVQ-4D-256 batched W1: BF16 rotated input, BF16 h_slots output

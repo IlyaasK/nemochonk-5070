@@ -12,11 +12,14 @@ pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
 pub const PREFILL_WAVE_SLOTS: usize = 16;
-/// Resident groups own eight sets of streams. Larger groups reuse exactly
-/// those bytes for one FP32 latent and one Q39.24 accumulator per token.
+/// Eight sets of streams also fit 32 chunks of (Q39, FP32) latents
+/// or 48 chunks of BF16 readouts. Wider unions borrow the idle mixer.
 pub const RESIDENT_CHUNKS: usize = 8;
-pub const PREFILL_GROUP_MAX: usize = RESIDENT_CHUNKS * DIM / LATENT;
+pub(crate) const INLINE_CHUNKS: usize = RESIDENT_CHUNKS * DIM / LATENT;
+pub(crate) const READOUT_CHUNKS: usize = RESIDENT_CHUNKS * 6;
+pub const PREFILL_GROUP_MAX: usize = 64;
 const _: () = assert!(DIM * 2 == LATENT * 8);
+const _: () = assert!(READOUT_CHUNKS % PROJECTION_CHUNKS == 0);
 pub const PREFILL_STAGE_BUFFERS: usize = 2;
 /// One current wave plus two future reads, and space for the DMA banks.
 pub const PREFILL_READ_WAVES: usize = 3;
@@ -352,6 +355,20 @@ pub struct Scratch {
 }
 
 impl Scratch {
+    /// Routed BF16 deltas and final readouts survive the dense pass.
+    /// The tail is consumed before the last router fence permits expert
+    /// DMA into pf_stage. MTP has its own resident experts.
+    pub(crate) fn streamed_output(&self, off: usize, rows: usize) -> u64 {
+        let split = READOUT_CHUNKS * self.m_cap;
+        if off < split {
+            assert!(off + rows <= split);
+            self.p(self.layout.group_streams) + (off * DIM * 2) as u64
+        } else {
+            assert!((off + rows - split) * DIM * 2 <= PREFILL_STAGE_BYTES);
+            self.p(self.layout.pf_stage) + ((off - split) * DIM * 2) as u64
+        }
+    }
+
     /// Borrow only whole tensor-core tiles; the final launch may be shorter.
     pub(crate) fn indexer_batch(&self, rows: usize, keys: usize) -> usize {
         if rows <= DSA_BATCH {

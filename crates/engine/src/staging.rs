@@ -13,7 +13,8 @@ use smallvec::SmallVec;
 
 // Three non-overlapping slots in the resident group's 72 MiB temporary
 // arena: load i+1, run i, save i-1. Each row is three FP32 streams plus
-// one BF16 shared-expert output. No attention or expert scratch is borrowed.
+// one BF16 shared-expert output. The wide union reuses the banks only
+// between the final download and the next upload.
 const BANKS: usize = 3;
 const HOST_FLOOR: u64 = 5 << 30;
 const ROW_BYTES: usize = DIM * (3 * 4 + 2);
@@ -111,6 +112,21 @@ impl HostGroup {
         Ok(())
     }
 
+    pub fn borrow_banks(&self, gpu: &Gpu) -> EResult<()> {
+        // The single download stream serializes all three saves.
+        for bank in &self.banks {
+            gpu.compute.wait_event(&bank.saved)?;
+        }
+        Ok(())
+    }
+
+    pub fn return_banks(&self, gpu: &Gpu) -> EResult<()> {
+        for bank in &self.banks {
+            bank.saved.record(&gpu.compute)?;
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self, gpu: &Gpu, i: usize, rows: usize) -> EResult<usize> {
         let slot = i % BANKS;
         let bank = &self.banks[slot];
@@ -135,7 +151,8 @@ impl Drop for HostGroup {
 
 #[test]
 fn host_group_respects_live_budget_and_snapshot_storage() {
-    use crate::scratch::{fits_snapshots, PREFILL_GROUP_MAX};
+    use crate::scratch::{fits_snapshots, INLINE_CHUNKS};
+    assert_eq!(INLINE_CHUNKS, 32);
     for m in [32, 256, 512] {
         let cost = (m * ROW_BYTES) as u64;
         assert_eq!(HostGroup::capacity(4 << 30, m, 32), 0);
@@ -143,12 +160,33 @@ fn host_group_respects_live_budget_and_snapshot_storage() {
         assert_eq!(HostGroup::capacity((5 << 30) + cost * 16, m, 32), 16);
         assert_eq!(HostGroup::capacity(8 << 30, m, 24), 24);
         let resident = ScratchLayout::new(m, 131072, RESIDENT_CHUNKS);
-        for g in [16, 24, PREFILL_GROUP_MAX] {
+        for g in [16, 24, INLINE_CHUNKS] {
             let lay = ScratchLayout::new(m, 131072, g);
             assert_eq!(lay.total, resident.total);
             assert_eq!(fits_snapshots(m, g), fits_snapshots(m, RESIDENT_CHUNKS));
             assert!(lay.group_streams + (g * m * LATENT * 12) as u64 <= lay.embed);
             assert!(lay.group_moe_x_rot + (BANKS * m * ROW_BYTES) as u64 <= lay.moe_cpu_out);
+        }
+    }
+}
+
+#[test]
+fn wide_union_and_split_readout_fit_the_resident_layout() {
+    use crate::scratch::{fits_snapshots, HIDDEN, PREFILL_GROUP_MAX, PREFILL_STAGE_BYTES, READOUT_CHUNKS};
+    for m in 9..=512 {
+        for ctx in [512, 32768, 131072] {
+            let base = ScratchLayout::new(m, ctx, RESIDENT_CHUNKS);
+            for g in [33, 48, 49, 57, PREFILL_GROUP_MAX] {
+                let lay = ScratchLayout::new(m, ctx, g);
+                assert_eq!(lay.total, base.total);
+                assert_eq!(fits_snapshots(m, g), fits_snapshots(m, RESIDENT_CHUNKS));
+                assert!(lay.group_streams + (g * m * LATENT * 12) as u64 <= lay.pf_stage);
+                assert!(lay.group_streams + (READOUT_CHUNKS * m * DIM * 2) as u64 <= lay.embed);
+                assert!(g.saturating_sub(READOUT_CHUNKS) * m * DIM * 2 <= PREFILL_STAGE_BYTES);
+                let banks = (lay.moe_cpu_out - lay.group_moe_x_rot) as usize;
+                assert!(m * TOPK * (2 * HIDDEN + 4 * LATENT) <= banks);
+                assert!(g * m * LATENT * 2 <= banks);
+            }
         }
     }
 }

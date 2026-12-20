@@ -838,6 +838,11 @@ impl Engine {
         // headers upload all-ones; REAP subset files carry per-layer masks.
         let mut mask_bytes = Vec::with_capacity(28 * 16 * 4);
         let unpruned = store.header().flags & FLAG_REAP_SUBSET == 0;
+        // Subset scans have fewer cold records. Their saved transfers do
+        // not reliably cover the cost of pinning a larger host group.
+        if !unpruned {
+            config.prefill_group_chunks = config.prefill_group_chunks.min(scratch::INLINE_CHUNKS);
+        }
         for l in 0..28 {
             let mask = if unpruned {
                 FULL_MASK
@@ -946,7 +951,7 @@ impl Engine {
         // Group-sized router host buffers for G-way layer-major prefill: each
         // chunk writes its own slice so all chunks can run back-to-back with
         // ONE router_event synchronize per MoE block.
-        let group_rb = host_group_chunks.max(1) * m_cap * TOPK * 4;
+        let group_rb = host_group_chunks.min(config.prefill_group_chunks) * m_cap * TOPK * 4;
         let group_router_host_ids = PinnedBuf::alloc(group_rb)?;
         let group_router_host_weights = PinnedBuf::alloc(group_rb)?;
         let look_host_ids = [PinnedBuf::alloc(rb)?, PinnedBuf::alloc(rb)?];
@@ -2993,6 +2998,53 @@ mod tests {
     }
 
     #[test]
+    fn packed_w1_matches_inline_quantization_bitwise() -> EResult<()> {
+        use crate::scratch::{HIDDEN, LATENT};
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let lengths = [1i32, 8, 9, 16, 17, 32, 65, 256];
+        let mut n = 0;
+        let offsets = lengths.map(|len| { let off = n; n += len; off });
+        let slots = upload(&(0..n).rev().collect::<Vec<_>>())?;
+        let rows = 67;
+        let ids = upload(&(0..n).map(|i| (i * 17) % rows).collect::<Vec<_>>())?;
+        let x: Vec<f32> = (0..rows as usize * LATENT).map(|i| {
+            if i < 256 { 0.0 } else { (i.wrapping_mul(371) % 503) as f32 / 256.0 - 1.0 }
+        }).collect();
+        let x = upload(&x)?;
+        let scale_off = HIDDEN * 3 * 96;
+        let mut record = vec![0u8; scale_off + HIDDEN * 3 * 2];
+        for (i, b) in record[..scale_off].iter_mut().enumerate() {
+            *b = (i * 67 + i / 13) as u8;
+        }
+        for scale in record[scale_off..].chunks_exact_mut(2) {
+            scale.copy_from_slice(&0x2400u16.to_le_bytes());
+        }
+        let rec = upload(&record)?;
+        let records = upload(&lengths.map(|_| rec.ptr()))?;
+        let offsets = upload(&offsets)?;
+        let lens = upload(&lengths)?;
+        let batch = ops::MoeBatch {
+            rec_ptrs: records.ptr(), group_offs: offsets.ptr(), group_lens: lens.ptr(),
+            slot_ids: slots.ptr(), num_groups: lengths.len(),
+        };
+        let packed = cuda::DeviceBuf::alloc(x.len())?;
+        let reference = cuda::DeviceBuf::alloc(n as usize * HIDDEN * 2)?;
+        let actual = cuda::DeviceBuf::alloc(reference.len())?;
+        gpu.w1_batched_absvq4d_bf16(x.ptr(), ids.ptr(), &batch, scale_off as u64, reference.ptr())?;
+        gpu.pack_w1(x.ptr(), packed.ptr(), rows as usize)?;
+        gpu.w1_packed(packed.ptr(), ids.ptr(), &batch, scale_off as u64, actual.ptr())?;
+        gpu.compute.synchronize()?;
+        let mut a = vec![0; reference.len()];
+        let mut b = vec![0; actual.len()];
+        reference.copy_to_host(&mut a)?;
+        actual.copy_to_host(&mut b)?;
+        assert!(a.iter().any(|&v| v != 0));
+        assert!(a == b, "packed W1 changed BF16 results");
+        Ok(())
+    }
+
+    #[test]
     fn fused_q39_w2_matches_slots_scatter() -> EResult<()> {
         use crate::scratch::{HIDDEN, LATENT};
         use nemochonk_model::codebooks::f32_to_bf16_bits;
@@ -3509,6 +3561,59 @@ mod tests {
             assert_eq!(engine.cache_stats.nvme_resubmits, 0);
             assert!(engine.wave_pins.iter().all(RamPins::is_empty));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_union_matches_streamed_logits_state_and_mtp() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut engine = Engine::new(EngineConfig {
+            ram_gb: 4.0, ctx: 4096, chunk_size: 32, mtp: true, imma_prefill: true,
+            prefill_group_chunks: 64, pld: false, profile: true,
+            profile_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp/a22/wide_parity.bin")),
+            ..EngineConfig::default()
+        })?;
+        engine.suppress_profile_save();
+        engine.capture_prefill_logits = true;
+        let text = engine.tokenizer().encode_ordinary("Across the last bank and into a new group.");
+        let ids: Vec<_> = text.iter().copied().cycle().take(73 * 32 + 19).collect();
+        let opts = GenOptions { max_tokens: 7, temperature: 0.0, ..GenOptions::default() };
+        for (n, imma, chunks) in [(48 * 32 + 19, false, 49), (ids.len(), true, 64)] {
+            engine.config.imma_prefill = imma;
+            engine.config.prefill_group_chunks = 32;
+            let reference = engine.generate_stream(&ids[..n], &opts, &mut |_| true)?;
+            let logits = engine.last_prefill_logits.clone();
+            let mut state = vec![0; engine.states.state_len_bytes()];
+            engine.gpu.compute.synchronize()?;
+            engine.states.raw_state().copy_to_host(&mut state)?;
+            engine.config.prefill_group_chunks = 64;
+            let got = engine.generate_stream(&ids[..n], &opts, &mut |_| true)?;
+            assert_eq!(engine.cache_stats.max_group_chunks, chunks);
+            assert_eq!(got.tokens, reference.tokens);
+            assert!(got.used_mtp);
+            assert_eq!(engine.last_prefill_logits.len(), VOCAB);
+            for (i, (a, b)) in logits.iter().zip(&engine.last_prefill_logits).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "prefill logit {i} at n={n}");
+            }
+            let mut after = vec![0; state.len()];
+            engine.gpu.compute.synchronize()?;
+            engine.states.raw_state().copy_to_host(&mut after)?;
+            assert!(state == after, "different recurrent state at n={n}");
+            assert_eq!(engine.cache_stats.nvme_resubmits, 0);
+            assert_eq!(engine.store.pending_nvme(), 0);
+            assert!(engine.wave_pins.iter().all(RamPins::is_empty));
+        }
+        // Calibration uses the adjacent saliency slots in the borrowed
+        // banks instead of the fused W2 scatter.
+        assert!(engine.read_reap_saliency()?.iter().all(|&v| v == 0.0));
+        assert_eq!(engine.prefill_tokens(&ids)?, ids.len());
+        for layer in engine.read_reap_saliency()?.chunks_exact(512) {
+            assert!(layer.iter().all(|&v| v.is_finite() && v >= 0.0));
+            assert!(layer.iter().any(|&v| v > 0.0));
+        }
+        assert_eq!(engine.store.pending_nvme(), 0);
+        assert!(engine.wave_pins.iter().all(RamPins::is_empty));
         Ok(())
     }
 

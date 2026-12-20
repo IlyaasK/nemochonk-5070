@@ -3026,6 +3026,31 @@ fn normalized_logits_and_sample_from_probs_match_reference() {
 }
 
 #[test]
+fn cdf_exact_replay_vector_boundaries_and_tail() {
+    let (_guard, k) = with_gpu();
+    for n in [129, 131071, 262141, 262144] {
+        let mut p = vec![0.0f32; n];
+        // Start exactly at +0, cross a binade, then mix half-ulp ties
+        // and mass on both sides of 4- and 128-element boundaries.
+        p[0] = 1.0;
+        for (i, v) in p.iter_mut().enumerate().skip(1) {
+            *v = match i % 128 {
+                0 | 3 | 4 | 127 => 1.0 / 1024.0,
+                1 | 2 => 2.0f32.powi(-24),
+                _ => 0.0,
+            };
+        }
+        p[n - 1] = 2.0;
+        for counter in 0..12 {
+            assert_eq!(k.gpu_sample_from_probs(&p, 42, counter).unwrap(),
+                cpu_sample_probs(&p, 42, counter), "n={n} counter={counter}");
+        }
+        p[..n - 1].fill(0.0);
+        assert_eq!(k.gpu_sample_from_probs(&p, 42, 1).unwrap(), (n - 1) as u32);
+    }
+}
+
+#[test]
 fn gpu_parallel_sampling_full_vocab_and_rounded_cdf() {
     let (_guard, k) = with_gpu();
     let n = 262144;

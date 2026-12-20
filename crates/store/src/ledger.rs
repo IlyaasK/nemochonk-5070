@@ -411,8 +411,8 @@ impl ExpertLedger {
     pub(crate) fn reserve_streaming(&mut self, class: usize, tail: &[(usize, usize)]) {
         let mut slots: Vec<_> = self.ram_free[class].iter().rev().copied().collect();
         self.scan_slots[class] = slots.len();
-        // Decode needs a longer reuse window than five prefill waves. Only
-        // the least popular prewarm tail joins probation during decode.
+        // Decode and wide prefill prefixes can use the least popular
+        // prewarm tail. Ordinary prefill waves stay inside scan_slots.
         for &(layer, expert) in tail {
             if let ExpertState::Ram(slot) = self.state(layer, expert) {
                 debug_assert_eq!(self.class_of_layer(layer), class);
@@ -512,12 +512,35 @@ impl ExpertLedger {
         if n == 0 || !self.ram_free[class].is_empty() {
             return self.alloc_ram_slot(class, None);
         }
+        self.scan_victim(class, n, None)
+    }
+
+    /// The only allocator running before the final router fence. Exclude
+    /// *all* current-layer slots (including unobserved suffix hits) until
+    /// the wave scheduler can acquire its normal DMA pins.
+    pub(crate) fn alloc_prefix_slot(&mut self, layer: usize, extra: usize) -> Option<u32> {
+        let class = self.class_of_layer(layer);
+        let n = self.scan_slots[class];
+        if self.decoding || n == 0 {
+            return None;
+        }
+        if let Some(slot) = self.ram_free[class].pop() {
+            return Some(slot);
+        }
+        let limit = n.saturating_add(extra).min(self.probation[class].len());
+        self.scan_victim(class, limit, Some(layer))
+    }
+
+    fn scan_victim(&mut self, class: usize, n: usize, protect: Option<usize>) -> Option<u32> {
+        self.hand[class] %= n;
         for _ in 0..n {
             let slot = self.probation[class][self.hand[class]];
             self.hand[class] = (self.hand[class] + 1) % n;
             let s = slot as usize;
             let Some(eid) = owner_id(self.ram_owner[class][s]) else { continue };
-            if self.ram_pinned[class][s] || self.states[eid] != ExpertState::Ram(slot) {
+            if protect == Some(layer_of_eid(eid)) || self.ram_pinned[class][s]
+                || self.states[eid] != ExpertState::Ram(slot)
+            {
                 continue;
             }
             self.states[eid] = ExpertState::NvmeOnly;
