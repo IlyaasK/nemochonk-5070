@@ -740,6 +740,94 @@ fn dense_int8_prefill_tiles_and_four_token_decode() {
 }
 
 #[test]
+fn dense_int8_attention_matches_separate_projections() {
+    use RawArg::{I32, Ptr};
+    let (_guard, gpu) = with_gpu();
+    let k = 3072;
+    let mut rng = Rng::new(818);
+    let x = rand_bf16_vec(819, 4 * k, 1.0);
+    let mut projections = Vec::new();
+    for n in [32, 48, 16, 64] {
+        let w: Vec<_> = (0..n * k).map(|_| rng.u8() as i8).collect();
+        let s = rand_f32_vec(n as u64, n, 0.01);
+        let wd = gpu.upload(&w).unwrap();
+        let sd = gpu.upload(&s).unwrap();
+        let yd = gpu.alloc_device(4 * n * 2).unwrap();
+        projections.push((n, w, s, wd, sd, yd));
+    }
+    for (m, mma) in [(1, false), (2, false), (3, false), (1, true), (2, true), (3, true), (4, true)] {
+        // Only upload live rows, including at short greedy verify depths.
+        let xd = gpu.upload(&x[..m * k]).unwrap();
+        let reference_rows = if mma { 4 } else { m };
+        for count in [3, 4] {
+            let mut args = vec![Ptr(xd.ptr()), I32(m as i32), I32(mma as i32)];
+            let mut channels = 0;
+            for (n, _, _, w, s, y) in &projections[..count] {
+                y.copy_from_host(&vec![0xff; y.len()]).unwrap();
+                args.extend([Ptr(w.ptr()), Ptr(s.ptr()), Ptr(y.ptr()), I32(*n as i32)]);
+                channels += n;
+            }
+            if count == 3 {
+                args.extend([Ptr(0), Ptr(0), Ptr(0), I32(0)]);
+            }
+            let blocks = channels / if mma { 16 } else { 8 };
+            gpu.raw_launch(
+                RawModule::Dense, "int8_attention_bf16_kernel", &args,
+                (blocks as u32, 1, 1), (256, 1, 1),
+            ).unwrap();
+            gpu.sync_stream().unwrap();
+            for (n, w, s, wd, sd, y) in &projections[..count] {
+                let expected = gpu.int8_gemv_bf16(
+                    w, s, &x[..reference_rows * k], reference_rows, *n, k,
+                ).unwrap();
+                let got = gpu.read::<u16>(y, m * n).unwrap();
+                assert_eq!(got, expected[..m * n], "projections={count} m={m} n={n} mma={mma}");
+                if mma && count == 4 {
+                    y.copy_from_host(&vec![0xff; y.len()]).unwrap();
+                    gpu.raw_launch(
+                        RawModule::Dense, "int8_verify_bf16_kernel",
+                        &[Ptr(wd.ptr()), Ptr(sd.ptr()), Ptr(xd.ptr()), Ptr(y.ptr()),
+                          I32(m as i32), I32(*n as i32)],
+                        ((*n / 16) as u32, 1, 1), (256, 1, 1),
+                    ).unwrap();
+                    gpu.sync_stream().unwrap();
+                    assert_eq!(gpu.read::<u16>(y, m * n).unwrap(), got);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_int8_gemv_wide_activation_matches_16_byte_view() {
+    use RawArg::{I32, Ptr};
+    let (_guard, gpu) = with_gpu();
+    let mut rng = Rng::new(820);
+    let n = 17;
+    for k in [272, 768, 3072, 4096, 12288] {
+        let w: Vec<_> = (0..n * k).map(|_| rng.u8() as i8).collect();
+        let s = rand_f32_vec(821, n, 0.01);
+        let x = rand_bf16_vec(822, 8 + 4 * k, 1.0);
+        let wd = gpu.upload(&w).unwrap();
+        let sd = gpu.upload(&s).unwrap();
+        let xd = gpu.upload(&x).unwrap();
+        let y = gpu.alloc_device(4 * n * 4).unwrap();
+        for m in 1..=4 {
+            gpu.raw_launch(
+                RawModule::Dense, "int8_gemv_f32_kernel",
+                &[Ptr(wd.ptr()), Ptr(sd.ptr()), Ptr(xd.ptr() + 16), Ptr(y.ptr()),
+                  I32(m as i32), I32(n as i32), I32(k as i32)],
+                (ceil_div(n, 8), 1, 1), (256, 1, 1),
+            ).unwrap();
+            gpu.sync_stream().unwrap();
+            let expected = gpu.read::<u32>(&y, m * n).unwrap();
+            let got = gpu.int8_gemv_f32(&w, &s, &x[8..8 + m * k], m, n, k).unwrap();
+            assert_eq!(got.into_iter().map(f32::to_bits).collect::<Vec<_>>(), expected, "m={m} k={k}");
+        }
+    }
+}
+
+#[test]
 fn dense_int8_mixed_wave_matches_cpu() {
     let (_guard, gpu) = with_gpu();
     // 240 full tiles followed by 32 half tiles. Unique row scales and
@@ -804,6 +892,29 @@ fn dense_quantize_bf16_to_int8_g128_bits() {
     }
     assert!(gpu.quantize_bf16_to_int8_g128(&[0; 129], 1, 129).is_err());
     assert!(gpu.int8_gemm_imma_g128_f32(&[0; 128], &[1.0], &[0; 128], &[], 1, 1, 128).is_err());
+}
+
+#[test]
+fn dense_quantize_bf16_to_int8_g128_peak_sweep() {
+    let (_guard, gpu) = with_gpu();
+    // Every finite magnitude as the group peak, including the transition
+    // to subnormal FP32 scales. Sample signs and ratios around half steps.
+    let mut x = Vec::with_capacity(0x7f80 * 128);
+    for peak in 0..0x7f80u16 {
+        x.push(peak);
+        for i in 0..127 {
+            let v = bf16_to_f32(peak) * ((i as f32 + 0.5) / 127.0);
+            x.push(f32_to_bf16_bits(v) | ((i & 1) << 15));
+        }
+    }
+    let (q, scales) = gpu.quantize_bf16_to_int8_g128(&x, 0x7f80, 128).unwrap();
+    let (expected, expected_scales) = ref_quantize_g128(&x);
+    for (i, (a, b)) in scales.iter().zip(expected_scales).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "scale for BF16 peak {i:#06x}");
+    }
+    for (i, (a, b)) in q.into_iter().zip(expected).enumerate() {
+        assert_eq!(a, b, "BF16 peak {:#06x}, value {:#06x}", i / 128, x[i]);
+    }
 }
 
 fn ref_imma_g128(w: &[i8], x: &[i8], scales: &[f32], k: usize) -> Vec<f32> {

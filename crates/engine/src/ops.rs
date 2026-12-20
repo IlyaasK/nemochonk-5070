@@ -110,6 +110,7 @@ kernels! {
         mtp_embed_concat_norm_kernel,
     ],
     _dense: DENSE_CUBIN => [
+        int8_attention_bf16_kernel,
         int8_verify_bf16_kernel,
         int8_gemv_f32_indexed_kernel,
         int8_gemv_f32_kernel,
@@ -471,6 +472,27 @@ impl Gpu {
     // ------------------------------------------------------------------
     // dense_int8
     // ------------------------------------------------------------------
+    pub(crate) fn attention_decode(
+        &self, x: u64, rows: usize, use_mma: bool, projections: &[(crate::weights::Int8Linear, u64)],
+    ) -> EResult<()> {
+        assert!((3..=4).contains(&projections.len()));
+        let mut a = Args::new();
+        a.p(x).i(rows as i32).i(use_mma as i32);
+        let mut channels = 0;
+        for &(w, out) in projections {
+            a.p(w.w).p(w.scale).p(out).i(w.n as i32);
+            channels += w.n;
+        }
+        if projections.len() == 3 {
+            a.p(0).p(0).p(0).i(0);
+        }
+        let blocks = channels / if use_mma { 16 } else { 8 };
+        self.go(
+            self.k.int8_attention_bf16_kernel, (blocks as u32, 1, 1),
+            (256, 1, 1), &self.compute, &mut a,
+        )
+    }
+
     pub(crate) fn verify_linear(
         &self, w: u64, scale: u64, x: u64, out: u64, rows: usize, n: usize,
     ) -> EResult<()> {

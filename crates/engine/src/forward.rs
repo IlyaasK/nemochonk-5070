@@ -305,6 +305,24 @@ impl<'a> ForwardCtx<'a> {
         self.scratch.p(off)
     }
 
+    /// Batch complete channel tiles for Q/K/V and the optional GDP gate.
+    /// Short greedy verification must use the four-token reduction order.
+    fn attention_projections(
+        &self, x: u64, rows: usize, projections: &[(Int8Linear, u64)],
+    ) -> EResult<()> {
+        if (1..=4).contains(&rows) && x & 15 == 0
+            && projections.iter().all(|(w, _)| {
+                w.k == DIM && w.n < 16384 && w.n % 16 == 0 && w.w & 15 == 0
+            })
+        {
+            return self.gpu.attention_decode(x, rows, self.short_verify || rows == 4, projections);
+        }
+        for &(w, out) in projections {
+            self.int8_linear_opt(w.w, w.scale, x, out, rows, w.n, w.k, false)?;
+        }
+        Ok(())
+    }
+
     /// Dense INT8 projection. With `--imma-prefill`, prefill rows >= 32 and
     /// K % 128 == 0 run W8A8 IMMA with quantize-once reuse across projections
     /// that read the same BF16 activation buffer. Decode/small rows fall back
@@ -984,15 +1002,11 @@ impl<'a> ForwardCtx<'a> {
         if pos0 + rows > self.states.ctx {
             return Err("context capacity exceeded in DSA append".into());
         }
-        self.int8_linear_opt(
-            dsa.wq.w, dsa.wq.scale, x_attn, self.p(lay.dsa_q), rows, 4096, DIM, false,
-        )?;
-        self.int8_linear_opt(
-            dsa.wk.w, dsa.wk.scale, x_attn, self.p(lay.dsa_k), rows, 256, DIM, false,
-        )?;
-        self.int8_linear_opt(
-            dsa.wv.w, dsa.wv.scale, x_attn, self.p(lay.dsa_v), rows, 256, DIM, false,
-        )?;
+        self.attention_projections(x_attn, rows, &[
+            (dsa.wq, self.p(lay.dsa_q)),
+            (dsa.wk, self.p(lay.dsa_k)),
+            (dsa.wv, self.p(lay.dsa_v)),
+        ])?;
         self.gpu.layer_norm_bf16(
             x_attn, dsa.q_norm_w, dsa.q_norm_b, self.p(lay.x_aux), rows, DIM, 1e-6,
         )?;
@@ -1095,18 +1109,12 @@ impl<'a> ForwardCtx<'a> {
         save_snapshots: bool,
     ) -> EResult<()> {
         let lay = self.scratch.layout;
-        self.int8_linear_opt(
-            gdp.wq.w, gdp.wq.scale, x_attn, self.p(lay.gdp_q), rows, 3072, DIM, false,
-        )?;
-        self.int8_linear_opt(
-            gdp.wk.w, gdp.wk.scale, x_attn, self.p(lay.gdp_k), rows, 9216, DIM, false,
-        )?;
-        self.int8_linear_opt(
-            gdp.wv.w, gdp.wv.scale, x_attn, self.p(lay.gdp_v), rows, 4608, DIM, false,
-        )?;
-        self.int8_linear_opt(
-            gdp.wo_gate.w, gdp.wo_gate.scale, x_attn, self.p(lay.gdp_gate), rows, 1536, DIM, false,
-        )?;
+        self.attention_projections(x_attn, rows, &[
+            (gdp.wq, self.p(lay.gdp_q)),
+            (gdp.wk, self.p(lay.gdp_k)),
+            (gdp.wv, self.p(lay.gdp_v)),
+            (gdp.wo_gate, self.p(lay.gdp_gate)),
+        ])?;
         self.gpu.bf16_linear(
             gdp.w_decay.w, x_attn, self.p(lay.gdp_decay), rows, 24, DIM, true,
         )?;

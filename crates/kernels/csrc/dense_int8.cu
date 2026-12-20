@@ -29,36 +29,52 @@ __device__ __forceinline__ void unpack_bf16(uint4 v, float* dst) {
     unpack_bf16(v.w, dst + 6);
 }
 
-__device__ __forceinline__ void unpack_int8(uint32_t bytes, float* dst) {
-    // Flipping each sign bit gives w+128. The FP32 spacing at 2^23 is
-    // exactly one, so inserting that byte and removing both biases is exact.
-    bytes ^= 0x80808080u;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        uint32_t bits = __byte_perm(bytes, 0x4b000000u, 0x7650 + j);
-        dst[j] = __uint_as_float(bits) - 8388736.0f;
-    }
+// S2.6 interprets a signed byte as b / 64. A UE8M0 exponent of
+// 127 + 6 in both lanes recovers the exact BF16 integers, including -128.
+template <int OFFSET>
+__device__ __forceinline__ uint32_t int8_pair(uint32_t bytes) {
+    uint32_t result;
+    asm("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 %0, %1, %2;"
+        : "=r"(result) : "h"(uint16_t(bytes >> (8 * OFFSET))), "h"(uint16_t(0x8585)));
+    return result;
 }
 
-template <int ROWS, bool Stream = false, class W, class Out>
+__device__ __forceinline__ void unpack_int8(uint32_t bytes, float* dst) {
+    unpack_bf16(int8_pair<0>(bytes), dst);
+    unpack_bf16(int8_pair<2>(bytes), dst + 2);
+}
+
+// With 32-byte-aligned activations the two unrolled halves share one
+// LDG.256. Keep 16 INT8 weights per lane to preserve the reduction order.
+__device__ __forceinline__ uint4 activation_half(const uint16_t* x, int half) {
+    uint4 lo, hi;
+    asm("ld.global.ca.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+          "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+        : "l"(x));
+    return half ? hi : lo;
+}
+
+template <int ROWS, bool Stream = false, bool WideX = false, class W, class Out>
 __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
                                           const float* __restrict__ scales,
                                           const uint16_t* __restrict__ x,
                                           Out* __restrict__ out, int M, int N, int K,
-                                          const uint32_t* ids = nullptr) {
+                                          const uint32_t* ids = nullptr,
+                                          int block = blockIdx.x) {
     constexpr int width = 16 / sizeof(W);
     int lane = threadIdx.x & 31;
-    int n = blockIdx.x * 8 + threadIdx.x / 32;
+    int n = block * 8 + threadIdx.x / 32;
     if (n >= N) return;
     const int row = ids ? ids[n] : n;
     const W* weights = w + (size_t)row * K;
     float acc[ROWS] = {};
-    const bool aligned = (((uintptr_t)weights | (uintptr_t)x | (K * sizeof(*x))) & 15) == 0;
+    const bool aligned = WideX || (((uintptr_t)weights | (uintptr_t)x | (K * sizeof(*x))) & 15) == 0;
     const int end = aligned ? K / width * width : 0;
     for (int k = lane * width; k < end; k += 32 * width) {
         uint4 v;
         if constexpr (Stream) {
-            // The LM head streams past L2. Prefer retaining the reused activations.
+            // Prefer the reused activations over streaming weights.
             unsigned long long policy;
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
             asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 "
@@ -81,9 +97,13 @@ __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 if (ROWS == 8 && m >= M) continue;
-                const uint16_t* p = x + (size_t)m * K + k + h * 8;
+                const uint16_t* p = x + (size_t)m * K + k;
                 float xf[8];
-                unpack_bf16(*reinterpret_cast<const uint4*>(p), xf);
+                if constexpr (WideX) {
+                    unpack_bf16(activation_half(p, h), xf);
+                } else {
+                    unpack_bf16(reinterpret_cast<const uint4*>(p)[h], xf);
+                }
                 float sum = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j)
@@ -110,14 +130,14 @@ __device__ __forceinline__ void gemv_rows(const W* __restrict__ w,
     }
 }
 
-template <class W, class Out>
+template <bool WideX = false, class W, class Out>
 __device__ __forceinline__ void gemv(const W* w, const float* scales, const uint16_t* x,
                                      Out* out, int M, int N, int K) {
     switch (M) {
-        case 1: return gemv_rows<1>(w, scales, x, out, M, N, K);
-        case 2: return gemv_rows<2>(w, scales, x, out, M, N, K);
-        case 3: return gemv_rows<3>(w, scales, x, out, M, N, K);
-        case 4: return gemv_rows<4>(w, scales, x, out, M, N, K);
+        case 1: return gemv_rows<1, false, WideX>(w, scales, x, out, M, N, K);
+        case 2: return gemv_rows<2, false, WideX>(w, scales, x, out, M, N, K);
+        case 3: return gemv_rows<3, false, WideX>(w, scales, x, out, M, N, K);
+        case 4: return gemv_rows<4, false, WideX>(w, scales, x, out, M, N, K);
         default: return gemv_rows<8>(w, scales, x, out, M, N, K);
     }
 }
@@ -135,20 +155,6 @@ extern "C" __global__ void bf16_gemv_f32_kernel(const uint16_t* w, const uint16_
 // ---------------------------------------------------------------------------
 // Tensor Core linears. All products accumulate in FP32.
 // ---------------------------------------------------------------------------
-
-// For a two's complement byte b, the desired integer is (b & 127) - (b & 128).
-// BF16 bits 0x4300 | (b & 127) encode 128 + (b & 127), with unit spacing.
-// Bits 0x4300 | (b & 128) encode either 128 or 256. Their difference is an
-// exactly representable integer in [-128,127], including for b = 0x80.
-template <int OFFSET>
-__device__ __forceinline__ uint32_t int8_pair(uint32_t bytes) {
-    uint32_t pair = __byte_perm(bytes, 0x43434343u, 0x4140 + OFFSET * 0x101);
-    uint32_t a = pair & 0xff7fff7fu;
-    uint32_t b = pair & 0xff80ff80u;
-    uint32_t result;
-    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(a), "r"(b));
-    return result;
-}
 
 __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1,
                                          uint32_t a2, uint32_t a3,
@@ -168,12 +174,13 @@ __device__ __forceinline__ bool aligned16(const void* a, const void* b) {
 // for BF16 gate/decay and channels for four-token INT8 decode.
 template <class A, class Out>
 __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
-                                           const float* scales, Out* out, int M, int N) {
+                                           const float* scales, Out* out, int M, int N,
+                                           int block = blockIdx.x) {
     constexpr bool quant = sizeof(A) == 1;
     constexpr int K = 3072;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int group = lane / 4, pair = lane % 4;
-    int row = (quant ? blockIdx.x : blockIdx.y) * 16 + group;
+    int row = (quant ? block : int(blockIdx.y)) * 16 + group;
     int col = quant ? group % 4 : blockIdx.x * 8 + group;
     int rows = quant ? N : M, cols = quant ? M : N;
     const A* a0 = a + (size_t)min(row, rows - 1) * K + pair * 8;
@@ -225,6 +232,38 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
     }
 }
 
+// The GDP and DSA projections share x and K. Each block owns a complete
+// channel tile of one projection, with the original per-token output stride.
+extern "C" __global__ void __launch_bounds__(256, 4)
+int8_attention_bf16_kernel(
+    const uint16_t* x, int M, int use_mma,
+    const int8_t* w, const float* scale, uint16_t* out, int N,
+    const int8_t* wk, const float* sk, uint16_t* k, int nk,
+    const int8_t* wv, const float* sv, uint16_t* v, int nv,
+    const int8_t* wg, const float* sg, uint16_t* gate, int ng) {
+    int width = use_mma ? 16 : 8;
+    int first = blockIdx.x * width;
+    if (first >= N + nk + nv) {
+        first -= N + nk + nv;
+        w = wg; scale = sg; out = gate; N = ng;
+    } else if (first >= N + nk) {
+        first -= N + nk;
+        w = wv; scale = sv; out = v; N = nv;
+    } else if (first >= N) {
+        first -= N;
+        w = wk; scale = sk; out = k; N = nk;
+    }
+    if (use_mma) {
+        narrow_mma(w, x, scale, out, M, N, first / 16);
+    } else if (M == 1) {
+        gemv_rows<1>(w, scale, x, out, M, N, 3072, nullptr, first / 8);
+    } else if (M == 2) {
+        gemv_rows<2>(w, scale, x, out, M, N, 3072, nullptr, first / 8);
+    } else {
+        gemv_rows<3>(w, scale, x, out, M, N, 3072, nullptr, first / 8);
+    }
+}
+
 // Preserve the four-row verifier's MMA reduction order at shorter depths.
 // narrow_mma clamps unused input columns and predicates the output stores.
 extern "C" __global__ void int8_verify_bf16_kernel(
@@ -235,10 +274,14 @@ extern "C" __global__ void int8_verify_bf16_kernel(
 template <class Out>
 __device__ __forceinline__ void int8_gemv(const int8_t* w, const float* scales,
                                           const uint16_t* x, Out* out, int M, int N, int K) {
-    // Keep the streaming warp-per-channel kernel for the LM head. The legacy
-    // grid has eight channels per CTA, twice as many CTAs as narrow_mma needs.
+    // Keep the verifier arithmetic at K=3072. Switching the other K
+    // widths to split-K MMA changes BF16 rounding and greedy tokens.
+    // The raw grid has twice as many CTAs as narrow_mma needs.
+    const bool wide = ((uintptr_t)x & 31) == 0 && ((uintptr_t)w & 15) == 0 && K % 16 == 0;
     if (M == 4 && K == 3072 && N < 16384 && aligned16(w, x)) {
         if (blockIdx.x * 16 < N) narrow_mma(w, x, scales, out, M, N);
+    } else if (wide && M >= 1 && M <= 4) {
+        gemv<true>(w, scales, x, out, M, N, K);
     } else {
         gemv(w, scales, x, out, M, N, K);
     }
@@ -269,7 +312,7 @@ int8_gemv_f32_indexed_kernel(const int8_t* w, const float* scales, const uint16_
 
 __device__ __forceinline__ void copy_async(void* dst, const void* src) {
     uint32_t addr = __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
                  :: "r"(addr), "l"(src) : "memory");
 }
 
@@ -331,6 +374,21 @@ __device__ __forceinline__ void stage_int8(DenseTile<BM, BN>& tile, const int8_t
     }
 }
 
+// The tiled HMMA loop is faster with the integer permutation sequence.
+// For a two's complement byte b, the desired integer is (b & 127) - (b & 128).
+// BF16 bits 0x4300 | (b & 127) encode 128 + (b & 127), with unit spacing.
+// Bits 0x4300 | (b & 128) encode either 128 or 256. Their difference is an
+// exactly representable integer in [-128,127], including for b = 0x80.
+template <int OFFSET>
+__device__ __forceinline__ uint32_t tile_int8_pair(uint32_t bytes) {
+    uint32_t pair = __byte_perm(bytes, 0x43434343u, 0x4140 + OFFSET * 0x101);
+    uint32_t a = pair & 0xff7fff7fu;
+    uint32_t b = pair & 0xff80ff80u;
+    uint32_t result;
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(a), "r"(b));
+    return result;
+}
+
 template <int BM, int BN>
 __device__ __forceinline__ void compute_int8(const DenseTile<BM, BN>& tile,
                                              float (&acc)[BM / 8][4]) {
@@ -362,8 +420,8 @@ __device__ __forceinline__ void compute_int8(const DenseTile<BM, BN>& tile,
         for (int j = 0; j < 2; ++j) {
             uint32_t u = h ? (j ? b[0].w : b[0].z) : (j ? b[0].y : b[0].x);
             uint32_t v = h ? (j ? b[1].w : b[1].z) : (j ? b[1].y : b[1].x);
-            uint32_t a0 = int8_pair<0>(u), a1 = int8_pair<0>(v);
-            uint32_t a2 = int8_pair<2>(u), a3 = int8_pair<2>(v);
+            uint32_t a0 = tile_int8_pair<0>(u), a1 = tile_int8_pair<0>(v);
+            uint32_t a2 = tile_int8_pair<2>(u), a3 = tile_int8_pair<2>(v);
             #pragma unroll
             for (int i = 0; i < BM / 8; ++i)
                 mma_bf16(acc[i], a0, a1, a2, a3, j ? a[i].z : a[i].x, j ? a[i].w : a[i].y);
@@ -622,27 +680,42 @@ extern "C" __global__ void quantize_bf16_to_int8_g128_kernel(
     unsigned c = __vmaxu2(a, b);
     unsigned mask = 0xffffu << (t & 16);
     unsigned mx = __reduce_max_sync(mask, max(c & 0x7fffu, c >> 16));
-    float s = __uint_as_float(mx << 16) / 127.0f;
+    // Refine the product with the exact residual. The divisor is odd,
+    // so the exact quotient cannot be a binary halfway case.
+    constexpr float r = 1.0f / 127.0f;
+    float peak = __uint_as_float(mx << 16);
+    float p = __fmul_rn(peak, r);
+    // Preserve the original Inf/NaN scale and zero bytes. The residual
+    // below would turn an infinite peak into NaN.
+    if (mx >= 0x7f80) {
+        if ((t & 15) == 0) scales[g] = p;
+        reinterpret_cast<uint2*>(q)[t] = make_uint2(0, 0);
+        return;
+    }
+    float s = fmaf(fmaf(-127.0f, p, peak), r, p);
     if ((t & 15) == 0) scales[g] = s;
 
+    // Lift tiny groups by an exact power of two *after* rounding s.
+    // The reciprocal and the division residual near a tie stay normal.
     float values[8];
     unpack_bf16(v, values);
-    int z[8] = {};
-    if (s >= 0x1p-100f) {
-        // Share one rounded reciprocal. The residual correction rounds the
-        // quotient before rounding to integer, including half-integer ties.
-        float inv = __frcp_rn(s);
+    if (s < 0x1p-100f) {
+        s = s == 0.0f ? 1.0f : s * 0x1p64f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float p = values[i] * inv;
-            float ratio = fmaf(fmaf(-s, p, values[i]), inv, p);
-            z[i] = max(-127, min(127, __float2int_rn(ratio)));
-        }
-    } else if (s > 0.0f) {
-        // Tiny scales can overflow the reciprocal or underflow the residual.
-        #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            z[i] = max(-127, min(127, __float2int_rn(values[i] / s)));
+        for (int i = 0; i < 8; ++i) values[i] *= 0x1p64f;
+    }
+    float inv;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(s));
+    inv = fmaf(fmaf(-s, inv, 1.0f), inv, inv);
+    // Even the smallest nonzero BF16 peak gives a scale of at least
+    // 516 FP32 subnormal units. Rounding s keeps |a / s| below 127.5.
+    int z[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float a = values[i];
+        float q0 = a * inv;
+        float ratio = fmaf(fmaf(-s, q0, a), inv, q0);
+        z[i] = __float2int_rn(ratio);
     }
     uint2 bits;
     bits.x = __byte_perm(__byte_perm(z[0], z[1], 0x40), __byte_perm(z[2], z[3], 0x40), 0x5410);
@@ -661,10 +734,14 @@ __device__ __forceinline__ void store_pair(float* out, float a, float b) {
     *reinterpret_cast<float2*>(out) = make_float2(a, b);
 }
 
-__device__ __forceinline__ void store_pair(uint16_t* out, float a, float b) {
+__device__ __forceinline__ uint32_t pack_bf16(float a, float b) {
     uint32_t bits;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(bits) : "f"(b), "f"(a));
-    *reinterpret_cast<uint32_t*>(out) = bits;
+    return bits;
+}
+
+__device__ __forceinline__ void store_pair(uint16_t* out, float a, float b) {
+    *reinterpret_cast<uint32_t*>(out) = pack_bf16(a, b);
 }
 
 template <int BN>
@@ -691,7 +768,7 @@ __device__ __forceinline__ void copy_imma(int8_t (&dst)[Rows][128],
             unsigned offset = r * (unsigned)K + g * 128 + p;
             uintptr_t input = (uintptr_t)src + offset;
             asm volatile("{ .reg .pred valid; setp.lt.s32 valid, %2, %3; "
-                         "@valid cp.async.cg.shared.global [%0], [%1], 16; }"
+                         "@valid cp.async.cg.shared.global.L2::256B [%0], [%1], 16; }"
                          :: "r"(addr), "l"(input), "r"(g), "r"(K / 128) : "memory");
         } else {
             copy_async(ptr, src + (size_t)r * K + g * 128 + p);
@@ -715,6 +792,43 @@ __device__ __forceinline__ void stage_imma(ImmaTile<BN>& tile, const int8_t* w,
         }
     }
     commit_stage(); // Even an empty group advances the pipeline.
+}
+
+// A warp owns a 32x64 rectangle. STSM writes four 8x8 matrices per
+// instruction, swizzled so each row of eight BF16s hits different banks.
+// Read the same rectangle back as contiguous 128-bit global stores.
+__device__ __forceinline__ void store_wide_bf16(
+    uint16_t (*tmp)[128], const float (&sum)[2][8][4], const float* sw,
+    uint16_t* out, int N, int wm, int wn) {
+    int lane = threadIdx.x % 32;
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        int n = wn + lane % 4 * 2 + j * 8;
+        float a0 = sw[n], a1 = sw[n + 1], b0 = sw[n + 8], b1 = sw[n + 9];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t v[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                float lo = sum[i][j + t / 2][2 * (t % 2)] * (t < 2 ? a0 : b0);
+                float hi = sum[i][j + t / 2][2 * (t % 2) + 1] * (t < 2 ? a1 : b1);
+                v[t] = pack_bf16(lo, hi);
+            }
+            int row = wm + i * 16 + lane % 16;
+            int col = wn + (j + lane / 16) * 8;
+            unsigned sm = __cvta_generic_to_shared(&tmp[row][col ^ ((row & 7) * 8)]);
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"
+                         :: "r"(sm), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]) : "memory");
+        }
+    }
+    __syncwarp();
+    #pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+        int row = wm + i + lane / 8;
+        int col = wn + lane % 8 * 8;
+        uint4 values = *reinterpret_cast<const uint4*>(&tmp[row][col ^ ((row & 7) * 8)]);
+        *reinterpret_cast<uint4*>(out + (size_t)row * N + col) = values;
+    }
 }
 
 // Four warps in a 2x2 grid. Each warp owns 32 rows and 32 or 64 columns.
@@ -785,6 +899,17 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
                         sum[i][j][d] = fmaf(float(dot[i][j][d]), scale[2 * i + d / 2], sum[i][j][d]);
                 }
             }
+        }
+    }
+    if constexpr (Full && BN == 128 && sizeof(Out) == 2) {
+        // K is a multiple of 256. The last await synchronized all reads
+        // of stage zero and its final refill was empty. Each warp now
+        // reuses its own disjoint region, so only a warp fence is needed.
+        static_assert(Stages == 2);
+        if (((uintptr_t)out & 15) == 0) {
+            store_wide_bf16(reinterpret_cast<uint16_t (*)[128]>(tiles), sum, sw + n0,
+                            out + (size_t)m0 * N + n0, N, wm, wn);
+            return;
         }
     }
     #pragma unroll
