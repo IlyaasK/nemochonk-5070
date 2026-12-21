@@ -136,11 +136,11 @@ __device__ __forceinline__ float mix_streams(const float* gates, float a, float 
     return bf16_to_f32_dev(bits);
 }
 
-template<int Outputs, bool Update = false, typename S>
+template<int Outputs, bool Update = false, typename S, typename D = float>
 __device__ __forceinline__ void wide_read(
     const S* streams, const uint16_t* logit0, const uint16_t* norm0, uint16_t* out0,
     const uint16_t* logit1, const uint16_t* norm1, uint16_t* out1,
-    int rows, int dim, float eps, float* updated = nullptr,
+    int rows, int dim, float eps, D* updated = nullptr,
     const uint16_t* write = nullptr, const uint16_t* retention = nullptr,
     const uint16_t* delta = nullptr, const uint16_t* extra = nullptr) {
     int row = blockIdx.x, tid = threadIdx.x;
@@ -155,7 +155,7 @@ __device__ __forceinline__ void wide_read(
         #pragma unroll
         for (int i = 0; i < 3; ++i) {
             float g = fast_sigmoid(bf16_to_f32_dev((p ? logit1 : logit0)[i]));
-            gate[p][i] = sizeof(S) == 2 ? round_bf16_dev(g) : g;
+            gate[p][i] = sizeof(S) == 2 && !Update ? round_bf16_dev(g) : g;
         }
     }
     bool vector = Update || (dim == blockDim.x * 8 &&
@@ -334,10 +334,10 @@ extern "C" __global__ void rms_norm_f32_to_bf16_kernel(const float* __restrict__
 
 // The engine may update streams in place. Each thread owns disjoint
 // columns of all three streams, including on the scalar tail path.
-template<class S>
+template<class S, class D>
 __device__ __forceinline__ void wide_write(
     const S* streams_in, const uint16_t* write_logit, const uint16_t* retention_logit,
-    const uint16_t* delta, const uint16_t* extra, S* streams_out,
+    const uint16_t* delta, const uint16_t* extra, D* streams_out,
     int rows, int dim, float max_forget) {
     int row = blockIdx.x, tid = blockIdx.y * blockDim.x + threadIdx.x;
     int step = blockDim.x * gridDim.y;
@@ -350,7 +350,7 @@ __device__ __forceinline__ void wide_write(
     }
     size_t off = (size_t)row * dim;
     const S* src = streams_in + off * 3;
-    S* dst = streams_out + off * 3;
+    D* dst = streams_out + off * 3;
     delta += off;
     if (extra) extra += off;
     if (!(dim & 7) && !(((uintptr_t)src | (uintptr_t)dst) & (8 * sizeof(S) - 1))
@@ -385,11 +385,33 @@ __device__ __forceinline__ void wide_write(
             for (int p = 0; p < 3; ++p) {
                 int i = p * dim + j;
                 float y = fmaf(upd, beta[p], rho[p] * stream_value(src[i]));
-                if constexpr (sizeof(S) == 2) dst[i] = f32_to_bf16_bits_dev(y);
+                if constexpr (sizeof(D) == 2) dst[i] = f32_to_bf16_bits_dev(y);
                 else dst[i] = y;
             }
         }
     }
+}
+
+extern "C" __global__ void host_pack_residual_kernel(
+    const float* streams, const uint16_t* write, const uint16_t* retention, const uint16_t* delta,
+    const uint16_t* logit, const uint16_t* norm, uint16_t* out, uint16_t* dst) {
+    wide_read<1, true>(streams, logit, norm, out, nullptr, nullptr, nullptr, gridDim.x, 3072, 1e-5f,
+                       dst, write, retention, delta, nullptr);
+}
+
+extern "C" __global__ void host_unpack_dual_kernel(
+    const uint16_t* src, const uint16_t* write, const uint16_t* retention,
+    const uint16_t* delta, const uint16_t* extra, float* streams,
+    const uint16_t* logit, const uint16_t* norm, uint16_t* out,
+    const uint16_t* logit1, const uint16_t* norm1, uint16_t* out1) {
+    wide_read<2, true>(src, logit, norm, out, logit1, norm1, out1, gridDim.x, 3072, 1e-5f,
+                       streams, write, retention, delta, extra);
+}
+
+extern "C" __global__ void host_unpack_kernel(
+    const uint16_t* src, const uint16_t* write, const uint16_t* retention,
+    const uint16_t* delta, const uint16_t* extra, float* streams) {
+    wide_write(src, write, retention, delta, extra, streams, gridDim.x, 3072, 0.1f);
 }
 
 extern "C" __global__ void wide_residual_write_f32_kernel(

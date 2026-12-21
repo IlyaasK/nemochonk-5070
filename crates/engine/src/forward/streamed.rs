@@ -164,13 +164,26 @@ impl ForwardCtx<'_> {
                 let n = chunk.rows;
                 let dst = self.scratch.streamed_output(off, n);
                 let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
-                let (streams, shared) = host.acquire(gpu, i, n, previous.is_some())?;
+                let (streams, shared, payload) = host.acquire(gpu, i, n, previous.is_some())?;
                 if let Some(t) = start {
                     self.timers.end(Phase::PcieDmaWait, t, &gpu.compute);
                 }
                 let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
                 if let Some(bi) = previous {
-                    self.moe_residual(bi, streams, dst, shared, self.p(lay.x_attn), self.p(lay.x_sc), n)?;
+                    if host.compressed {
+                        let bi: usize = bi;
+                        let conn = blocks[bi].ffn_conn.unwrap().conn;
+                        let dual = blocks.get(bi + 1).and_then(|b| match &b.ffn {
+                            FfnWeights::Moe(m) => Some((
+                                b.attention, self.p(lay.x_attn),
+                                m.shortcut_read_logit, m.shortcut_pre_norm, self.p(lay.x_sc),
+                            )),
+                            _ => None,
+                        });
+                        gpu.host_unpack_residual(payload, streams, conn, dst, shared, n, dual)?;
+                    } else {
+                        self.moe_residual(bi, streams, dst, shared, self.p(lay.x_attn), self.p(lay.x_sc), n)?;
+                    }
                 } else {
                     self.weights.gather_embed(
                         gpu, &tokens[chunk.start..chunk.start + n], self.p(lay.embed), &gpu.compute,
@@ -224,7 +237,11 @@ impl ForwardCtx<'_> {
                     gpu.fwht_256_vec(down, input + (off * LATENT * 4) as u64, n, LATENT)?;
                 }
                 self.prefill_mixer(block, chunk, self.p(lay.x_attn))?;
-                gpu.attention_residual(block, streams, self.p(lay.trunk_out), self.p(lay.x_ffn), n)?;
+                if host.compressed {
+                    gpu.host_pack_residual(block, streams, self.p(lay.trunk_out), self.p(lay.x_ffn), payload, n)?;
+                } else {
+                    gpu.attention_residual(block, streams, self.p(lay.trunk_out), self.p(lay.x_ffn), n)?;
+                }
                 self.shared_ffn(moe, self.p(lay.x_ffn), self.p(lay.moe_shared_h), shared, n)?;
                 self.stats.group_bytes_per_direction += host.save(gpu, i, n)? as u64;
                 if let Some(t) = start {

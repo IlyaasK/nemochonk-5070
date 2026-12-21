@@ -153,6 +153,7 @@ fn tail_snapshot_matches_independent_single_rows() -> EResult<()> {
             p(lay.gdp_z),
             count,
             true,
+            false,
         )
     };
     let mut capture = TailCapture::new()?;

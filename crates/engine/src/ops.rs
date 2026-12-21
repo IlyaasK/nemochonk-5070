@@ -143,6 +143,9 @@ kernels! {
         wide_residual_write_f32_kernel,
         wide_residual_write_read_norm_f32_kernel,
         wide_residual_write_dual_read_norm_f32_kernel,
+        host_pack_residual_kernel,
+        host_unpack_dual_kernel,
+        host_unpack_kernel,
         wide_residual_dual_read_norm_f32_kernel,
         clamped_relu2_inplace_kernel,
         mtp_embed_concat_norm_kernel,
@@ -229,6 +232,7 @@ kernels! {
         gdp_conv1d_silu_tiled_kernel,
         gdp_conv1d_silu_qkv_kernel,
         gdp_delta_h3_wy_kernel,
+        gdp_delta_h3_wy_fast_kernel,
         gdp_delta_h3_split_kernel,
         gdp_gate_norm_kernel,
         gdp_delta_h3_gate_norm_kernel,
@@ -251,7 +255,9 @@ kernels! {
         dsa_indexer_topk2048_batched_kernel,
         dsa_indexer_topk2048_medium_kernel,
         dsa_mqa_top2048_split_kernel,
+        dsa_mqa_top2048_qmma_kernel,
         dsa_mqa_merge12_kernel,
+        dsa_mqa_merge4_kernel,
         dsa_mqa_attn_nvfp4_batched_split_kernel,
         dsa_mqa_attn_nvfp4_batched_merge_kernel,
         dsa_mqa_split_kernel,
@@ -425,6 +431,42 @@ impl Gpu {
             self.k.wide_residual_write_read_norm_f32_kernel
         };
         self.go(kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute, &mut a)
+    }
+
+    pub(crate) fn host_pack_residual(
+        &self, block: &crate::weights::BlockWeights, streams: u64, delta: u64,
+        x_ffn: u64, dst: u64, rows: usize,
+    ) -> EResult<()> {
+        self.host_pack_from(
+            streams, block.attention.conn, delta, block.ffn_conn.unwrap(), x_ffn, dst, rows,
+        )
+    }
+
+    pub(crate) fn host_pack_from(
+        &self, streams: u64, conn: crate::weights::WideConn, delta: u64,
+        ffn: crate::weights::WideNorm, x_ffn: u64, dst: u64, rows: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.host_pack_residual_kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute,
+            Args::new().p(streams).p(conn.write).p(conn.retention).p(delta)
+                .p(ffn.conn.read).p(ffn.norm_w).p(x_ffn).p(dst),
+        )
+    }
+
+    pub(crate) fn host_unpack_residual(
+        &self, src: u64, streams: u64, conn: crate::weights::WideConn, routed: u64,
+        shared: u64, rows: usize, dual: Option<(crate::weights::WideNorm, u64, u64, u64, u64)>,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(src).p(conn.write).p(conn.retention).p(routed).p(shared).p(streams);
+        if let Some((read, out, sc, norm, x_sc)) = dual {
+            self.go(
+                self.k.host_unpack_dual_kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute,
+                a.p(read.conn.read).p(read.norm_w).p(out).p(sc).p(norm).p(x_sc),
+            )
+        } else {
+            self.go(self.k.host_unpack_kernel, (rows as u32, 6, 1), (64, 1, 1), &self.compute, &mut a)
+        }
     }
 
     pub(crate) fn attention_residual(
@@ -1611,7 +1653,7 @@ impl Gpu {
         rows: usize,
     ) -> EResult<()> {
         self.gdp_recurrent(q, k, v, gate_raw, decay, beta, a_log, dt_bias, o_norm,
-                            state, snapshots, out, rows, false)
+                            state, snapshots, out, rows, false, false)
     }
 
     /// The serial recurrence uses the same F32 reduction tree at every cut,
@@ -1620,7 +1662,7 @@ impl Gpu {
     pub(crate) fn gdp_recurrent(
         &self, q: u64, k: u64, v: u64, gate_raw: u64, decay: u64, beta: u64,
         a_log: u64, dt_bias: u64, o_norm: u64, state: u64, snapshots: u64,
-        out: u64, rows: usize, stable: bool,
+        out: u64, rows: usize, stable: bool, fast: bool,
     ) -> EResult<()> {
         let mut a = Args::new();
         a.p(q)
@@ -1636,7 +1678,10 @@ impl Gpu {
             // also holds all 512 * 24 * 64 unrounded gated activations.
             let gated = self.sample_scratch.ptr() + SAMPLE_SCRATCH_BYTES as u64;
             a.p(state).p(snapshots).p(gated).i(rows as i32);
-            if !stable && rows >= 16 && snapshots == 0 {
+            if !stable && fast && rows >= 64 && snapshots == 0 {
+                self.go(self.k.gdp_delta_h3_wy_fast_kernel, (96, 1, 1), (256, 1, 1),
+                        &self.compute, &mut a)?;
+            } else if !stable && rows >= 16 && snapshots == 0 {
                 self.go(self.k.gdp_delta_h3_wy_kernel, (48, 1, 1), (512, 1, 1),
                         &self.compute, &mut a)?;
             } else {
@@ -1902,17 +1947,23 @@ impl Gpu {
     }
 
     /// Complete causal top-k rows from the engine selector, never padded.
-    /// Keep the same 12-way softmax tree as a 16-row prefill wave.
+    /// Fast prefill uses 4-split FP8 QMMA (up to 240-row waves); exact mode
+    /// keeps the original 12-way BF16 HMMA softmax tree.
     pub(crate) fn dsa_mqa_top2048(
         &self, q: u64, k_q: u64, k_s: u64, v_q: u64, v_s: u64, topk: u64,
-        queries: usize, out: u64, partials: u64,
+        queries: usize, out: u64, partials: u64, fast: bool,
     ) -> EResult<()> {
+        let (split_k, merge_k, splits) = if fast && queries >= crate::scratch::DSA_BATCH {
+            (self.k.dsa_mqa_top2048_qmma_kernel, self.k.dsa_mqa_merge4_kernel, 4u32)
+        } else {
+            (self.k.dsa_mqa_top2048_split_kernel, self.k.dsa_mqa_merge12_kernel, 12u32)
+        };
         self.go(
-            self.k.dsa_mqa_top2048_split_kernel, (12, queries as u32, 1), (128, 1, 1),
+            split_k, (splits, queries as u32, 1), (128, 1, 1),
             &self.compute, Args::new().p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(topk).p(partials),
         )?;
         self.go(
-            self.k.dsa_mqa_merge12_kernel, (16, queries as u32, 1), (128, 1, 1),
+            merge_k, (16, queries as u32, 1), (128, 1, 1),
             &self.compute, Args::new().p(partials).p(out),
         )
     }

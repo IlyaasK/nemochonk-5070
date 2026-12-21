@@ -1339,7 +1339,7 @@ impl Engine {
     fn prefill_plan(&self, n: usize) -> EResult<(usize, Option<HostGroup>)> {
         let router_cap = self.group_router_host_ids.len() / (self.scratch.m_cap * TOPK * 4);
         let requested = self.config.prefill_group_chunks.clamp(1, router_cap);
-        HostGroup::plan(&self.scratch, requested, n)
+        HostGroup::plan(&self.scratch, requested, n, self.config.imma_prefill && !self.prefix.stable_math)
     }
 
     fn run_main_forward_group(
@@ -2205,6 +2205,8 @@ mod tests {
 
     pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    mod prefill;
+
     #[test]
     fn prewarm_preserves_streaming_reserve_before_mirroring() {
         assert_eq!(prewarm_capacity(9984, 1329, 9984, false, 8), (8655, 1329));
@@ -2946,7 +2948,7 @@ mod tests {
             }).collect::<Vec<_>>())?;
             let run = |bulk: bool| -> EResult<Vec<u8>> {
                 if bulk && pos >= 2048 {
-                    gpu.dsa_mqa_top2048(q.ptr(), kq, ks, vq, vs, ids.ptr(), m, out, partials)?;
+                    gpu.dsa_mqa_top2048(q.ptr(), kq, ks, vq, vs, ids.ptr(), m, out, partials, false)?;
                 } else {
                     let n = if bulk { m } else { DSA_BATCH };
                     for i in (0..m).step_by(n) {
@@ -4011,11 +4013,18 @@ mod tests {
             assert_eq!(got.tokens, reference.tokens);
             assert!(got.used_mtp);
             assert_eq!(engine.last_prefill_logits.len(), VOCAB);
-            for (i, (a, b)) in logits.iter().zip(&engine.last_prefill_logits).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "prefill logit {i} at n={n}");
+            if imma && staged != 0 {
+                // Fast HostGroup compresses residual streams to BF16 across PCIe.
+                let cos = cosine(&logits, &engine.last_prefill_logits);
+                assert!(cos > 0.98, "compressed HostGroup cosine {cos} at n={n}");
+            } else {
+                for (i, (a, b)) in logits.iter().zip(&engine.last_prefill_logits).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "prefill logit {i} at n={n}");
+                }
             }
             let transferred = engine.cache_stats.group_bytes_per_direction - old;
-            assert_eq!(transferred, (28 * staged * DIM * 14) as u64);
+            let row_bytes = if imma { DIM * 8 } else { DIM * 14 };
+            assert_eq!(transferred, (28 * staged * row_bytes) as u64);
             assert_eq!(engine.cache_stats.nvme_resubmits, 0);
             assert!(engine.wave_pins.iter().all(RamPins::is_empty));
         }
@@ -4101,12 +4110,19 @@ mod tests {
         eng.generate_stream(&ids, &opts, &mut |_| true)?;
         let reference = eng.last_prefill_logits.clone();
         assert_eq!(reference.len(), VOCAB);
-        eng.config.prefill_group_chunks = 16;
+        eng.config.prefill_group_chunks = 8;
         eng.generate_stream(&ids, &opts, &mut |_| true)?;
         assert_eq!(eng.last_prefill_logits.len(), VOCAB);
         for (i, (&a, &b)) in reference.iter().zip(&eng.last_prefill_logits).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "IMMA grouped logit {i}: {a} vs {b}");
+            assert_eq!(a.to_bits(), b.to_bits(), "IMMA resident grouped logit {i}: {a} vs {b}");
         }
+        eng.config.prefill_group_chunks = 16;
+        eng.generate_stream(&ids, &opts, &mut |_| true)?;
+        assert_eq!(eng.last_prefill_logits.len(), VOCAB);
+        let cos = cosine(&reference, &eng.last_prefill_logits);
+        assert!(cos > 0.98, "IMMA compressed HostGroup cosine {cos}");
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(argmax(&reference), argmax(&eng.last_prefill_logits));
         assert_eq!(eng.cache_stats.max_group_chunks, 10);
         assert!(eng.read_reap_saliency()?.iter().all(|&v| v == 0.0));
         eng.prefill_tokens(&ids)?;

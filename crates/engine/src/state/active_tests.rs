@@ -186,6 +186,7 @@ fn active_deep_append_scores_union_and_attention() -> EResult<()> {
                 STAGE_ROWS,
                 out.ptr(),
                 partials.ptr(),
+                false,
             )?;
             read(&gpu, out.ptr(), out.len())
         };

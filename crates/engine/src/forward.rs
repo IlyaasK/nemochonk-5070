@@ -1110,8 +1110,10 @@ impl<'a> ForwardCtx<'a> {
             let (scores_base, tile) = self.scratch.score_tile(batch, total_keys);
             let topk_base = self.p(if batch > DSA_BATCH { lay.gdp_k } else { lay.dsa_topk_b });
             let mut bulk = self.scratch.mqa_batch();
+            let mut sparse = 240usize.min(lay.indexer_bytes / (16 * 4 * 260 * 4)) & !15;
             if visible.is_none() {
                 bulk = bulk.min(crate::state::STAGE_ROWS);
+                sparse = sparse.min(crate::state::STAGE_ROWS);
             }
             let mut q_off = 0usize;
             while q_off < rows {
@@ -1145,7 +1147,8 @@ impl<'a> ForwardCtx<'a> {
                 // different softmax tree. Index lists live outside scores.
                 let mut i = 0;
                 while i < qn {
-                    let full = (qn - i).min(bulk) / DSA_BATCH * DSA_BATCH;
+                    let limit = if self.math == PrefillMath::Fast && base + i >= 2048 { sparse } else { bulk };
+                    let full = (qn - i).min(limit) / DSA_BATCH * DSA_BATCH;
                     let n = if full > 0 { full } else { (qn - i).min(DSA_BATCH) };
                     let offset = ((q_off + i) * 4096 * 2) as u64;
                     let q = self.p(lay.dsa_q) + offset;
@@ -1158,6 +1161,7 @@ impl<'a> ForwardCtx<'a> {
                     if n >= DSA_BATCH && base + i >= 2048 {
                         self.gpu.dsa_mqa_top2048(
                             q, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx, n, out, partials,
+                            self.math == PrefillMath::Fast,
                         )?;
                     } else {
                         let splits = if self.math != PrefillMath::Stable && skip % DSA_BATCH + n <= 4 { 48 } else { 12 };
@@ -1216,6 +1220,7 @@ impl<'a> ForwardCtx<'a> {
                 self.p(lay.gdp_q_conv), self.p(lay.gdp_k_conv), self.p(lay.gdp_v_conv),
                 self.p(lay.gdp_gate), self.p(lay.gdp_decay), self.p(lay.gdp_beta),
                 gdp.a_log, gdp.dt_bias, gdp.o_norm, state.s, sp.s, self.p(lay.gdp_z), n, stable,
+                self.math == PrefillMath::Fast,
             )
         };
         if let Some(cut) = self.capture.filter(|c| c.end == pos0 + rows) {

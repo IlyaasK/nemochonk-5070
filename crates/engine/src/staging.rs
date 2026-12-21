@@ -18,7 +18,9 @@ use smallvec::SmallVec;
 const BANKS: usize = 3;
 const HOST_FLOOR: u64 = 5 << 30;
 const ROW_BYTES: usize = DIM * (3 * 4 + 2);
+const BF16_ROW_BYTES: usize = DIM * (3 * 2 + 2);
 const _: () = assert!(BANKS * ROW_BYTES <= RESIDENT_CHUNKS * (LATENT * 16 + DIM * 2));
+const _: () = assert!(BANKS * BF16_ROW_BYTES + ROW_BYTES <= RESIDENT_CHUNKS * (LATENT * 16 + DIM * 2));
 
 struct Bank {
     loaded: Event,
@@ -44,18 +46,20 @@ pub(crate) struct HostGroup {
     banks: [Bank; BANKS],
     storage: PinnedBuf,
     stride: usize,
+    row_bytes: usize,
+    pub(crate) compressed: bool,
     device: u64,
 }
 
 impl HostGroup {
-    fn capacity(available: u64, m: usize, requested: usize) -> usize {
+    fn capacity(available: u64, m: usize, requested: usize, row_bytes: usize) -> usize {
         // This is a live allocation decision, not a reduction in expert RAM.
         let room = available.saturating_sub(HOST_FLOOR) as usize;
-        requested.min(room / (m * ROW_BYTES))
+        requested.min(room / (m * row_bytes))
     }
 
     pub fn plan(
-        scratch: &crate::scratch::Scratch, requested: usize, tokens: usize,
+        scratch: &crate::scratch::Scratch, requested: usize, tokens: usize, compressed: bool,
     ) -> EResult<(usize, Option<Self>)> {
         let m = scratch.m_cap;
         let resident = scratch.group_cap_chunks.max(1).min(requested);
@@ -64,11 +68,12 @@ impl HostGroup {
         if m <= 8 || resident < RESIDENT_CHUNKS || want <= resident {
             return Ok((resident, None));
         }
-        let cap = Self::capacity(nemochonk_cuda::mem_available_bytes()?, m, want);
+        let row_bytes = if compressed { BF16_ROW_BYTES } else { ROW_BYTES };
+        let cap = Self::capacity(nemochonk_cuda::mem_available_bytes()?, m, want, row_bytes);
         if cap <= resident {
             return Ok((resident, None));
         }
-        let stride = m * ROW_BYTES;
+        let stride = m * row_bytes;
         let storage = match PinnedBuf::alloc_with_flags(cap * stride, 0) {
             Ok(buf) => buf,
             // Pinning can still race another application's allocation.
@@ -86,24 +91,31 @@ impl HostGroup {
             banks: [Bank::new()?, Bank::new()?, Bank::new()?],
             storage,
             stride,
+            row_bytes,
+            compressed,
             device: scratch.p(scratch.layout.group_moe_x_rot),
         })))
     }
 
-    pub fn acquire(&self, gpu: &Gpu, i: usize, rows: usize, load: bool) -> EResult<(u64, u64)> {
+    pub fn acquire(&self, gpu: &Gpu, i: usize, rows: usize, load: bool) -> EResult<(u64, u64, u64)> {
         let slot = i % BANKS;
         let bank = &self.banks[slot];
         let dst = self.device + (slot * self.stride) as u64;
         if load {
             self.upload.wait_event(&bank.saved)?;
             let src = self.storage.as_ptr().wrapping_add(i * self.stride);
-            nemochonk_cuda::memcpy_h2d_async(dst, src, rows * ROW_BYTES, Some(&self.upload))?;
+            nemochonk_cuda::memcpy_h2d_async(dst, src, rows * self.row_bytes, Some(&self.upload))?;
             bank.loaded.record(&self.upload)?;
             gpu.compute.wait_event(&bank.loaded)?;
         } else {
             gpu.compute.wait_event(&bank.saved)?;
         }
-        Ok((dst, dst + (rows * 3 * DIM * 4) as u64))
+        let (streams, shared) = if self.compressed {
+            (self.device + (BANKS * self.stride) as u64, dst + (rows * 3 * DIM * 2) as u64)
+        } else {
+            (dst, dst + (rows * 3 * DIM * 4) as u64)
+        };
+        Ok((streams, shared, dst))
     }
 
     /// The final readout has no download to fence a subsequent H2D.
@@ -134,7 +146,7 @@ impl HostGroup {
         self.download.wait_event(&bank.computed)?;
         let dst = self.storage.as_mut_ptr().wrapping_add(i * self.stride);
         let src = self.device + (slot * self.stride) as u64;
-        let bytes = rows * ROW_BYTES;
+        let bytes = rows * self.row_bytes;
         nemochonk_cuda::memcpy_dtoh_async(dst, src, bytes, Some(&self.download))?;
         bank.saved.record(&self.download)?;
         Ok(bytes)
@@ -154,12 +166,16 @@ fn host_group_respects_live_budget_and_snapshot_storage() {
     use crate::scratch::{fits_snapshots, INLINE_CHUNKS};
     assert_eq!(INLINE_CHUNKS, 32);
     for m in [32, 256, 512] {
-        let cost = (m * ROW_BYTES) as u64;
-        assert_eq!(HostGroup::capacity(4 << 30, m, 32), 0);
-        assert_eq!(HostGroup::capacity((5 << 30) + cost * 16 - 1, m, 32), 15);
-        assert_eq!(HostGroup::capacity((5 << 30) + cost * 16, m, 32), 16);
-        assert_eq!(HostGroup::capacity(8 << 30, m, 24), 24);
         let resident = ScratchLayout::new(m, 131072, RESIDENT_CHUNKS);
+        for size in [ROW_BYTES, BF16_ROW_BYTES] {
+            let cost = (m * size) as u64;
+            assert_eq!(HostGroup::capacity(4 << 30, m, 32, size), 0);
+            assert_eq!(HostGroup::capacity((5 << 30) + cost * 16 - 1, m, 32, size), 15);
+            assert_eq!(HostGroup::capacity((5 << 30) + cost * 16, m, 32, size), 16);
+            assert_eq!(HostGroup::capacity(8 << 30, m, 24, size), 24);
+            let extra = if size == ROW_BYTES { 0 } else { m * ROW_BYTES };
+            assert!(resident.group_moe_x_rot + (BANKS * m * size + extra) as u64 <= resident.moe_cpu_out);
+        }
         for g in [16, 24, INLINE_CHUNKS] {
             let lay = ScratchLayout::new(m, 131072, g);
             assert_eq!(lay.total, resident.total);
