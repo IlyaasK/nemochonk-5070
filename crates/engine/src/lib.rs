@@ -840,9 +840,9 @@ impl Engine {
         // headers upload all-ones; REAP subset files carry per-layer masks.
         let mut mask_bytes = Vec::with_capacity(28 * 16 * 4);
         let unpruned = store.header().flags & FLAG_REAP_SUBSET == 0;
-        // Subset scans have fewer cold records. Their saved transfers do
-        // not reliably cover the cost of pinning a larger host group.
-        if !unpruned {
+        // Wide S8 groups amortize staging and stream the subset once.
+        // Preserve the smaller inline plan for reference and narrow scans.
+        if !unpruned && (!config.imma_prefill || m_cap < 256) {
             config.prefill_group_chunks = config.prefill_group_chunks.min(scratch::INLINE_CHUNKS);
         }
         for l in 0..28 {
@@ -1201,6 +1201,8 @@ impl Engine {
     }
 
     fn reset_sequence(&mut self, calibration: bool) -> EResult<()> {
+        // Discard any single-prompt plan left by an interrupted prefill.
+        self.hot.finish_prefill(0);
         self.prof.collect_saliency = calibration && self.prof.enabled;
         self.gpu.make_current()?;
         self.pins.release(&mut self.store, true)?;
@@ -1729,6 +1731,9 @@ impl Engine {
         self.reset_sequence(false)?;
         self.prof.set_stage(Stage::Prefill);
         let n = prompt_ids.len();
+        if !self.config.ram_only && !self.config.cpu_lane {
+            self.hot.begin_prompt(n, self.chunk_size);
+        }
         let use_mtp = self.config.mtp
             && self.states.has_mtp
             && opts.use_mtp.unwrap_or(true);

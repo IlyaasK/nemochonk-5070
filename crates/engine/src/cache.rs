@@ -59,11 +59,18 @@ enum Promotion {
     Ram(usize),
 }
 
-// The plan is consumed one layer at a time. Hit counts span prefill groups.
-struct ColdPrefill {
+// The plan is consumed one layer at a time. Only cold starts accumulate
+// counts across groups. A warm, single-chunk prompt uses its route counts.
+struct PrefillPlan {
     tokens: usize,
-    hits: Vec<u32>,
+    history: Option<Vec<u32>>,
     plan: [Option<Promotion>; LFU_EXPERTS],
+}
+
+impl PrefillPlan {
+    fn new(history: Option<Vec<u32>>) -> Box<Self> {
+        Box::new(Self { tokens: 0, history, plan: std::array::from_fn(|_| None) })
+    }
 }
 
 fn mapped_slot(slot: u16) -> Option<usize> {
@@ -71,7 +78,7 @@ fn mapped_slot(slot: u16) -> Option<usize> {
 }
 
 pub struct HotCache {
-    cold: Option<Box<ColdPrefill>>,
+    cold: Option<Box<PrefillPlan>>,
     bufs: Option<[DeviceBuf; 2]>,
     bases: [u64; 2],
     slots: [usize; 2],
@@ -277,11 +284,15 @@ impl HotCache {
     }
 
     pub(crate) fn begin_cold_prefill(&mut self) {
-        self.cold = Some(Box::new(ColdPrefill {
-            tokens: 0,
-            hits: vec![0; LFU_N],
-            plan: std::array::from_fn(|_| None),
-        }));
+        self.cold = Some(PrefillPlan::new(Some(vec![0; LFU_N])));
+    }
+
+    /// Retain short-prompt reads in RAM without changing prewarmed VRAM.
+    /// An active cold-start plan already learns from these routes.
+    pub(crate) fn begin_prompt(&mut self, tokens: usize, chunk: usize) {
+        if self.cold.is_none() && tokens <= chunk.min(512) {
+            self.cold = Some(PrefillPlan::new(None));
+        }
     }
 
     /// Keep learning across short requests until a full prefill group has
@@ -289,7 +300,7 @@ impl HotCache {
     pub(crate) fn finish_prefill(&mut self, tokens: usize) {
         if let Some(cold) = &mut self.cold {
             cold.tokens = cold.tokens.saturating_add(tokens);
-            if cold.tokens >= 4096 {
+            if cold.history.is_none() || cold.tokens >= 4096 {
                 self.cold = None;
             }
         }
@@ -304,6 +315,7 @@ impl HotCache {
         buckets: &[Vec<T>],
     ) {
         let Some(cold) = &mut self.cold else { return };
+        let prompt = cold.history.is_none();
         let class = ledger.class_of_layer(layer);
         let mut ram = Vec::new();
         let mut hot = Vec::new();
@@ -311,9 +323,15 @@ impl HotCache {
         for (expert, routes) in buckets.iter().enumerate() {
             cold.plan[expert] = None;
             let key = lfu_key_index(layer, expert);
-            let hits = cold.hits[key].saturating_add(routes.len() as u32);
-            cold.hits[key] = hits;
+            let mut hits = routes.len() as u32;
+            if let Some(history) = &mut cold.history {
+                hits = hits.saturating_add(history[key]);
+                history[key] = hits;
+            }
             if let Some(slot) = mapped_slot(self.map[key]) {
+                if prompt {
+                    continue;
+                }
                 if hits > 0 {
                     self.lfu[key] = self.lfu[key].max(LFU_ADMIT_MIN);
                 } else if self.lfu[key] == 0 && !self.protected[class][slot] {
@@ -323,7 +341,7 @@ impl HotCache {
                 if hits == 0 {
                     ram.push(expert);
                 }
-            } else if !routes.is_empty() && hits >= 2 {
+            } else if !routes.is_empty() && (prompt || hits >= 2) {
                 candidates.push((hits, expert));
             }
         }
@@ -332,6 +350,16 @@ impl HotCache {
             return;
         }
         let n_hot = hot.len().min(candidates.len());
+        if prompt {
+            // Victims are consumed from the back. Spend low EMA first,
+            // breaking ties in favor of retaining earlier prewarm slots.
+            ram.sort_unstable_by_key(|&e| {
+                let nemochonk_store::ExpertState::Ram(slot) = ledger.state(layer, e) else {
+                    unreachable!("prefill resident must own a RAM slot")
+                };
+                (std::cmp::Reverse(ledger.ema_score(layer, e).to_bits()), slot)
+            });
+        }
         if n_hot < candidates.len() {
             candidates.select_nth_unstable_by(n_hot, |a, b| b.cmp(a));
         }
@@ -684,9 +712,76 @@ mod tests {
     }
 
     #[test]
+    fn short_prompt_retention_is_single_chunk_and_leaves_vram_untouched() {
+        let ledger = ExpertLedger::new(
+            [0; LFU_LAYERS], RECORD_SIZES, [0; 2], [0; 2], nemochonk_store::LedgerSettings::default(),
+        );
+        let mut cache = test_cache([2, 1]);
+        fill_hot(&mut cache, 0, &[0, 0]);
+        let mut buckets = vec![Vec::new(); LFU_EXPERTS];
+        buckets[0].push(());
+        buckets[2] = vec![(); 3];
+        for (tokens, chunk) in [(513, 1024), (257, 256), (28_744, 512)] {
+            cache.begin_prompt(tokens, chunk);
+            assert!(cache.cold.is_none());
+        }
+        for tokens in [70, 512] {
+            cache.begin_prompt(tokens, 512);
+            cache.plan_prefill(&ledger, 0, &buckets);
+            assert!(cache.cold.as_ref().unwrap().plan.iter().all(Option::is_none));
+            assert_eq!(cache.lfu_score(0, 0), 0);
+            cache.finish_prefill(tokens);
+            assert!(cache.cold.is_none());
+        }
+        cache.begin_prompt(70, 512);
+        cache.finish_prefill(0);
+        assert!(cache.cold.is_none());
+    }
+
+    #[test]
+    fn short_prompt_exchanges_scan_roles_by_demand_without_moving_records() -> EResult<()> {
+        let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gpu = Gpu::new()?;
+        let path = std::path::Path::new(nemochonk_model::DEFAULT_CHECKPOINT_DIR).join("experts.nchk");
+        let mut store = ExpertStore::open(
+            nemochonk_store::StoreConfig::new(path)
+                .with_slots([6, 1], [0, 0]).with_budgets(16 << 20, 0),
+        )?;
+        let layer = (0..LFU_LAYERS).find(|&l| store.ledger().class_of_layer(l) == 0).unwrap();
+        store.submit_prefetch(layer, &[0, 1, 2])?;
+        store.drain(100_000)?;
+        store.reserve_streaming(0, &[(layer, 0), (layer, 1), (layer, 2)]);
+        store.seed_ema(layer, 1, 10.0);
+        let mut cache = test_cache([1, 1]);
+        let mut buckets = vec![Vec::new(); LFU_EXPERTS];
+        buckets[0].push(());
+        buckets[4].push(());
+        cache.begin_prompt(70, 512);
+        cache.plan_prefill(store.ledger(), layer, &buckets);
+        assert!(matches!(cache.cold.as_ref().unwrap().plan[4], Some(Promotion::Ram(2))));
+        buckets[3] = vec![(); 3];
+        buckets[5] = vec![(); 2];
+        cache.plan_prefill(store.ledger(), layer, &buckets);
+        let plan = &cache.cold.as_ref().unwrap().plan;
+        assert!(plan[4].is_none());
+        store.submit_prefetch(layer, &[3, 4, 5])?;
+        store.drain(100_000)?;
+        let before: Vec<_> = (0..6).map(|e| store.state(layer, e)).collect();
+        for e in [3, 4, 5] {
+            assert_eq!(cache.prefill_destination(&mut store, layer, e), None);
+        }
+        for (e, state) in before.into_iter().enumerate() {
+            assert_eq!(store.state(layer, e), state);
+            assert_eq!(store.ledger().is_prefill_resident(layer, e), matches!(e, 0 | 3 | 5));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cold_prefill_survives_short_turns_until_cumulative_threshold() {
         let mut cache = test_cache([4, 1]);
         cache.begin_cold_prefill();
+        cache.begin_prompt(28, 512);
         let ledger = ExpertLedger::new(
             [0; LFU_LAYERS], RECORD_SIZES, [0; 2], [0; 2], nemochonk_store::LedgerSettings::default(),
         );
