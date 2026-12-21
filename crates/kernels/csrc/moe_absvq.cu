@@ -1144,6 +1144,34 @@ __device__ __forceinline__ uint32_t activate_pair(float a, float b) {
     return v;
 }
 
+// A hidden row keeps one FP32 scale for each of the 16 rotated blocks.
+// Fold the codebook's conversion (integer / 64 -> signed byte) into it.
+// One warp produces a 256-element hidden block. The scale already includes
+// the W2 centroid's 141/64 maximum, leaving an integer dot and a single FFMA.
+struct HiddenS8 {
+    uint2 digits[16][32];
+    float scale[16];
+};
+static_assert(sizeof(HiddenS8) == 4160);
+
+__device__ __forceinline__ unsigned pack_s8(float4 a, float inv) {
+    constexpr float bias = 0x1.8p23f;
+    unsigned x = __float_as_uint(fmaf(a.x, inv, bias));
+    unsigned y = __float_as_uint(fmaf(a.y, inv, bias));
+    unsigned z = __float_as_uint(fmaf(a.z, inv, bias));
+    unsigned w = __float_as_uint(fmaf(a.w, inv, bias));
+    return __byte_perm(__byte_perm(x, y, 0x5410), __byte_perm(z, w, 0x5410), 0x6420);
+}
+
+__device__ __forceinline__ void store_hidden_s8(HiddenS8& out, float (&v)[8], int lane) {
+    float4 a = make_float4(v[0], v[1], v[2], v[3]);
+    float4 b = make_float4(v[4], v[5], v[6], v[7]);
+    float peak = vq_absmax(a, b);
+    float inv = __fdividef(127.f, fmaxf(peak, 1.e-20f));
+    out.digits[blockIdx.x][lane] = make_uint2(pack_s8(a, inv), pack_s8(b, inv));
+    if (!lane) out.scale[blockIdx.x] = peak * (141.f / (127.f * 127.f * 64.f));
+}
+
 template<int Tiles, class Output>
 __device__ __forceinline__ void finish_w1(
     float (&acc)[Tiles][4], uint4 (*stage)[32], const int* slots, int count, Output* out) {
@@ -1177,14 +1205,18 @@ __device__ __forceinline__ void finish_w1(
         float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         warp_fwht_256(v, lane);
         if (t < count) {
-            Output* dst = out + (size_t)slots[t] * 4096 + blockIdx.x * 256 + lane * 8;
-            if constexpr (sizeof(Output) == 2) {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(round_pair(v[0], v[1]), round_pair(v[2], v[3]),
-                                                            round_pair(v[4], v[5]), round_pair(v[6], v[7]));
+            if constexpr (std::is_same_v<Output, HiddenS8>) {
+                store_hidden_s8(out[slots[t]], v, lane);
             } else {
-                asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
-                             :: "l"(dst), "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
-                                "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]) : "memory");
+                Output* dst = out + (size_t)slots[t] * 4096 + blockIdx.x * 256 + lane * 8;
+                if constexpr (sizeof(Output) == 2) {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(round_pair(v[0], v[1]), round_pair(v[2], v[3]),
+                                                                round_pair(v[4], v[5]), round_pair(v[6], v[7]));
+                } else {
+                    asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                                 :: "l"(dst), "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
+                                    "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]) : "memory");
+                }
             }
         }
     }
@@ -1254,6 +1286,44 @@ extern "C" __global__ void moe_rotate_pack_w1_kernel(
     pack_w1(x, packed, rows);
 }
 
+// Each 260-byte block has two coalesced planes. Avoid an unaligned
+// vector access on alternate blocks while retaining a 780-byte row.
+struct A8Block {
+    uint32_t lo[32], hi[32];
+    float scale;
+};
+static_assert(sizeof(A8Block) == 260);
+
+extern "C" __global__ void moe_rotate_pack_w1_a8_kernel(
+    const uint16_t* x, A8Block* packed, int rows) {
+    int t = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (t >= rows * 3) return;
+    uint4 u = reinterpret_cast<const uint4*>(x)[t * 32 + lane];
+    float4 a = unpack_four(u.x, u.y), b = unpack_four(u.z, u.w);
+    float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    warp_fwht_256(v, lane);
+    a = make_float4(v[0], v[1], v[2], v[3]);
+    b = make_float4(v[4], v[5], v[6], v[7]);
+    float peak = vq_absmax(a, b);
+    float inv = __fdividef(127.f, fmaxf(peak, 1.e-20f));
+    packed[t].lo[lane] = pack_s8(a, inv);
+    packed[t].hi[lane] = pack_s8(b, inv);
+    // Include the scale for the 4D codebook (maximum magnitude 193).
+    if (!lane) packed[t].scale = peak * (193.f / (127.f * 127.f * 64.f));
+}
+
+template<int Max>
+__device__ __forceinline__ uint2 signed_centroid(const uint8_t* p) {
+    unsigned pos = 0, neg = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        unsigned a = (p[j] * 127u + Max / 2) / Max;
+        pos |= a << (j * 8);
+        neg |= ((0u - a) & 255u) << (j * 8);
+    }
+    return make_uint2(pos, neg);
+}
+
 template<int Tiles, class Input, class Output>
 __device__ __forceinline__ void up_panel(
     const Input* x, const int* ids, const int* slots, const uint8_t* bytes, const uint8_t* scales,
@@ -1264,7 +1334,9 @@ __device__ __forceinline__ void up_panel(
     __shared__ float norm[32], correction[32];
     // Packed panels have room for both token indices in registers. Keep
     // shared staging for the inline quantizer's higher register pressure.
-    constexpr bool Packed = std::is_same_v<Input, PackedW1>;
+    constexpr bool A8 = std::is_same_v<Input, A8Block>;
+    constexpr bool Packed = std::is_same_v<Input, PackedW1> || A8;
+    auto bytes8 = reinterpret_cast<uint2 (*)[32]>(stage);
     __shared__ int dest[32], input_id[32];
     if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
     int id0, id1;
@@ -1282,7 +1354,12 @@ __device__ __forceinline__ void up_panel(
         for (int t = warp; t < Tiles * 8; t += 16) {
             float2 scale;
             uint4 digits;
-            if constexpr (Packed) {
+            if constexpr (A8) {
+                const A8Block& block = x[3 * (t < 16 ? id0 : id1) + c];
+                if (!lane) norm[t] = block.scale;
+                bytes8[t][lane ^ (lane >> 3) ^ ((t & 3) << 2)] = make_uint2(block.lo[lane], block.hi[lane]);
+                continue;
+            } else if constexpr (Packed) {
                 int id = t < 16 ? id0 : id1;
                 scale = x[id].scale[c];
                 digits = x[id].digits[c][lane];
@@ -1322,17 +1399,33 @@ __device__ __forceinline__ void up_panel(
                 unsigned ix = reinterpret_cast<const uint32_t*>(&codes[r])[k / 2] >> (16 * (k % 2));
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    uint2 w = vq_signed_digits(table[(ix >> (8 * j)) & 255], (s >> (4 * j)) & 15);
-                    reinterpret_cast<unsigned*>(&a)[j * 2 + r] = w.x;
-                    reinterpret_cast<unsigned*>(&b)[j * 2 + r] = w.y;
+                    unsigned code = (ix >> (8 * j)) & 255, sign = (s >> (4 * j)) & 15;
+                    if constexpr (A8) {
+                        // All magnitudes are nonzero, so adding one to inverted
+                        // bytes cannot carry into a neighboring centroid lane.
+                        unsigned mag = reinterpret_cast<const unsigned*>(table)[code];
+                        unsigned mask;
+                        asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(sign * 0x10204080u));
+                        unsigned w = (mag ^ mask) + (mask & 0x01010101u);
+                        reinterpret_cast<unsigned*>(&a)[j * 2 + r] = w;
+                    } else {
+                        uint2 w = vq_signed_digits(table[code], sign);
+                        reinterpret_cast<unsigned*>(&a)[j * 2 + r] = w.x;
+                        reinterpret_cast<unsigned*>(&b)[j * 2 + r] = w.y;
+                    }
                 }
             }
             #pragma unroll
             for (int i = 0; i < Tiles; ++i) {
-                uint4 z = stage[i * 8 + q][stage_col(q, pair * 8 + k)];
-                vq_imma(high[i], a, z.x, z.y);
-                vq_imma(low[i], a, z.z, z.w);
-                vq_imma(low[i], b, z.x, z.y);
+                if constexpr (A8) {
+                    uint2 z = bytes8[i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
+                    vq_imma(high[i], a, z.x, z.y);
+                } else {
+                    uint4 z = stage[i * 8 + q][stage_col(q, pair * 8 + k)];
+                    vq_imma(high[i], a, z.x, z.y);
+                    vq_imma(low[i], a, z.z, z.w);
+                    vq_imma(low[i], b, z.x, z.y);
+                }
             }
         }
         #pragma unroll
@@ -1342,7 +1435,7 @@ __device__ __forceinline__ void up_panel(
                 int t = i * 8 + 2 * pair + j % 2;
                 // Multiplication by two commutes with INT32 -> FP32
                 // rounding here. Fold it into the packed path's FFMA.
-                float sum = Packed
+                float sum = A8 ? float(high[i][j]) : Packed
                     ? float(high[i][j] * 256 + low[i][j]) * 2.f + correction[t]
                     : float(high[i][j] * 512 + low[i][j] * 2) + correction[t];
                 acc[i][j] = fmaf(sum, sc[j / 2] * norm[t], acc[i][j]);
@@ -1359,9 +1452,17 @@ __device__ __forceinline__ void up_batch(
     const int* offsets, const int* lengths, uint64_t so, int groups, Output* out) {
     int g = blockIdx.y;
     if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
-    __shared__ uint2 table[256];
+    __shared__ uint2 table[std::is_same_v<Input, A8Block> ? 128 : 256];
     __shared__ uint4 stage[32][32];
-    if (threadIdx.x < 256) table[threadIdx.x] = vq_halves(batched_cb4d + threadIdx.x * 4);
+    if (threadIdx.x < 256) {
+        const uint8_t* p = batched_cb4d + threadIdx.x * 4;
+        if constexpr (std::is_same_v<Input, A8Block>) {
+            uint2 entry = signed_centroid<193>(p);
+            reinterpret_cast<unsigned*>(table)[threadIdx.x] = entry.x;
+        } else {
+            table[threadIdx.x] = vq_halves(p);
+        }
+    }
     const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
     for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
         int off = offsets[g] + t, count = min(32, lengths[g] - t);
@@ -1554,6 +1655,117 @@ extern "C" __global__ void __launch_bounds__(512) moe_w1_mxfp4_batched_kernel(
     uint64_t w1_scale_off, int num_groups, float* h_slots_out) {
     mx_batch(z_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
              w1_scale_off, num_groups, h_slots_out);
+}
+
+__device__ __forceinline__ void down8(
+    const HiddenS8* h, const int* slots, const float* weights, const uint64_t* records,
+    const int* offsets, const int* lengths, uint64_t wo, uint64_t so, int groups, DownQ39 out) {
+    int g = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
+    int q = lane / 4, pair = lane % 4;
+    int row = blockIdx.x * 128 + warp * 16 + q;
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
+    __shared__ uint32_t lut[2][16][16];
+    __shared__ uint2 stage[32][32];
+    // Resolve each indirect slot once per panel, rather than in every
+    // output row's integer scatter epilogue. The first K barrier publishes it.
+    __shared__ float norm[32], router[32];
+    __shared__ int token[32];
+    // Expand the 128-byte codebook for all 16 possible sign nibbles.
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint8_t* cb = batched_cb8d + (tid % 16) * 8 + j * 4;
+        unsigned s = tid / 16;
+        lut[j][s][tid % 16] = vq_signed_digits(signed_centroid<141>(cb), s).x;
+    }
+    for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
+        int off = offsets[g] + t, count = min(32, lengths[g] - t);
+        if (tid < count) {
+            token[tid] = out.tok_ids[slots[off + tid]];
+            router[tid] = weights[off + tid];
+        }
+        int src[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) src[i] = slots[off + min(8 * i + warp, count - 1)];
+        float acc[4][4] = {};
+        #pragma unroll 1
+        for (int c = 0; c < 16; ++c) {
+            uint32_t codes[2];
+            uint2 signs[2];
+            float sc[2];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int index = (row + 8 * r) * 16 + c;
+                const uint8_t* w = rec + wo + index * 48;
+                codes[r] = load_weight_word(w + 4 * pair);
+                signs[r] = reinterpret_cast<const uint2*>(w + 16)[pair];
+                sc[r] = half_scale(rec + so + index * 2);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int n = 8 * i + warp;
+                stage[n][lane ^ (lane >> 3) ^ ((warp & 3) << 2)] = h[src[i]].digits[c][lane];
+                if (!lane) norm[n] = h[src[i]].scale[c];
+            }
+            __syncthreads();
+            int dot[4][4] = {};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint4 a;
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    unsigned s = (k < 4 ? signs[r].x : signs[r].y) >> (8 * (k % 4));
+                    int ix = (codes[r] >> (4 * k)) & 15;
+                    reinterpret_cast<unsigned*>(&a)[r] = lut[0][s & 15][ix];
+                    reinterpret_cast<unsigned*>(&a)[r + 2] = lut[1][(s >> 4) & 15][ix];
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint2 b = stage[i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
+                    vq_imma(dot[i], a, b.x, b.y);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float scale = sc[j / 2] * norm[8 * i + 2 * pair + j % 2];
+                    acc[i][j] = fmaf(float(dot[i][j]), scale, acc[i][j]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int n = 8 * i + 2 * pair + j;
+                if (n < count) {
+                    float w = router[n];
+                    DownQ39{token, out.acc}.store(n, row, w * acc[i][j], w * acc[i][j + 2]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512, 2) moe_w1_a8_s8_kernel(
+    const A8Block* x, const int* ids, const int* slots, const uint64_t* recs, const int* offs,
+    const int* lens, uint64_t so, int groups, HiddenS8* out) {
+    up_batch(x, ids, slots, recs, offs, lens, so, groups, out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_mx_s8_kernel(
+    const uint16_t* x, const int* ids, const int* slots, const uint64_t* recs, const int* offs,
+    const int* lens, uint64_t so, int groups, HiddenS8* out) {
+    mx_batch(x, ids, slots, recs, offs, lens, so, groups, out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_s8_kernel(
+    const HiddenS8* h, const int* slots, const float* weights, const uint64_t* recs,
+    const int* offs, const int* lens, uint64_t wo, uint64_t so, int groups, const int* tokens, unsigned long long* z) {
+    down8(h, slots, weights, recs, offs, lens, wo, so, groups, DownQ39{tokens, z});
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_q39_bf16_kernel(

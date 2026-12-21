@@ -271,6 +271,106 @@ extern "C" __global__ void dsa_indexer_scores_fp8_exact_kernel(
     }
 }
 
+// Per-head query scales fold in the signed indexer weights. Keep the causal
+// mask and the current-token sentinel identical to the BF16 scorer.
+extern "C" __global__ void dsa_pack_queries_fp8_kernel(
+    const uint16_t* q, const uint16_t* w, uint32_t* qp, float* wp) {
+    int lane = threadIdx.x, h = blockIdx.x, i = h*32+lane;
+    uint2 x = reinterpret_cast<const uint2*>(q)[i];
+    float2 a = unpack_bf16(x.x), b = unpack_bf16(x.y);
+    float m = fmaxf(fmaxf(fabsf(a.x),fabsf(a.y)),fmaxf(fabsf(b.x),fabsf(b.y)));
+    float sc = fmaxf(warp_max_all(m)/448.f,1e-12f);
+    float inv = 1.f/sc;
+    qp[i] = fp8_pair(a.x*inv,a.y*inv) | ((unsigned)fp8_pair(b.x*inv,b.y*inv)<<16);
+    if (!lane) wp[h] = sc*bf16_to_f32_dev(w[h]);
+}
+__device__ __forceinline__ void index_qmma32(float4& c, uint4 a, uint2 b) {
+    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+}
+extern "C" __global__ void dsa_indexer_qmma_kernel(
+    const uint32_t* __restrict__ q_idx, const float* __restrict__ w_h,
+    const uint8_t* __restrict__ k_cache, int n_keys, int pos0, int queries,
+    int stride, float* __restrict__ scores) {
+    __shared__ uint32_t keys[32][36];
+    __shared__ float scales[32];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int base = blockIdx.x * 32, end = min(n_keys, pos0 + queries - 1);
+    if (warp == 0) {
+        scales[lane] = base + lane < end ?
+            *reinterpret_cast<const float*>(k_cache + (size_t)(base + lane)*132 + 128) : 0.f;
+    }
+    for (int i = warp; i < 32; i += blockDim.x / 32) {
+        uint32_t x = base + i < end ?
+            reinterpret_cast<const uint32_t*>(k_cache + (size_t)(base + i) * 132)[lane] : 0;
+        keys[i][lane] = x;
+    }
+    __syncthreads();
+    int r = lane / 4, p = lane % 4;
+    uint2 b[4][4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            auto src = keys[8*j+r] + 8*k+p;
+            b[k][j] = make_uint2(src[0], src[4]);
+        }
+    }
+    for (int t = warp * 16; t < queries; t += blockDim.x / 2) {
+        float4 result[4] = {};
+        int lo = min(t + r, queries - 1), hi = min(t + r + 8, queries - 1);
+        #pragma unroll 1
+        for (int h = 0; h < 4; ++h) {
+            float4 dot[4] = {};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                auto q = reinterpret_cast<const uint32_t*>(q_idx) + h*32 + k*8 + p;
+                auto a = make_uint4(q[lo*128], q[hi*128], q[lo*128+4], q[hi*128+4]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) index_qmma32(dot[j], a, b[k][j]);
+            }
+            float u = w_h[lo*4+h], v = w_h[hi*4+h];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                result[j].x += u * fmaxf(dot[j].x, 0.f);
+                result[j].y += u * fmaxf(dot[j].y, 0.f);
+                result[j].z += v * fmaxf(dot[j].z, 0.f);
+                result[j].w += v * fmaxf(dot[j].w, 0.f);
+            }
+        }
+        // The interior is fully causal and aligned. Keep masked tails
+        // for arbitrary query counts and odd strides.
+        if (base + 32 <= pos0 + t && t + 16 <= queries && !(stride & 1)) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int col = j*8 + p*2;
+                float sx = scales[col], sy = scales[col+1];
+                float* dst = scores + (size_t)(t + r)*stride + base + col;
+                constexpr float scale = 0.044194173824159216f;
+                *reinterpret_cast<float2*>(dst) =
+                    make_float2(result[j].x * scale * sx, result[j].y * scale * sy);
+                *reinterpret_cast<float2*>(dst + 8*stride) =
+                    make_float2(result[j].z * scale * sx, result[j].w * scale * sy);
+            }
+            continue;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float vals[] = {result[j].x, result[j].y, result[j].z, result[j].w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int col = base + j*8 + p*2 + i%2, row = t + r + (i/2)*8;
+                if (row >= queries || col >= stride) continue;
+                float s = scales[col - base];
+                scores[(size_t)row * stride + col] = col < pos0 + row ?
+                    vals[i] * 0.044194173824159216f * s : col == pos0 + row ? FLT_MAX : -FLT_MAX;
+            }
+        }
+    }
+}
+
 // Eight warps share 32 keys. Each warp owns 16 queries and reuses the
 // decoded key fragments across all four heads and successive query tiles.
 extern "C" __global__ void dsa_indexer_scores_fp8_batched_kernel(

@@ -377,7 +377,7 @@ struct WyTile {
         float rhs[32][66];
         unsigned u[2][32][28];
     };
-    float inv[64], log_g[16], gain[48], scale[64], tail[48];
+    float inv[64], log_g[32], gain[96], scale[64], tail[48];
 };
 
 __device__ __forceinline__ void wy_split(float x, float y, unsigned& hi, unsigned& lo) {
@@ -409,19 +409,21 @@ extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
             s[i][j] = S[(sr + i*8)*64 + sc + j*4];
     float a = -expf(bf16_to_f32_dev(a_log[h]));
     float bias = bf16_to_f32_dev(dt_bias[h]);
+    // Keep S in registers across both 16-token systems. One warp prepares
+    // the two independent half-warp scans without changing their tree.
     for (int start = 0; start < M; start += 16) {
         int count = min(16, M - start);
-        if (warp == 0) {
-            float g = lane < count ? a * softplus_dev(decay[(start+lane)*HEADS+h] + bias) : 0;
+        if (warp == 0 && !(start & 16)) {
+            float g = start + lane < M ? a * softplus_dev(decay[(start+lane)*HEADS+h] + bias) : 0;
             #pragma unroll
             for (int d = 1; d < 16; d *= 2) {
-                float prev = __shfl_up_sync(0xffffffff, g, d);
-                if (lane >= d) g += prev;
+                float prev = __shfl_up_sync(0xffffffff, g, d, 16);
+                if ((lane & 15) >= d) g += prev;
             }
-            if (lane < 16) t.log_g[lane] = g;
+            t.log_g[lane] = g;
         }
-        if (tid < 48)
-            t.gain[tid] = tid/3 < count ? sigmoid_dev(beta[((start+tid/3)*HEADS+h)*3+tid%3]) : 0;
+        if (tid < 96 && !(start & 16))
+            t.gain[tid] = start+tid/3 < M ? sigmoid_dev(beta[((start+tid/3)*HEADS+h)*3+tid%3]) : 0;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int row = warp + 16*i;
@@ -445,8 +447,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
         __syncthreads();
         if (tid < 64) {
             int token = tid < 48 ? tid/3 : tid-48;
-            t.scale[tid] = t.inv[tid] * expf(t.log_g[token]);
-            if (tid < 48) t.tail[tid] = t.inv[tid] * expf(t.log_g[15]-t.log_g[token]);
+            t.scale[tid] = t.inv[tid] * expf(t.log_g[(start & 16) + token]);
+            if (tid < 48) t.tail[tid] = t.inv[tid] * expf(t.log_g[(start & 16) + 15]-t.log_g[(start & 16) + token]);
         }
         // Four warps share each 16-row panel: two for Gram, two for X*S'.
         int row = warp/4*16 + r, col = (warp%2)*(warp%4 < 2 ? 24 : 16);
@@ -475,7 +477,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             int x = row+i*8, token = x < 48 ? x/3 : x-48;
-            float mul = x < 48 ? -t.gain[x] : 1.f;
+            float mul = x < 48 ? -t.gain[(start & 16)*3+x] : 1.f;
             #pragma unroll
             for (int n = 0; n < 3; ++n)
                 #pragma unroll
@@ -485,7 +487,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
                     if (warp%4 < 2) {
                         bool causal = x < 48 ? y < x : y/3 <= token;
                         t.coeff[y][x] = causal ? dot * (mul*t.inv[x]) * t.inv[y]
-                            * expf(t.log_g[token]-t.log_g[y/3]) : 0.f;
+                            * expf(t.log_g[(start & 16) + token]-t.log_g[(start & 16) + y/3]) : 0.f;
                     } else if (n < 2) {
                         int head = (start+token)*HEADS+h;
                         float val = x < 48 && token < count ?
@@ -532,7 +534,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void gdp_delta_h3_wy_kernel(
             }
         }
         __syncthreads();
-        float end = expf(t.log_g[15]);
+        float end = expf(t.log_g[(start & 16) + 15]);
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             float4 z = make_float4(s[0][j].x*end, s[0][j].y*end, s[1][j].x*end, s[1][j].y*end);

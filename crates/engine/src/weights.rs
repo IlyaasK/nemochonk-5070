@@ -386,6 +386,21 @@ fn load_moe(tm: &TensorMap, raw: &str, with_shortcut_reader: bool) -> EResult<Mo
     })
 }
 
+fn projection_order(name: &str) -> (&str, &str, u8) {
+    if let Some((path, kind)) = name.rsplit_once('.') {
+        if let Some((prefix, rank)) = path.rsplit_once('.') {
+            let order = match rank {
+                "wq" => 0,
+                "wk" => 1,
+                "wv" => 2,
+                _ => return (name, "", 0),
+            };
+            return (prefix, kind, order);
+        }
+    }
+    (name, "", 0)
+}
+
 impl ModelWeights {
     pub fn load_dense(
         gpu: &Gpu,
@@ -399,7 +414,9 @@ impl ModelWeights {
             .keys()
             .filter(|k| k.as_str() != "tok_embeddings.weight" && !k.contains(".experts."))
             .collect();
-        names.sort();
+        // Both the signed-byte matrices and their per-channel scales form
+        // contiguous Q,K,V runs. Decode keeps the original tensor subviews.
+        names.sort_unstable_by_key(|name| projection_order(name));
         let mut total = 0usize;
         let mut offs = Vec::with_capacity(names.len());
         for name in &names {

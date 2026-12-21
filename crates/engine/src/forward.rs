@@ -64,6 +64,7 @@ struct UnionBuffers {
     h: u64,
     slots: u64,
     packed: bool,
+    s8: bool,
 }
 
 struct GroupPlan<'a> {
@@ -119,7 +120,7 @@ fn build_group_waves(
 }
 
 /// Preserve the original dispatch for short tails. W8A8 reduces independent
-/// 128-column groups in the same order for every M. Exact W8A16 may instead
+/// 128-column groups in the same order for a given activation format. W8A16 can
 /// split K across warps for short grids; only merge complete 256-row multiples.
 fn projection_spans(chunks: &[GroupChunkSpec], imma: bool) -> SmallVec<[(usize, usize); 16]> {
     let mut spans = SmallVec::new();
@@ -127,7 +128,9 @@ fn projection_spans(chunks: &[GroupChunkSpec], imma: bool) -> SmallVec<[(usize, 
     let mut pending = chunks;
     while let Some(first) = pending.first() {
         let count = pending.iter().take(PROJECTION_CHUNKS)
-            .take_while(|c| if imma { c.rows >= 32 } else { c.rows % 256 == 0 })
+            .take_while(|c| if imma {
+                c.rows >= 32 && (c.rows == first.rows || first.rows < 256)
+            } else { c.rows % 256 == 0 })
             .count();
         let n = count.max(1);
         let rows = if n == 1 { first.rows } else { pending[..n].iter().map(|c| c.rows).sum() };
@@ -221,6 +224,29 @@ struct PendingMoe {
     routes: DecodeRoutes,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefillMath {
+    Exact,
+    // MTP can project K,V alone, then run the last query and FFN as a
+    // singleton. Their activation scales must not depend on those shapes.
+    G128,
+    Fast,
+}
+
+impl PrefillMath {
+    pub(crate) fn main(imma: bool) -> Self {
+        if imma { Self::Fast } else { Self::Exact }
+    }
+
+    pub(crate) fn mtp(imma: bool) -> Self {
+        if imma { Self::G128 } else { Self::Exact }
+    }
+
+    fn imma(self) -> bool {
+        self != Self::Exact
+    }
+}
+
 pub struct ForwardCtx<'a> {
     pub gpu: &'a Gpu,
     pub weights: &'a ModelWeights,
@@ -253,14 +279,14 @@ pub struct ForwardCtx<'a> {
     pub look_host_weights: &'a [PinnedBuf; 2],
     pub graphs: &'a EngineGraphs,
     pub mtp_argmax_done: &'a mut bool,
-    pub imma_prefill: bool,
+    pub(crate) math: PrefillMath,
     /// Multi-chunk prefill uses Q39.24 fixed-point combine in the chunk-major
     /// path too, making G=1 and grouped G>1 bit-identical.
     pub prefill_q39_combine: bool,
     // Match the four-row greedy verifier's projection and attention reductions
     // even when only the committed token survives the draft gate.
     pub(crate) short_verify: bool,
-    pub(crate) imma_cache: Cell<Option<(u64, usize, usize)>>,
+    pub(crate) imma_cache: Cell<Option<(u64, usize, usize, bool)>>,
 }
 
 fn mapped_dev(buf: &PinnedBuf) -> EResult<u64> {
@@ -285,6 +311,21 @@ impl<'a> ForwardCtx<'a> {
         self.scratch.p(off)
     }
 
+    fn s8_group(&self, rows: usize) -> bool {
+        // Reserve byte activations for high-throughput groups. Narrow logical
+        // chunks keep the same precision even if grouped into a large launch.
+        // Saliency requires the reference per-slot values before reduction.
+        self.math == PrefillMath::Fast && !self.prof.collect_saliency && self.scratch.m_cap >= 256
+            && rows >= 1024
+    }
+
+    // The three-stage 128x128 CTA needs aligned weights, K/128 divisible
+    // by three, and enough work to hide staging. Keep g128 on narrow shapes.
+    fn row_imma(&self, m: usize, n: usize, k: usize) -> bool {
+        self.math == PrefillMath::Fast && self.scratch.m_cap >= 256 && m >= 256
+            && n >= 1536 && k >= DIM && m % 128 == 0 && n % 128 == 0 && k % 384 == 0
+    }
+
     /// Batch complete channel tiles for Q/K/V and the optional GDP gate.
     /// Short greedy verification must use the four-token reduction order.
     fn attention_projections(
@@ -297,7 +338,26 @@ impl<'a> ForwardCtx<'a> {
         {
             return self.gpu.attention_decode(x, rows, self.short_verify || rows == 4, projections);
         }
-        for &(w, out) in projections {
+        // At least a full 64x128 wave. A catch-up pass may request K,V
+        // without Q; never project a skipped head or change decode arithmetic.
+        let mut rest = projections;
+        if self.math.imma() && rows >= 64 && rows % 64 == 0 && projections.len() >= 3 {
+            let qkv = &projections[..3];
+            let n = qkv.iter().map(|(w, _)| w.n).sum();
+            let contiguous = qkv.windows(2).all(|pair| {
+                let (a, b) = (pair[0].0, pair[1].0);
+                b.w == a.w + (a.n * DIM) as u64 && b.scale == a.scale + (a.n * 4) as u64
+            });
+            if contiguous && qkv.iter().all(|(w, _)| w.k == DIM && w.n % 128 == 0)
+                && Gpu::wide_imma(rows, n, DIM)
+            {
+                let row = self.row_imma(rows, n, DIM);
+                let (q, s) = self.imma_input(x, rows, DIM, row)?;
+                self.gpu.qkv_imma(qkv, q, s, rows, row)?;
+                rest = &projections[3..];
+            }
+        }
+        for &(w, out) in rest {
             self.int8_linear_opt(w.w, w.scale, x, out, rows, w.n, w.k, false)?;
         }
         Ok(())
@@ -339,16 +399,21 @@ impl<'a> ForwardCtx<'a> {
         if split_k && k == DIM && n < 16384 && !out_f32 && (w | x) & 15 == 0 {
             return self.gpu.verify_linear(w, scale, x, out, rows, n);
         }
-        if self.imma_prefill && batch >= 32 && k % 128 == 0 && (x & 15) == 0 {
-            let (q, scales) = self.imma_input(x, rows, k)?;
+        if self.math.imma() && batch >= 32 && k % 128 == 0 && (x & 15) == 0 {
+            let row = !out_f32 && self.row_imma(rows, n, k);
+            let (q, scales) = self.imma_input(x, rows, k, row)?;
+            if row {
+                return self.gpu.row_gemm(Int8Linear { w, scale, n, k }, q, scales, out, rows, false);
+            }
             return self.gpu.int8_gemm_imma_g128(w, scale, q, scales, out, rows, n, k, out_f32);
         }
         self.gpu.int8_linear_batch(w, scale, x, out, rows, n, k, out_f32, batch)
     }
 
-    fn imma_input(&self, x: u64, rows: usize, k: usize) -> EResult<(u64, u64)> {
+    fn imma_input(&self, x: u64, rows: usize, k: usize, row: bool) -> EResult<(u64, u64)> {
         let lay = self.scratch.layout;
-        let key = (x, rows, k);
+        // A row scale is not interchangeable with K/128 independent scales.
+        let key = (x, rows, k, row);
         let q = self.p(lay.imma_x_q);
         // Only grouped MoE projections exceed M; dense_h is dead there.
         let scales = if rows > self.scratch.m_cap {
@@ -358,7 +423,11 @@ impl<'a> ForwardCtx<'a> {
             self.p(lay.imma_x_scale)
         };
         if self.imma_cache.get() != Some(key) {
-            self.gpu.quantize_bf16_to_int8_g128(x, q, scales, rows, k)?;
+            if row {
+                self.gpu.quantize_row(x, q, scales, rows, k)?;
+            } else {
+                self.gpu.quantize_bf16_to_int8_g128(x, q, scales, rows, k)?;
+            }
             self.imma_cache.set(Some(key));
         }
         Ok((q, scales))
@@ -369,8 +438,12 @@ impl<'a> ForwardCtx<'a> {
         if batch <= 4 && x & 31 == 0 && w.w & 15 == 0 {
             return self.gpu.ffn_decode(w, x, h, rows, self.short_verify || batch == 4);
         }
-        if self.imma_prefill && Gpu::wide_imma(rows, w.n, w.k) && (x | h) & 15 == 0 {
-            let (q, scales) = self.imma_input(x, rows, w.k)?;
+        if self.math.imma() && Gpu::wide_imma(rows, w.n, w.k) && (x | h) & 15 == 0 {
+            let row = self.row_imma(rows, w.n, w.k);
+            let (q, scales) = self.imma_input(x, rows, w.k, row)?;
+            if row {
+                return self.gpu.row_gemm(w, q, scales, h, rows, true);
+            }
             return self.gpu.ffn_imma(w, q, scales, h, rows);
         }
         self.int8_linear_batch(w.w, w.scale, x, h, rows, w.n, w.k, false, batch)?;
@@ -1014,11 +1087,18 @@ impl<'a> ForwardCtx<'a> {
                 let q_idx_ptr = self.p(lay.dsa_qidx) + (q_off * 512 * 2) as u64;
                 let w_h_ptr = self.p(lay.dsa_idx_wp) + (q_off * 4 * 2) as u64;
                 if stride > 2048 {
-                    // Match the original final tile's score reduction tree.
-                    let tile_rows = if skip == 0 { qn } else { skip % batch + 1 };
-                    self.gpu.dsa_indexer_score_tile(
-                        q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base, tile_rows,
-                    )?;
+                    if self.math == PrefillMath::Fast && qn > 32 {
+                        self.gpu.indexer_qmma(
+                            q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride,
+                            scores_base, self.p(lay.x_aux),
+                        )?;
+                    } else {
+                        // Match the original final tile's score reduction tree.
+                        let tile_rows = if skip == 0 { qn } else { skip % batch + 1 };
+                        self.gpu.dsa_indexer_score_tile(
+                            q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base, tile_rows,
+                        )?;
+                    }
                     self.gpu.dsa_indexer_topk2048_batched(
                         scores_base, stride, base, qn, 2048, topk_base,
                     )?;
@@ -2022,31 +2102,41 @@ impl<'a> ForwardCtx<'a> {
         let x = plan.buffers.rot;
         let acc = plan.buffers.acc;
         let batch = &wave.batch;
-        match plan.w1_fmt {
-            ExpertFormat::AbsVq4d256 if plan.buffers.packed => {
-                gpu.w1_packed(x, wave.tok_ids, batch, plan.w1_scale, h)?;
-            }
-            ExpertFormat::AbsVq4d256 => {
-                gpu.w1_batched_absvq4d_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
-            }
-            ExpertFormat::Mxfp4 => {
-                gpu.w1_batched_mxfp4_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
-            }
-            other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
-        }
-        if self.prof.collect_saliency {
-            let z = plan.buffers.slots;
-            gpu.w2_batched_absvq8d16_slots_bf16(
-                h, wave.weights, batch, plan.w2_weight, plan.w2_scale, z,
-            )?;
-            gpu.reap_saliency_accum(
-                z, wave.expert_ids, wave.nslots, plan.layer as i32, self.p(lay.reap_saliency), LATENT,
-            )?;
-            gpu.scatter_add_slots_i64(z, wave.tok_ids, wave.nslots, acc, LATENT)?;
+        if plan.buffers.s8 {
+            let mx = match plan.w1_fmt {
+                ExpertFormat::AbsVq4d256 => false,
+                ExpertFormat::Mxfp4 => true,
+                other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+            };
+            gpu.w1_s8(mx, x, wave.tok_ids, batch, plan.w1_scale, h)?;
+            gpu.w2_s8(h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc)?;
         } else {
-            gpu.w2_batched_absvq8d16_q39_bf16(
-                h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc,
-            )?;
+            match plan.w1_fmt {
+                ExpertFormat::AbsVq4d256 if plan.buffers.packed => {
+                    gpu.w1_packed(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+                }
+                ExpertFormat::AbsVq4d256 => {
+                    gpu.w1_batched_absvq4d_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+                }
+                ExpertFormat::Mxfp4 => {
+                    gpu.w1_batched_mxfp4_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+                }
+                other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
+            }
+            if self.prof.collect_saliency {
+                let z = plan.buffers.slots;
+                gpu.w2_batched_absvq8d16_slots_bf16(
+                    h, wave.weights, batch, plan.w2_weight, plan.w2_scale, z,
+                )?;
+                gpu.reap_saliency_accum(
+                    z, wave.expert_ids, wave.nslots, plan.layer as i32, self.p(lay.reap_saliency), LATENT,
+                )?;
+                gpu.scatter_add_slots_i64(z, wave.tok_ids, wave.nslots, acc, LATENT)?;
+            } else {
+                gpu.w2_batched_absvq8d16_q39_bf16(
+                    h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc,
+                )?;
+            }
         }
         if let Some(s) = start {
             self.timers.end(Phase::VramMoe, s, &gpu.compute);
@@ -2291,7 +2381,7 @@ impl<'a> ForwardCtx<'a> {
         }
         let group_ids_dev = mapped_dev(self.group_router_host_ids)?;
         let group_w_dev = mapped_dev(self.group_router_host_weights)?;
-        let spans = projection_spans(chunks, self.imma_prefill);
+        let spans = projection_spans(chunks, self.math.imma());
         let mut buckets = vec![Vec::<GroupEntry>::new(); 512];
         let streams = self.p(lay.group_streams);
         let gpu = self.gpu;
@@ -2328,6 +2418,7 @@ impl<'a> ForwardCtx<'a> {
                 // Queue the independent shortcut while the host waits for
                 // routing, not after it has walked every expert bucket.
                 let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
+                let s8 = self.s8_group(total_rows);
                 let down = if w1_fmt == ExpertFormat::Mxfp4 { rot } else { z };
                 for &(off, n) in &spans {
                     self.group_linear(
@@ -2336,7 +2427,11 @@ impl<'a> ForwardCtx<'a> {
                     )?;
                 }
                 if w1_fmt != ExpertFormat::Mxfp4 {
-                    gpu.fwht_256_vec(z, rot, total_rows, LATENT)?;
+                    if s8 {
+                        gpu.rotate_pack_w1_a8(z, rot, total_rows)?;
+                    } else {
+                        gpu.fwht_256_vec(z, rot, total_rows, LATENT)?;
+                    }
                 }
                 if let Some(s) = start {
                     self.timers.end(Phase::DenseTrunk, s, &gpu.compute);
@@ -2349,7 +2444,7 @@ impl<'a> ForwardCtx<'a> {
                 let prep = self.prof.enabled.then(Instant::now);
                 let plan = self.plan_group(layer, total_rows, w1_fmt, &mut buckets,
                     UnionBuffers {
-                        rot, acc: shortcut, z, packed: false,
+                        rot, acc: shortcut, z, packed: false, s8,
                         h: self.p(lay.moe_h_rot), slots: self.p(lay.moe_z_slots),
                     }, &[0; 16])?;
                 if let Some(t) = prep {

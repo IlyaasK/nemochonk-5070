@@ -56,6 +56,8 @@ struct Args {
     count: usize,
 }
 
+const ROW_SMEM: u32 = 3 * 128 * 128 * 2;
+
 impl Args {
     fn new() -> Self {
         Args {
@@ -82,6 +84,7 @@ impl Args {
         block: (u32, u32, u32),
         stream: &Stream,
         routes: Option<&DecodeRoutes>,
+        smem: u32,
     ) -> EResult<()> {
         let mut ptrs: [*mut c_void; 24] = [std::ptr::null_mut(); 24];
         for i in 0..self.count {
@@ -92,7 +95,7 @@ impl Args {
             ptrs[n] = std::ptr::from_ref(routes).cast_mut().cast();
             n += 1;
         }
-        func.launch(grid, block, 0, Some(stream), &mut ptrs[..n])?;
+        func.launch(grid, block, smem, Some(stream), &mut ptrs[..n])?;
         Ok(())
     }
 }
@@ -156,6 +159,11 @@ kernels! {
         int8_gemm_f32_kernel,
         int8_gemm_bf16_kernel,
         quantize_bf16_to_int8_g128_kernel,
+        quantize_bf16_to_int8_row_kernel,
+        int8_gemm_imma_row_bf16_kernel,
+        int8_ffn_imma_row_bf16_kernel,
+        int8_gemm_imma_row_qkv_kernel,
+        int8_gemm_imma_g128_qkv_kernel,
         int8_gemm_imma_g128_f32_wide_kernel,
         int8_gemm_imma_g128_bf16_wide_kernel,
         int8_gemm_imma_g128_f32_kernel,
@@ -202,6 +210,10 @@ kernels! {
         moe_w1_mxfp4_batched_kernel,
         moe_w1_absvq4d256_batched_bf16_kernel,
         moe_rotate_pack_w1_kernel,
+        moe_rotate_pack_w1_a8_kernel,
+        moe_w1_a8_s8_kernel,
+        moe_w1_mx_s8_kernel,
+        moe_w2_s8_kernel,
         moe_w1_packed_kernel,
         moe_w1_absvq4d256_batched_bf16in_bf16_kernel,
         moe_w1_mxfp4_batched_bf16_kernel,
@@ -228,6 +240,8 @@ kernels! {
         dsa_indexer_scores_fp8_kernel,
         dsa_indexer_scores_fp8_exact_kernel,
         dsa_indexer_scores_fp8_batched_kernel,
+        dsa_pack_queries_fp8_kernel,
+        dsa_indexer_qmma_kernel,
         dsa_topk_hist_kernel,
         dsa_topk_finish_kernel,
         dsa_indexer_topk2048_kernel,
@@ -278,6 +292,9 @@ impl Gpu {
         let compute = Stream::with_priority(least)?;
         let dma = Stream::with_priority(greatest)?;
         let k = Kernels::load()?;
+        for f in [k.int8_gemm_imma_row_bf16_kernel, k.int8_ffn_imma_row_bf16_kernel, k.int8_gemm_imma_row_qkv_kernel] {
+            f.set_max_dynamic_shared(ROW_SMEM as i32)?;
+        }
         let cb4d = cuda::DeviceBuf::alloc(ABSVQ4D_U8_K256.len())?;
         cb4d.copy_from_host(&ABSVQ4D_U8_K256)?;
         let cb8d16 = cuda::DeviceBuf::alloc(ABSVQ8D_U8_K16.len())?;
@@ -304,7 +321,7 @@ impl Gpu {
         stream: &Stream,
         args: &mut Args,
     ) -> EResult<()> {
-        args.launch(&func, grid, block, stream, None)
+        args.launch(&func, grid, block, stream, None, 0)
     }
 
     pub fn make_current(&self) -> EResult<()> {
@@ -703,6 +720,38 @@ impl Gpu {
         )
     }
 
+    pub(crate) fn quantize_row(&self, x: u64, q: u64, s: u64, m: usize, k: usize) -> EResult<()> {
+        self.go(
+            self.k.quantize_bf16_to_int8_row_kernel, (m as u32, 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(x).p(q).p(s).i(k as i32),
+        )
+    }
+
+    pub(crate) fn row_gemm(
+        &self, w: crate::weights::Int8Linear, q: u64, s: u64, out: u64, m: usize, relu: bool,
+    ) -> EResult<()> {
+        debug_assert!(m % 128 == 0 && w.n % 128 == 0 && w.k % 384 == 0);
+        let f = if relu { self.k.int8_ffn_imma_row_bf16_kernel } else { self.k.int8_gemm_imma_row_bf16_kernel };
+        Args::new().p(w.w).p(w.scale).p(q).p(s).p(out).i(w.n as i32).i(w.k as i32)
+            .launch(&f, ((m / 128) as u32, (w.n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
+    }
+
+    pub(crate) fn qkv_imma(
+        &self, p: &[(crate::weights::Int8Linear, u64)], q: u64, s: u64, m: usize, row: bool,
+    ) -> EResult<()> {
+        let [(wq, oq), (wk, ok), (wv, ov)] = p else { return Err("QKV requires three outputs".into()) };
+        debug_assert!(p.iter().all(|(w, _)| w.k == 3072 && w.n % 128 == 0));
+        let n = wq.n + wk.n + wv.n;
+        let (f, bm, threads, smem) = if row {
+            (self.k.int8_gemm_imma_row_qkv_kernel, 128, 256, ROW_SMEM)
+        } else {
+            (self.k.int8_gemm_imma_g128_qkv_kernel, 64, 128, 0)
+        };
+        Args::new().p(wq.w).p(wq.scale).p(q).p(s).p(*oq).p(*ok).p(*ov)
+            .i(wq.n as i32).i(wk.n as i32).i(wv.n as i32)
+            .launch(&f, ((m / bm) as u32, (n / 128) as u32, 1), (threads, 1, 1), &self.compute, None, smem)
+    }
+
     // Same complete-rotation and single-wave rules as nemochonk-kernels.
     pub(crate) fn wide_imma(m: usize, n: usize, k: usize) -> bool {
         m % 64 == 0 && n % 128 == 0 && k % 256 == 0
@@ -942,7 +991,7 @@ impl Gpu {
             &self.k.moe_w1_absvq4d256_routed_kernel
         };
         a.p(h).i(range.start as i32);
-        a.launch(func, (16, range.len() as u32, 1), (256, 1, 1), &self.compute, Some(routes))
+        a.launch(func, (16, range.len() as u32, 1), (256, 1, 1), &self.compute, Some(routes), 0)
     }
 
     pub(crate) fn routed_w2(
@@ -958,7 +1007,7 @@ impl Gpu {
         a.p(h).i(weight_off as i32).i(scale_off as i32).p(self.cb8d16.ptr()).p(out);
         a.launch(
             &self.k.moe_w2_absvq8d16_routed_kernel, (96, rows as u32, 1),
-            (256, 1, 1), &self.compute, Some(routes),
+            (256, 1, 1), &self.compute, Some(routes), 0,
         )
     }
 
@@ -1222,6 +1271,27 @@ impl Gpu {
         )
     }
 
+    /// Three 256-byte planes of rotated signed bytes, each with an F32 scale.
+    pub(crate) fn rotate_pack_w1_a8(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
+        self.go(
+            self.k.moe_rotate_pack_w1_a8_kernel, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(x).p(packed).i(rows as i32),
+        )
+    }
+
+    pub(crate) fn w1_s8(
+        &self, mx: bool, x: u64, ids: u64, batch: &MoeBatch, scale: u64, h: u64,
+    ) -> EResult<()> {
+        let f = if mx { self.k.moe_w1_mx_s8_kernel } else { self.k.moe_w1_a8_s8_kernel };
+        self.batched_w1(f, x, ids, batch, scale, h)
+    }
+
+    pub(crate) fn w2_s8(
+        &self, h: u64, weights: u64, batch: &MoeBatch, wo: u64, so: u64, ids: u64, z: u64,
+    ) -> EResult<()> {
+        self.batched_w2_q39(self.k.moe_w2_s8_kernel, h, weights, batch, wo, so, ids, z)
+    }
+
     fn batched_w1(
         &self,
         func: cuda::Function,
@@ -1329,6 +1399,16 @@ impl Gpu {
         tok_ids: u64,
         acc: u64,
     ) -> EResult<()> {
+        self.batched_w2_q39(
+            self.k.moe_w2_absvq8d16_batched_q39_bf16_kernel, h_slots, weights, batch,
+            weight_off, scale_off, tok_ids, acc,
+        )
+    }
+
+    fn batched_w2_q39(
+        &self, func: cuda::Function, h_slots: u64, weights: u64, batch: &MoeBatch,
+        weight_off: u64, scale_off: u64, tok_ids: u64, acc: u64,
+    ) -> EResult<()> {
         if batch.num_groups == 0 {
             return Ok(());
         }
@@ -1345,7 +1425,7 @@ impl Gpu {
             .p(tok_ids)
             .p(acc);
         self.go(
-            self.k.moe_w2_absvq8d16_batched_q39_bf16_kernel,
+            func,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &self.compute,
@@ -1657,6 +1737,22 @@ impl Gpu {
     ) -> EResult<()> {
         self.dsa_indexer_score_tile(
             q_idx, w_h, k_cache, n_keys, pos0, queries, stride, scores, queries,
+        )
+    }
+
+    pub(crate) fn indexer_qmma(
+        &self, q: u64, w: u64, cache: u64, keys: usize, base: usize, rows: usize,
+        stride: usize, scores: u64, tmp: u64,
+    ) -> EResult<()> {
+        let sw = tmp + (512 * rows) as u64;
+        self.go(
+            self.k.dsa_pack_queries_fp8_kernel, ((rows * 4) as u32, 1, 1), (32, 1, 1),
+            &self.compute, Args::new().p(q).p(w).p(tmp).p(sw),
+        )?;
+        self.go(
+            self.k.dsa_indexer_qmma_kernel, (ceil_div(stride, 32), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(tmp).p(sw).p(cache).i(keys as i32).i(base as i32)
+                .i(rows as i32).i(stride as i32).p(scores),
         )
     }
 

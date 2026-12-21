@@ -243,7 +243,9 @@ impl ScratchLayout {
         let reap_saliency = b.a(28 * 512 * 4);
         let router_logits = b.a(m * 512 * 4);
         let mtp_h_in = b.a(DIM * 2);
-        let look_x = b.a(m * DIM * 2);
+        // Lookahead consumes its input on compute before DSA can start.
+        // Both it and the packed indexer queries fit in the norm workspace.
+        let look_x = x_aux;
         let look_ids = b.a(m * TOPK * 4);
         let look_weights = b.a(m * TOPK * 4);
         let logits = b.a(LOGIT_ROWS * VOCAB * 4);

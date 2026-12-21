@@ -13,7 +13,7 @@ pub mod state;
 pub mod weights;
 
 use crate::cache::{CacheStats, HotCache, RamPins};
-use crate::forward::{ForwardCtx, GroupChunkSpec, LogitsMode};
+use crate::forward::{ForwardCtx, GroupChunkSpec, LogitsMode, PrefillMath};
 use crate::graphs::EngineGraphs;
 use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
@@ -112,6 +112,8 @@ pub struct EngineConfig {
     pub prefetch_cap: usize,
     pub ram_gb_auto: bool,
     pub cuda_graphs: bool,
+    /// Opt in to reduced-precision prefill (INT8 dense/expert activations
+    /// and FP8 indexer queries). Never changes the decode sampling rule.
     pub imma_prefill: bool,
     pub ram_only: bool,
     pub profile_path: Option<PathBuf>,
@@ -1265,7 +1267,7 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
-                imma_prefill: self.config.imma_prefill,
+                math: PrefillMath::main(self.config.imma_prefill),
                 prefill_q39_combine,
                 short_verify,
                 imma_cache: std::cell::Cell::new(None),
@@ -1323,7 +1325,7 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
-                imma_prefill: self.config.imma_prefill,
+                math: PrefillMath::main(self.config.imma_prefill),
                 prefill_q39_combine: true,
                 short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
@@ -1387,7 +1389,7 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
-                imma_prefill: self.config.imma_prefill,
+                math: PrefillMath::main(self.config.imma_prefill),
                 prefill_q39_combine: false,
                 short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
@@ -1449,6 +1451,17 @@ impl Engine {
         Ok(out)
     }
 
+    /// Run one fresh sequence and capture its last prompt row before sampling
+    /// or MTP can reuse the logits buffer. Only verification pays for readback.
+    pub fn prefill_logits(&mut self, ids: &[u32]) -> EResult<Vec<f32>> {
+        let opts = GenOptions { max_tokens: 1, temperature: 0.0, ..GenOptions::default() };
+        let previous = std::mem::replace(&mut self.capture_prefill_logits, true);
+        let result = self.generate_stream(ids, &opts, &mut |_| true);
+        self.capture_prefill_logits = previous;
+        result?;
+        Ok(std::mem::take(&mut self.last_prefill_logits))
+    }
+
     fn run_mtp_forward(
         &mut self,
         rows: usize,
@@ -1498,7 +1511,7 @@ impl Engine {
             look_host_weights: &self.look_host_weights,
             graphs: &self.graphs,
             mtp_argmax_done: &mut self.mtp_argmax_done,
-            imma_prefill: self.config.imma_prefill,
+            math: PrefillMath::mtp(self.config.imma_prefill),
             prefill_q39_combine: false,
             short_verify: false,
             imma_cache: std::cell::Cell::new(None),
@@ -3151,6 +3164,307 @@ mod tests {
         actual.copy_to_host(&mut b)?;
         assert!(a.iter().any(|&v| v != 0));
         assert!(a == b, "packed W1 changed BF16 results");
+        Ok(())
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let (mut aa, mut ab, mut bb) = (0., 0., 0.);
+        for (&a, &b) in a.iter().zip(b) {
+            assert!(a.is_finite() && b.is_finite());
+            let (x, y) = (a as f64, b as f64);
+            aa += x * x;
+            ab += x * y;
+            bb += y * y;
+        }
+        ab / (aa * bb).sqrt()
+    }
+
+    fn download(gpu: &Gpu, buf: &cuda::DeviceBuf) -> EResult<Vec<u8>> {
+        gpu.compute.synchronize()?;
+        let mut bytes = vec![0; buf.len()];
+        buf.copy_to_host(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn fixture_bf16(n: usize) -> EResult<cuda::DeviceBuf> {
+        use nemochonk_model::codebooks::f32_to_bf16_bits;
+        upload(
+            &(0..n)
+                .map(|i| {
+                    let x = ((i * 811 ^ i / 3) % 997) as f32 / 512. - 0.9;
+                    f32_to_bf16_bits(x)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn prefill_s8_moe_matches_bf16_and_is_order_independent() -> EResult<()> {
+        use crate::scratch::{HIDDEN, LATENT};
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let alloc = cuda::DeviceBuf::alloc;
+        let lengths = [0i32, 1, 9, 17, 33, 129];
+        let mut n = 0;
+        let offsets = lengths.map(|len| {
+            let off = n;
+            n += len;
+            off
+        });
+        let offsets = upload(&offsets)?;
+        let lens = upload(&lengths)?;
+        let slots = upload(&(0..n).rev().collect::<Vec<_>>())?;
+        let n = n as usize;
+        let ids = upload(&(0..n).map(|i| (i * 7 % 23) as i32).collect::<Vec<_>>())?;
+        let weights = upload(&(0..n).map(|i| 0.3 + (i % 9) as f32 * 0.025).collect::<Vec<_>>())?;
+        let x = fixture_bf16(23 * LATENT)?;
+        let packed = alloc(23 * 1568)?;
+        let a8 = alloc(23 * 780)?;
+        gpu.rotate_pack_w1(x.ptr(), packed.ptr(), 23)?;
+        gpu.rotate_pack_w1_a8(x.ptr(), a8.ptr(), 23)?;
+        let reference = alloc(n * HIDDEN * 2)?;
+        let h8 = alloc(n * 4160)?;
+        let count = 23 * LATENT;
+        let z = alloc(count * 8)?;
+        let read = || -> EResult<Vec<f32>> {
+            Ok(download(&gpu, &z)?
+                .chunks_exact(8)
+                .map(|v| i64::from_le_bytes(v.try_into().unwrap()) as f32 / 16777216.)
+                .collect())
+        };
+        for mx in [false, true] {
+            let so = HIDDEN * if mx { 384 } else { 288 };
+            let wo = so + HIDDEN * if mx { 24 } else { 6 };
+            let ws = wo + LATENT * 16 * 48;
+            let mut seed = 117u32;
+            let mut data = (0..ws + LATENT * 16 * 2)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect::<Vec<_>>();
+            if mx {
+                data[so..wo].fill(120); // E8M0, 2^-7
+            } else {
+                for s in data[so..wo].chunks_exact_mut(2) {
+                    s.copy_from_slice(&0x2000u16.to_le_bytes());
+                }
+            }
+            for s in data[ws..].chunks_exact_mut(2) {
+                s.copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+            let record = upload(&data)?;
+            let ptrs = upload(&lengths.map(|_| record.ptr()))?;
+            let batch = ops::MoeBatch {
+                rec_ptrs: ptrs.ptr(),
+                group_offs: offsets.ptr(),
+                group_lens: lens.ptr(),
+                slot_ids: slots.ptr(),
+                num_groups: lengths.len(),
+            };
+            let (so, wo, ws) = (so as u64, wo as u64, ws as u64);
+            if mx {
+                gpu.w1_batched_mxfp4_bf16(x.ptr(), ids.ptr(), &batch, so, reference.ptr())?;
+            } else {
+                gpu.w1_packed(packed.ptr(), ids.ptr(), &batch, so, reference.ptr())?;
+            }
+            gpu.zero_i64(z.ptr(), count)?;
+            gpu.w2_batched_absvq8d16_q39_bf16(
+                reference.ptr(),
+                weights.ptr(),
+                &batch,
+                wo,
+                ws,
+                ids.ptr(),
+                z.ptr(),
+            )?;
+            let expected = read()?;
+            let input = if mx { x.ptr() } else { a8.ptr() };
+            gpu.w1_s8(mx, input, ids.ptr(), &batch, so, h8.ptr())?;
+            gpu.zero_i64(z.ptr(), count)?;
+            gpu.w2_s8(h8.ptr(), weights.ptr(), &batch, wo, ws, ids.ptr(), z.ptr())?;
+            let actual = download(&gpu, &z)?;
+            let cos = cosine(&expected, &read()?);
+            assert!(cos > 0.998, "S8 mx={mx} cosine={cos}");
+            // Reorder groups without changing the slot or token mapping.
+            let mut lens_rev = lengths;
+            lens_rev.reverse();
+            let mut start = n as i32;
+            let reverse = upload(&lens_rev.map(|len| {
+                start -= len;
+                start
+            }))?;
+            let lens_rev = upload(&lens_rev)?;
+            let batch = ops::MoeBatch { group_offs: reverse.ptr(), group_lens: lens_rev.ptr(), ..batch };
+            gpu.zero_i64(z.ptr(), count)?;
+            gpu.w2_s8(h8.ptr(), weights.ptr(), &batch, wo, ws, ids.ptr(), z.ptr())?;
+            assert!(actual == download(&gpu, &z)?, "order-dependent Q39.24 result");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_imma_row_qkv_matches_separate_projections() -> EResult<()> {
+        use nemochonk_model::codebooks::bf16_to_f32;
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let alloc = cuda::DeviceBuf::alloc;
+        let m = 128;
+        let widths = [256, 128, 128];
+        let n = widths.iter().sum::<usize>();
+        let x = fixture_bf16(m * DIM)?;
+        let w = upload(&(0..n * DIM).map(|i| (i ^ i / 7 ^ i / 127) as i8).collect::<Vec<_>>())?;
+        let sw = upload(&(0..n).map(|i| 0.0001f32 * (i % 7 + 1) as f32).collect::<Vec<_>>())?;
+        let q = alloc(m * DIM)?;
+        let s = alloc(m * (DIM / 128) * 4)?;
+        let a = alloc(m * n * 2)?;
+        let b = alloc(m * n * 2)?;
+        let mat = weights::Int8Linear { w: w.ptr(), scale: sw.ptr(), n, k: DIM };
+        let read = |buf| -> EResult<Vec<_>> {
+            Ok(download(&gpu, buf)?
+                .chunks_exact(2)
+                .map(|v| bf16_to_f32(u16::from_le_bytes(v.try_into().unwrap())))
+                .collect())
+        };
+        gpu.quantize_row(x.ptr(), q.ptr(), s.ptr(), m, DIM)?;
+        gpu.int8_linear(mat.w, mat.scale, x.ptr(), a.ptr(), m, n, DIM, false)?;
+        for relu in [false, true] {
+            if relu {
+                gpu.clamped_relu2_inplace(a.ptr(), m * n)?;
+            }
+            gpu.row_gemm(mat, q.ptr(), s.ptr(), b.ptr(), m, relu)?;
+            let c = cosine(&read(&a)?, &read(&b)?);
+            assert!(c > 0.999, "row relu={relu} cosine={c}");
+        }
+        for row in [true, false] {
+            if !row {
+                gpu.quantize_bf16_to_int8_g128(x.ptr(), q.ptr(), s.ptr(), m, DIM)?;
+            }
+            let mut first = 0usize;
+            let p = widths.map(|n| {
+                let w = weights::Int8Linear {
+                    w: mat.w + (first * DIM) as u64,
+                    scale: mat.scale + (first * 4) as u64,
+                    n,
+                    k: DIM,
+                };
+                let dst = b.ptr() + (first * m * 2) as u64;
+                first += n;
+                (w, dst)
+            });
+            for &(w, dst) in &p {
+                let out = a.ptr() + (dst - b.ptr());
+                if row {
+                    gpu.row_gemm(w, q.ptr(), s.ptr(), out, m, false)?;
+                } else {
+                    gpu.int8_gemm_imma_g128(w.w, w.scale, q.ptr(), s.ptr(), out, m, w.n, DIM, false)?;
+                }
+            }
+            gpu.qkv_imma(&p, q.ptr(), s.ptr(), m, row)?;
+            assert!(download(&gpu, &a)? == download(&gpu, &b)?, "Q/K/V subviews row={row}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_qmma_scores_preserve_causal_mask() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let rows = 33;
+        let query = fixture_bf16(rows * 512)?;
+        let w = fixture_bf16(rows * 4)?;
+        let tmp = cuda::DeviceBuf::alloc(rows * 528)?;
+        for keys in [128, 133] {
+            let mut bytes = vec![0u8; keys * 132];
+            for (i, row) in bytes.chunks_exact_mut(132).enumerate() {
+                for (j, x) in row[..128].iter_mut().enumerate() {
+                    *x = ((i * 37 + j * 23) % 96) as u8;
+                }
+                row[128..].copy_from_slice(&0.5f32.to_le_bytes());
+            }
+            let cache = upload(&bytes)?;
+            let a = cuda::DeviceBuf::alloc(keys * rows * 4)?;
+            let b = cuda::DeviceBuf::alloc(a.len())?;
+            let base = keys - rows;
+            gpu.dsa_indexer_scores_batched(
+                query.ptr(),
+                w.ptr(),
+                cache.ptr(),
+                keys,
+                base,
+                rows,
+                keys,
+                a.ptr(),
+            )?;
+            gpu.indexer_qmma(
+                query.ptr(),
+                w.ptr(),
+                cache.ptr(),
+                keys,
+                base,
+                rows,
+                keys,
+                b.ptr(),
+                tmp.ptr(),
+            )?;
+            let valid = |buf| -> EResult<Vec<f32>> {
+                let mut dots = Vec::new();
+                for (i, row) in download(&gpu, buf)?.chunks_exact(keys * 4).enumerate() {
+                    for (j, b) in row.chunks_exact(4).enumerate() {
+                        let v = f32::from_le_bytes(b.try_into().unwrap());
+                        if j < base + i {
+                            dots.push(v);
+                        } else {
+                            assert_eq!(v, if j == base + i { f32::MAX } else { -f32::MAX });
+                        }
+                    }
+                }
+                Ok(dots)
+            };
+            let c = cosine(&valid(&a)?, &valid(&b)?);
+            assert!(c > 0.99, "indexer cosine={c}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_wy_pair_matches_separate_tiles() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let m = 49;
+        let q = fixture_bf16(m * 3072)?;
+        let k = fixture_bf16(m * 9216)?;
+        let v = fixture_bf16(m * 4608)?;
+        let gate = fixture_bf16(m * 1536)?;
+        let gains =
+            upload(&(0..m * 72).map(|i| ((i * 137) % 101) as f32 * 0.01 - 0.7).collect::<Vec<_>>())?;
+        let params = fixture_bf16(1536)?;
+        let run = |parts: &[usize]| -> EResult<_> {
+            let state = upload(&vec![0.125f32; state::S_ELEMS])?;
+            let out = cuda::DeviceBuf::alloc(m * 1536 * 2)?;
+            let mut first = 0u64;
+            for &rows in parts {
+                gpu.gdp_delta_h3_gate_norm(
+                    q.ptr() + first * 6144,
+                    k.ptr() + first * 18432,
+                    v.ptr() + first * 9216,
+                    gate.ptr() + first * 3072,
+                    gains.ptr() + first * 96,
+                    gains.ptr() + first * 288,
+                    params.ptr(),
+                    params.ptr(),
+                    params.ptr(),
+                    state.ptr(),
+                    0,
+                    out.ptr() + first * 3072,
+                    rows,
+                )?;
+                first += rows as u64;
+            }
+            Ok((download(&gpu, &out)?, download(&gpu, &state)?))
+        };
+        assert!(run(&[m])? == run(&[16, 16, 17])?, "changed WY outputs or recurrent state");
         Ok(())
     }
 

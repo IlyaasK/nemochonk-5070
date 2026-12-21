@@ -986,13 +986,126 @@ __device__ __forceinline__ void store_wide_bf16(
     }
 }
 
+// One CTA owns a complete BF16 row. K is a multiple of 128.
+extern "C" __global__ void quantize_bf16_to_int8_row_kernel(
+    const uint16_t* x, int8_t* q, float* scales, int K) {
+    __shared__ unsigned peaks[8];
+    int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    int base = blockIdx.x * (K / 8);
+    unsigned mx = 0;
+    for (int t = tid; t < K / 8; t += 256) {
+        uint4 u = reinterpret_cast<const uint4*>(x)[base + t];
+        unsigned a = __vmaxu2(u.x & 0x7fff7fff, u.y & 0x7fff7fff);
+        unsigned b = __vmaxu2(u.z & 0x7fff7fff, u.w & 0x7fff7fff);
+        unsigned c = __vmaxu2(a, b);
+        mx = max(mx, max(c & 0xffffu, c >> 16));
+    }
+    mx = __reduce_max_sync(0xffffffffu, mx);
+    if (!lane) peaks[warp] = mx;
+    __syncthreads();
+    mx = __reduce_max_sync(0xffffffffu, peaks[lane & 7]);
+    float peak = __uint_as_float(mx << 16);
+    float inv = __fdividef(127.f, fmaxf(peak, 1.e-20f));
+    if (!tid) scales[blockIdx.x] = peak * (1.f / 127.f);
+    for (int t = tid; t < K / 8; t += 256) {
+        float v[8];
+        unpack_bf16(reinterpret_cast<const uint4*>(x)[base + t], v);
+        uint32_t u[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) u[i] = __float_as_uint(fmaf(v[i], inv, 0x1.8p23f));
+        uint2 out;
+        out.x = __byte_perm(__byte_perm(u[0], u[1], 0x40), __byte_perm(u[2], u[3], 0x40), 0x5410);
+        out.y = __byte_perm(__byte_perm(u[4], u[5], 0x40), __byte_perm(u[6], u[7], 0x40), 0x5410);
+        reinterpret_cast<uint2*>(q)[base + t] = out;
+    }
+}
+
+struct alignas(16) RowTile {
+    int8_t x[128][128], w[128][128];
+};
+
+__device__ __forceinline__ void stage_row(RowTile& tile, const int8_t* w, const int8_t* x,
+                                          int K, int g) {
+    if (g < K / 128) {
+        int k = threadIdx.x % 8 * 16;
+        #pragma unroll
+        for (int i = 0; i < 128; i += 32) {
+            int r = i + threadIdx.x / 8, c = k ^ ((r & 7) * 16);
+            int off = r * K + g * 128 + k;
+            copy_async(&tile.x[r][c], x + off);
+            copy_async(&tile.w[r][c], w + off);
+        }
+    }
+    commit_stage();
+}
+
+// 8 warps per CTA, K divisible by 384. Even K=12288 at the
+// extrema of the signed byte range fits a signed 32-bit accumulator.
+template<bool Relu>
+__device__ __forceinline__ void imma_row(const int8_t* w, const float* sw, const int8_t* x,
+                                         const float* sx, uint16_t* out, int N, int K, int first = 0) {
+    extern __shared__ RowTile tiles[];
+    int wm = threadIdx.x / 64 * 32, wn = threadIdx.x / 32 % 2 * 64;
+    int m = blockIdx.x * 128, n = blockIdx.y * 128;
+    x += m * K;
+    w += n * K;
+    int dot[2][8][4] = {};
+    stage_row(tiles[0], w, x, K, 0);
+    stage_row(tiles[1], w, x, K, 1);
+    #pragma unroll 1
+    for (int g = 0; g < K / 128; g += 3) {
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            await_stage<3>();
+            stage_row(tiles[(s + 2) % 3], w, x, K, g + s + 2);
+            #pragma unroll
+            for (int k = 0; k < 128; k += 32) {
+                uint4 a[2] = {matrix16(tiles[s].x, wm, k), matrix16(tiles[s].x, wm + 16, k)};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint4 b = matrix16<true>(tiles[s].w, wn + 16 * j, k);
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        mma_s8(dot[i][2*j], a[i], b.x, b.y);
+                        mma_s8(dot[i][2*j+1], a[i], b.z, b.w);
+                    }
+                }
+            }
+        }
+    }
+    float sums[2][8][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e)
+                sums[i][j][e] = float(dot[i][j][e]) * sx[m + wm + threadIdx.x % 32 / 4 + i * 16 + e / 2 * 8];
+        }
+    }
+    store_wide_bf16<Relu>(reinterpret_cast<uint16_t (*)[128]>(tiles), sums, sw + n,
+                           out + m * N + (n - first), N, wm, wn);
+}
+
+extern "C" __global__ void __launch_bounds__(256) int8_gemm_imma_row_bf16_kernel(
+    const int8_t* w, const float* sw, const int8_t* x, const float* sx,
+    uint16_t* out, int N, int K) {
+    imma_row<false>(w, sw, x, sx, out, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) int8_ffn_imma_row_bf16_kernel(
+    const int8_t* w, const float* sw, const int8_t* x, const float* sx,
+    uint16_t* out, int N, int K) {
+    imma_row<true>(w, sw, x, sx, out, N, K);
+}
+
 // Four warps in a 2x2 grid. Each warp owns 32 rows and 32 or 64 columns.
 // The wide grid advances M first to reuse weights across neighboring CTAs.
 template <bool Full, bool Relu2 = false, int BN, int Stages, class Out>
 __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
     const int8_t* __restrict__ w, const float* __restrict__ sw,
     const int8_t* __restrict__ x, const float* __restrict__ sx,
-    Out* __restrict__ out, int M, int N, int K) {
+    Out* __restrict__ out, int M, int N, int K, int first = 0) {
     constexpr int WN = BN / 2;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int m0 = (BN == 128 ? blockIdx.x : blockIdx.y) * 64;
@@ -1090,7 +1203,7 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
         static_assert(Stages == 2);
         if (Relu2 || ((uintptr_t)out & 15) == 0) {
             store_wide_bf16<Relu2>(reinterpret_cast<uint16_t (*)[128]>(tiles), sum, sw + n0,
-                            out + (size_t)m0 * N + n0, N, wm, wn);
+                            out + (size_t)m0 * N + (n0 - first), N, wm, wn);
             return;
         }
     }
@@ -1108,7 +1221,7 @@ __device__ __forceinline__ void imma_tiles(ImmaTile<BN> (&tiles)[Stages],
                 if (!Full && m >= M) continue;
                 float a = sum[i / 2][j][i % 2 * 2] * s0;
                 float b = sum[i / 2][j][i % 2 * 2 + 1] * s1;
-                Out* p = out + (size_t)m * N + n;
+                Out* p = out + (size_t)m * N + (n - first);
                 if (Full || N % 2 == 0) store_pair(p, a, b);
                 else {
                     store_output(p, a);
@@ -1160,4 +1273,34 @@ int8_gemm_imma_g128_f32_wide_kernel(const int8_t* w, const float* sw, const int8
                                     const float* sx, float* out, int M, int N, int K) {
     __shared__ ImmaTile<128> tiles[2];
     imma_tiles<true>(tiles, w, sw, x, sx, out, M, N, K);
+}
+
+// A complete N tile belongs to exactly one output matrix. Keep the three
+// existing row-major strides; no transpose or contiguous output is needed.
+struct QkvTile {
+    uint16_t* dst;
+    int columns, first;
+};
+
+__device__ __forceinline__ QkvTile qkv_tile(uint16_t* q, uint16_t* k, uint16_t* v,
+                                             int nq, int nk, int nv) {
+    int col = blockIdx.y * 128;
+    if (col < nq) return {q, nq, 0};
+    if (col < nq + nk) return {k, nk, nq};
+    return {v, nv, nq + nk};
+}
+
+extern "C" __global__ void __launch_bounds__(128) int8_gemm_imma_g128_qkv_kernel(
+    const int8_t* w, const float* sw, const int8_t* x, const float* sx,
+    uint16_t* q, uint16_t* k, uint16_t* v, int nq, int nk, int nv) {
+    QkvTile tile = qkv_tile(q, k, v, nq, nk, nv);
+    __shared__ ImmaTile<128> tiles[2];
+    imma_tiles<true>(tiles, w, sw, x, sx, tile.dst, gridDim.x * 64, tile.columns, 3072, tile.first);
+}
+
+extern "C" __global__ void __launch_bounds__(256) int8_gemm_imma_row_qkv_kernel(
+    const int8_t* w, const float* sw, const int8_t* x, const float* sx,
+    uint16_t* q, uint16_t* k, uint16_t* v, int nq, int nk, int nv) {
+    QkvTile tile = qkv_tile(q, k, v, nq, nk, nv);
+    imma_row<false>(w, sw, x, sx, tile.dst, tile.columns, 3072, tile.first);
 }

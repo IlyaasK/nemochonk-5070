@@ -117,7 +117,7 @@ impl ForwardCtx<'_> {
         let rows: usize = chunks.iter().map(|c| c.rows).sum();
         let ids = mapped_dev(self.group_router_host_ids)?;
         let weights = mapped_dev(self.group_router_host_weights)?;
-        let spans = projection_spans(chunks, self.imma_prefill);
+        let spans = projection_spans(chunks, self.math.imma());
         let count = if chunks.len() >= 16 && !self.ram_only {
             (chunks.len() - 1) / ROUTE_STRIDE
         } else {
@@ -137,11 +137,12 @@ impl ForwardCtx<'_> {
         let extra = if wide { 12 * crate::scratch::PREFILL_WAVE_SLOTS } else { 0 };
         let acc = self.p(lay.group_streams);
         let rot = acc + (rows * LATENT * 8) as u64;
-        let input = if wide { acc } else { rot };
+        let s8 = self.s8_group(rows);
+        let input = if wide || s8 { acc } else { rot };
         let h = self.p(if wide { lay.group_moe_x_rot } else { lay.moe_h_rot });
         let slots = if wide { h + (m * TOPK * HIDDEN * 2) as u64 } else { self.p(lay.moe_z_slots) };
         assert!(rot + (rows * LATENT * 4) as u64 <= self.p(if wide { lay.pf_stage } else { lay.embed }));
-        let buffers = UnionBuffers { rot, acc, z: rot, h, slots, packed: wide };
+        let buffers = UnionBuffers { rot, acc, z: rot, h, slots, packed: wide, s8 };
         let mut first = 0;
         let mut previous = None;
         if self.prof.enabled {
@@ -217,9 +218,9 @@ impl ForwardCtx<'_> {
                 }
                 let start = self.prof.enabled.then(|| self.timers.begin(&gpu.compute)).flatten();
                 let mx = fmt == ExpertFormat::Mxfp4;
-                let down = if mx || wide { input + (off * LATENT * 2) as u64 } else { self.p(lay.moe_z) };
+                let down = if mx || wide || s8 { input + (off * LATENT * 2) as u64 } else { self.p(lay.moe_z) };
                 self.group_linear(moe.down, self.p(lay.x_sc), down, n)?;
-                if !mx && !wide {
+                if !mx && !wide && !s8 {
                     gpu.fwht_256_vec(down, input + (off * LATENT * 4) as u64, n, LATENT)?;
                 }
                 self.prefill_mixer(block, chunk, self.p(lay.x_attn))?;
@@ -235,13 +236,15 @@ impl ForwardCtx<'_> {
                 off += n;
             }
             let Some((_, moe, layer, fmt)) = next else { break };
-            if wide {
-                if fmt == ExpertFormat::AbsVq4d256 {
+            if wide || s8 {
+                if fmt == ExpertFormat::AbsVq4d256 && s8 {
+                    gpu.rotate_pack_w1_a8(input, rot, rows)?;
+                } else if fmt == ExpertFormat::AbsVq4d256 {
                     gpu.rotate_pack_w1(input, rot, rows)?;
                 } else {
                     gpu.d2d(rot, input, rows * LATENT * 2, &gpu.compute)?;
                 }
-                host.borrow_banks(gpu)?;
+                if wide { host.borrow_banks(gpu)?; }
             }
             let wait = self.prof.enabled.then(Instant::now);
             // Launches can outrun the GPU. Keep refilling while waiting
@@ -274,14 +277,14 @@ impl ForwardCtx<'_> {
             // Normalize before projection reclaims the IMMA workspace
             // inside rot. All BF16 latents fit in the idle banks.
             if wide {
-                gpu.rms_norm_f32_to_bf16(rot, moe.routed_norm, h, rows, LATENT, 1e-5)?;
+                gpu.rms_norm_f32_to_bf16(buffers.z, moe.routed_norm, h, rows, LATENT, 1e-5)?;
             }
             for &(off, n) in &spans {
                 let norm = if wide {
                     h + (off * LATENT * 2) as u64
                 } else {
                     gpu.rms_norm_f32_to_bf16(
-                        rot + (off * LATENT * 4) as u64, moe.routed_norm, h, n, LATENT, 1e-5,
+                        buffers.z + (off * LATENT * 4) as u64, moe.routed_norm, h, n, LATENT, 1e-5,
                     )?;
                     h
                 };

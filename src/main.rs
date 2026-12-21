@@ -37,10 +37,14 @@ USAGE:
     nemochonk verify [--model-dir DIR] [--ram-gb 10|auto] [--ctx 32768]
                      [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
                      [--cuda-graphs] [--chunk-size 256] [--profile]
-                     [--ram-only] [--imma-prefill]
+                     [--ram-only] [--imma-prefill | --no-imma-prefill]
                      [--prefill-group-chunks 8] [--pld|--no-pld]
                      [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
                      [--temp 0] [--top-p 1.0] [--seed N]
+    nemochonk verify-prefill [common flags] [--prompt TEXT | --prompt-file PATH]
+                     Compare exact and IMMA prefill (or repeat exact with
+                     --no-imma-prefill). Require cosine >= 0.985 short /
+                     0.968084 long, same top-1, >= 4 shared top-5, KL < 0.08 nats.
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
     nemochonk bench  [common flags] [--prompt TEXT]
     nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
@@ -134,7 +138,10 @@ impl Default for Common {
 }
 
 fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
-    let mut c = Common::default();
+    parse_options(args, Common::default())
+}
+
+fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::error::Error>> {
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -174,6 +181,7 @@ fn parse_common(args: &[String]) -> Result<Common, Box<dyn std::error::Error>> {
             "--no-cuda-graphs" => c.cuda_graphs = false,
             "--cuda-graphs" => c.cuda_graphs = true,
             "--imma-prefill" => c.imma_prefill = true,
+            "--no-imma-prefill" => c.imma_prefill = false,
             "--ram-only" => c.ram_only = true,
             "--prefill-group-chunks" => {
                 c.prefill_group_chunks = take(a)?.parse::<usize>()?;
@@ -415,10 +423,87 @@ fn run_chat(engine: &mut Engine, prompt: &str, system: Option<&str>, opts: &GenO
     Ok(g)
 }
 
-fn cmd_engine_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let c = parse_common(args)?;
+fn prefill_checks() -> Vec<String> {
+    let short = "A warehouse had 17 crates of 29 apples. It shipped 23 apples to each of 12 shops and received 37 apples back. How many apples are left? Explain the calculation.";
+    let mut long = String::new();
+    for i in 1..=320 {
+        long.push_str(&format!(
+            "Record {i}. The north depot received {} parcels and shipped {} on Tuesday.\n",
+            i * 3, i + 17,
+        ));
+    }
+    long.push_str("According to record 157, how many more parcels arrived than were shipped? Show the arithmetic.");
+    vec![short.to_string(), long]
+}
+
+struct Agreement {
+    cos: f64,
+    kl: f64,
+    exact: [usize; 5],
+    fast: [usize; 5],
+}
+
+impl Agreement {
+    fn common(&self) -> usize {
+        self.exact.iter().filter(|id| self.fast.contains(id)).count()
+    }
+
+    fn passes(&self, tokens: usize) -> bool {
+        let min_cos = if tokens < 512 { 0.985 } else { 0.968084 };
+        self.cos >= min_cos && self.kl < 0.08 && self.exact[0] == self.fast[0] && self.common() >= 4
+    }
+}
+
+fn logit_agreement(reference: &[f32], candidate: &[f32]) -> Result<Agreement, &'static str> {
+    if reference.len() != candidate.len() || reference.len() < 5 {
+        return Err("incompatible prefill logit rows");
+    }
+    let (mut aa, mut ab, mut bb) = (0., 0., 0.);
+    for (&a, &b) in reference.iter().zip(candidate) {
+        if !a.is_finite() || !b.is_finite() {
+            return Err("non-finite prefill logit");
+        }
+        let (a, b) = (f64::from(a), f64::from(b));
+        aa += a * a;
+        ab += a * b;
+        bb += b * b;
+    }
+    if aa == 0. || bb == 0. {
+        return Err("zero-norm prefill logit row");
+    }
+    let top5 = |x: &[f32]| -> [usize; 5] {
+        let mut ids: Vec<_> = (0..x.len()).collect();
+        let cmp = |&a: &usize, &b: &usize| x[b].total_cmp(&x[a]).then(a.cmp(&b));
+        ids.select_nth_unstable_by(4, cmp);
+        ids[..5].sort_unstable_by(cmp);
+        ids[..5].try_into().unwrap()
+    };
+    let exact = top5(reference);
+    let fast = top5(candidate);
+    // KL(p || q) = E_p[a - b] + log Z_b - log Z_a. Center each row at
+    // its own maximum so even a candidate probability below f64::MIN_POSITIVE
+    // has a finite log probability. No clipping or top-k renormalization.
+    let max_a = f64::from(reference[exact[0]]);
+    let max_b = f64::from(candidate[fast[0]]);
+    let (mut za, mut zb, mut delta) = (0., 0., 0.);
+    for (&a, &b) in reference.iter().zip(candidate) {
+        let (a, b) = (f64::from(a) - max_a, f64::from(b) - max_b);
+        let weight = a.exp();
+        za += weight;
+        zb += b.exp();
+        delta += weight * (a - b);
+    }
+    let kl = (delta / za + (zb / za).ln()).max(0.);
+    Ok(Agreement { cos: (ab / (aa * bb).sqrt()).clamp(-1., 1.), kl, exact, fast })
+}
+
+fn cmd_engine_verify(args: &[String], compare: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let c = parse_options(args, Common { imma_prefill: compare, ..Common::default() })?;
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
+    if compare {
+        engine.suppress_profile_save();
+    }
     let init_secs = t_init.elapsed().as_secs_f64();
     print_engine_banner(&engine.stats(), init_secs);
     let opts = gen_options(&c);
@@ -432,20 +517,44 @@ fn cmd_engine_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         match &c.prompt {
             Some(p) => vec![p.clone()],
+            None if compare => prefill_checks(),
             None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
         }
     };
     let mut texts = Vec::new();
+    let mut passed = true;
     for (i, p) in prompts.iter().enumerate() {
         let mut msgs = Vec::new();
         if let Some(s) = &c.system {
             msgs.push(ChatMessage::system(s));
         }
         msgs.push(ChatMessage::user(p));
+        if compare {
+            let ids = engine.render_chat(&msgs, opts.reasoning_effort)?.token_ids;
+            engine.config.imma_prefill = false;
+            let reference = engine.prefill_logits(&ids)?;
+            engine.config.imma_prefill = c.imma_prefill;
+            let candidate = engine.prefill_logits(&ids)?;
+            let a = logit_agreement(&reference, &candidate)?;
+            let ok = a.passes(ids.len()) && (c.imma_prefill || reference == candidate);
+            println!(
+                "prompt={} tokens={} logits={} imma={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
+                i + 1, ids.len(), reference.len(), c.imma_prefill, a.cos, a.kl,
+                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
+            );
+            passed &= ok;
+            continue;
+        }
         let mut cb = |_ev: &GeneratedToken| -> bool { true };
         let g = engine.chat_stream(&msgs, &opts, &mut cb)?;
         print_generation(&format!("prompt {}", i + 1), p, &g);
         texts.push(g.text.clone());
+    }
+    if compare {
+        if !passed {
+            return Err("prefill agreement failed (see per-prompt metrics)".into());
+        }
+        return Ok(());
     }
     let stats = engine.stats();
     print_run_stats(&stats);
@@ -1033,7 +1142,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("missing subcommand".into());
     };
     match cmd.as_str() {
-        "verify" => cmd_engine_verify(&args[1..]),
+        "verify" => cmd_engine_verify(&args[1..], false),
+        "verify-prefill" => cmd_engine_verify(&args[1..], true),
         "chat" => cmd_chat(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
@@ -1060,6 +1170,63 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_prefill_switches_override_in_order() {
+        let flags = ["--imma-prefill", "--no-imma-prefill", "--imma-prefill"].map(String::from);
+        assert!(!engine_config(&parse_common(&flags[..2]).unwrap()).imma_prefill);
+        assert!(engine_config(&parse_common(&flags).unwrap()).imma_prefill);
+    }
+
+    #[test]
+    fn softmax_kl_is_directional_shift_invariant_and_stable() {
+        let a = [10000., 10000., 10000., 10000., 10000.];
+        let b = [0., 0., 0., 0., -10000.];
+        let ab = logit_agreement(&a, &b).unwrap();
+        let ba = logit_agreement(&b, &a).unwrap();
+        assert!((ab.kl - (2000. + 0.8f64.ln())).abs() < 1e-12);
+        assert!((ba.kl - 1.25f64.ln()).abs() < 1e-12);
+        assert_eq!(logit_agreement(&b, &b.map(|x| x + 42.)).unwrap().kl, 0.);
+    }
+
+    #[test]
+    fn prefill_gate_requires_quality_and_ranking() {
+        let mut a = Agreement { cos: 0.968084, kl: 0.079, exact: [1,2,3,4,5], fast: [1,3,2,4,6] };
+        assert!(a.passes(6103));
+        assert!(!a.passes(43));
+        a.cos = 0.985;
+        assert!(a.passes(43));
+        a.fast.swap(0, 1);
+        assert!(!a.passes(6103));
+        a.fast = [1,2,3,6,7];
+        assert!(!a.passes(6103));
+        a.fast = a.exact;
+        a.kl = 0.08;
+        assert!(!a.passes(6103));
+    }
+
+    #[test]
+    fn prefill_agreement_checks_all_logits_and_resolves_ties_by_id() {
+        let a = [1., 3., 2., 3., 5., -4.];
+        let b = [1., 3., 2., 3., 5., -5.];
+        let Agreement { cos, exact: left, fast: right, .. } = logit_agreement(&a, &b).unwrap();
+        assert_eq!(left, [4, 1, 3, 2, 0]);
+        assert_eq!(left, right);
+        assert!((cos - 68. / (64.0_f64 * 73.).sqrt()).abs() < 1e-12);
+        assert!(logit_agreement(&a, &[0.; 6]).is_err());
+        assert!(logit_agreement(&a, &a[..5]).is_err());
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut x = a;
+            x[5] = bad;
+            assert!(logit_agreement(&x, &a).is_err());
+            assert!(logit_agreement(&a, &x).is_err());
         }
     }
 }
