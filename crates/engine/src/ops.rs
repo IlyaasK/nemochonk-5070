@@ -1519,8 +1519,16 @@ impl Gpu {
     pub(crate) fn gdp_decay_beta(
         &self, x: u64, gdp: &crate::weights::GdpWeights, decay: u64, beta: u64, rows: usize,
     ) -> EResult<()> {
-        // The 32x32 tile needs a full SM wave to amortize its reduction.
-        let (kernel, grid) = if rows > 15 * 32 {
+        self.decay_beta(x, gdp, decay, beta, rows, false)
+    }
+
+    pub(crate) fn decay_beta(
+        &self, x: u64, gdp: &crate::weights::GdpWeights, decay: u64, beta: u64, rows: usize,
+        stable: bool,
+    ) -> EResult<()> {
+        // The small kernel switches to GEMV at M<=8. The tiled version
+        // retains the same eight K slices down to a singleton continuation.
+        let (kernel, grid) = if stable || rows > 15 * 32 {
             (self.k.gdp_decay_beta_tiled_kernel, (3, ceil_div(rows, 32), 1))
         } else {
             (self.k.gdp_decay_beta_kernel, (12, ceil_div(rows, 16), 1))
@@ -1599,6 +1607,18 @@ impl Gpu {
         out: u64,
         rows: usize,
     ) -> EResult<()> {
+        self.gdp_recurrent(q, k, v, gate_raw, decay, beta, a_log, dt_bias, o_norm,
+                            state, snapshots, out, rows, false)
+    }
+
+    /// The serial recurrence uses the same F32 reduction tree at every cut,
+    /// including singleton bridge/continuation rows. WY is batch dependent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdp_recurrent(
+        &self, q: u64, k: u64, v: u64, gate_raw: u64, decay: u64, beta: u64,
+        a_log: u64, dt_bias: u64, o_norm: u64, state: u64, snapshots: u64,
+        out: u64, rows: usize, stable: bool,
+    ) -> EResult<()> {
         let mut a = Args::new();
         a.p(q)
             .p(k)
@@ -1608,12 +1628,12 @@ impl Gpu {
             .p(beta)
             .p(a_log)
             .p(dt_bias);
-        if (4..=512).contains(&rows) {
+        if stable || (4..=512).contains(&rows) {
             // Stream-ordered with sampling. Its target-probability arena
             // also holds all 512 * 24 * 64 unrounded gated activations.
             let gated = self.sample_scratch.ptr() + SAMPLE_SCRATCH_BYTES as u64;
             a.p(state).p(snapshots).p(gated).i(rows as i32);
-            if rows >= 16 && snapshots == 0 {
+            if !stable && rows >= 16 && snapshots == 0 {
                 self.go(self.k.gdp_delta_h3_wy_kernel, (48, 1, 1), (512, 1, 1),
                         &self.compute, &mut a)?;
             } else {

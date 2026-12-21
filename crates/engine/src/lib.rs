@@ -6,6 +6,8 @@ mod graphs;
 pub mod hot_profile;
 pub mod ops;
 pub mod pld;
+mod prefix_cache;
+pub use prefix_cache::PrefixTier;
 pub mod profiler;
 pub mod scratch;
 pub mod staging;
@@ -119,6 +121,12 @@ pub struct EngineConfig {
     pub profile_path: Option<PathBuf>,
     pub prefill_group_chunks: usize,
     pub pld: bool,
+    /// Disable all prefix reuse, including GPU-resident continuations.
+    pub no_prefix_cache: bool,
+    /// Pageable history budget. Zero keeps live checkpoints only.
+    pub prefix_cache_mib: usize,
+    pub prefix_cache_dir: Option<PathBuf>,
+    pub prefix_cache_disk_gb: f64,
 }
 
 impl Default for EngineConfig {
@@ -144,6 +152,10 @@ impl Default for EngineConfig {
             profile_path: None,
             prefill_group_chunks: scratch::PREFILL_GROUP_MAX,
             pld: true,
+            no_prefix_cache: false,
+            prefix_cache_mib: 1024,
+            prefix_cache_dir: None,
+            prefix_cache_disk_gb: 16.0,
         }
     }
 }
@@ -163,6 +175,8 @@ pub struct GenOptions {
     pub seed: u64,
     pub use_mtp: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Token offsets immediately following reusable chat-template sections.
+    pub prefix_breakpoints: Vec<usize>,
 }
 
 impl Default for GenOptions {
@@ -174,6 +188,7 @@ impl Default for GenOptions {
             seed: 0,
             use_mtp: None,
             reasoning_effort: Some(ReasoningEffort::High),
+            prefix_breakpoints: Vec::new(),
         }
     }
 }
@@ -229,6 +244,8 @@ pub struct Generation {
     pub tokens: Vec<u32>,
     pub text: String,
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub cache_tier: Option<PrefixTier>,
     pub decode_tokens: usize,
     pub prefill_secs: f64,
     pub decode_secs: f64,
@@ -240,7 +257,7 @@ pub struct Generation {
 impl Generation {
     pub fn prefill_tok_s(&self) -> f64 {
         if self.prefill_secs > 0.0 {
-            self.prompt_tokens as f64 / self.prefill_secs
+            (self.prompt_tokens - self.cached_tokens) as f64 / self.prefill_secs
         } else {
             0.0
         }
@@ -407,6 +424,7 @@ pub struct Engine {
     pld_steps: u64,
     capture_prefill_logits: bool,
     last_prefill_logits: Vec<f32>,
+    prefix: prefix_cache::PrefixCache,
     // Must be dropped last (context owns module/stream lifetimes).
     pub gpu: Gpu,
 }
@@ -963,6 +981,7 @@ impl Engine {
         let revision = store.header().revision_str();
         let model_id = "nemochonk-nano-95b-a7b-siphon-5090".to_string();
         let _ = dist_slots;
+        let prefix = prefix_cache::PrefixCache::new(&config, &store.header().encode())?;
         let mut engine = Engine {
             config,
             tokenizer: tekken,
@@ -1014,6 +1033,7 @@ impl Engine {
             pld_steps: 0,
             capture_prefill_logits: false,
             last_prefill_logits: Vec::new(),
+            prefix,
         };
         if engine.config.cuda_graphs && !engine.config.cpu_lane {
             engine.init_graphs()?;
@@ -1144,6 +1164,7 @@ impl Engine {
     /// Prefill a token sequence without sampling or decoding. Used by
     /// `reap-profile` to accumulate expert saliency over calibration text.
     pub fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> EResult<usize> {
+        self.prefix.invalidate();
         if prompt_ids.is_empty() {
             return Err("prefill prompt is empty".into());
         }
@@ -1201,19 +1222,23 @@ impl Engine {
     }
 
     fn reset_sequence(&mut self, calibration: bool) -> EResult<()> {
+        self.prefix.invalidate();
+        self.prepare_sequence(calibration)?;
+        self.clear_recurrent()
+    }
+
+    fn clear_recurrent(&self) -> EResult<()> {
+        self.gpu.zero_f32(self.states.raw_state().ptr(), self.states.state_len_bytes() / 4)
+    }
+
+    fn prepare_sequence(&mut self, calibration: bool) -> EResult<()> {
         // Discard any single-prompt plan left by an interrupted prefill.
         self.hot.finish_prefill(0);
         self.prof.collect_saliency = calibration && self.prof.enabled;
         self.gpu.make_current()?;
         self.pins.release(&mut self.store, true)?;
         self.store.set_decoding(false);
-        let zeros = vec![0u8; self.states.state_len_bytes()];
-        self.gpu.h2d(
-            self.states.raw_state().ptr() as u64,
-            &zeros,
-            &self.gpu.compute,
-        )?;
-        self.gpu.compute.synchronize()?;
+
         self.main_pos = 0;
         self.mtp_pos = 0;
         self.rng_counter = 0;
@@ -1234,8 +1259,11 @@ impl Engine {
         logits_mode: LogitsMode,
         prefill_q39_combine: bool,
     ) -> EResult<()> {
-        let short_verify = matches!(logits_mode, LogitsMode::AllRows { greedy: true }) && rows < LOGIT_ROWS;
-        self.ensure_block_graphs(rows, save_snapshots, short_verify)?;
+        let stable = self.prefix.stable_math;
+        let short_verify = !stable && matches!(logits_mode, LogitsMode::AllRows { greedy: true }) && rows < LOGIT_ROWS;
+        if !stable && self.prefix.capture().is_none() {
+            self.ensure_block_graphs(rows, save_snapshots, short_verify)?;
+        }
         {
             let mut ctx = ForwardCtx {
                 gpu: &self.gpu,
@@ -1269,8 +1297,10 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
-                math: PrefillMath::main(self.config.imma_prefill),
-                prefill_q39_combine,
+                math: if self.prefix.stable_math { PrefillMath::Stable }
+                      else { PrefillMath::main(self.config.imma_prefill) },
+                capture: self.prefix.capture(),
+                prefill_q39_combine: stable || prefill_q39_combine,
                 short_verify,
                 imma_cache: std::cell::Cell::new(None),
             };
@@ -1327,7 +1357,9 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
-                math: PrefillMath::main(self.config.imma_prefill),
+                math: if self.prefix.stable_math { PrefillMath::Stable }
+                      else { PrefillMath::main(self.config.imma_prefill) },
+                capture: self.prefix.capture(),
                 prefill_q39_combine: true,
                 short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
@@ -1391,7 +1423,9 @@ impl Engine {
                 look_host_weights: &self.look_host_weights,
                 graphs: &self.graphs,
                 mtp_argmax_done: &mut self.mtp_argmax_done,
-                math: PrefillMath::main(self.config.imma_prefill),
+                math: if self.prefix.stable_math { PrefillMath::Stable }
+                      else { PrefillMath::main(self.config.imma_prefill) },
+                capture: self.prefix.capture(),
                 prefill_q39_combine: false,
                 short_verify: false,
                 imma_cache: std::cell::Cell::new(None),
@@ -1428,12 +1462,9 @@ impl Engine {
             )?;
             tok_off += spec.rows;
             if use_mtp && !is_last {
-                let mut toks = Vec::with_capacity(spec.rows);
-                for j in 0..spec.rows {
-                    toks.push(prompt_ids[spec.start + 1 + j]);
-                }
+                let toks = &prompt_ids[spec.start + 1..=spec.start + spec.rows];
                 let h_in = self.scratch.p(self.scratch.layout.h_final);
-                self.run_mtp_forward(spec.rows, spec.start, &toks, h_in, false, !greedy)?;
+                self.run_mtp_forward(spec.rows, spec.start, toks, h_in, false, !greedy)?;
                 self.mtp_pos = spec.start + spec.rows;
             }
         }
@@ -1458,7 +1489,8 @@ impl Engine {
     pub fn prefill_logits(&mut self, ids: &[u32]) -> EResult<Vec<f32>> {
         let opts = GenOptions { max_tokens: 1, temperature: 0.0, ..GenOptions::default() };
         let previous = std::mem::replace(&mut self.capture_prefill_logits, true);
-        let result = self.generate_stream(ids, &opts, &mut |_| true);
+        self.prefix.invalidate();
+        let result = self.generate_stream_inner(ids, &opts, &mut |_| true, false);
         self.capture_prefill_logits = previous;
         result?;
         Ok(std::mem::take(&mut self.last_prefill_logits))
@@ -1513,7 +1545,9 @@ impl Engine {
             look_host_weights: &self.look_host_weights,
             graphs: &self.graphs,
             mtp_argmax_done: &mut self.mtp_argmax_done,
-            math: PrefillMath::mtp(self.config.imma_prefill),
+            math: if self.prefix.stable_math { PrefillMath::Stable }
+                  else { PrefillMath::mtp(self.config.imma_prefill) },
+            capture: None,
             prefill_q39_combine: false,
             short_verify: false,
             imma_cache: std::cell::Cell::new(None),
@@ -1705,6 +1739,20 @@ impl Engine {
         opts: &GenOptions,
         on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
     ) -> EResult<Generation> {
+        let result = self.generate_stream_inner(prompt_ids, opts, on_token, true);
+        if result.as_ref().map_or(true, |g| g.finish == GenFinish::Cancelled) {
+            self.prefix.invalidate();
+        }
+        result
+    }
+
+    fn generate_stream_inner(
+        &mut self,
+        prompt_ids: &[u32],
+        opts: &GenOptions,
+        on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
+        generation: bool,
+    ) -> EResult<Generation> {
         if prompt_ids.is_empty() {
             return Err("prompt is empty".into());
         }
@@ -1714,12 +1762,13 @@ impl Engine {
         let _affinity = InferenceAffinity::enter();
         let t_all = Instant::now();
         if opts.max_tokens == 0 {
-            let decode_tokens = 0usize;
-            let _ = decode_tokens;
+
             return Ok(Generation {
                 tokens: Vec::new(),
                 text: String::new(),
                 prompt_tokens: prompt_ids.len(),
+                cached_tokens: 0,
+                cache_tier: None,
                 decode_tokens: 0,
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
@@ -1728,17 +1777,17 @@ impl Engine {
                 stats: self.stats(),
             });
         }
-        self.reset_sequence(false)?;
-        self.prof.set_stage(Stage::Prefill);
         let n = prompt_ids.len();
-        if !self.config.ram_only && !self.config.cpu_lane {
-            self.hot.begin_prompt(n, self.chunk_size);
-        }
-        let use_mtp = self.config.mtp
-            && self.states.has_mtp
-            && opts.use_mtp.unwrap_or(true);
+        let use_mtp = self.config.mtp && self.states.has_mtp && opts.use_mtp.unwrap_or(true);
         let greedy = opts.temperature <= 0.0 || opts.top_p <= 0.0;
-        let chunk = self.chunk_size.max(1);
+        self.prof.set_stage(Stage::Prefill);
+        let t_prefill = Instant::now();
+        let cache_tier = self.start_prompt(prompt_ids, use_mtp, greedy, generation)?;
+        let cached_tokens = self.main_pos;
+        let suffix_len = n - cached_tokens;
+        if !self.config.ram_only && !self.config.cpu_lane {
+            self.hot.begin_prompt(suffix_len, self.chunk_size);
+        }
         let lay = self.scratch.layout;
         self.pld_drafter.seed(prompt_ids);
         self.last_prefill_logits.clear();
@@ -1749,74 +1798,9 @@ impl Engine {
         let mut stop = false;
 
         // ---------------- Prefill ----------------
-        let t_prefill = Instant::now();
-        let (group_cap, mut host) = self.prefill_plan(n)?;
-        let use_group = group_cap > 1 && n > chunk;
-        let mut last_chunk_start = 0usize;
-        let mut last_chunk_m = 0usize;
-        let mut start = 0usize;
-        while start < n {
-            if use_group {
-                let rem_chunks = (n - start + chunk - 1) / chunk;
-                let g_max = group_cap.min(rem_chunks);
-                let mut specs = Vec::with_capacity(g_max);
-                let mut p = start;
-                for _ in 0..g_max {
-                    let m = chunk.min(n - p);
-                    // Match chunk-major's legacy path for <=8-row tail chunks.
-                    if m <= 8 {
-                        break;
-                    }
-                    specs.push(GroupChunkSpec {
-                        start: p,
-                        rows: m,
-                        is_last_prompt: p + m == n,
-                    });
-                    p += m;
-                }
-                if specs.len() >= 2 {
-                    self.run_main_forward_group(&specs, prompt_ids, host.as_mut())?;
-                    self.finalize_group_prefill(&specs, prompt_ids, use_mtp, greedy)?;
-                    self.main_pos = p;
-                    if let Some(last) = specs.last() {
-                        if last.is_last_prompt {
-                            last_chunk_start = last.start;
-                            last_chunk_m = last.rows;
-                        }
-                    }
-                    start = p;
-                    continue;
-                }
-            }
-            let m = chunk.min(n - start);
-            let is_last = start + m == n;
-            self.gather_embed(
-                &prompt_ids[start..start + m],
-                self.scratch.p(lay.embed),
-            )?;
-            let mode = if is_last {
-                LogitsMode::LastRow
-            } else {
-                LogitsMode::None
-            };
-            self.run_main_forward(m, start, false, mode, n > chunk)?;
-            self.main_pos = start + m;
-            if use_mtp && !is_last {
-                let mut toks = Vec::with_capacity(m);
-                for j in 0..m {
-                    toks.push(prompt_ids[start + 1 + j]);
-                }
-                let h_in = self.scratch.p(lay.h_final);
-                self.run_mtp_forward(m, start, &toks, h_in, false, !greedy)?;
-                self.mtp_pos = start + m;
-            }
-            if is_last {
-                last_chunk_start = start;
-                last_chunk_m = m;
-            }
-            start += m;
-        }
-        drop(host);
+        let last = self.prefill_suffix(prompt_ids, &opts.prefix_breakpoints, use_mtp, greedy)?;
+        let last_chunk_start = last.start;
+        let last_chunk_m = last.rows;
         if self.capture_prefill_logits {
             self.last_prefill_logits = self.read_logits_row0()?;
         }
@@ -1849,13 +1833,21 @@ impl Engine {
         if cancelled || t0 == nemochonk_tokenizer::token_ids::EOS || emitted.len() >= opts.max_tokens {
             stop = true;
         }
+        if self.prefix.active && !cancelled {
+            self.save_prompt(prompt_ids, last_chunk_m)?;
+            // Even a one-token response must leave all shifted KV through
+            // n-2 ready. It has no draft query to evaluate.
+            if use_mtp && stop && last_chunk_m > 1 {
+                self.run_mtp_forward(last_chunk_m - 1, last_chunk_start,
+                    &prompt_ids[last_chunk_start + 1..], self.scratch.p(lay.h_final), false, !greedy)?;
+                self.mtp_pos = n - 1;
+            }
+        }
         if use_mtp && !stop {
             let t_prime = Instant::now();
             let m = last_chunk_m;
             let mut toks = Vec::with_capacity(m);
-            for j in 0..m.saturating_sub(1) {
-                toks.push(prompt_ids[last_chunk_start + 1 + j]);
-            }
+            toks.extend_from_slice(&prompt_ids[last_chunk_start + 1..]);
             toks.push(t0);
             let h_in = self.scratch.p(lay.h_final);
             self.run_mtp_forward(m, last_chunk_start, &toks, h_in, true, !greedy)?;
@@ -1874,7 +1866,8 @@ impl Engine {
 
         // ---------------- Decode ----------------
         self.prof.set_stage(Stage::Decode);
-        self.hot.finish_prefill(n);
+        self.hot.finish_prefill(suffix_len);
+        let mut last_row = 0;
         self.store.set_decoding(true);
         let t_decode = Instant::now();
         if !stop {
@@ -2018,6 +2011,9 @@ impl Engine {
                         }
                     }
                     if stop {
+                        if !cancelled && self.prefix.active {
+                            last_row = self.close_verify(base_pos, n + emitted.len() - 1, &drafts, greedy)?;
+                        }
                         break;
                     }
 
@@ -2039,6 +2035,7 @@ impl Engine {
                         self.states.restore_gdp_snapshot(&self.gpu, r)?;
                     }
                     self.main_pos = new_pos;
+                    last_row = r;
                     let h_in = self.scratch.p(lay.h_final);
                     self.run_mtp_forward(
                         r + 1,
@@ -2106,8 +2103,11 @@ impl Engine {
                 }
             }
         }
+        self.pins.release(&mut self.store, true)?;
+        if !cancelled {
+            self.save_turn(prompt_ids, &emitted, last_row)?;
+        }
         let decode_secs = t_decode.elapsed().as_secs_f64();
-        let _ = self.pins.release(&mut self.store, true);
         let tail = text_state.finish();
         if !tail.is_empty() {
             text_state.text.push_str(&tail);
@@ -2121,7 +2121,7 @@ impl Engine {
             GenFinish::Length
         };
         let total_secs = t_all.elapsed().as_secs_f64();
-        self.prof.prefill_tokens += n as u64;
+        self.prof.prefill_tokens += suffix_len as u64;
         self.prof.decode_tokens += decode_tokens as u64;
         self.prof.prefill_secs += prefill_secs;
         self.prof.decode_secs += decode_secs;
@@ -2132,6 +2132,8 @@ impl Engine {
             tokens: emitted,
             text: text_state.text,
             prompt_tokens: n,
+            cached_tokens,
+            cache_tier,
             decode_tokens,
             prefill_secs,
             decode_secs,
@@ -2158,8 +2160,9 @@ impl Engine {
         on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
     ) -> EResult<Generation> {
         let render = self.render_chat(messages, opts.reasoning_effort)?;
-        let ids = render.token_ids;
-        self.generate_stream(&ids, opts, on_token)
+        let mut options = opts.clone();
+        options.prefix_breakpoints.extend(render.prefix_breakpoints);
+        self.generate_stream(&render.token_ids, &options, on_token)
     }
 }
 
@@ -3857,6 +3860,7 @@ mod tests {
                 seed: 0,
                 use_mtp: Some(mtp_on),
                 reasoning_effort: None,
+                prefix_breakpoints: Vec::new(),
             };
             eng.config.prefill_group_chunks = 1;
             let g1 = eng.generate_stream(&prompt, &opts, &mut sink).expect("chunk-major");
@@ -3919,6 +3923,7 @@ mod tests {
             seed: 0,
             use_mtp: Some(true),
             reasoning_effort: None,
+            prefix_breakpoints: Vec::new(),
         };
         let mut sink = |_: &GeneratedToken| true;
         eng.config.pld = false;
@@ -4125,6 +4130,7 @@ mod tests {
             seed: 0,
             use_mtp: Some(false),
             reasoning_effort: None,
+            prefix_breakpoints: Vec::new(),
         };
         let mut sink = |_: &GeneratedToken| true;
         eng.config.prefill_group_chunks = 1;
@@ -4218,6 +4224,7 @@ mod tests {
             seed: 0,
             use_mtp: None,
             reasoning_effort: None,
+            prefix_breakpoints: Vec::new(),
         };
         let plain = eng
             .generate_stream(&prompt, &GenOptions { use_mtp: Some(false), ..greedy.clone() }, &mut sink)
@@ -4238,6 +4245,7 @@ mod tests {
             seed: 7,
             use_mtp: Some(true),
             reasoning_effort: None,
+            prefix_breakpoints: Vec::new(),
         };
         let s1 = eng.generate_stream(&prompt, &stoch, &mut sink).expect("stoch 1");
         let s2 = eng.generate_stream(&prompt, &stoch, &mut sink).expect("stoch 2");
@@ -4259,6 +4267,7 @@ mod tests {
             seed: 0,
             use_mtp: Some(false),
             reasoning_effort: None,
+            prefix_breakpoints: Vec::new(),
         };
         let ia = eng
             .generate_stream(&long_prompt, &imma_opts, &mut sink)

@@ -53,6 +53,7 @@ pub struct GenerateRequest {
     pub prompt_text: String,
     /// Rendered prompt token IDs (same encoding the model consumes).
     pub prompt_tokens: Vec<u32>,
+    pub prefix_breakpoints: Vec<usize>,
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
@@ -79,6 +80,7 @@ impl TokenEvent {
 #[derive(Debug, Clone, Default)]
 pub struct GenerateUsage {
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
     pub completion_tokens: usize,
     /// Prefill wall time in seconds (0 = server measures total wall time fallback).
     pub prefill_secs: f64,
@@ -91,6 +93,7 @@ pub struct GenerateUsage {
 /// Tokens/sec timing block returned in OpenAI responses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timings {
+    pub cached_tokens: usize,
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub prefill_tok_s: f64,

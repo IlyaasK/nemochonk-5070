@@ -68,7 +68,19 @@ fn align256(x: usize) -> usize {
 }
 
 pub fn state_bytes() -> usize {
-    align256(GDP_LAYERS * align256(S_BYTES + CONV_ELEMS * 4))
+    align256(GDP_LAYERS * align256(GDP_LAYER_BYTES))
+}
+
+pub(crate) const GDP_LAYER_BYTES: usize = S_BYTES + CONV_ELEMS * 4;
+pub(crate) const KV_WIDTHS: [usize; 5] = [128, 32, 128, 32, 132];
+
+impl GdpPtrs {
+    pub(crate) fn at(s: u64) -> Self {
+        let q_conv = s + S_BYTES as u64;
+        let k_conv = q_conv + (CONV_Q_ELEMS * 4) as u64;
+        let v_conv = k_conv + (CONV_K_ELEMS * 4) as u64;
+        Self { s, q_conv, k_conv, v_conv }
+    }
 }
 
 pub fn snapshot_bytes() -> usize {
@@ -128,29 +140,17 @@ impl StateManager {
             });
         }
 
-        let s_size = 32usize;
         let st_total = state_bytes();
         let state_buf = DeviceBuf::alloc(st_total)?;
         let st_base = state_buf.ptr() as u64;
         let mut gdp_offs = Vec::with_capacity(GDP_LAYERS);
         for l in 0..GDP_LAYERS {
-            let b = st_base + (l * (S_BYTES + CONV_ELEMS * 4)) as u64;
-            let s = b;
-            let q_conv = s + S_BYTES as u64;
-            let k_conv = q_conv + (CONV_Q_ELEMS * 4) as u64;
-            let v_conv = k_conv + (CONV_K_ELEMS * 4) as u64;
-            gdp_offs.push(GdpPtrs {
-                s,
-                q_conv,
-                k_conv,
-                v_conv,
-            });
+            gdp_offs.push(GdpPtrs::at(st_base + (l * GDP_LAYER_BYTES) as u64));
         }
         // Zero recurrent states.
         let zeros = vec![0u8; st_total];
         gpu.h2d(st_base, &zeros, &gpu.compute)?;
         gpu.compute.synchronize()?;
-        let _ = s_size;
 
         let (snap_buf, snap_offs) = if with_mtp {
             let (sb, base) = match scratch.and_then(|s| s.snapshot_storage()) {
@@ -204,6 +204,12 @@ impl StateManager {
             v_s: o.v_s,
             idx: o.idx,
         }
+    }
+
+    /// Plane starts in the same layer-major order used by packed prefixes.
+    /// Never copy the unused tail of any ctx-strided plane.
+    pub(crate) fn kv_planes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.cache_offs.iter().flat_map(|p| [p.k_q, p.k_s, p.v_q, p.v_s, p.idx])
     }
 
     pub fn gdp_ptr(&self, gdp_idx: usize) -> GdpPtrs {

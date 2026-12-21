@@ -8,9 +8,13 @@ description = "Forward engine, KV cache, MTP drafting"
 
 [dependencies]
 smallvec.workspace = true
+sha2 = "0.10"
 libc = "0.2"
 rayon = "1"
 nemochonk-cuda = { path = "../cuda" }
 nemochonk-model = { path = "../model" }
 nemochonk-store = { path = "../store" }
 nemochonk-tokenizer = { path = "../tokenizer" }
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -107,7 +107,14 @@ impl InferenceBackend for MockBackend {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(cur, Ordering::SeqCst);
         let prompt_tokens = req.prompt_tokens.len();
-        self.requests.lock().unwrap().push(req);
+        let cached_tokens = {
+            let mut requests = self.requests.lock().unwrap();
+            let cached = req.prefix_breakpoints.iter().copied().rev().find(|&f| {
+                requests.iter().any(|prior| prior.prompt_tokens.starts_with(&req.prompt_tokens[..f]))
+            }).unwrap_or(0);
+            requests.push(req);
+            cached
+        };
         let script = self
             .scripts
             .lock()
@@ -132,6 +139,7 @@ impl InferenceBackend for MockBackend {
         self.active.fetch_sub(1, Ordering::SeqCst);
         Ok(GenerateUsage {
             prompt_tokens,
+            cached_tokens,
             completion_tokens: emitted,
             prefill_secs: self.prefill_secs,
             decode_secs: self.decode_secs,
@@ -358,6 +366,31 @@ fn health_models_and_tokenize_endpoints() {
     assert_eq!(missing.status, 404);
     let bad_method = http_request(addr, "POST", "/health", Some("{}"));
     assert_eq!(bad_method.status, 405);
+    server.shutdown();
+}
+
+#[test]
+fn shared_tool_prefix_reports_cached_usage_and_timing() {
+    let server = TestServer::start("nemochonk-test", 131_072);
+    let request = |text| post_json(server.addr(), "/v1/chat/completions", &json!({
+        "model": "nemochonk-test", "tools": tools_weather(),
+        "messages": [{"role":"system", "content":"You are a guide."},
+                     {"role":"developer", "content":"Use metric units."},
+                     {"role":"user", "content":text}]
+    }));
+    let first = request("Paris?");
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.json()["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    let second = request("Berlin?");
+    assert_eq!(second.status, 200, "{}", second.text());
+    let req = server.backend().last_request();
+    let [sys, tools] = req.prefix_breakpoints[..] else { panic!("expected system and tools") };
+    assert_eq!(req.prompt_tokens[sys-1], nemochonk_tokenizer::token_ids::END_SYSTEM_PROMPT);
+    assert_eq!(req.prompt_tokens[tools-1], nemochonk_tokenizer::token_ids::END_AVAILABLE_TOOLS);
+    let response = second.json();
+    assert_eq!(response["usage"]["prompt_tokens"], req.prompt_tokens.len());
+    assert_eq!(response["usage"]["prompt_tokens_details"]["cached_tokens"], tools);
+    assert_eq!(response["timings"]["cached_tokens"], tools);
     server.shutdown();
 }
 

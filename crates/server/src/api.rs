@@ -591,6 +591,7 @@ fn build_generation_plan(
         model: model_id,
         prompt_text: rendered.text,
         prompt_tokens: rendered.token_ids,
+        prefix_breakpoints: rendered.prefix_breakpoints,
         max_tokens: effective_max,
         temperature: parsed.temperature,
         top_p: parsed.top_p,
@@ -617,11 +618,12 @@ fn call_id(seq: u64, index: usize) -> String {
     format!("call_{:016x}{:08x}", seq, index)
 }
 
-fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
+fn usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
     json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": cached_tokens },
     })
 }
 
@@ -630,6 +632,7 @@ fn timings_json(prompt_tokens: usize, completion_tokens: usize, t: &Timings) -> 
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "prefill_secs": t.prefill_secs,
+        "cached_tokens": t.cached_tokens,
         "decode_secs": t.decode_secs,
         "prefill_ms": t.prefill_secs * 1000.0,
         "decode_ms": t.decode_secs * 1000.0,
@@ -1185,11 +1188,13 @@ fn execute_generation(
     } else {
         wall_secs.max(1e-9)
     };
+    let cached_tokens = backend_usage.cached_tokens.min(prompt_tokens);
     let timings = Timings {
+        cached_tokens,
         prefill_secs,
         decode_secs,
         prefill_tok_s: if prefill_secs > 0.0 {
-            prompt_tokens as f64 / prefill_secs
+            (prompt_tokens - cached_tokens) as f64 / prefill_secs
         } else {
             0.0
         },
@@ -1425,7 +1430,7 @@ fn build_completion_response(
             .collect();
         message.insert("tool_calls".into(), Value::Array(calls));
     }
-    let usage = usage_json(outcome.prompt_tokens, outcome.completion_tokens);
+    let usage = usage_json(outcome.prompt_tokens, outcome.completion_tokens, outcome.timings.cached_tokens);
     let timings = timings_json(outcome.prompt_tokens, outcome.completion_tokens, &outcome.timings);
     json!({
         "id": response_id,
@@ -1488,7 +1493,7 @@ fn handle_chat(state: &AppState, stream: TcpStream, req: &HttpRequest) -> io::Re
         if let Some(err) = outcome.error {
             return sink.write_error_unstarted(500, err, "server_error", None);
         }
-        let usage = usage_json(outcome.prompt_tokens, outcome.completion_tokens);
+        let usage = usage_json(outcome.prompt_tokens, outcome.completion_tokens, outcome.timings.cached_tokens);
         let timings = timings_json(outcome.prompt_tokens, outcome.completion_tokens, &outcome.timings);
         sink.finish_success(
             outcome.finish_reason.as_str(),

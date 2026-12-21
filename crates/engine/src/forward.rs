@@ -227,6 +227,9 @@ struct PendingMoe {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrefillMath {
     Exact,
+    // Use the same projection, recurrence, attention and MoE reductions for
+    // any partition of an exact session (including single-token resumes).
+    Stable,
     // MTP can project K,V alone, then run the last query and FFN as a
     // singleton. Their activation scales must not depend on those shapes.
     G128,
@@ -242,8 +245,13 @@ impl PrefillMath {
         if imma { Self::G128 } else { Self::Exact }
     }
 
+    fn projection_batch(self, rows: usize) -> usize {
+        // Only the dispatch hint changes: GEMM still reads/writes exactly M.
+        if self == Self::Stable { rows.max(DECODE_ROWS + 1) } else { rows }
+    }
+
     fn imma(self) -> bool {
-        self != Self::Exact
+        matches!(self, Self::G128 | Self::Fast)
     }
 }
 
@@ -280,6 +288,7 @@ pub struct ForwardCtx<'a> {
     pub graphs: &'a EngineGraphs,
     pub mtp_argmax_done: &'a mut bool,
     pub(crate) math: PrefillMath,
+    pub(crate) capture: Option<&'a crate::prefix_cache::TailCapture>,
     /// Multi-chunk prefill uses Q39.24 fixed-point combine in the chunk-major
     /// path too, making G=1 and grouped G>1 bit-identical.
     pub prefill_q39_combine: bool,
@@ -331,7 +340,7 @@ impl<'a> ForwardCtx<'a> {
     fn attention_projections(
         &self, x: u64, rows: usize, projections: &[(Int8Linear, u64)],
     ) -> EResult<()> {
-        if (1..=4).contains(&rows) && x & 31 == 0
+        if self.math != PrefillMath::Stable && (1..=4).contains(&rows) && x & 31 == 0
             && projections.iter().all(|(w, _)| {
                 w.k == DIM && w.n < 16384 && w.n % 16 == 0 && w.w & 15 == 0
             })
@@ -395,6 +404,7 @@ impl<'a> ForwardCtx<'a> {
         out_f32: bool,
         batch: usize,
     ) -> EResult<()> {
+        let batch = self.math.projection_batch(batch);
         let split_k = self.short_verify || (rows == 1 && batch == 4);
         if split_k && k == DIM && n < 16384 && !out_f32 && (w | x) & 15 == 0 {
             return self.gpu.verify_linear(w, scale, x, out, rows, n);
@@ -406,6 +416,17 @@ impl<'a> ForwardCtx<'a> {
                 return self.gpu.row_gemm(Int8Linear { w, scale, n, k }, q, scales, out, rows, false);
             }
             return self.gpu.int8_gemm_imma_g128(w, scale, q, scales, out, rows, n, k, out_f32);
+        }
+        // int8_gemm_dispatch may split K for quarter tiles on short grids.
+        // N aligned to 24 tiles cannot enter that branch. For other widths
+        // keep a single 64-row tile in M, independent of the checkpoint cut.
+        if self.math == PrefillMath::Stable && k == DIM && n % (24 * 64) != 0 && rows > 64 {
+            let stride = n * if out_f32 { 4 } else { 2 };
+            for i in (0..rows).step_by(64) {
+                self.gpu.int8_linear_batch(w, scale, x + (i * k * 2) as u64,
+                    out + (i * stride) as u64, (rows - i).min(64), n, k, out_f32, batch)?;
+            }
+            return Ok(());
         }
         self.gpu.int8_linear_batch(w, scale, x, out, rows, n, k, out_f32, batch)
     }
@@ -435,7 +456,7 @@ impl<'a> ForwardCtx<'a> {
 
     fn ffn_w1(&self, w: Int8Linear, x: u64, h: u64, rows: usize, batch: usize) -> EResult<()> {
         self.imma_cache.set(None);
-        if batch <= 4 && x & 31 == 0 && w.w & 15 == 0 {
+        if self.math != PrefillMath::Stable && batch <= 4 && x & 31 == 0 && w.w & 15 == 0 {
             return self.gpu.ffn_decode(w, x, h, rows, self.short_verify || batch == 4);
         }
         if self.math.imma() && Gpu::wide_imma(rows, w.n, w.k) && (x | h) & 15 == 0 {
@@ -1021,8 +1042,9 @@ impl<'a> ForwardCtx<'a> {
         let skip = batch_rows - rows;
         let active = if skip == 0 { &projections[..] } else { &projections[1..] };
         self.attention_projections(x_attn, batch_rows, active)?;
-        self.gpu.bf16_linear(
+        self.gpu.bf16_linear_batch(
             dsa.wk_idx.w, x_attn, self.p(lay.dsa_idx_wk), batch_rows, 128, DIM, false,
+            self.math.projection_batch(batch_rows),
         )?;
         let cp = self.states.kv_ptr(cache_idx);
         self.gpu.dsa_kv_append(
@@ -1051,10 +1073,10 @@ impl<'a> ForwardCtx<'a> {
                 rows, 512, DIM, false, batch_rows,
             )?;
             self.gpu.bf16_linear_batch(
-                dsa.wproj.w, x, self.p(lay.dsa_idx_wp), rows, 4, DIM, false, batch_rows,
+                dsa.wproj.w, x, self.p(lay.dsa_idx_wp), rows, 4, DIM, false, self.math.projection_batch(batch_rows),
             )?;
         }
-        if batch_rows == 1 && !self.short_verify {
+        if batch_rows == 1 && !self.short_verify && self.math != PrefillMath::Stable {
             let (idx_ptr, n_attend) = if total_keys > 2048 {
                 self.gpu.dsa_indexer_scores(
                     self.p(lay.dsa_qidx), self.p(lay.dsa_idx_wp), cp.idx,
@@ -1094,7 +1116,8 @@ impl<'a> ForwardCtx<'a> {
                         )?;
                     } else {
                         // Match the original final tile's score reduction tree.
-                        let tile_rows = if skip == 0 { qn } else { skip % batch + 1 };
+                        let tile_rows = if self.math == PrefillMath::Stable { batch.max(33) }
+                            else if skip == 0 { qn } else { skip % batch + 1 };
                         self.gpu.dsa_indexer_score_tile(
                             q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base, tile_rows,
                         )?;
@@ -1122,7 +1145,7 @@ impl<'a> ForwardCtx<'a> {
                             q, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx, n, out, partials,
                         )?;
                     } else {
-                        let splits = if skip % DSA_BATCH + n <= 4 { 48 } else { 12 };
+                        let splits = if self.math != PrefillMath::Stable && skip % DSA_BATCH + n <= 4 { 48 } else { 12 };
                         self.gpu.dsa_mqa_attn_nvfp4_batched(
                             q, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx, base + i, n, splits, out, partials,
                         )?;
@@ -1143,6 +1166,7 @@ impl<'a> ForwardCtx<'a> {
         gdp: &GdpWeights,
         x_attn: u64,
         gdp_idx: usize,
+        pos0: usize,
         rows: usize,
         save_snapshots: bool,
     ) -> EResult<()> {
@@ -1153,8 +1177,9 @@ impl<'a> ForwardCtx<'a> {
             (gdp.wv, self.p(lay.gdp_v)),
             (gdp.wo_gate, self.p(lay.gdp_gate)),
         ])?;
-        self.gpu.gdp_decay_beta(
-            x_attn, gdp, self.p(lay.gdp_decay), self.p(lay.gdp_beta), rows,
+        let stable = self.math == PrefillMath::Stable;
+        self.gpu.decay_beta(
+            x_attn, gdp, self.p(lay.gdp_decay), self.p(lay.gdp_beta), rows, stable,
         )?;
         let gs = self.states.gdp_ptr(gdp_idx);
         let sp = if save_snapshots {
@@ -1170,14 +1195,26 @@ impl<'a> ForwardCtx<'a> {
                 v_conv: 0,
             }
         };
-        let snap = save_snapshots;
-        self.gpu.gdp_conv_qkv(self.scratch, gdp, gs, sp, rows)?;
-        self.gpu.gdp_delta_h3_gate_norm(
-            self.p(lay.gdp_q_conv), self.p(lay.gdp_k_conv), self.p(lay.gdp_v_conv),
-            self.p(lay.gdp_gate), self.p(lay.gdp_decay), self.p(lay.gdp_beta),
-            gdp.a_log, gdp.dt_bias, gdp.o_norm, gs.s, if snap { sp.s } else { 0 },
-            self.p(lay.gdp_z), rows,
-        )?;
+        let recurrent = |state: crate::state::GdpPtrs, n| -> EResult<()> {
+            self.gpu.gdp_conv_qkv(self.scratch, gdp, state, sp, n)?;
+            self.gpu.gdp_recurrent(
+                self.p(lay.gdp_q_conv), self.p(lay.gdp_k_conv), self.p(lay.gdp_v_conv),
+                self.p(lay.gdp_gate), self.p(lay.gdp_decay), self.p(lay.gdp_beta),
+                gdp.a_log, gdp.dt_bias, gdp.o_norm, state.s, sp.s, self.p(lay.gdp_z), n, stable,
+            )
+        };
+        if let Some(cut) = self.capture.filter(|c| c.end == pos0 + rows) {
+            // Do not split the final projection batch or change the normal WY
+            // update. Fork only this layer's conv + recurrence on the exact
+            // projected inputs, before the live state advances past the cut.
+            let bytes = crate::state::GDP_LAYER_BYTES;
+            debug_assert!(rows > 1 && !save_snapshots && lay.indexer_bytes >= bytes);
+            let tmp = self.p(lay.dense_h);
+            self.gpu.d2d(tmp, gs.s, bytes, &self.gpu.compute)?;
+            recurrent(crate::state::GdpPtrs::at(tmp), rows - 1)?;
+            cut.save_layer(self.gpu, gdp_idx, tmp)?;
+        }
+        recurrent(gs, rows)?;
         self.int8_linear_opt(
             gdp.wo.w, gdp.wo.scale, self.p(lay.gdp_z), self.p(lay.trunk_out), rows, DIM, 1536, false,
         )?;
@@ -2256,7 +2293,7 @@ impl<'a> ForwardCtx<'a> {
     fn prefill_mixer(&self, block: &BlockWeights, chunk: &GroupChunkSpec, x: u64) -> EResult<()> {
         self.imma_cache.set(None);
         match &block.mixer {
-            MixerWeights::Gdp(g) => self.forward_gdp(g, x, block.gdp_index.unwrap(), chunk.rows, false),
+            MixerWeights::Gdp(g) => self.forward_gdp(g, x, block.gdp_index.unwrap(), chunk.start, chunk.rows, false),
             MixerWeights::Dsa(d) => self.forward_dsa(d, x, block.dsa_index.unwrap(), chunk.start, chunk.rows),
         }
     }
@@ -2512,7 +2549,9 @@ impl<'a> ForwardCtx<'a> {
             mapped_dev(&self.look_host_weights[1])?,
         ];
         let nblocks = self.weights.blocks.len();
-        let graphs = self.graphs.blocks(rows, save_gdp_snapshots, self.short_verify);
+        let stable = self.math == PrefillMath::Stable;
+        let graphs = self.graphs.blocks(rows, save_gdp_snapshots, self.short_verify)
+            .filter(|_| !stable && self.capture.is_none());
         for bi in 0..nblocks {
             let block = self.weights.blocks[bi].clone();
             // Invalidate cached quantized activation at block boundaries so
@@ -2554,9 +2593,9 @@ impl<'a> ForwardCtx<'a> {
                         _ => unreachable!(),
                     };
                     let moe_idx = block.moe_index.unwrap_or(0);
-                    self.gpu.bf16_linear(
+                    self.gpu.bf16_linear_batch(
                         moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits),
-                        rows, 512, DIM, true,
+                        rows, 512, DIM, true, self.math.projection_batch(rows),
                     )?;
                     self.gpu.router_select_from_logits(
                         self.p(lay.router_logits), moe.router_biases, self.expert_masks,
@@ -2628,7 +2667,7 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 match &block.mixer {
                     MixerWeights::Gdp(g) => {
-                        self.forward_gdp(g, self.p(lay.x_attn), block.gdp_index.unwrap_or(0), rows, save_gdp_snapshots)?;
+                        self.forward_gdp(g, self.p(lay.x_attn), block.gdp_index.unwrap_or(0), pos0, rows, save_gdp_snapshots)?;
                     }
                     MixerWeights::Dsa(d) => {
                         self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
@@ -2672,7 +2711,7 @@ impl<'a> ForwardCtx<'a> {
                 }
                 let ids_h = read_host_i32(&self.router_host_ids, rows * TOPK)?;
                 let weights_h = read_host_f32(&self.router_host_weights, rows * TOPK)?;
-                if rows > DECODE_ROWS && !self.cpu_lane {
+                if (stable || rows > DECODE_ROWS) && !self.cpu_lane {
                     if let FfnWeights::Moe(moe) = &block.ffn {
                         self.prefill_moe_grouped(moe, moe_idx, &ids_h, &weights_h, rows)?;
                         prefill_done = true;
@@ -2787,7 +2826,7 @@ impl<'a> ForwardCtx<'a> {
         self.weights
             .gather_embed(self.gpu, tokens, self.p(lay.embed), &self.gpu.compute)?;
         if let Some(g) = self.graphs.mtp.as_ref().filter(|_| {
-            self.graphs.enabled && query_rows == 1 && rows == 1
+            self.math != PrefillMath::Stable && self.graphs.enabled && query_rows == 1 && rows == 1
                 && (h_in == self.p(lay.mtp_h_in) || h_in == self.p(lay.h_final))
         }) {
             let front = if h_in == self.p(lay.mtp_h_in) { &g.draft } else { &g.catchup };
@@ -2832,7 +2871,7 @@ impl<'a> ForwardCtx<'a> {
         )?;
         let moe = &mtp.moe;
         self.gpu.bf16_linear_batch(
-            moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits), rows, 512, DIM, true, batch,
+            moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits), rows, 512, DIM, true, self.math.projection_batch(batch),
         )?;
         self.gpu.router_select_from_logits(
             self.p(lay.router_logits), moe.router_biases, self.expert_masks,

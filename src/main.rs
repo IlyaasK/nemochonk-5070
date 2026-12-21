@@ -59,6 +59,12 @@ USAGE:
                            --scores-out <reap_scores.bin> [--ram-gb ...]
     nemochonk smoke
 
+Prefix reuse (serve, verify, chat, bench):
+    --no-prefix-cache                       disable all tiers
+    --prefix-cache-mib MiB                  pageable history budget (1024, 0 = live only)
+    --prefix-cache-dir DIR                  opt in to local prompt/KV files
+    --prefix-cache-disk-gb GB               disk budget (16, requires DIR)
+
 Defaults:
     model_dir = {DEFAULT_CHECKPOINT_DIR}
     cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
@@ -96,6 +102,10 @@ struct Common {
     ram_gb_auto: bool,
     cuda_graphs: bool,
     imma_prefill: bool,
+    no_prefix_cache: bool,
+    prefix_cache_mib: usize,
+    prefix_cache_dir: Option<PathBuf>,
+    prefix_cache_disk_gb: f64,
     ram_only: bool,
     prompt_file: Option<PathBuf>,
     prefill_group_chunks: usize,
@@ -129,6 +139,10 @@ impl Default for Common {
             ram_gb_auto: false,
             cuda_graphs: false,
             imma_prefill: false,
+            no_prefix_cache: false,
+            prefix_cache_mib: 1024,
+            prefix_cache_dir: None,
+            prefix_cache_disk_gb: 16.0,
             ram_only: false,
             prompt_file: None,
             prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
@@ -182,6 +196,15 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
             "--cuda-graphs" => c.cuda_graphs = true,
             "--imma-prefill" => c.imma_prefill = true,
             "--no-imma-prefill" => c.imma_prefill = false,
+            "--no-prefix-cache" => c.no_prefix_cache = true,
+            "--prefix-cache-mib" => c.prefix_cache_mib = take(a)?.parse()?,
+            "--prefix-cache-dir" => c.prefix_cache_dir = Some(PathBuf::from(take(a)?)),
+            "--prefix-cache-disk-gb" => {
+                c.prefix_cache_disk_gb = take(a)?.parse()?;
+                if !c.prefix_cache_disk_gb.is_finite() || c.prefix_cache_disk_gb <= 0.0 {
+                    return Err("--prefix-cache-disk-gb must be positive and finite".into());
+                }
+            }
             "--ram-only" => c.ram_only = true,
             "--prefill-group-chunks" => {
                 c.prefill_group_chunks = take(a)?.parse::<usize>()?;
@@ -217,6 +240,10 @@ fn engine_config(c: &Common) -> EngineConfig {
         ram_gb_auto: c.ram_gb_auto,
         cuda_graphs: c.cuda_graphs,
         imma_prefill: c.imma_prefill,
+        no_prefix_cache: c.no_prefix_cache,
+        prefix_cache_mib: c.prefix_cache_mib,
+        prefix_cache_dir: c.prefix_cache_dir.clone(),
+        prefix_cache_disk_gb: c.prefix_cache_disk_gb,
         ram_only: c.ram_only,
         profile_path: c.profile_path.clone(),
         prefill_group_chunks: c.prefill_group_chunks.clamp(1, nemochonk_engine::scratch::PREFILL_GROUP_MAX),
@@ -239,10 +266,22 @@ fn gen_options(c: &Common) -> GenOptions {
         seed: c.seed,
         use_mtp: None,
         reasoning_effort: effort,
+        prefix_breakpoints: Vec::new(),
     }
 }
 
-fn print_engine_banner(stats: &EngineStats, init_secs: f64) {
+fn print_engine_banner(engine: &Engine, init_secs: f64) {
+    let stats = engine.stats();
+    let cfg = &engine.config;
+    if cfg.no_prefix_cache {
+        println!("prefix_cache: off");
+    } else {
+        let disk = match cfg.prefix_cache_dir.as_deref().filter(|_| cfg.prefix_cache_mib > 0) {
+            Some(path) => format!("{} GB at {}", cfg.prefix_cache_disk_gb, path.display()),
+            None => "off".into(),
+        };
+        println!("prefix_cache: live, host {} MiB, disk {disk}", cfg.prefix_cache_mib);
+    }
     println!(
         "engine: {} (rev {}), init {:.3}s",
         stats.model_id, stats.revision, init_secs
@@ -389,7 +428,7 @@ fn print_generation(label: &str, prompt: &str, g: &Generation) {
     }
     println!("output: {}", g.text);
     println!(
-        "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} mtp={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3}",
+        "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} mtp={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3} cached_tokens={} cache_tier={:?}",
         g.prompt_tokens,
         g.decode_tokens,
         g.tokens.len(),
@@ -398,7 +437,7 @@ fn print_generation(label: &str, prompt: &str, g: &Generation) {
         g.prefill_tok_s(),
         g.decode_tok_s(),
         g.prefill_secs,
-        g.decode_secs
+        g.decode_secs, g.cached_tokens, g.cache_tier
     );
 }
 
@@ -419,7 +458,7 @@ fn run_chat(engine: &mut Engine, prompt: &str, system: Option<&str>, opts: &GenO
     };
     let g = engine.chat_stream(&msgs, opts, &mut cb)?;
     let _ = first;
-    println!();
+    println!("\ncached_tokens={} cache_tier={:?}", g.cached_tokens, g.cache_tier);
     Ok(g)
 }
 
@@ -498,14 +537,15 @@ fn logit_agreement(reference: &[f32], candidate: &[f32]) -> Result<Agreement, &'
 }
 
 fn cmd_engine_verify(args: &[String], compare: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let c = parse_options(args, Common { imma_prefill: compare, ..Common::default() })?;
+    let mut c = parse_options(args, Common { imma_prefill: compare, ..Common::default() })?;
+    c.no_prefix_cache |= compare;
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
     if compare {
         engine.suppress_profile_save();
     }
     let init_secs = t_init.elapsed().as_secs_f64();
-    print_engine_banner(&engine.stats(), init_secs);
+    print_engine_banner(&engine, init_secs);
     let opts = gen_options(&c);
     let opts = GenOptions { use_mtp: c.mtp.then_some(true), ..opts };
     let file_prompt = match &c.prompt_file {
@@ -585,7 +625,7 @@ fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
     let init_secs = t_init.elapsed().as_secs_f64();
-    print_engine_banner(&engine.stats(), init_secs);
+    print_engine_banner(&engine, init_secs);
     let opts = gen_options(&c);
     if let Some(p) = c.prompt.clone() {
         let g = run_chat(&mut engine, &p, c.system.as_deref(), &opts)?;
@@ -613,7 +653,7 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
     let init_secs = t_init.elapsed().as_secs_f64();
-    print_engine_banner(&engine.stats(), init_secs);
+    print_engine_banner(&engine, init_secs);
     let opts = gen_options(&c);
     let prompts: Vec<String> = match &c.prompt {
         Some(p) => vec![p.clone()],
@@ -693,8 +733,16 @@ impl InferenceBackend for ServeBackend {
             seed: req.seed.unwrap_or_else(fresh_request_seed),
             use_mtp: None,
             reasoning_effort: Some(ReasoningEffort::High),
+            prefix_breakpoints: req.prefix_breakpoints,
         };
-        let mut cb = |ev: &GeneratedToken| -> bool { on_token(TokenEvent::Token(ev.id)) };
+        let mut delivered = 0;
+        let mut cb = |ev: &GeneratedToken| -> bool {
+            delivered += 1;
+            // The HTTP pipeline also returns false at EOS and the budget.
+            // Let the engine classify these natural stops, not cancellations.
+            on_token(TokenEvent::Token(ev.id)) || delivered == max_tokens
+                || ev.id == nemochonk_engine::tokenizer::token_ids::EOS
+        };
         let g = engine
             .generate_stream(&req.prompt_tokens, &opts, &mut cb)
             .map_err(|e| format!("{e}"))?;
@@ -711,6 +759,7 @@ impl InferenceBackend for ServeBackend {
         };
         Ok(GenerateUsage {
             prompt_tokens: g.prompt_tokens,
+            cached_tokens: g.cached_tokens,
             completion_tokens: g.tokens.len(),
             prefill_secs: g.prefill_secs,
             decode_secs: g.decode_secs,
@@ -732,8 +781,7 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t_init = Instant::now();
     let engine = Engine::new(engine_config(&c))?;
     let init_secs = t_init.elapsed().as_secs_f64();
-    let stats = engine.stats();
-    print_engine_banner(&stats, init_secs);
+    print_engine_banner(&engine, init_secs);
     let addr = format!("{}:{}", c.host, c.port);
     nemochonk_server::install_signal_handlers()?;
     let backend = Arc::new(ServeBackend::new(engine));
@@ -1083,12 +1131,14 @@ fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         profile_path: Some(profile_path.clone()),
         prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
         pld: true,
+        no_prefix_cache: true,
+        ..EngineConfig::default()
     };
     let t_init = Instant::now();
     let mut engine = Engine::new(config)?;
     let init_secs = t_init.elapsed().as_secs_f64();
     engine.suppress_profile_save();
-    print_engine_banner(&engine.stats(), init_secs);
+    print_engine_banner(&engine, init_secs);
     let ids = engine.tokenizer().encode_ordinary(&prompt);
     if ids.is_empty() {
         return Err("reap-profile: tokenizer produced zero tokens".into());
@@ -1177,6 +1227,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_cache_cli_policy() {
+        let defaults = engine_config(&parse_common(&[]).unwrap());
+        assert_eq!(defaults.prefix_cache_mib, 1024);
+        assert!(!defaults.no_prefix_cache && defaults.prefix_cache_dir.is_none());
+        assert_eq!(defaults.prefix_cache_disk_gb, 16.0);
+        let flags = ["--prefix-cache-mib", "0", "--prefix-cache-dir", "local-cache",
+                     "--prefix-cache-disk-gb", "0.25", "--no-prefix-cache"].map(String::from);
+        let cfg = engine_config(&parse_common(&flags).unwrap());
+        assert!(cfg.no_prefix_cache);
+        assert_eq!(cfg.prefix_cache_mib, 0);
+        assert_eq!(cfg.prefix_cache_dir, Some("local-cache".into()));
+        assert_eq!(cfg.prefix_cache_disk_gb, 0.25);
+        for invalid in ["NaN", "inf", "0", "-1"] {
+            assert!(parse_common(&["--prefix-cache-disk-gb".into(), invalid.into()]).is_err());
+        }
+    }
 
     #[test]
     fn explicit_prefill_switches_override_in_order() {

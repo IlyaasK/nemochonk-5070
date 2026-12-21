@@ -183,6 +183,8 @@ impl From<ChatError> for TokenizerError {
 pub struct ChatRender {
     pub text: String,
     pub token_ids: Vec<u32>,
+    /// Exact token offsets after the system/developer block and tooling block.
+    pub prefix_breakpoints: Vec<usize>,
 }
 
 /// Canonical compact JSON with object keys sorted recursively (SPEC §4.2
@@ -262,6 +264,7 @@ impl Tekken {
     /// both decoded text and exact token IDs.
     pub fn render_mistral5(&self, req: &RenderRequest) -> Result<ChatRender> {
         let mut b = Builder::new(self);
+        let mut prefix_breakpoints = Vec::new();
         b.special(BOS);
 
         // Merge all system/developer text in order with "\n\n".
@@ -296,6 +299,7 @@ impl Tekken {
             b.special(SYSTEM_PROMPT);
             b.text(&merged);
             b.special(END_SYSTEM_PROMPT);
+            prefix_breakpoints.push(b.token_ids.len());
         }
 
         // Tools and model settings are emitted once, before the first
@@ -315,6 +319,7 @@ impl Tekken {
             b.special(AVAILABLE_TOOLS);
             b.text(&json);
             b.special(END_AVAILABLE_TOOLS);
+            prefix_breakpoints.push(b.token_ids.len());
         }
         if let Some(effort) = req.reasoning_effort {
             if !matches!(req.ending, Ending::Answer) {
@@ -413,7 +418,7 @@ impl Tekken {
         }
 
         let Builder { text, token_ids, .. } = b;
-        Ok(ChatRender { text, token_ids })
+        Ok(ChatRender { text, token_ids, prefix_breakpoints })
     }
 
     /// Convenience alias returning only the rendered text.
