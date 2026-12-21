@@ -271,3 +271,35 @@ dead-neuron signature in early layers (`L05` `w1=0` `10.19%`, outlier expert `78
 across `L21`–`L66`** (21 of 28 MoE layers). Total model-wide dead neurons are only **~1.8–2.2% (~0.5 GiB)**,
 and Siphon-5090's `H_256`-rotated `w2` prevents exact `cos=1.0` neuron compaction without raw BF16 weights.
 Ruled out as non-viable for NemoChonk-Nano.
+
+## 9. Final post-Rounds-A25–A27b ceilings, prefix-cache & 1M active-host-KV budgets (`5ae0346`, 2026-12-21)
+
+Relaxing strict 0-ULP prefill exactness under an explicit FP64-softmax KL/cosine gate (`verify-prefill`,
+preserving `--no-imma-prefill` as a `cos=1.0000000000` reference and keeping decode bit-exact) plus
+system-level serving breakthroughs audited from `ValerioDolci/capy-flash` pushed the engine to its
+measured single-pass RTX 5070 silicon ceiling (**`97.6%` GPU/copy active** on 87K in Nsight Systems)
+and unlocked multi-turn `78×–398×` TTFT reuse and **1,048,576-token (1M) context** on one 12 GB card:
+
+| Subsystem / path | Final `5ae0346` achieved | Bound / reference | Notes |
+|---|---:|---:|---|
+| Prefill MoE `A8 W1` + `S8 W2` Q39.24 (`moe_w1_a8_s8` / `moe_w2_s8`) | **-45% MoE GPU time** (`3,270 ms` total on 87K) | `287.62 TOPS` IMMA (`118/64` regs, 0 spills) | carry-free nonzero AbsVQ4D sign flip; KL `1.26e-5` / `3.35e-5` |
+| `dsa_indexer_qmma_kernel` (FP8 E4M3 `QMMA.16832`) | **1.67× faster** (`367.8 ms` on 87K) | `144.00 TF` FP8 TC (`92` regs, 0 spills) | `QMMA.SF` (`0x7f`) rejected (store-BW bound) |
+| Selective 3-stage `128×128` row IMMA + fused `Q+K+V` (`row_qkv`) | **`1,508.8 ms` QKV** (`224.5 µs`/call, `0` extra VRAM) | `287.62 TOPS` IMMA / `250 W` TDP (`130` regs) | load-time contiguous `Q+K+V` fusion |
+| 87K single-pass prefill (`u75_87k`, `RAM=7.5 GiB`) | **`7,095–7,301 tok/s` (`11.8–12.2 s`)** | **`97.6%` GPU/copy active** (Nsight: `10.39 s` kernels + `0.92 s` copies / `11.59 s`) | `277.6 ms` idle across 86,232 tokens; single-pass silicon ceiling |
+| REAP-384 28.8K prefill (`reap_28k`, `RAM=10 GiB`, wide S8 `G=64`) | **`7,355–7,396 tok/s` (`3.89–3.91 s`)** | NVMe `4.59 GB`, DMA `18.70 GB`, **`nvme_wait = 0.02 ms`** | zero-copy short-prompt RAM retention cuts decode NVMe `-7.5%` to `-13.3%` |
+| 3-tier Checkpointed Prefix Reuse (87,232 tok, `"58213"`, `0` extra VRAM) | **`36.4–169.7 ms` live/RAM (`77.8×–397.7×`)**; **`472.2 ms` disk (`24.8×`)** | `30.19 MiB` GDP `StateImage` + `354.9 MB` packed KV | 6-image live ring, 4-lane D2H tail fork, mode-`0600` SHA-256 `.nckv` |
+| Active host NVFP4 K/V 4-way VRAM staging cache (`131,072` ctx) | **`8.66 µs` (`M=1`) / `16.89 µs` (`M=4`)** warm | `21.60 / 45.41 µs` direct mapped (`2.5–2.7×` faster) | lock-free 4-way CAS (`23` regs, 0 spills); `+189` hot VRAM slots at 128K |
+
+### Active Host NVFP4 K/V (`--kv-ram-active`) exact memory budgets (with MTP, 9 DSA layers)
+
+Because NemoChonk-5070 stores K/V in NVFP4 (`320 B/tok/layer`), pinning active payload planes in
+mapped host RAM while keeping the FP8 indexer (`132 B/tok/layer`) and shared `30 MiB` staging/4-way
+decode cache (`98,304` tokens) in VRAM keeps `ScratchLayout` flat at **`0.432 GiB`** (`464,258,048 B`)
+up to **1,048,576 tokens** on a single 12 GB RTX 5070:
+
+| Configured context | Host K/V (MiB) | Device indexer (MiB) | Device stage + tags (MiB) | Device total (MiB) | Net VRAM saved (MiB) | Real single-5070 needle (`--ram-gb 7.5`) |
+|---:|---:|---:|---:|---:|---:|---|
+| 131,072 | 360 | 148.5 | 30.844 | 179.344 | **329.156** (`+189–190` slots) | `u75_87k` `6,837 tok/s`, `u75_stoch` `59.13 tok/s`, bit-exact |
+| 262,144 | 720 | 297.0 | 31.344 | 328.344 | **688.656** | `217,468` tok: **`4,930 tok/s`** (`44.1 s`), `"64183"`, `1,518 / 10,454 MiB` free |
+| 524,288 | 1,440 | 594.0 | 32.344 | 626.344 | **1,407.656** | `328,768` tok: **`4,339 tok/s`** (`75.8 s`), **`50.16 tok/s`** dec, `"75316"`, `1,518 / 9,192 MiB` |
+| **1,048,576** | **2,880** | **1,188.0** | **34.344** | **1,222.344** | **2,845.656** | `542,968` tok: **`2,579 tok/s`** (`210.5 s`), **`49.30 tok/s`** dec, `"82647"`, **`1,516 / 7,882 MiB`** |

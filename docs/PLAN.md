@@ -521,3 +521,52 @@ Invocation: `RAM_GB=7.5 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omar
 | `host_ram_gb_candidate` | **7.62 GiB** (`needs.host_ram_gb=10.0`) | **8.47 GiB** (`needs.host_ram_gb=10.0`) |
 | `watchdog_killed` / `floor_verdict` | `no` / **SAFE** | `no` / **SAFE** |
 | Recipe | **520 B** (`<= 1,024 B`), `log: sha256:85858edfe3b9437e` | **520 B** (`<= 1,024 B`), `log: sha256:d426de348381f630` |
+
+---
+
+## Milestone 10 — Rounds A25–A27b Calibrated Fast Prefill, `capy-flash` Transfer, 3-Tier Prefix Reuse, 1M Context & Final 2/2 Omarchy SAFE (`5ae0346`, 2026-12-21)
+
+Host: RTX 5070 12,227 MiB (`sm_120a`), Intel Core Ultra 9 285 (24c Arrow Lake), 31.03 GiB DDR5, PM9F1 2 TB NVMe (`6.44 GB/s`), CUDA 13.5, Driver 620.85.02. Desktop safety floors (`free VRAM >= 1,024 MiB`, `MemAvailable >= 4,096 MiB`) held across every experiment and qualification run.
+
+### Complete `KEEP` commit progression (`d16c430` → `5ae0346`)
+
+Every commit passed `cuobjdump --dump-resource-usage` (**0 spills / `STACK:0 LOCAL:0`** across all cubins), `cargo test --release --workspace -- --test-threads=1` (ending at **221/221**), `bench_kernels` (**36/36 `ALL_KERNELS_PASSED`**), `compute-sanitizer` `memcheck`/`racecheck` (**0 errors / 0 hazards**), and `verify-prefill` FP64-softmax KL gate (`cos=0.9951 / kl=1.26e-5` on 43 tok, `cos=0.9815 / kl=3.35e-5` on 6,103 tok, and `--no-imma-prefill` exact `cos=1.0000000000 / kl=0.0000000000`).
+
+| Commit | Round | Key change | Verified measured delta | Verdict |
+|---|---|---|---|---|
+| `d16c430` | A25 | Calibrated KL-gated fast prefill: `A8 W1` + `S8 W2` Q39.24 MoE (`-45%` MoE GPU time, carry-free nonzero AbsVQ4D sign flip), `FP8 QMMA` DSA indexer (`1.67×`), selective 3-stage `128×128` row IMMA + zero-VRAM load-time fused `Q+K+V`, bit-exact 32-tok WY GDP, `look_x = x_aux` (`-3 MiB` scratch), `verify-prefill` KL/cosine CLI gate | `u75_87k 5,786 → 7,095–7,203 tok/s` (`+24%`), `u10_28k → 7,055–7,103`, `reap_28k → 6,876–7,163`; exact `--no-imma-prefill` preserved (`1.000000`) | KEEP |
+| `0b4394c` | A26 | Zero-copy same-layer short-prompt RAM retention (`cache.rs` `begin_prompt`/`plan_prefill`), wide S8 `G=64` prefill groups on REAP-384 (`lib.rs`), Nsight Systems silicon audit proving `97.6%` GPU/copy active on 87K | Decode NVMe deterministically `-7.5%` to `-13.3%` across all 5 short-prompt workloads (`u75_stoch 17.27→15.98 GB`, `u10_greedy 10.82→9.55 GB`, `reap_greedy 6.08→5.27 GB`, `u10_greedy 70.62`, `reap_stoch 81.53`, `reap_graphs 81.59`, 100% bit-exact hashes); `reap_28k → 7,360.5 tok/s` (`NVMe 6.93→4.59 GB`, `DMA 30.85→18.70 GB`, `nvme_wait = 0.02 ms`) | KEEP |
+| `5f88ea0` | A27a | 3-tier Checkpointed Prefix Reuse (`prefix_cache.rs`, `session.rs`, `disk.rs`): Tier 1 Live VRAM continuation (6-image ring of `30.19 MiB` GDP `StateImage`, 4-lane event-fenced D2H tail fork on dead `dense_h`, zero KV copy), Tier 2 pageable Host RAM LRU (`--prefix-cache-mib 1024`, live `6,144 MiB` `MemAvailable` guard), Tier 3 opt-in mode-`0600` SHA-256 `.nckv` disk cache (`--prefix-cache-dir`, `O_NOFOLLOW`, atomic rename+fsync), exact 1-token KV-only MTP bridge, `PrefillMath::Stable` exact-mode cut invariance, OpenAI `usage.prompt_tokens_details.cached_tokens` & `timings.cached_tokens` | Real 87,232-token needle (`"58213"`, `0` extra VRAM, `VRAM >= 1,519 MiB / RAM >= 10,936 MiB`): Live follow-up **`169.7 ms` (`77.8×`)**, Host RAM swap **`81.1 ms` (`178.4×`)**, Live repeat **`36.4 ms` (`397.7×`)**, Disk restart **`472.2 ms` (`24.8×`)**; `42/42` cold A/B/A legs bit-exact (`u75_87k 7,241.3 tok/s`) | KEEP |
+| `5ae0346` | A27b | Opt-in `--kv-ram-active`: pins active NVFP4 K/V payload planes in mapped host RAM (`CU_MEMHOSTALLOC_DEVICEMAP`) while keeping FP8 DSA indexer + shared `30 MiB` VRAM staging & lock-free 4-way CAS decode cache (`dsa_stage_{visible,selected}_kernel`, `dsa_cache_prepare_kernel`: `22/23/8` regs, `0` spills) on device; `u16`-saturating split top-k histogram up to `MAX_CONTEXT = 1,048,576`; `0.432 GiB` unchanged scratch; placement-independent 3-tier prefix cache; strict `4,608 MiB` `MemAvailable` reserve check | Frees **`329.156 MiB` VRAM** at 128K (`+189–190` hot AbsVQ slots, bit-exact across 34 device/host model pairs & `verify-prefill` 10-decimal match + `1.000000` exact); warm 4-way cache `2.5–2.7×` faster than direct mapped (`8.66/16.89 µs`); **real single-RTX-5070 exact 5-digit needles**: `262K` `4,930 tok/s` (`"64183"`), `524K` `4,339 tok/s` / `50.2 tok/s` dec (`"75316"`), **`1M` (`542,968` tok) `2,579 tok/s` / `49.3 tok/s` dec (`"82647"`, min `1,516 MiB VRAM / 7,882 MiB RAM`, `resubmits=0`)** | KEEP |
+
+### `ValerioDolci/capy-flash` deep-dive transfer audit & rejected experiments (`A26`)
+
+Exhaustive OpenCode audit (`target/tmp/deep_research_capy_flash.md`, 111 KB, covering `capy-flash` `v0.18.0`/`v0.18.1`/`v0.19.0` and `agentic-bench.md`) identified two high-leverage system transfers (both implemented and proven in **A27a** & **A27b**) and empirically tested & rejected every micro-kernel/heuristic candidate on RTX 5070:
+
+| Candidate | Measured outcome on RTX 5070 | Verdict |
+|---|---|---|
+| `FP16 → FP16` MQA P·V (`pv.py`) & `FP16` GDP WY (`wyhalf`) | Both slower AND inexact (`1.14M` / `2.02M` changed bytes) | REJECT |
+| `QMMA.SF` (`mxf8f6f4` `0x7f`) in `dsa_indexer_qmma` | Slower at 86K (`219.2 → 238.6 µs`, store-BW bound on 72 MB scores) | REJECT |
+| `l2_preload` compute-stream cache load; routed MoE up→down PDL | `-1.0%` on `u75_stoch`; PDL slower and changed greedy hash | REJECT |
+| 4/6-stage K64 row IMMA; W2 scale preload (`s8tail`); GDP SMEM swizzles | Slower (`260.1 → 265.6 µs`) or flat (`<0.2%` E2E) | REJECT |
+| Contiguous 32K direct draft head (`prefix`); adaptive EMA draft depth (`adapt`) | Flat speed and changed seeded stochastic samples | REJECT |
+| 3-tier Checkpointed Prefix Reuse (**A27a**) & Active Host NVFP4 K/V (**A27b**) | **`78×–398×` 87K TTFT** (`0` VRAM) & **1M context** on one 12 GB RTX 5070 | **KEEP** |
+
+### Final Official Omarchy Local AI 6-gate SAFE proof (`5ae0346`, supersedes Milestone 9)
+
+Invocation: `RAM_GB=7.5 NEEDS_HOST_RAM_GB=12.0 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omarchy-gates.sh` (run twice consecutively on binary SHA-256 `def1dc9110c779e8bbfbd40cac100d0890c4f30d5a602f50b7e3b356af22559a`). Identical `launch_sha256` both passes: **`218f6a1f6ec9d4685f7b2910d326db28b29afc586bad95f99449937a41297465`** (host pin `nemochonk-nano-siphon-5090-128k@8786f98f8126`).
+
+| Metric | Pass 1 | Pass 2 | Bonus opt-in `--kv-ram-active` |
+|---|---:|---:|---:|
+| Run dir | `scripts/omarchy-runs/20261221T161455Z` | `scripts/omarchy-runs/20261221T161757Z` | `scripts/omarchy-runs/20261221T162050Z` |
+| Gates `load/chat/reasoning/tools/context/speed` | all **True** | all **True** | all **True** |
+| Launch SHA-256 | `218f6a1f6ec9d4685f7b2910d326db28b29afc586bad95f99449937a41297465` | identical | `db50ca85c37b054b7137bcc02cbbae1710140bf9ff152a43d00b601d496d9d0a` |
+| Speed gate (`lab.py`, 30 s tokenizer) | **58.9 tok/s** (1,766 / 30.0 s; whole **54.3 tok/s**) | **41.7 tok/s** (1,251 / 30.0 s; whole **55.3 tok/s**) | **43.2 tok/s** (1,296 / 30.0 s; whole **50.0 tok/s**) |
+| Prefill (`context` gate, 87,244 tok) | **6,711 tok/s** (`13.0 s`, exact `"58213"` — **all-time record**) | **5,816 tok/s** (`15.0 s`, exact `"58213"`) | **3,777 tok/s** (`23.1 s`, exact `"58213"`; `1,754` hot slots) |
+| VRAM `min_free` | **1,519 MiB** (peak `10,308 MiB`, `+495 MiB` above floor) | **1,581 MiB** (peak `10,246 MiB`, `+557 MiB` above floor) | **1,517 MiB** (peak `10,310 MiB`, `+493 MiB` above floor) |
+| `MemAvailable` min | **10,663 MiB** (`before=20,216`, drop `9.33 GiB`) | **10,375 MiB** (`before=19,407`, drop `8.82 GiB`) | **10,319 MiB** (`before=20,544`, drop `9.99 GiB`) |
+| `host_ram_gb_candidate` | **9.33 GiB** (`needs.host_ram_gb=12.0`) | **8.82 GiB** (`needs.host_ram_gb=12.0`) | **9.99 GiB** (`needs.host_ram_gb=12.0`) |
+| `watchdog_killed` / `floor_verdict` | `no` / **SAFE** | `no` / **SAFE** | `no` / **SAFE** |
+| Recipe | **520 B** (`<= 1,024 B`), `log: sha256:993429520d889434` | **520 B** (`<= 1,024 B`), `log: sha256:6f86acc0bde8f6bd` | **520 B** (`<= 1,024 B`), `log: sha256:2f7ffc80185335b0` |
+
+Note: Interim Round A27a (`5f88ea0`) also passed 2/2 Omarchy 6-Gate `SAFE` proofs (`20261221T121030Z` / `20261221T121332Z`: **69.6 / 59.4 tok/s** decode, **6,463 / 5,816 tok/s** prefill, `host_ram_gb_candidate 9.24 / 10.96 GiB`), motivating the clean `needs.host_ram_gb: 12.0` budget proved above on `5ae0346`.
