@@ -335,3 +335,149 @@ fn dsa_stream_topk_matches_exact_qmma_bitwise() -> EResult<()> {
     assert_eq!(download(&gpu, &out_ref)?, download(&gpu, &out_new)?, "stream topk mismatch");
     Ok(())
 }
+
+#[test]
+fn hybrid_routed_w2_null_skip_matches_gpu_only() -> EResult<()> {
+    let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let rows = 4usize;
+    let rec_len = nemochonk_store::RECORD_SIZE_ABSVQ;
+    let w1w = 4096usize * 288;
+    let w1s = 4096usize * 6;
+    let w2w = 768usize * 768;
+    let w2s = 768usize * 32;
+    let wo = w1w + w1s;
+    let so = wo + w2w;
+    let layout = nemochonk_store::ExpertLayout {
+        format_w1: nemochonk_model::config::ExpertFormat::AbsVq4d256,
+        format_w2: nemochonk_model::config::ExpertFormat::AbsVq8d16,
+        group_shift: 8,
+        w1_weight_bytes: w1w,
+        w1_scale_bytes: w1s,
+        w2_weight_bytes: w2w,
+        w2_scale_bytes: w2s,
+        record_size: rec_len,
+    };
+    let n_exp = 10usize;
+    let mut host_recs = vec![0u8; n_exp * rec_len];
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    for ei in 0..n_exp {
+        let rec = &mut host_recs[ei * rec_len..(ei + 1) * rec_len];
+        for b in &mut rec[..w1w] {
+            *b = next_u64() as u8;
+        }
+        for (i, c) in rec[w1w..wo].chunks_exact_mut(2).enumerate() {
+            let v = 0.004 + ((i % 11) as f32) * 0.0004;
+            c.copy_from_slice(&nemochonk_model::codebooks::f32_to_f16_bits(v).to_le_bytes());
+        }
+        for b in &mut rec[wo..so] {
+            *b = next_u64() as u8;
+        }
+        for (i, c) in rec[so..so + w2s].chunks_exact_mut(2).enumerate() {
+            let v = 0.003 + ((i % 9) as f32) * 0.0003;
+            c.copy_from_slice(&nemochonk_model::codebooks::f32_to_f16_bits(v).to_le_bytes());
+        }
+    }
+    let d_recs = upload(&host_recs)?;
+    let z_bf16: Vec<u16> = samples(719).take(rows * 768).map(|v| f32_to_bf16_bits(v * 0.05)).collect();
+    let d_z = upload(&z_bf16)?;
+    let d_z_rot = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
+    gpu.fwht_256_vec(d_z.ptr(), d_z_rot.ptr(), rows, 768)?;
+    let z_rot_bytes = download(&gpu, &d_z_rot)?;
+    let z_rot_f32: Vec<f32> = z_rot_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let mut weights = vec![0f32; rows * 10];
+    for (i, w) in weights.iter_mut().enumerate() {
+        *w = 0.05 + ((i % 7) as f32) * 0.02;
+    }
+    let mut routes_full = crate::ops::DecodeRoutes::new(&weights);
+    for m in 0..rows {
+        for k in 0..10 {
+            let idx = m * 10 + k;
+            let e = (m * 3 + k) % n_exp;
+            routes_full.records[idx] = d_recs.ptr() + (e * rec_len) as u64;
+            routes_full.order[idx] = idx as u8;
+        }
+    }
+    let d_h_full = cuda::DeviceBuf::alloc(rows * 10 * 4096 * 2)?;
+    let d_out_full = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
+    gpu.routed_w1(&routes_full, false, d_z_rot.ptr(), d_h_full.ptr(), 0..rows * 10)?;
+    gpu.routed_w2(&routes_full, d_h_full.ptr(), wo, so, d_out_full.ptr(), rows)?;
+    let ref_bytes = download(&gpu, &d_out_full)?;
+    let ref_out: Vec<f32> = ref_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    // Split: experts 0..4 run on CPU (null record on GPU!), experts 4..10 on GPU.
+    let mut routes_split = crate::ops::DecodeRoutes::new(&weights);
+    let mut gpu_n = 0usize;
+    let mut cpu_tasks = Vec::new();
+    for e in 0..4usize {
+        let mut tokens = [(0u8, 0f32); nemochonk_store::MAX_CPU_EXPERT_TOKENS];
+        let mut count = 0usize;
+        for m in 0..rows {
+            for k in 0..10 {
+                if (m * 3 + k) % n_exp == e {
+                    tokens[count] = (m as u8, weights[m * 10 + k]);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            cpu_tasks.push(nemochonk_store::CpuExpertTask {
+                record: &host_recs[e * rec_len..(e + 1) * rec_len],
+                tokens,
+                count,
+            });
+        }
+    }
+    for m in 0..rows {
+        for k in 0..10 {
+            let idx = m * 10 + k;
+            let e = (m * 3 + k) % n_exp;
+            if e < 4 {
+                routes_split.records[idx] = 0;
+                routes_split.weights[idx] = 0.0;
+            } else {
+                routes_split.records[idx] = d_recs.ptr() + (e * rec_len) as u64;
+                routes_split.order[gpu_n] = idx as u8;
+                gpu_n += 1;
+            }
+        }
+    }
+    let d_h_split = cuda::DeviceBuf::alloc(rows * 10 * 4096 * 2)?;
+    let d_out_split = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
+    gpu.routed_w1(&routes_split, false, d_z_rot.ptr(), d_h_split.ptr(), 0..gpu_n)?;
+    gpu.routed_w2(&routes_split, d_h_split.ptr(), wo, so, d_out_split.ptr(), rows)?;
+    let mut cpu_out = vec![0f32; rows * 768];
+    nemochonk_store::start_cpu_experts_async(&layout, &cpu_tasks, &z_rot_f32, true, rows)?
+        .finish(&mut cpu_out)?;
+    let d_cpu = upload(&cpu_out)?;
+    gpu.add_f32(d_out_split.ptr(), d_cpu.ptr(), d_out_split.ptr(), rows * 768)?;
+    let got_bytes = download(&gpu, &d_out_split)?;
+    let got_out: Vec<f32> = got_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let (mut dot, mut na, mut nb, mut max_err) = (0f64, 0f64, 0f64, 0f32);
+    for (&a, &b) in ref_out.iter().zip(&got_out) {
+        dot += (a as f64) * (b as f64);
+        na += (a as f64) * (a as f64);
+        nb += (b as f64) * (b as f64);
+        max_err = max_err.max((a - b).abs());
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(cos > 0.99999 && max_err < 2e-3, "hybrid split mismatch: cos={cos} max_err={max_err}");
+    Ok(())
+}

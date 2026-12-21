@@ -19,12 +19,64 @@ use nemochonk_cuda as cuda;
 use nemochonk_cuda::{Event, PinnedBuf};
 use nemochonk_model::codebooks::bf16_to_f32;
 use nemochonk_model::config::ExpertFormat;
-use nemochonk_store::cpu_lane::ExpertLayout;
-use nemochonk_store::{expert_forward, ExpertState, ExpertStore};
+use nemochonk_store::cpu_lane::{CpuExpertJob, CpuExpertTask, ExpertLayout, MAX_CPU_EXPERT_TOKENS};
+use nemochonk_store::{
+    execute_cpu_experts_multi, start_cpu_experts_async, ExpertState, ExpertStore,
+};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::LazyLock;
 use smallvec::SmallVec;
 use std::time::Instant;
+
+/// Adaptive preemption backoff: if host CPU contention (e.g. background build)
+/// stalls `CpuExpertJob::finish()` beyond 1.2 ms twice in a row, skip hybrid
+/// CPU for 64 layers so decode never collapses under background CPU load.
+static CPU_HYBRID_BACKOFF: AtomicU32 = AtomicU32::new(0);
+static CPU_HYBRID_SLOW_STREAK: AtomicU32 = AtomicU32::new(0);
+
+/// Fraction (0..=100) of unique transient RAM-hit experts executed on the
+/// CPU simultaneously with PCIe Gen5 H2D -> GPU during decode.
+/// Set `NEMOCHONK_CPU_SPLIT=0` to force GPU-only decode for A/B testing.
+fn hybrid_cpu_pct() -> usize {
+    static PCT: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("NEMOCHONK_CPU_SPLIT")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.min(100))
+            .unwrap_or(45)
+    });
+    *PCT
+}
+
+/// Minimum RAM experts kept on GPU per layer to saturate the free PCIe H2D
+/// shadow behind attention + shared_ffn + hot_w1 (~180 us ≈ 5 experts).
+/// Only excess RAM experts beyond this shadow are split onto the CPU lane so
+/// CPU never introduces a GPU bubble on light layers.
+fn hybrid_cpu_shadow() -> usize {
+    static SHADOW: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("NEMOCHONK_CPU_SHADOW")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(5)
+    });
+    *SHADOW
+}
+
+/// Minimum VRAM+RAM residency percentage (`0..=100`) before enabling the
+/// simultaneous hybrid CPU lane. Below ~62% residency (NVMe-bound configs),
+/// sparse RAM-only layers cause repeated worker wakeups and contend with NVMe.
+fn hybrid_cpu_min_cov() -> usize {
+    static COV: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("NEMOCHONK_CPU_MIN_COV")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.min(100))
+            .unwrap_or(62)
+    });
+    *COV
+}
 
 mod streamed;
 
@@ -47,6 +99,13 @@ struct LookTarget {
 struct CpuEntry {
     expert: u32,
     weight: f32,
+}
+
+#[derive(Clone, Copy)]
+struct HybridCpuTask {
+    ram_slot: u32,
+    tokens: [(u8, f32); MAX_CPU_EXPERT_TOKENS],
+    count: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,11 +275,15 @@ struct PendingMoe {
     gpu_counts: Vec<usize>,
     cpu_per_token: Vec<Vec<CpuEntry>>,
     cpu_pins: Vec<(u8, u32)>,
+    // Simultaneous decode GPU + 24-core CPU split for transient RAM-hit experts.
+    cpu_hybrid: Routes<HybridCpuTask>,
+    cpu_z_absvq: bool,
     // GPU W1 schedule: resident, staged from RAM, then fetched from NVMe.
     // A repeated expert needs one copy but a distinct output for each token.
     ram_copies: Routes<(u64, usize, u32)>,
     hot_end: usize,
     ram_end: usize,
+    gpu_end: usize,
     routes: DecodeRoutes,
 }
 
@@ -547,10 +610,21 @@ impl<'a> ForwardCtx<'a> {
         let mut ram_order = Routes::new();
         let mut cold = Routes::new();
         let mut ram_copies = Routes::new();
+        struct TransientRam {
+            expert: usize,
+            ram_slot: u32,
+            slots: SmallVec<[u8; DECODE_ROWS]>,
+        }
+        let mut transient_ram: SmallVec<[TransientRam; DECODE_ROWS * TOPK]> = SmallVec::new();
 
         for (idx, &e_i) in ids_h.iter().enumerate() {
             let e = e_i as usize;
             self.stats.requests += 1;
+            if let Some(tr) = transient_ram.iter_mut().find(|tr| tr.expert == e) {
+                self.stats.ram_hits += 1;
+                tr.slots.push(idx as u8);
+                continue;
+            }
             // Count one LFU access per unique (layer, expert) per decode block.
             let dest = self.hot.note_route(moe_idx, e);
             // An expert first seen in this block as RAM/NVMe is staged by DMA
@@ -592,8 +666,20 @@ impl<'a> ForwardCtx<'a> {
             }
             // Runtime miss: admit into HotCache only under LFU>=2 + 3x
             // hysteresis (unless ram_only). Otherwise stage transiently in the
-            // idle pf_stage arena (32 slots) with zero eviction of hot VRAM.
+            // idle pf_stage arena (32 slots) or run simultaneously on 24-core CPU.
             let admitted_slot = self.hot.try_admit(moe_idx, e, allow_total_hot);
+            if admitted_slot.is_none() {
+                if let ExpertState::Ram(ram_slot) = st {
+                    if self.prof.stage() == crate::profiler::Stage::Decode {
+                        self.store.note_decode(moe_idx, e);
+                    }
+                    self.stats.ram_hits += 1;
+                    let mut slots = SmallVec::new();
+                    slots.push(idx as u8);
+                    transient_ram.push(TransientRam { expert: e, ram_slot, slots });
+                    continue;
+                }
+            }
             let dest = if let Some(slot) = admitted_slot {
                 self.hot.slot_ptr(moe_idx, slot)
             } else if transient_next < transient_capacity {
@@ -640,13 +726,129 @@ impl<'a> ForwardCtx<'a> {
                 }
             }
         }
+        // Partition unique transient RAM-hit experts between simultaneous
+        // CPU DDR5 execution and PCIe Gen5 H2D -> GPU execution.
+        // Guard with `cold.is_empty()`: when NVMe cold fetches are active in
+        // this layer, PCIe DMA of RAM hits already hides completely behind the
+        // 400-800 us NVMe read, and CPU DDR5 traffic would contend with NVMe!
+        let mut cpu_hybrid = Routes::new();
+        let mut cpu_pins = Vec::new();
+        let u = transient_ram.len();
+        let total_ram = ram_copies.len() + u;
+        let pct = hybrid_cpu_pct();
+        let shadow = hybrid_cpu_shadow();
+        let min_cov = hybrid_cpu_min_cov();
+        let residency_ok = if self.ram_only || min_cov == 0 {
+            true
+        } else {
+            let kept_total: usize = self
+                .store
+                .header()
+                .layers
+                .iter()
+                .take(28)
+                .map(|m| m.kept_experts().min(m.num_experts as usize))
+                .sum();
+            let resident = self.hot.slots_total()
+                + self.store.ledger().ram_slots(0)
+                + self.store.ledger().ram_slots(1);
+            resident * 100 >= kept_total * min_cov
+        };
+        let backoff = CPU_HYBRID_BACKOFF.load(AtomicOrdering::Relaxed);
+        let hybrid_not_backed_off = if backoff > 0 {
+            CPU_HYBRID_BACKOFF.store(backoff - 1, AtomicOrdering::Relaxed);
+            false
+        } else {
+            true
+        };
+        let allow_hybrid = cold.is_empty()
+            && residency_ok
+            && hybrid_not_backed_off
+            && self.prof.stage() == crate::profiler::Stage::Decode
+            && self.math != PrefillMath::Stable
+            && rows <= DECODE_ROWS
+            && pct > 0
+            && total_ram > shadow
+            && u > 0;
+        let n_cpu = if allow_hybrid {
+            // Give 1-token (lowest PCIe amortization) experts to CPU first,
+            // keeping multi-token experts on GPU where PCIe cost amortizes.
+            // Keep at least `shadow` RAM experts on GPU to saturate the free
+            // attention/shared/hot_w1 PCIe shadow, splitting only excess.
+            transient_ram.sort_unstable_by_key(|tr| (tr.slots.len(), tr.expert));
+            ((total_ram * pct + 50) / 100)
+                .min(total_ram - shadow)
+                .min(u)
+        } else {
+            0
+        };
+        if n_cpu > 0 {
+            // Release previous block's GPU DMA pins before taking CPU pins so
+            // boolean RAM pin slots are strictly disjoint across self.pins and cpu_pins.
+            self.pins.release(self.store, true)?;
+            for tr in &transient_ram[..n_cpu] {
+                if !self.store.pin_ram_slot(class, tr.ram_slot)? {
+                    return Err("failed to pin resident RAM slot for hybrid CPU lane".into());
+                }
+                cpu_pins.push((class as u8, tr.ram_slot));
+                let mut tokens = [(0u8, 0f32); MAX_CPU_EXPERT_TOKENS];
+                let mut count = 0usize;
+                for &slot_u8 in &tr.slots {
+                    let idx = slot_u8 as usize;
+                    routes.records[idx] = 0;
+                    routes.weights[idx] = 0.0;
+                    tokens[count] = ((idx / TOPK) as u8, weights_h[idx]);
+                    count += 1;
+                }
+                self.stats.cpu_lane_experts += count as u64;
+                cpu_hybrid.push(HybridCpuTask {
+                    ram_slot: tr.ram_slot,
+                    tokens,
+                    count,
+                });
+            }
+        }
+        for tr in &transient_ram[n_cpu..] {
+            let dest = if transient_next < transient_capacity {
+                let ptr = if transient_next < pf_stage_slots {
+                    pf_stage_base + (transient_next * rec_len) as u64
+                } else {
+                    h_rot_extra_base
+                        + ((transient_next - pf_stage_slots) * rec_len) as u64
+                };
+                transient_next += 1;
+                ptr
+            } else {
+                let slot = self.hot.reserve(moe_idx, tr.expert)?;
+                self.hot.slot_ptr(moe_idx, slot)
+            };
+            if !self.store.pin_ram_slot(class, tr.ram_slot)? {
+                return Err("failed to pin resident RAM slot".into());
+            }
+            ram_copies.push((dest, class, tr.ram_slot));
+            self.stats.dma_bytes += rec_len as u64;
+            for &slot_u8 in &tr.slots {
+                let idx = slot_u8 as usize;
+                routes.records[idx] = dest;
+                ram_order.push(slot_u8);
+            }
+        }
         if self.prof.stage() == crate::profiler::Stage::Decode {
             let hot = &self.hot;
             self.store.record_decode(moe_idx, &ids_u32, |e| hot.get(moe_idx, e).is_some());
         } else {
             self.store.record_access(moe_idx, &ids_u32);
         }
-        routes.order[hot_end..ram_end].copy_from_slice(&ram_order);
+        let cold_count = rows * TOPK - ram_end;
+        let new_ram_end = hot_end + ram_order.len();
+        let gpu_end = new_ram_end + cold_count;
+        routes.order[hot_end..new_ram_end].copy_from_slice(&ram_order);
+        if new_ram_end != ram_end && cold_count > 0 {
+            routes.order.copy_within(ram_end..rows * TOPK, new_ram_end);
+        }
+        let cpu_z_absvq = !cpu_hybrid.is_empty()
+            && ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?
+                == ExpertFormat::AbsVq4d256;
         Ok(PendingMoe {
             cold,
             layer: moe_idx,
@@ -655,10 +857,13 @@ impl<'a> ForwardCtx<'a> {
             cpu_lane: false,
             gpu_counts: Vec::new(),
             cpu_per_token: Vec::new(),
-            cpu_pins: Vec::new(),
+            cpu_pins,
+            cpu_hybrid,
+            cpu_z_absvq,
             ram_copies,
             hot_end,
-            ram_end,
+            ram_end: new_ram_end,
+            gpu_end,
             routes,
         })
     }
@@ -746,9 +951,12 @@ impl<'a> ForwardCtx<'a> {
             gpu_counts,
             cpu_per_token,
             cpu_pins,
+            cpu_hybrid: Routes::new(),
+            cpu_z_absvq: false,
             ram_copies: Routes::new(),
             hot_end: 0,
             ram_end: 0,
+            gpu_end: 0,
             routes: DecodeRoutes::new(&[]),
         })
     }
@@ -982,6 +1190,24 @@ impl<'a> ForwardCtx<'a> {
         }
         if !pending.cpu_lane {
             self.stage_decode_records(&pending)?;
+            if !pending.cpu_hybrid.is_empty() {
+                // Full-duplex PCIe D2H of 6-12 KB moe_z/moe_z_rot on idle
+                // stage_stream right after down_event, completely independent
+                // of H2D DMA on gpu.dma and attention/shared on gpu.compute!
+                let lay = self.scratch.layout;
+                let (src_dev, d2h_bytes) = if pending.cpu_z_absvq {
+                    (self.p(lay.moe_z_rot), rows * LATENT * 4)
+                } else {
+                    (self.p(lay.moe_z), rows * LATENT * 2)
+                };
+                self.gpu.stage_stream.wait_event(self.down_event)?;
+                self.gpu.d2h(
+                    &mut self.staging.z_download.as_mut_slice()[..d2h_bytes],
+                    src_dev,
+                    &self.gpu.stage_stream,
+                )?;
+                self.staging.z_ready.record(&self.gpu.stage_stream)?;
+            }
         }
         pending.look_targets.extend_from_slice(targets);
         pending.look_rows = rows;
@@ -1434,22 +1660,99 @@ impl<'a> ForwardCtx<'a> {
         bi == 0 || !matches!(self.weights.blocks[bi - 1].ffn, FfnWeights::Moe(_))
     }
 
+    fn start_hybrid_cpu_job(
+        &mut self,
+        pending: &PendingMoe,
+        rows: usize,
+    ) -> EResult<Option<CpuExpertJob>> {
+        if pending.cpu_hybrid.is_empty() {
+            return Ok(None);
+        }
+        self.staging.z_ready.synchronize()?;
+        let n = rows * LATENT;
+        let mut z_f32 = [0f32; DECODE_ROWS * LATENT];
+        if pending.cpu_z_absvq {
+            let src = &self.staging.z_download.as_slice()[..n * 4];
+            for (dst, chunk) in z_f32[..n].iter_mut().zip(src.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        } else {
+            let src = &self.staging.z_download.as_slice()[..n * 2];
+            for (dst, chunk) in z_f32[..n].iter_mut().zip(src.chunks_exact(2)) {
+                *dst = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        let meta = &self.store.header().layers[pending.layer];
+        let layout = ExpertLayout::from_layer_meta(meta)?;
+        let class = self.store.ledger().class_of_layer(pending.layer);
+        let rec_len = meta.record_size as usize;
+        let mut tasks: SmallVec<[CpuExpertTask<'_>; DECODE_ROWS * TOPK]> =
+            SmallVec::with_capacity(pending.cpu_hybrid.len());
+        for h in &pending.cpu_hybrid {
+            let addr = self.store.ram_slot_addr(class, h.ram_slot)? as *const u8;
+            let record = unsafe { std::slice::from_raw_parts(addr, rec_len) };
+            tasks.push(CpuExpertTask {
+                record,
+                tokens: h.tokens,
+                count: h.count,
+            });
+        }
+        let job = start_cpu_experts_async(
+            &layout,
+            &tasks,
+            &z_f32[..n],
+            pending.cpu_z_absvq,
+            rows,
+        )?;
+        Ok(Some(job))
+    }
+
+    fn unpin_cpu_pins(&mut self, cpu_pins: &mut Vec<(u8, u32)>) -> EResult<()> {
+        for (class_b, slot) in cpu_pins.drain(..) {
+            self.store.unpin_ram_slot(class_b as usize, slot)?;
+        }
+        Ok(())
+    }
+
     fn moe_experts_compute_gpu(
         &mut self,
         block: &crate::weights::BlockWeights,
         moe: &MoeWeights,
-        pending: &PendingMoe,
+        pending: &mut PendingMoe,
         rows: usize,
+        cpu_job: Option<CpuExpertJob>,
     ) -> EResult<()> {
         let moe_idx = block.moe_index.unwrap_or(0);
         let lay = self.scratch.layout;
-        self.launch_routed_w1(pending, pending.ram_end..rows * TOPK)?;
+        self.launch_routed_w1(pending, pending.ram_end..pending.gpu_end)?;
         let meta = &self.store.header().layers[moe_idx];
         let wo = meta.w1_weight_bytes as usize + meta.w1_scale_bytes as usize;
         let so = wo + meta.w2_weight_bytes as usize;
         self.gpu.routed_w2(
             &pending.routes, self.p(lay.moe_h_rot), wo, so, self.p(lay.moe_z_out), rows,
         )?;
+        if let Some(job) = cpu_job {
+            let mut cpu_out = [0f32; DECODE_ROWS * LATENT];
+            let t_fin = Instant::now();
+            let res = job.finish(&mut cpu_out[..rows * LATENT]);
+            let fin_us = t_fin.elapsed().as_micros();
+            if fin_us > 1200 {
+                let s = CPU_HYBRID_SLOW_STREAK.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                if s >= 2 {
+                    CPU_HYBRID_BACKOFF.store(64, AtomicOrdering::Relaxed);
+                    CPU_HYBRID_SLOW_STREAK.store(0, AtomicOrdering::Relaxed);
+                }
+            } else {
+                CPU_HYBRID_SLOW_STREAK.store(0, AtomicOrdering::Relaxed);
+            }
+            self.unpin_cpu_pins(&mut pending.cpu_pins)?;
+            res?;
+            self.staging.uploads.moe_cpu_out.upload(self.gpu, &cpu_out[..rows * LATENT])?;
+            self.gpu.add_f32(
+                self.p(lay.moe_z_out), self.p(lay.moe_cpu_out), self.p(lay.moe_z_out),
+                rows * LATENT,
+            )?;
+        }
         self.gpu.rms_norm_f32_to_bf16(
             self.p(lay.moe_z_out), moe.routed_norm, self.p(lay.moe_z_norm), rows, LATENT, 1e-5,
         )?;
@@ -1531,35 +1834,41 @@ impl<'a> ForwardCtx<'a> {
             let layout = ExpertLayout::from_layer_meta(&self.store.header().layers[moe_idx])?;
             let class = self.store.ledger().class_of_layer(moe_idx);
             let rec_len = self.store.header().layers[moe_idx].record_size as usize;
-            let mut y = vec![0f32; LATENT];
-            let mut h_scratch = vec![0f32; HIDDEN];
             let mut cpu_out = vec![0f32; rows * LATENT];
+            // Deduplicate unique experts across token rows and run on the
+            // fast 23-worker VEX AVX2 CPU pool.
+            let mut expert_tasks: Vec<(u32, [(u8, f32); MAX_CPU_EXPERT_TOKENS], usize)> =
+                Vec::new();
             for m in 0..rows {
-                if pending.cpu_per_token[m].is_empty() {
-                    continue;
-                }
-                let z_row = &z_f32[m * LATENT..(m + 1) * LATENT];
                 for entry in &pending.cpu_per_token[m] {
-                    let ram_slot = match self.store.state(moe_idx, entry.expert as usize) {
-                        ExpertState::Ram(s) => s,
-                        other => {
-                            return Err(format!(
-                                "CPU lane expert {} not RAM-resident: {:?}",
-                                entry.expert, other
-                            )
-                            .into());
-                        }
-                    };
-                    let src_addr = self.store.ram_slot_addr(class, ram_slot)? as u64;
-                    let rec_slice = unsafe {
-                        std::slice::from_raw_parts(src_addr as *const u8, rec_len)
-                    };
-                    expert_forward(rec_slice, &layout, z_row, &mut y, &mut h_scratch)?;
-                    for j in 0..LATENT {
-                        cpu_out[m * LATENT + j] += entry.weight * y[j];
+                    if let Some((_, toks, cnt)) =
+                        expert_tasks.iter_mut().find(|(e, _, c)| *e == entry.expert && *c < MAX_CPU_EXPERT_TOKENS)
+                    {
+                        toks[*cnt] = (m as u8, entry.weight);
+                        *cnt += 1;
+                    } else {
+                        let mut toks = [(0u8, 0f32); MAX_CPU_EXPERT_TOKENS];
+                        toks[0] = (m as u8, entry.weight);
+                        expert_tasks.push((entry.expert, toks, 1));
                     }
                 }
             }
+            let mut tasks = Vec::with_capacity(expert_tasks.len());
+            for &(expert, tokens, count) in &expert_tasks {
+                let ram_slot = match self.store.state(moe_idx, expert as usize) {
+                    ExpertState::Ram(s) => s,
+                    other => {
+                        return Err(format!(
+                            "CPU lane expert {expert} not RAM-resident: {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                let src_addr = self.store.ram_slot_addr(class, ram_slot)? as *const u8;
+                let record = unsafe { std::slice::from_raw_parts(src_addr, rec_len) };
+                tasks.push(CpuExpertTask { record, tokens, count });
+            }
+            execute_cpu_experts_multi(&layout, &tasks, &z_f32, rows, &mut cpu_out)?;
             // Upload CPU partial and add it to z_out on the compute stream.
             self.staging.uploads.moe_cpu_out.upload(self.gpu, &cpu_out)?;
             self.gpu.add_f32(
@@ -2741,6 +3050,9 @@ impl<'a> ForwardCtx<'a> {
                 self.router_event.record(&self.gpu.compute)?;
                 if let Some(rp) = block_graph.and_then(|bg| bg.router_post.as_ref()) {
                     rp.launch(&self.gpu.compute)?;
+                    if rows <= DECODE_ROWS {
+                        self.down_event.record(&self.gpu.compute)?;
+                    }
                 }
             } else {
                 if has_moe {
@@ -2769,7 +3081,7 @@ impl<'a> ForwardCtx<'a> {
                             self.p(lay.moe_z), self.p(lay.moe_z_rot), rows, LATENT,
                         )?;
                     }
-                    if self.cpu_lane {
+                    if self.cpu_lane || rows <= DECODE_ROWS {
                         self.down_event.record(&self.gpu.compute)?;
                     }
                 } else {
@@ -2917,15 +3229,39 @@ impl<'a> ForwardCtx<'a> {
                             self.timers.end(Phase::VramMoe, start, &self.gpu.compute);
                         }
                     }
-                    // Lookahead (k=1, capped) uses leftover QD while W1 runs.
-                    self.submit_lookahead(&mut pending)?;
-                    self.finish_moe(&mut pending, rows)?;
+                    // Submit k=1 lookahead BEFORE waiting on z_ready so layer
+                    // bi+1 NVMe prefetch starts immediately.
+                    if let Err(e) = self.submit_lookahead(&mut pending) {
+                        let _ = self.unpin_cpu_pins(&mut pending.cpu_pins);
+                        return Err(e);
+                    }
+                    // Launch simultaneous CPU execution on pure VRAM+RAM layers
+                    // WHILE GPU runs hot+RAM W1/W2!
+                    let mut cpu_job = match self.start_hybrid_cpu_job(&pending, rows) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            let _ = self.unpin_cpu_pins(&mut pending.cpu_pins);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = self.finish_moe(&mut pending, rows) {
+                        drop(cpu_job);
+                        let _ = self.unpin_cpu_pins(&mut pending.cpu_pins);
+                        return Err(e);
+                    }
                     let v_start = if self.prof.enabled {
                         self.timers.begin(&self.gpu.compute)
                     } else {
                         None
                     };
-                    self.moe_experts_compute_gpu(&block, &moe_c, &pending, rows)?;
+                    let compute_res = self.moe_experts_compute_gpu(
+                        &block, &moe_c, &mut pending, rows, cpu_job.take(),
+                    );
+                    if let Err(e) = compute_res {
+                        drop(cpu_job);
+                        let _ = self.unpin_cpu_pins(&mut pending.cpu_pins);
+                        return Err(e);
+                    }
                     if let Some(s) = v_start {
                         self.timers.end(Phase::VramMoe, s, &self.gpu.compute);
                     }

@@ -3,7 +3,7 @@
 //! persistent pinned buffer, guarded by an event recorded right after its
 //! transfer so the host never overwrites an in-flight source.
 
-use crate::ops::{EResult, Gpu, MoeBatch};
+use crate::ops::{EResult, Gpu, MoeBatch, DECODE_ROWS};
 use crate::scratch::{
     wave_bytes, ScratchLayout, DIM, LATENT, PREFILL_STAGE_BUFFERS, PREFILL_WAVE_SLOTS,
     RESIDENT_CHUNKS, TOPK, WAVE_PANEL_ROWS,
@@ -423,7 +423,7 @@ impl UploadStaging {
             pf_weights: UploadSlot::new(base + lay.pf_weights, max_entries)?,
             pf_expert_ids: UploadSlot::new(base + lay.pf_expert_ids, max_entries)?,
             moe_weights_dev: UploadRing::new(base + lay.moe_weights_dev, max_entries)?,
-            moe_cpu_out: UploadRing::new(base + lay.moe_cpu_out, max_entries)?,
+            moe_cpu_out: UploadRing::new(base + lay.moe_cpu_out, max_entries.max(DECODE_ROWS * LATENT))?,
             moe_record_addrs: UploadRing::new(base + lay.moe_record_addrs, max_entries)?,
             moe_h_addrs: UploadRing::new(base + lay.moe_h_addrs, max_entries)?,
         })
@@ -607,6 +607,10 @@ pub struct PrefillStaging {
     pub cold: [MetaSlot; 2],
     pub uploads: UploadStaging,
     pub(crate) group: Option<GroupStaging>,
+    /// Pinned host buffer + event for async D2H of decode `moe_z` / `moe_z_rot`
+    /// onto the simultaneous 24-core CPU expert lane.
+    pub z_download: PinnedBuf,
+    pub z_ready: Event,
 }
 
 impl PrefillStaging {
@@ -619,6 +623,8 @@ impl PrefillStaging {
             group: (lay.group_tokens > 0)
                 .then(|| GroupStaging::new(scratch_base, lay, max_entries / TOPK))
                 .transpose()?,
+            z_download: PinnedBuf::alloc(DECODE_ROWS * LATENT * 4)?,
+            z_ready: Event::new_sync()?,
         })
     }
 }

@@ -11,7 +11,10 @@ pub mod dma;
 pub mod io_uring_store;
 pub mod ledger;
 
-pub use cpu_lane::{expert_batch_forward, expert_forward, ExpertLayout};
+pub use cpu_lane::{
+    execute_cpu_experts_multi, expert_batch_forward, expert_forward, start_cpu_experts_async,
+    warm_cpu_pool, CpuExpertJob, CpuExpertTask, ExpertLayout, MAX_CPU_EXPERT_TOKENS,
+};
 pub use dma::{CompletedBatch, DmaManager, DmaOp};
 pub use io_uring_store::{IoUringFile, ReadReq};
 pub use ledger::{

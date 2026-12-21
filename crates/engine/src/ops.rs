@@ -32,7 +32,7 @@ const DECODE_SLOTS: usize = DECODE_ROWS * crate::scratch::TOPK;
 #[repr(C)]
 pub(crate) struct DecodeRoutes {
     pub records: [u64; DECODE_SLOTS],
-    weights: [f32; DECODE_SLOTS],
+    pub weights: [f32; DECODE_SLOTS],
     pub order: [u8; DECODE_SLOTS],
 }
 

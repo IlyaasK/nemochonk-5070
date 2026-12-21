@@ -594,8 +594,10 @@ __device__ __forceinline__ void w2_block(
         // Issue this warp's first record read while building the centroid LUT.
         int first = (warp + blockIdx.x) % 10;
         auto p = reinterpret_cast<const uint8_t*>(record_addrs[first]);
-        asm volatile("prefetch.global.L2 [%0];" ::
-                     "l"(p + w2_weight_off + first_row * 768 + c * 48 + pair));
+        if (p) {
+            asm volatile("prefetch.global.L2 [%0];" ::
+                         "l"(p + w2_weight_off + first_row * 768 + c * 48 + pair));
+        }
     }
     if (tid < 32) {
         const uint8_t* p = cb8d16 + tid * 4;
@@ -618,6 +620,9 @@ __device__ __forceinline__ void w2_block(
         int e = Top10 ? (i + warp + blockIdx.x) % 10 : i;
         if constexpr (MULTI) {
             record = reinterpret_cast<const uint8_t*>(record_addrs[e]);
+            if constexpr (Top10 && Packed) {
+                if (!record) continue;
+            }
             if constexpr (!Packed) h = reinterpret_cast<const float*>(h_addrs[e]);
             weight = weights[e];
         }

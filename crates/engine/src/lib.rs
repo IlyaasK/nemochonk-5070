@@ -1062,6 +1062,16 @@ impl Engine {
             // Initialize the global worker pool before narrowing this thread.
             rayon::current_num_threads();
         }
+        let kept_total: usize = kept_class_counts(&engine.store).iter().sum();
+        let resident_total = engine.hot.slots_total()
+            + engine.store.ledger().ram_slots(0)
+            + engine.store.ledger().ram_slots(1);
+        if engine.config.cpu_lane
+            || engine.config.ram_only
+            || resident_total * 100 >= kept_total * 62
+        {
+            nemochonk_store::warm_cpu_pool();
+        }
         Ok(engine)
     }
 
