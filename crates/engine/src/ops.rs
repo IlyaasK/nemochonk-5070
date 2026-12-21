@@ -245,6 +245,7 @@ kernels! {
         dsa_kv_append_nvfp4_kernel,
         dsa_stage_visible_kernel,
         dsa_stage_selected_kernel,
+        dsa_stage_selected_persistent_kernel,
         dsa_cache_prepare_kernel,
         dsa_indexer_k_append_fp8_kernel,
         dsa_indexer_k_append_128_fp8_kernel,
@@ -253,6 +254,8 @@ kernels! {
         dsa_indexer_scores_fp8_batched_kernel,
         dsa_pack_queries_fp8_kernel,
         dsa_indexer_qmma_kernel,
+        dsa_indexer_qmma_stream_topk_kernel,
+        dsa_topk_merge_splits_kernel,
         dsa_topk_hist_kernel,
         dsa_topk_finish_kernel,
         dsa_indexer_topk2048_kernel,
@@ -293,6 +296,10 @@ pub struct Gpu {
     pub cb8d256: cuda::DeviceBuf,
     pub compute: Stream,
     pub dma: Stream,
+    pub(crate) stage_stream: Stream,
+    pub(crate) stage_done: [Event; 2],
+    pub(crate) mqa_done: [Event; 2],
+    pub(crate) idx_done: Event,
     _ctx: Context,
 }
 
@@ -304,6 +311,10 @@ impl Gpu {
         let (least, greatest) = Stream::priority_range()?;
         let compute = Stream::with_priority(least)?;
         let dma = Stream::with_priority(greatest)?;
+        let stage_stream = Stream::with_priority(greatest)?;
+        let stage_done = [Event::new()?, Event::new()?];
+        let mqa_done = [Event::new()?, Event::new()?];
+        let idx_done = Event::new()?;
         let k = Kernels::load()?;
         for f in [k.int8_gemm_imma_row_bf16_kernel, k.int8_ffn_imma_row_bf16_kernel, k.int8_gemm_imma_row_qkv_kernel] {
             f.set_max_dynamic_shared(ROW_SMEM as i32)?;
@@ -325,6 +336,10 @@ impl Gpu {
             cb8d256,
             compute,
             dma,
+            stage_stream,
+            stage_done,
+            mqa_done,
+            idx_done,
             _ctx: ctx,
         })
     }
@@ -1880,6 +1895,33 @@ impl Gpu {
         )
     }
 
+    pub(crate) fn dsa_stage_selected_async(
+        &self, src: crate::state::CachePtrs, dst: crate::state::CachePtrs, indices: u64,
+        rows: usize, map: u64, keys: usize, buf_idx: usize,
+    ) -> EResult<()> {
+        let mut za = Args::new();
+        za.p(map).i(keys as i32);
+        self.go(
+            self.k.zero_f32_kernel,
+            (ceil_div(keys, 256), 1, 1),
+            (256, 1, 1),
+            &self.stage_stream,
+            &mut za,
+        )?;
+        self.go(
+            self.k.dsa_stage_selected_persistent_kernel,
+            (128, 1, 1),
+            (128, 1, 1),
+            &self.stage_stream,
+            Self::stage_args(src, dst)
+                .p(indices)
+                .p(map)
+                .i((rows * 2048) as i32),
+        )?;
+        self.stage_done[buf_idx].record(&self.stage_stream)?;
+        Ok(())
+    }
+
     /// Original padded [rows, 132] BF16 input, including four unused columns.
     pub fn dsa_indexer_k_append(
         &self, kw: u64, w: u64, b: u64, cache: u64, pos0: usize, rows: usize,
@@ -1963,6 +2005,49 @@ impl Gpu {
             self.k.dsa_indexer_qmma_kernel, (ceil_div(stride, 32), 1, 1), (256, 1, 1),
             &self.compute, Args::new().p(tmp).p(sw).p(cache).i(keys as i32).i(base as i32)
                 .i(rows as i32).i(stride as i32).p(scores),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn indexer_qmma_stream_topk(
+        &self, q: u64, w: u64, cache: u64, keys: usize, base: usize, rows: usize,
+        n_splits: usize, cap: usize, split_buf: u64, split_cnt: u64, tmp: u64, out_indices: u64,
+    ) -> EResult<()> {
+        let sw = tmp + (512 * rows) as u64;
+        self.go(
+            self.k.dsa_pack_queries_fp8_kernel, ((rows * 4) as u32, 1, 1), (32, 1, 1),
+            &self.compute, Args::new().p(q).p(w).p(tmp).p(sw),
+        )?;
+        self.go(
+            self.k.dsa_indexer_qmma_stream_topk_kernel,
+            (ceil_div(rows, 16), n_splits as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(tmp)
+                .p(sw)
+                .p(cache)
+                .i(keys as i32)
+                .i(base as i32)
+                .i(rows as i32)
+                .i(n_splits as i32)
+                .i(cap as i32)
+                .p(split_buf)
+                .p(split_cnt),
+        )?;
+        self.go(
+            self.k.dsa_topk_merge_splits_kernel,
+            (rows as u32, 1, 1),
+            (512, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(split_buf)
+                .p(split_cnt)
+                .i(n_splits as i32)
+                .i(cap as i32)
+                .i(base as i32)
+                .i(rows as i32)
+                .p(out_indices),
         )
     }
 

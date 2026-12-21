@@ -13,6 +13,7 @@ pub const GDP_LAYERS: usize = 32;
 pub const MAX_VERIFY: usize = 4;
 pub const MAX_CONTEXT: usize = 1 << 20;
 pub(crate) const STAGE_ROWS: usize = 48;
+pub(crate) const STAGE_HALF_ROWS: usize = STAGE_ROWS / 2;
 const STAGE_TOKENS: usize = STAGE_ROWS * 2048;
 const KV_PAYLOAD: usize = 320;
 
@@ -136,6 +137,18 @@ impl KvStage {
             gpu.dsa_stage_selected(src, self.planes, indices, n, map, 0, 0)?;
             Ok(self.planes)
         }
+    }
+
+    /// Double-buffered async prefill staging into half `buf_idx` (0 or 1) on
+    /// `gpu.stage_stream`, reusing the existing 30 MiB staging arena with 0 extra VRAM.
+    pub(crate) fn stage_half_async(
+        &self, gpu: &Gpu, src: CachePtrs, indices: u64, n: usize, keys: usize, buf_idx: usize,
+    ) -> EResult<CachePtrs> {
+        debug_assert!(buf_idx < 2 && n <= STAGE_HALF_ROWS && keys > self.capacity);
+        let dst = self.planes.offset(buf_idx * (self.capacity / 2));
+        let map = self.tags + (self.lines * 4) as u64;
+        gpu.dsa_stage_selected_async(src, dst, indices, n, map, keys, buf_idx)?;
+        Ok(dst)
     }
 }
 

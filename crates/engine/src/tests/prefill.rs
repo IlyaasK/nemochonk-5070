@@ -290,3 +290,48 @@ fn tma_row_gemm_and_qkv_bit_parity() -> EResult<()> {
     assert_eq!(download(&gpu, &vt)?, download(&gpu, &vl)?, "qkv V");
     Ok(())
 }
+
+#[test]
+fn dsa_stream_topk_matches_exact_qmma_bitwise() -> EResult<()> {
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let (n_keys, queries, pos0, n_splits, cap) = (135_168usize, 64usize, 135_000usize, 6usize, 6016usize);
+    let q_idx: Vec<u16> = samples(401).take(queries * 512).map(f32_to_bf16_bits).collect();
+    let w_h: Vec<u16> = samples(409).take(queries * 4).map(f32_to_bf16_bits).collect();
+    let mut k_cache = vec![0u8; n_keys * 132];
+    let mut rng = 0x12345678u32;
+    for i in 0..n_keys {
+        let row = &mut k_cache[i * 132..(i + 1) * 132];
+        for b in &mut row[..128] {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            *b = ((rng & 1) as u8 * 0x80) | ((rng >> 8) as u8 % 0x48);
+        }
+        let sc = 0.1f32 + ((rng >> 16) % 100) as f32 * 0.005;
+        row[128..132].copy_from_slice(&sc.to_ne_bytes());
+    }
+    // Plant 2 strong needles at start and mid-context.
+    for ni in [0usize, n_keys / 2] {
+        let row = &mut k_cache[ni * 132..(ni + 1) * 132];
+        row[..128].fill(0x7e);
+        row[128..132].copy_from_slice(&50.0f32.to_ne_bytes());
+    }
+    let d_q = upload(&q_idx)?;
+    let d_w = upload(&w_h)?;
+    let d_k = upload(&k_cache)?;
+    let tmp = cuda::DeviceBuf::alloc(queries * 1024)?;
+    let stride = pos0 + queries;
+    let scores = cuda::DeviceBuf::alloc(queries * stride * 4)?;
+    let out_ref = cuda::DeviceBuf::alloc(queries * 2048 * 4)?;
+    let out_new = cuda::DeviceBuf::alloc(queries * 2048 * 4)?;
+    let split_buf = cuda::DeviceBuf::alloc(queries * n_splits * cap * 8)?;
+    let split_cnt = cuda::DeviceBuf::alloc(queries * n_splits * 4)?;
+
+    gpu.indexer_qmma(d_q.ptr(), d_w.ptr(), d_k.ptr(), n_keys, pos0, queries, stride, scores.ptr(), tmp.ptr())?;
+    gpu.dsa_indexer_topk2048_batched(scores.ptr(), stride, pos0, queries, 2048, out_ref.ptr())?;
+    gpu.indexer_qmma_stream_topk(
+        d_q.ptr(), d_w.ptr(), d_k.ptr(), n_keys, pos0, queries,
+        n_splits, cap, split_buf.ptr(), split_cnt.ptr(), tmp.ptr(), out_new.ptr(),
+    )?;
+    assert_eq!(download(&gpu, &out_ref)?, download(&gpu, &out_new)?, "stream topk mismatch");
+    Ok(())
+}

@@ -1104,6 +1104,142 @@ impl<'a> ForwardCtx<'a> {
                 self.p(lay.dsa_q), cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend,
                 self.p(lay.dsa_attn), self.p(lay.dsa_partials),
             )?;
+        } else if self.math == PrefillMath::Fast && rows > 32 && pos0 >= 2048
+            && total_keys > 196_608
+            && lay.indexer_bytes >= rows.min(256) * 6 * 3584 * 8 + 8192
+        {
+            // Round A30: Exact fused streaming-threshold FP8 QMMA indexer (>131K)
+            // + 2-stream double-buffered host K/V staging overlap (--kv-ram-active).
+            use crate::scratch::DSA_BATCH;
+            const STREAM_SPLITS: usize = 6;
+            let topk_base = self.p(lay.gdp_k);
+            let split_buf = self.p(lay.dense_h);
+            let run_stream_idx = |off: usize, qn: usize| -> EResult<()> {
+                let cnt_bytes = (qn * STREAM_SPLITS * 4 + 255) & !255;
+                let cap = ((lay.indexer_bytes - cnt_bytes) / (qn * STREAM_SPLITS * 8)) & !63;
+                let split_cnt = split_buf + (qn * STREAM_SPLITS * cap * 8) as u64;
+                let q_idx_ptr = self.p(lay.dsa_qidx) + (off * 512 * 2) as u64;
+                let w_h_ptr = self.p(lay.dsa_idx_wp) + (off * 4 * 2) as u64;
+                self.gpu.indexer_qmma_stream_topk(
+                    q_idx_ptr, w_h_ptr, cp.idx, total_keys, pos0 + off, qn,
+                    STREAM_SPLITS, cap, split_buf, split_cnt, self.p(lay.x_aux),
+                    topk_base + (off * 2048 * 4) as u64,
+                )
+            };
+
+            if let Some(vis_cp) = visible {
+                let sparse = 240usize.min(lay.indexer_bytes / (16 * 4 * 260 * 4)) & !15;
+                let mut off = 0usize;
+                while off < rows {
+                    let qn = (rows - off).min(256);
+                    run_stream_idx(off, qn)?;
+                    off += qn;
+                }
+                let mut i = 0usize;
+                while i < rows {
+                    let full = (rows - i).min(sparse) / DSA_BATCH * DSA_BATCH;
+                    let n = if full > 0 { full } else { (rows - i).min(DSA_BATCH) };
+                    let offset = (i * 4096 * 2) as u64;
+                    let q = self.p(lay.dsa_q) + offset;
+                    let out = self.p(lay.dsa_attn) + offset;
+                    let idx = topk_base + (i * 2048 * 4) as u64;
+                    let partials = self.p(if n > DSA_BATCH { lay.dense_h } else { lay.dsa_partials_b });
+                    if n >= DSA_BATCH {
+                        self.gpu.dsa_mqa_top2048(
+                            q, vis_cp.k_q, vis_cp.k_s, vis_cp.v_q, vis_cp.v_s, idx, n, out, partials, true,
+                        )?;
+                    } else {
+                        let splits = if skip % DSA_BATCH + n <= 4 { 48 } else { 12 };
+                        self.gpu.dsa_mqa_attn_nvfp4_batched(
+                            q, vis_cp.k_q, vis_cp.k_s, vis_cp.v_q, vis_cp.v_s, idx, pos0 + i, n, splits, out, partials,
+                        )?;
+                    }
+                    i += n;
+                }
+            } else {
+                let stage = self.states.stage.as_ref().unwrap();
+                let mut waves: Vec<(usize, usize)> = Vec::with_capacity(24);
+                let mut wi = 0usize;
+                while wi < rows {
+                    let rem = rows - wi;
+                    let n = if rem > crate::state::STAGE_HALF_ROWS && rem <= 32 {
+                        DSA_BATCH
+                    } else {
+                        rem.min(crate::state::STAGE_HALF_ROWS)
+                    };
+                    waves.push((wi, n));
+                    wi += n;
+                }
+                let b0 = rows.min(256);
+                run_stream_idx(0, b0)?;
+                self.gpu.idx_done.record(&self.gpu.compute)?;
+                self.gpu.stage_stream.wait_event(&self.gpu.idx_done)?;
+
+                let mut staged_cp = [cp; 2];
+                let mut prefetched = 0usize;
+                for w in 0..waves.len().min(2) {
+                    let (off, n) = waves[w];
+                    if off + n <= b0 {
+                        let idx = topk_base + (off * 2048 * 4) as u64;
+                        staged_cp[w & 1] = stage.stage_half_async(
+                            self.gpu, cp, idx, n, total_keys, w & 1,
+                        )?;
+                        prefetched += 1;
+                    }
+                }
+
+                let mut b1_synced = rows <= b0;
+                if rows > b0 {
+                    run_stream_idx(b0, rows - b0)?;
+                    self.gpu.idx_done.record(&self.gpu.compute)?;
+                }
+
+                if prefetched < waves.len().min(2) {
+                    self.gpu.stage_stream.wait_event(&self.gpu.idx_done)?;
+                    b1_synced = true;
+                    let w = prefetched;
+                    let (off, n) = waves[w];
+                    let idx = topk_base + (off * 2048 * 4) as u64;
+                    staged_cp[w & 1] = stage.stage_half_async(
+                        self.gpu, cp, idx, n, total_keys, w & 1,
+                    )?;
+                }
+
+                for (w, &(off, n)) in waves.iter().enumerate() {
+                    let b = w & 1;
+                    self.gpu.compute.wait_event(&self.gpu.stage_done[b])?;
+                    let cur_cp = staged_cp[b];
+                    let offset = (off * 4096 * 2) as u64;
+                    let q = self.p(lay.dsa_q) + offset;
+                    let out = self.p(lay.dsa_attn) + offset;
+                    let idx = topk_base + (off * 2048 * 4) as u64;
+                    let partials = self.p(if n > DSA_BATCH { lay.dense_h } else { lay.dsa_partials_b });
+                    if n >= DSA_BATCH {
+                        self.gpu.dsa_mqa_top2048(
+                            q, cur_cp.k_q, cur_cp.k_s, cur_cp.v_q, cur_cp.v_s, idx, n, out, partials, true,
+                        )?;
+                    } else {
+                        let splits = if skip % DSA_BATCH + n <= 4 { 48 } else { 12 };
+                        self.gpu.dsa_mqa_attn_nvfp4_batched(
+                            q, cur_cp.k_q, cur_cp.k_s, cur_cp.v_q, cur_cp.v_s, idx, pos0 + off, n, splits, out, partials,
+                        )?;
+                    }
+                    self.gpu.mqa_done[b].record(&self.gpu.compute)?;
+
+                    if w + 2 < waves.len() {
+                        let (noff, nn) = waves[w + 2];
+                        self.gpu.stage_stream.wait_event(&self.gpu.mqa_done[b])?;
+                        if !b1_synced && noff + nn > b0 {
+                            self.gpu.stage_stream.wait_event(&self.gpu.idx_done)?;
+                            b1_synced = true;
+                        }
+                        let nidx = topk_base + (noff * 2048 * 4) as u64;
+                        staged_cp[b] = stage.stage_half_async(
+                            self.gpu, cp, nidx, nn, total_keys, b,
+                        )?;
+                    }
+                }
+            }
         } else {
             use crate::scratch::DSA_BATCH;
             let batch = self.scratch.indexer_batch(batch_rows, total_keys);

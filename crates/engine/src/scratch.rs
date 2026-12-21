@@ -11,7 +11,7 @@ pub const TOPK: usize = 10;
 pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
-const SCORE_KEYS: usize = 131_072;
+pub(crate) const SCORE_KEYS: usize = 131_072;
 // 80 x 12 x 16 x 260 floats of partials occupy 15.2 MiB. Larger
 // launches start displacing KV cache traffic on the 48 MiB L2.
 pub(crate) const MQA_BATCH: usize = 80;

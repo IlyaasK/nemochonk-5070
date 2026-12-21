@@ -185,6 +185,41 @@ extern "C" __global__ void dsa_stage_selected_kernel(
     }
 }
 
+// Persistent bounded-grid prefill staging kernel for async 2-stream overlap:
+// uses only 16 CTAs (64 warps = 2.7% of GPU threads) while saturating PCIe Gen5,
+// leaving >95% of SM compute free for concurrent indexer/MQA on compute stream.
+extern "C" __global__ void dsa_stage_selected_persistent_kernel(
+    const uint4* kq, const uint4* ks, const uint4* vq, const uint4* vs,
+    uint4* dq, uint4* ds, uint4* eq, uint4* es, int* selected,
+    unsigned* tags, int total_entries) {
+    int lane = threadIdx.x & 31;
+    int warp_id = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int num_warps = gridDim.x * 4;
+    for (int i = warp_id; i < total_entries; i += num_warps) {
+        int pos = 0, slot = 0, copy = 0;
+        if (!lane) {
+            pos = selected[i];
+            unsigned prev = atomicCAS(tags + pos, 0u, (unsigned)(i + 1));
+            slot = prev ? int(prev - 1) : i;
+            copy = !prev;
+            selected[i] = slot;
+        }
+        if (!__shfl_sync(0xffffffffu, copy, 0)) continue;
+        pos = __shfl_sync(0xffffffffu, pos, 0);
+        slot = __shfl_sync(0xffffffffu, slot, 0);
+        if (lane < 8) {
+            uint4 k = kq[(size_t)pos * 8 + lane], v = vq[(size_t)pos * 8 + lane];
+            dq[(size_t)slot * 8 + lane] = k;
+            eq[(size_t)slot * 8 + lane] = v;
+        }
+        if (lane < 2) {
+            uint4 k = ks[(size_t)pos * 2 + lane], v = vs[(size_t)pos * 2 + lane];
+            ds[(size_t)slot * 2 + lane] = k;
+            es[(size_t)slot * 2 + lane] = v;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DSA indexer K append FP8:
 // LayerNorm(eps=1e-6) over first 128 dims of kw [rows,132] BF16 -> amax/448 -> FP8 E4M3FN.
@@ -822,6 +857,537 @@ extern "C" __global__ __launch_bounds__(512, 2) void dsa_indexer_topk2048_medium
     if (t >= queries || pos0 + t < topk) return;
     select_topk<512, false, 4>(scores_base + (size_t)t * stride, pos0 + t + 1, topk,
                                 out_indices_base + (size_t)t * topk);
+}
+
+// ---------------------------------------------------------------------------
+// Exact Fused Streaming-Threshold FP8 QMMA Indexer (Round A30)
+// Eliminates [batch, ctx] FP32 score writes and O(N) selector re-reads while
+// uncapping batch to 256 rows across 6 splits (zero extra VRAM, STACK:0,
+// bitwise-identical to dsa_indexer_qmma_kernel + select_topk).
+// ---------------------------------------------------------------------------
+namespace {
+constexpr int STREAM_TOPK = 2048;
+constexpr int FAST_KEEP_MAX = 2560;
+
+__device__ __forceinline__ int stream_prune_fast_256(
+    int2* __restrict__ buf, int n, int max_keep, uint32_t* __restrict__ smem_u32,
+    uint32_t& out_thresh) {
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int* hist = reinterpret_cast<int*>(smem_u32);
+    __shared__ int totals[8];
+    __shared__ uint32_t s_chosen;
+    __shared__ int s_residual, s_pop, s_ge;
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0;
+    __syncthreads();
+    for (int j = tid; j < n; j += 256) {
+        uint32_t key = (uint32_t)buf[j].y;
+        atomicAdd(&hist[(key >> 21) & 2047], 1);
+    }
+    __syncthreads();
+    int count = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) count += hist[2047 - (tid * 8 + i)];
+    int end = inclusive_scan<32>(count);
+    if (lane == 31) totals[warp] = end;
+    __syncthreads();
+    int starts = inclusive_scan<8>(totals[lane & 7]);
+    int before = __shfl_sync(0xffffffffu, starts, (warp - 1) & 31);
+    if (warp) end += before;
+    if (end >= STREAM_TOPK && end - count < STREAM_TOPK) {
+        int r = STREAM_TOPK - (end - count);
+        int running = end - count;
+        for (int i = 0; i < 8; ++i) {
+            int d = hist[2047 - (tid * 8 + i)];
+            running += d;
+            if (r > 0 && r <= d) {
+                s_chosen = (2047u - (tid * 8 + i)) << 21;
+                s_residual = r;
+                s_pop = d;
+                s_ge = running;
+            }
+            r -= d;
+        }
+    }
+    __syncthreads();
+
+    uint32_t prefix = s_chosen;
+    int ge_cnt = s_ge;
+
+    if (ge_cnt <= max_keep && s_pop <= 256) {
+        int2* kept = reinterpret_cast<int2*>(smem_u32);
+        __shared__ int out_cnt;
+        if (tid == 0) out_cnt = 0;
+        __syncthreads();
+        for (int base = 0; base < n; base += 256) {
+            int j = base + tid;
+            int2 v = j < n ? buf[j] : make_int2(0, 0);
+            bool take = (j < n) && ((uint32_t)v.y >= prefix);
+            unsigned ballot = __ballot_sync(0xffffffffu, take);
+            if (ballot) {
+                int dst_base = 0;
+                if (lane == 0) dst_base = atomicAdd(&out_cnt, __popc(ballot));
+                dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+                if (take) kept[dst_base + __popc(ballot & ((1u << lane) - 1u))] = v;
+            }
+        }
+        __syncthreads();
+        for (int j = tid; j < ge_cnt; j += 256) buf[j] = kept[j];
+        __syncthreads();
+        out_thresh = prefix;
+        return ge_cnt;
+    }
+
+    uint32_t mask = 2047u << 21;
+    int rank = s_residual;
+    for (int shift = 10; ; shift = 0) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0;
+        __syncthreads();
+        for (int j = tid; j < n; j += 256) {
+            uint32_t key = (uint32_t)buf[j].y;
+            if ((key & mask) == prefix)
+                atomicAdd(&hist[(key >> shift) & 2047], 1);
+        }
+        __syncthreads();
+        int c2 = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) c2 += hist[2047 - (tid * 8 + i)];
+        int e2 = inclusive_scan<32>(c2);
+        if (lane == 31) totals[warp] = e2;
+        __syncthreads();
+        int st2 = inclusive_scan<8>(totals[lane & 7]);
+        int bef2 = __shfl_sync(0xffffffffu, st2, (warp - 1) & 31);
+        if (warp) e2 += bef2;
+        if (e2 >= rank && e2 - c2 < rank) {
+            int r = rank - (e2 - c2);
+            for (int i = 0; i < 8; ++i) {
+                int d = hist[2047 - (tid * 8 + i)];
+                if (r > 0 && r <= d) {
+                    s_chosen = prefix | ((2047u - (tid * 8 + i)) << shift);
+                    s_residual = r;
+                    s_pop = d;
+                }
+                r -= d;
+            }
+        }
+        __syncthreads();
+        prefix = s_chosen;
+        rank = s_residual;
+        if (shift == 0) break;
+        mask |= 2047u << shift;
+    }
+    uint32_t cut_ord = prefix;
+    int eq_need = rank, eq_pop = s_pop;
+
+    uint32_t cut_idx = 0x7fffffffu;
+    if (eq_pop > eq_need) {
+        uint32_t iprefix = 0, imask = 0;
+        int irank = eq_need;
+        for (int shift = 11; ; shift = 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0;
+            __syncthreads();
+            for (int j = tid; j < n; j += 256) {
+                int2 v = buf[j];
+                uint32_t ix = (uint32_t)v.x;
+                if ((uint32_t)v.y == cut_ord && (ix & imask) == iprefix)
+                    atomicAdd(&hist[(ix >> shift) & 2047], 1);
+            }
+            __syncthreads();
+            int c2 = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) c2 += hist[tid * 8 + i];
+            int e2 = inclusive_scan<32>(c2);
+            if (lane == 31) totals[warp] = e2;
+            __syncthreads();
+            int st2 = inclusive_scan<8>(totals[lane & 7]);
+            int bef2 = __shfl_sync(0xffffffffu, st2, (warp - 1) & 31);
+            if (warp) e2 += bef2;
+            if (e2 >= irank && e2 - c2 < irank) {
+                int r = irank - (e2 - c2);
+                for (int i = 0; i < 8; ++i) {
+                    int d = hist[tid * 8 + i];
+                    if (r > 0 && r <= d) {
+                        s_chosen = iprefix | ((uint32_t)(tid * 8 + i) << shift);
+                        s_residual = r;
+                    }
+                    r -= d;
+                }
+            }
+            __syncthreads();
+            iprefix = s_chosen;
+            irank = s_residual;
+            if (shift == 0) break;
+            imask |= 2047u << shift;
+        }
+        cut_idx = iprefix;
+    }
+
+    int2* kept = reinterpret_cast<int2*>(smem_u32);
+    __shared__ int out_cnt;
+    if (tid == 0) out_cnt = 0;
+    __syncthreads();
+    for (int base = 0; base < n; base += 256) {
+        int j = base + tid;
+        int2 v = j < n ? buf[j] : make_int2(0, 0);
+        uint32_t o = (uint32_t)v.y;
+        bool take = (j < n) && ((o > cut_ord) || (o == cut_ord && (uint32_t)v.x <= cut_idx));
+        unsigned ballot = __ballot_sync(0xffffffffu, take);
+        if (ballot) {
+            int dst_base = 0;
+            if (lane == 0) dst_base = atomicAdd(&out_cnt, __popc(ballot));
+            dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+            if (take) kept[dst_base + __popc(ballot & ((1u << lane) - 1u))] = v;
+        }
+    }
+    __syncthreads();
+    for (int j = tid; j < STREAM_TOPK; j += 256) buf[j] = kept[j];
+    __syncthreads();
+    out_thresh = cut_ord < 0xffffffffu ? cut_ord + 1u : 0xffffffffu;
+    return STREAM_TOPK;
+}
+} // namespace
+
+// 8 warps (256 threads) own 16 queries x 8 K-tiles (256 keys/step), 2 CTAs/SM.
+extern "C" __global__ __launch_bounds__(256, 2) void dsa_indexer_qmma_stream_topk_kernel(
+    const uint32_t* __restrict__ q_idx, const float* __restrict__ w_h,
+    const uint8_t* __restrict__ k_cache, int n_keys, int pos0, int queries,
+    int n_splits, int cap, int2* __restrict__ split_buf, int* __restrict__ split_cnt) {
+    constexpr int QPerCta = 16;
+    constexpr int KTiles = 8;
+    constexpr int KStep = KTiles * 32; // 256 keys/step
+    const int prune_at = cap - 512;
+    const int max_keep = min(FAST_KEEP_MAX, prune_at - 1);
+
+    __shared__ union {
+        uint32_t keys[KTiles][32][36];
+        uint32_t scratch[FAST_KEEP_MAX * 2];
+    } u;
+    __shared__ float scales[KTiles][32];
+    __shared__ uint32_t thresh[QPerCta];
+    __shared__ int cnt[QPerCta];
+
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int q_base = blockIdx.x * QPerCta;
+    if (q_base >= queries) return;
+    int q_rows = min(QPerCta, queries - q_base);
+    int split = blockIdx.y;
+
+    int max_end = min(n_keys, pos0 + q_base + q_rows);
+    int slice_keys = ((max_end + n_splits - 1) / n_splits + 511) & ~511;
+    int k_lo = split * slice_keys;
+    int k_hi = min(max_end, k_lo + slice_keys);
+
+    if (tid < QPerCta) {
+        thresh[tid] = 0u;
+        cnt[tid] = 0;
+    }
+    __syncthreads();
+
+    int r = lane >> 2, p = lane & 3;
+    int lr = r, hr = r + 8;
+    int lo_row = q_base + lr, hi_row = q_base + hr;
+    int lo_lim = pos0 + lo_row, hi_lim = pos0 + hi_row;
+    bool lo_valid = lr < q_rows, hi_valid = hr < q_rows;
+    int lo_clamped = min(lo_row, queries - 1), hi_clamped = min(hi_row, queries - 1);
+
+    int2* buf_lo = lo_valid ? split_buf + ((size_t)lo_row * n_splits + split) * cap : nullptr;
+    int2* buf_hi = hi_valid ? split_buf + ((size_t)hi_row * n_splits + split) * cap : nullptr;
+
+    constexpr float inv_sqrt_512 = 0.044194173824159216f;
+
+    for (int blk = k_lo; blk < k_hi; blk += 512) {
+        #pragma unroll 1
+        for (int step = 0; step < 2; ++step) {
+            int step_base = blk + step * KStep;
+            if (step_base >= k_hi) break;
+            int k_base = step_base + warp * 32;
+            int k_rem = max(0, min(32, k_hi - k_base));
+
+            scales[warp][lane] = lane < k_rem ?
+                *reinterpret_cast<const float*>(k_cache + (size_t)(k_base + lane) * 132 + 128) : 0.f;
+            #pragma unroll 4
+            for (int i = 0; i < 32; ++i) {
+                u.keys[warp][i][lane] = i < k_rem ?
+                    reinterpret_cast<const uint32_t*>(k_cache + (size_t)(k_base + i) * 132)[lane] : 0u;
+            }
+            __syncthreads();
+
+            if (k_rem > 0) {
+                uint2 b[4][4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t* src = &u.keys[warp][8 * j + r][8 * k + p];
+                        b[k][j] = make_uint2(src[0], src[4]);
+                    }
+                }
+
+                float4 result[4] = {};
+                #pragma unroll 1
+                for (int h = 0; h < 4; ++h) {
+                    float4 dot[4] = {};
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t* ql = q_idx + (size_t)lo_clamped * 128 + h * 32 + k * 8 + p;
+                        const uint32_t* qh = q_idx + (size_t)hi_clamped * 128 + h * 32 + k * 8 + p;
+                        uint4 a = make_uint4(ql[0], qh[0], ql[4], qh[4]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) index_qmma32(dot[j], a, b[k][j]);
+                    }
+                    float uw = w_h[(size_t)lo_clamped * 4 + h];
+                    float vw = w_h[(size_t)hi_clamped * 4 + h];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        result[j].x += uw * fmaxf(dot[j].x, 0.f);
+                        result[j].y += uw * fmaxf(dot[j].y, 0.f);
+                        result[j].z += vw * fmaxf(dot[j].z, 0.f);
+                        result[j].w += vw * fmaxf(dot[j].w, 0.f);
+                    }
+                }
+
+                uint32_t t_lo = thresh[lr], t_hi = thresh[hr];
+                unsigned hit_mask = 0u;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int c0 = k_base + j * 8 + p * 2;
+                    int c1 = c0 + 1;
+                    float s0 = scales[warp][j * 8 + p * 2];
+                    float s1 = scales[warp][j * 8 + p * 2 + 1];
+                    result[j].x = c0 < lo_lim ? (result[j].x * inv_sqrt_512) * s0 : (c0 == lo_lim ? FLT_MAX : -FLT_MAX);
+                    result[j].y = c1 < lo_lim ? (result[j].y * inv_sqrt_512) * s1 : (c1 == lo_lim ? FLT_MAX : -FLT_MAX);
+                    result[j].z = c0 < hi_lim ? (result[j].z * inv_sqrt_512) * s0 : (c0 == hi_lim ? FLT_MAX : -FLT_MAX);
+                    result[j].w = c1 < hi_lim ? (result[j].w * inv_sqrt_512) * s1 : (c1 == hi_lim ? FLT_MAX : -FLT_MAX);
+                    if (lo_valid && c0 < k_hi && c0 <= lo_lim && float_to_ordered_u32(result[j].x) >= t_lo) hit_mask |= 1u << (2 * j);
+                    if (lo_valid && c1 < k_hi && c1 <= lo_lim && float_to_ordered_u32(result[j].y) >= t_lo) hit_mask |= 1u << (2 * j + 1);
+                    if (hi_valid && c0 < k_hi && c0 <= hi_lim && float_to_ordered_u32(result[j].z) >= t_hi) hit_mask |= 1u << (8 + 2 * j);
+                    if (hi_valid && c1 < k_hi && c1 <= hi_lim && float_to_ordered_u32(result[j].w) >= t_hi) hit_mask |= 1u << (8 + 2 * j + 1);
+                }
+                if (__any_sync(0xffffffffu, hit_mask != 0u)) {
+                    unsigned lo_hits = hit_mask & 255u;
+                    if (lo_hits) {
+                        int dst = atomicAdd(&cnt[lr], __popc(lo_hits));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            int c0 = k_base + j * 8 + p * 2;
+                            if (lo_hits & (1u << (2 * j)))     buf_lo[dst++] = make_int2(c0,     (int)float_to_ordered_u32(result[j].x));
+                            if (lo_hits & (1u << (2 * j + 1))) buf_lo[dst++] = make_int2(c0 + 1, (int)float_to_ordered_u32(result[j].y));
+                        }
+                    }
+                    unsigned hi_hits = hit_mask >> 8;
+                    if (hi_hits) {
+                        int dst = atomicAdd(&cnt[hr], __popc(hi_hits));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            int c0 = k_base + j * 8 + p * 2;
+                            if (hi_hits & (1u << (2 * j)))     buf_hi[dst++] = make_int2(c0,     (int)float_to_ordered_u32(result[j].z));
+                            if (hi_hits & (1u << (2 * j + 1))) buf_hi[dst++] = make_int2(c0 + 1, (int)float_to_ordered_u32(result[j].w));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        bool need = (tid < q_rows) && ((thresh[tid] == 0u && cnt[tid] >= 2560) || cnt[tid] >= prune_at);
+        if (__syncthreads_or(need)) {
+            for (int qr = 0; qr < q_rows; ++qr) {
+                int c = cnt[qr];
+                if ((thresh[qr] == 0u && c >= 2560) || c >= prune_at) {
+                    int2* bptr = split_buf + ((size_t)(q_base + qr) * n_splits + split) * cap;
+                    uint32_t new_t = 0u;
+                    int new_c = stream_prune_fast_256(bptr, c, max_keep, u.scratch, new_t);
+                    if (tid == 0) {
+                        cnt[qr] = new_c;
+                        thresh[qr] = new_t;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    if (tid < q_rows) {
+        split_cnt[(size_t)(q_base + tid) * n_splits + split] = cnt[tid];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void dsa_topk_merge_splits_kernel(
+    const int2* __restrict__ split_buf, const int* __restrict__ split_cnt,
+    int n_splits, int cap, int pos0, int queries, int32_t* __restrict__ out_indices_base) {
+    int q = blockIdx.x;
+    if (q >= queries || pos0 + q < STREAM_TOPK) return;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ int hist[2048];
+    __shared__ int totals[16];
+    __shared__ uint32_t s_chosen;
+    __shared__ int s_residual, s_pop;
+    __shared__ int s_cnt[32];
+    __shared__ int s_gt_cnt, s_eq_cnt;
+    __shared__ int s_sort[2048];
+
+    if (tid < n_splits) s_cnt[tid] = split_cnt[(size_t)q * n_splits + tid];
+    __syncthreads();
+    const int2* q_base = split_buf + (size_t)q * n_splits * cap;
+
+    uint32_t prefix = 0, mask = 0;
+    int rank = STREAM_TOPK;
+    for (int shift = 21; ; shift = max(0, shift - 11)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) hist[tid + i * 512] = 0;
+        __syncthreads();
+        for (int s = 0; s < n_splits; ++s) {
+            int len = s_cnt[s];
+            const int2* sp = q_base + (size_t)s * cap;
+            for (int j = tid; j < len; j += 512) {
+                uint32_t key = (uint32_t)sp[j].y;
+                if ((key & mask) == prefix)
+                    atomicAdd(&hist[(key >> shift) & 2047], 1);
+            }
+        }
+        __syncthreads();
+        int count = 0;
+        int digits[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            digits[i] = hist[2047 - (tid * 4 + i)];
+            count += digits[i];
+        }
+        int end = inclusive_scan<32>(count);
+        if (lane == 31) totals[warp] = end;
+        __syncthreads();
+        int starts = inclusive_scan<16>(totals[lane & 15]);
+        int before = __shfl_sync(0xffffffffu, starts, (warp - 1) & 31);
+        if (warp) end += before;
+        if (end >= rank && end - count < rank) {
+            int r = rank - (end - count);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (r > 0 && r <= digits[i]) {
+                    s_chosen = prefix | ((2047u - (tid * 4 + i)) << shift);
+                    s_residual = r;
+                    s_pop = digits[i];
+                }
+                r -= digits[i];
+            }
+        }
+        __syncthreads();
+        prefix = s_chosen;
+        rank = s_residual;
+        if (shift == 0) break;
+        mask |= 2047u << shift;
+    }
+    uint32_t cut_ord = prefix;
+    int eq_need = rank, eq_pop = s_pop;
+
+    uint32_t cut_idx = 0x7fffffffu;
+    if (eq_pop > eq_need) {
+        uint32_t iprefix = 0, imask = 0;
+        int irank = eq_need;
+        for (int shift = 11; ; shift = 0) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) hist[tid + i * 512] = 0;
+            __syncthreads();
+            for (int s = 0; s < n_splits; ++s) {
+                int len = s_cnt[s];
+                const int2* sp = q_base + (size_t)s * cap;
+                for (int j = tid; j < len; j += 512) {
+                    int2 v = sp[j];
+                    uint32_t ix = (uint32_t)v.x;
+                    if ((uint32_t)v.y == cut_ord && (ix & imask) == iprefix)
+                        atomicAdd(&hist[(ix >> shift) & 2047], 1);
+                }
+            }
+            __syncthreads();
+            int count = 0;
+            int digits[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                digits[i] = hist[tid * 4 + i];
+                count += digits[i];
+            }
+            int end = inclusive_scan<32>(count);
+            if (lane == 31) totals[warp] = end;
+            __syncthreads();
+            int starts = inclusive_scan<16>(totals[lane & 15]);
+            int before = __shfl_sync(0xffffffffu, starts, (warp - 1) & 31);
+            if (warp) end += before;
+            if (end >= irank && end - count < irank) {
+                int r = irank - (end - count);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (r > 0 && r <= digits[i]) {
+                        s_chosen = iprefix | ((uint32_t)(tid * 4 + i) << shift);
+                        s_residual = r;
+                    }
+                    r -= digits[i];
+                }
+            }
+            __syncthreads();
+            iprefix = s_chosen;
+            irank = s_residual;
+            if (shift == 0) break;
+            imask |= 2047u << shift;
+        }
+        cut_idx = iprefix;
+    }
+
+    if (tid == 0) { s_gt_cnt = 0; s_eq_cnt = 0; }
+    __syncthreads();
+    int n_gt = STREAM_TOPK - eq_need;
+    for (int s = 0; s < n_splits; ++s) {
+        int len = s_cnt[s];
+        const int2* sp = q_base + (size_t)s * cap;
+        for (int base = 0; base < len; base += 512) {
+            int j = base + tid;
+            int2 v = j < len ? sp[j] : make_int2(0, 0);
+            uint32_t o = (uint32_t)v.y;
+            bool is_gt = (j < len) && (o > cut_ord);
+            bool is_eq = (j < len) && (o == cut_ord) && ((uint32_t)v.x <= cut_idx);
+            unsigned b_gt = __ballot_sync(0xffffffffu, is_gt);
+            if (b_gt) {
+                int dst_base = 0;
+                if (lane == 0) dst_base = atomicAdd(&s_gt_cnt, __popc(b_gt));
+                dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+                if (is_gt) s_sort[dst_base + __popc(b_gt & ((1u << lane) - 1u))] = v.x;
+            }
+            unsigned b_eq = __ballot_sync(0xffffffffu, is_eq);
+            if (b_eq) {
+                int dst_base = 0;
+                if (lane == 0) dst_base = atomicAdd(&s_eq_cnt, __popc(b_eq));
+                dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+                if (is_eq) s_sort[n_gt + dst_base + __popc(b_eq & ((1u << lane) - 1u))] = v.x | (1 << 30);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= 2048; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                int idx = tid + m * 512;
+                int block = idx / j;
+                int pos = block * 2 * j + (idx % j);
+                int partner = pos + j;
+                bool asc = (pos & k) == 0;
+                int a = s_sort[pos], b = s_sort[partner];
+                if ((a > b) == asc) {
+                    s_sort[pos] = b;
+                    s_sort[partner] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    int32_t* out = out_indices_base + (size_t)q * STREAM_TOPK;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out[tid + i * 512] = s_sort[tid + i * 512] & ~(1 << 30);
+    }
 }
 
 // ---------------------------------------------------------------------------
