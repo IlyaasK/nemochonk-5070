@@ -246,3 +246,47 @@ fn host_group_compressed_roundtrip() -> EResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tma_row_gemm_and_qkv_bit_parity() -> EResult<()> {
+    use crate::weights::Int8Linear;
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let (m, k) = (256usize, 3072usize);
+    let x_q: Vec<u8> = samples(311).take(m * k).map(|v| (v * 127.) as i8 as u8).collect();
+    let sx: Vec<f32> = samples(313).take(m).map(|v| 1e-4 + v.abs() * 1e-3).collect();
+    let d_xq = upload(&x_q)?;
+    let d_sx = upload(&sx)?;
+
+    for relu in [false, true] {
+        let n = 1536usize;
+        let w: Vec<u8> = samples(317 + relu as u32).take(n * k).map(|v| (v * 127.) as i8 as u8).collect();
+        let sw: Vec<f32> = samples(319 + relu as u32).take(n).map(|v| 1e-4 + v.abs() * 1e-3).collect();
+        let d_w = upload(&w)?;
+        let d_sw = upload(&sw)?;
+        let out_tma = cuda::DeviceBuf::alloc(m * n * 2)?;
+        let out_leg = cuda::DeviceBuf::alloc(m * n * 2)?;
+        let lin = Int8Linear { w: d_w.ptr(), scale: d_sw.ptr(), n, k };
+        gpu.row_gemm(lin, d_xq.ptr(), d_sx.ptr(), out_tma.ptr(), m, relu)?;
+        gpu.row_gemm_legacy(lin, d_xq.ptr(), d_sx.ptr(), out_leg.ptr(), m, relu)?;
+        assert_eq!(download(&gpu, &out_tma)?, download(&gpu, &out_leg)?, "row_gemm relu={relu}");
+    }
+
+    let (nq, nk, nv) = (1536usize, 512usize, 512usize);
+    let n_tot = nq + nk + nv;
+    let w: Vec<u8> = samples(331).take(n_tot * k).map(|v| (v * 127.) as i8 as u8).collect();
+    let sw: Vec<f32> = samples(337).take(n_tot).map(|v| 1e-4 + v.abs() * 1e-3).collect();
+    let d_w = upload(&w)?;
+    let d_sw = upload(&sw)?;
+    let wq = Int8Linear { w: d_w.ptr(), scale: d_sw.ptr(), n: nq, k };
+    let wk = Int8Linear { w: d_w.ptr() + (nq * k) as u64, scale: d_sw.ptr() + (nq * 4) as u64, n: nk, k };
+    let wv = Int8Linear { w: d_w.ptr() + ((nq + nk) * k) as u64, scale: d_sw.ptr() + ((nq + nk) * 4) as u64, n: nv, k };
+    let (qt, kt, vt) = (cuda::DeviceBuf::alloc(m * nq * 2)?, cuda::DeviceBuf::alloc(m * nk * 2)?, cuda::DeviceBuf::alloc(m * nv * 2)?);
+    let (ql, kl, vl) = (cuda::DeviceBuf::alloc(m * nq * 2)?, cuda::DeviceBuf::alloc(m * nk * 2)?, cuda::DeviceBuf::alloc(m * nv * 2)?);
+    gpu.qkv_imma(&[(wq, qt.ptr()), (wk, kt.ptr()), (wv, vt.ptr())], d_xq.ptr(), d_sx.ptr(), m, true)?;
+    gpu.qkv_imma_row_legacy(&[(wq, ql.ptr()), (wk, kl.ptr()), (wv, vl.ptr())], d_xq.ptr(), d_sx.ptr(), m)?;
+    assert_eq!(download(&gpu, &qt)?, download(&gpu, &ql)?, "qkv Q");
+    assert_eq!(download(&gpu, &kt)?, download(&gpu, &kl)?, "qkv K");
+    assert_eq!(download(&gpu, &vt)?, download(&gpu, &vl)?, "qkv V");
+    Ok(())
+}

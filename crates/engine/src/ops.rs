@@ -57,6 +57,7 @@ struct Args {
 }
 
 const ROW_SMEM: u32 = 3 * 128 * 128 * 2;
+const ROW_TMA_SMEM: u32 = 3 * 128 * 64 * 2;
 
 impl Args {
     fn new() -> Self {
@@ -166,6 +167,9 @@ kernels! {
         int8_gemm_imma_row_bf16_kernel,
         int8_ffn_imma_row_bf16_kernel,
         int8_gemm_imma_row_qkv_kernel,
+        int8_gemm_imma_row_bf16_tma_kernel,
+        int8_ffn_imma_row_bf16_tma_kernel,
+        int8_gemm_imma_row_qkv_tma_kernel,
         int8_gemm_imma_g128_qkv_kernel,
         int8_gemm_imma_g128_f32_wide_kernel,
         int8_gemm_imma_g128_bf16_wide_kernel,
@@ -214,7 +218,7 @@ kernels! {
         moe_w1_absvq4d256_batched_bf16_kernel,
         moe_rotate_pack_w1_kernel,
         moe_rotate_pack_w1_a8_kernel,
-        moe_w1_a8_s8_kernel,
+        moe_w1_a8_s8_wide_kernel,
         moe_w1_mx_s8_kernel,
         moe_w2_s8_kernel,
         moe_w1_packed_kernel,
@@ -303,6 +307,9 @@ impl Gpu {
         let k = Kernels::load()?;
         for f in [k.int8_gemm_imma_row_bf16_kernel, k.int8_ffn_imma_row_bf16_kernel, k.int8_gemm_imma_row_qkv_kernel] {
             f.set_max_dynamic_shared(ROW_SMEM as i32)?;
+        }
+        for f in [k.int8_gemm_imma_row_bf16_tma_kernel, k.int8_ffn_imma_row_bf16_tma_kernel, k.int8_gemm_imma_row_qkv_tma_kernel] {
+            f.set_max_dynamic_shared(ROW_TMA_SMEM as i32)?;
         }
         let cb4d = cuda::DeviceBuf::alloc(ABSVQ4D_U8_K256.len())?;
         cb4d.copy_from_host(&ABSVQ4D_U8_K256)?;
@@ -776,6 +783,41 @@ impl Gpu {
         &self, w: crate::weights::Int8Linear, q: u64, s: u64, out: u64, m: usize, relu: bool,
     ) -> EResult<()> {
         debug_assert!(m % 128 == 0 && w.n % 128 == 0 && w.k % 384 == 0);
+        if (w.w | q) % 16 == 0 {
+            let mut tw = cuda::encode_tensor_map_2d_u8(
+                w.w, w.n, w.k, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut tx = cuda::encode_tensor_map_2d_u8(
+                q, m, w.k, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut sw = w.scale;
+            let mut sx = s;
+            let mut dst = out;
+            let mut n = w.n as i32;
+            let mut k = w.k as i32;
+            let f = if relu {
+                self.k.int8_ffn_imma_row_bf16_tma_kernel
+            } else {
+                self.k.int8_gemm_imma_row_bf16_tma_kernel
+            };
+            let mut params: [*mut c_void; 7] = [
+                (&mut tw as *mut cuda::CUtensorMap).cast(),
+                (&mut sw as *mut u64).cast(),
+                (&mut tx as *mut cuda::CUtensorMap).cast(),
+                (&mut sx as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut n as *mut i32).cast(),
+                (&mut k as *mut i32).cast(),
+            ];
+            f.launch(
+                ((m / 128) as u32, (w.n / 128) as u32, 1),
+                (256, 1, 1),
+                ROW_TMA_SMEM,
+                Some(&self.compute),
+                &mut params,
+            )?;
+            return Ok(());
+        }
         let f = if relu { self.k.int8_ffn_imma_row_bf16_kernel } else { self.k.int8_gemm_imma_row_bf16_kernel };
         Args::new().p(w.w).p(w.scale).p(q).p(s).p(out).i(w.n as i32).i(w.k as i32)
             .launch(&f, ((m / 128) as u32, (w.n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
@@ -787,6 +829,42 @@ impl Gpu {
         let [(wq, oq), (wk, ok), (wv, ov)] = p else { return Err("QKV requires three outputs".into()) };
         debug_assert!(p.iter().all(|(w, _)| w.k == 3072 && w.n % 128 == 0));
         let n = wq.n + wk.n + wv.n;
+        if row && (wq.w | q) % 16 == 0 {
+            let mut tw = cuda::encode_tensor_map_2d_u8(
+                wq.w, n, 3072, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut tx = cuda::encode_tensor_map_2d_u8(
+                q, m, 3072, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut sw = wq.scale;
+            let mut sx = s;
+            let mut dst_q = *oq;
+            let mut dst_k = *ok;
+            let mut dst_v = *ov;
+            let mut nq = wq.n as i32;
+            let mut nk = wk.n as i32;
+            let mut nv = wv.n as i32;
+            let mut params: [*mut c_void; 10] = [
+                (&mut tw as *mut cuda::CUtensorMap).cast(),
+                (&mut sw as *mut u64).cast(),
+                (&mut tx as *mut cuda::CUtensorMap).cast(),
+                (&mut sx as *mut u64).cast(),
+                (&mut dst_q as *mut u64).cast(),
+                (&mut dst_k as *mut u64).cast(),
+                (&mut dst_v as *mut u64).cast(),
+                (&mut nq as *mut i32).cast(),
+                (&mut nk as *mut i32).cast(),
+                (&mut nv as *mut i32).cast(),
+            ];
+            self.k.int8_gemm_imma_row_qkv_tma_kernel.launch(
+                ((m / 128) as u32, (n / 128) as u32, 1),
+                (256, 1, 1),
+                ROW_TMA_SMEM,
+                Some(&self.compute),
+                &mut params,
+            )?;
+            return Ok(());
+        }
         let (f, bm, threads, smem) = if row {
             (self.k.int8_gemm_imma_row_qkv_kernel, 128, 256, ROW_SMEM)
         } else {
@@ -1327,8 +1405,36 @@ impl Gpu {
     pub(crate) fn w1_s8(
         &self, mx: bool, x: u64, ids: u64, batch: &MoeBatch, scale: u64, h: u64,
     ) -> EResult<()> {
-        let f = if mx { self.k.moe_w1_mx_s8_kernel } else { self.k.moe_w1_a8_s8_kernel };
+        let f = if mx {
+            self.k.moe_w1_mx_s8_kernel
+        } else {
+            self.k.moe_w1_a8_s8_wide_kernel
+        };
         self.batched_w1(f, x, ids, batch, scale, h)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_gemm_legacy(
+        &self, w: crate::weights::Int8Linear, q: u64, s: u64, out: u64, m: usize, relu: bool,
+    ) -> EResult<()> {
+        let f = if relu {
+            self.k.int8_ffn_imma_row_bf16_kernel
+        } else {
+            self.k.int8_gemm_imma_row_bf16_kernel
+        };
+        Args::new().p(w.w).p(w.scale).p(q).p(s).p(out).i(w.n as i32).i(w.k as i32)
+            .launch(&f, ((m / 128) as u32, (w.n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn qkv_imma_row_legacy(
+        &self, p: &[(crate::weights::Int8Linear, u64)], q: u64, s: u64, m: usize,
+    ) -> EResult<()> {
+        let [(wq, oq), (wk, ok), (wv, ov)] = p else { return Err("QKV requires three outputs".into()) };
+        let n = wq.n + wk.n + wv.n;
+        Args::new().p(wq.w).p(wq.scale).p(q).p(s).p(*oq).p(*ok).p(*ov)
+            .i(wq.n as i32).i(wk.n as i32).i(wv.n as i32)
+            .launch(&self.k.int8_gemm_imma_row_qkv_kernel, ((m / 128) as u32, (n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
     }
 
     pub(crate) fn w2_s8(

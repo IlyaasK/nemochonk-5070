@@ -1,5 +1,6 @@
 // Symmetric per-row INT8 linear (GEMV + tiled GEMM) and BF16 linear (GEMV + tiled GEMM).
 #include "common.cuh"
+#include <cuda.h>
 
 // One warp per output channel. The caller always launches eight warps per CTA.
 // Specialize the token count so neither the partial sums nor the vector loads
@@ -631,7 +632,7 @@ __device__ __forceinline__ void stage_bf16(Bf16Tile& tile, const uint16_t* w,
     load_panel<Aligned, 7, 3>(tile.w, w, n, N, K, k);
 }
 
-template <bool Weight = false, class T, int Cols>
+template <bool Weight = false, bool Tma64 = false, class T, int Cols>
 __device__ __forceinline__ uint4 matrix16(const T panel[][Cols], int base, int k) {
     constexpr int width = 16 / sizeof(T);
     int lane = threadIdx.x % 32;
@@ -639,7 +640,10 @@ __device__ __forceinline__ uint4 matrix16(const T panel[][Cols], int base, int k
     // two 8x8 matrix addresses so LDSM writes those pairs directly.
     if constexpr (Weight) lane = (lane & 7) | ((lane & 8) << 1) | ((lane & 16) >> 1);
     int r = base + lane % 16;
-    int col = (k + lane / 16 * width) ^ ((r & 7) * width);
+    // The TMA swizzle XORs bits 7:8 into bits 4:5 for a 64-byte row.
+    static_assert(!Tma64 || (sizeof(T) == 1 && Cols == 64));
+    int swizzle = Tma64 ? ((r >> 1) & 3) : (r & 7);
+    int col = (k + lane / 16 * width) ^ (swizzle * width);
     uint32_t addr = __cvta_generic_to_shared(&panel[r][col]);
     uint4 v;
     asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -1039,6 +1043,23 @@ __device__ __forceinline__ void stage_row(RowTile& tile, const int8_t* w, const 
     commit_stage();
 }
 
+template<bool Relu>
+__device__ __forceinline__ void finish_row(
+    uint16_t (*tmp)[128], const int (&dot)[2][8][4], const float* sw, const float* sx,
+    uint16_t* out, int N, int wm, int wn) {
+    float sums[2][8][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e)
+                sums[i][j][e] = float(dot[i][j][e]) * sx[wm + threadIdx.x % 32 / 4 + i * 16 + e / 2 * 8];
+        }
+    }
+    store_wide_bf16<Relu>(tmp, sums, sw, out, N, wm, wn);
+}
+
 // 8 warps per CTA, K divisible by 384. Even K=12288 at the
 // extrema of the signed byte range fits a signed 32-bit accumulator.
 template<bool Relu>
@@ -1073,18 +1094,8 @@ __device__ __forceinline__ void imma_row(const int8_t* w, const float* sw, const
             }
         }
     }
-    float sums[2][8][4];
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                sums[i][j][e] = float(dot[i][j][e]) * sx[m + wm + threadIdx.x % 32 / 4 + i * 16 + e / 2 * 8];
-        }
-    }
-    store_wide_bf16<Relu>(reinterpret_cast<uint16_t (*)[128]>(tiles), sums, sw + n,
-                           out + m * N + (n - first), N, wm, wn);
+    finish_row<Relu>(reinterpret_cast<uint16_t (*)[128]>(tiles), dot, sw + n, sx + m,
+                     out + m * N + (n - first), N, wm, wn);
 }
 
 extern "C" __global__ void __launch_bounds__(256) int8_gemm_imma_row_bf16_kernel(
@@ -1303,4 +1314,114 @@ extern "C" __global__ void __launch_bounds__(256) int8_gemm_imma_row_qkv_kernel(
     uint16_t* q, uint16_t* k, uint16_t* v, int nq, int nk, int nv) {
     QkvTile tile = qkv_tile(q, k, v, nq, nk, nv);
     imma_row<false>(w, sw, x, sx, tile.dst, tile.columns, 3072, tile.first);
+}
+
+// TMA loads two 128 x 64 byte panels into each stage. Alignment keeps the
+// swizzle phase at zero for all six panels. The 48 KiB ring fits twice per SM.
+struct RowStage {
+    int8_t x[128][64], w[128][64];
+};
+
+__device__ __forceinline__ void load_row_stage(
+    RowStage& stage, uint64_t* ready, const CUtensorMap* w, const CUtensorMap* x,
+    int m, int n, int k) {
+    unsigned bar = __cvta_generic_to_shared(ready);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(bar), "r"(unsigned(sizeof(RowStage))) : "memory");
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3}], [%4];"
+                 :: "r"(unsigned(__cvta_generic_to_shared(stage.x))), "l"(x),
+                    "r"(k), "r"(m), "r"(bar) : "memory");
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3}], [%4];"
+                 :: "r"(unsigned(__cvta_generic_to_shared(stage.w))), "l"(w),
+                    "r"(k), "r"(n), "r"(bar) : "memory");
+}
+
+// Same signed dot products and rounding points as imma_row. The caller
+// supplies complete 128 x 128 tiles with K divisible by 384.
+template<bool Relu>
+__device__ __forceinline__ void imma_row_tma(
+    const CUtensorMap* w, const float* sw, const CUtensorMap* x, const float* sx,
+    uint16_t* out, int N, int K, int first = 0) {
+    extern __shared__ __align__(1024) RowStage stages[];
+    __shared__ uint64_t ready[3];
+    int wm = threadIdx.x / 64 * 32, wn = threadIdx.x / 32 % 2 * 64;
+    int m = blockIdx.x * 128, n = blockIdx.y * 128;
+    unsigned producer = 0;
+    if (threadIdx.x < 32) {
+        asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }"
+                     : "=r"(producer));
+    }
+    if (producer) {
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            unsigned bar = __cvta_generic_to_shared(&ready[s]);
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(bar) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    __syncthreads();
+    if (producer) {
+        #pragma unroll
+        for (int s = 0; s < 3; ++s)
+            load_row_stage(stages[s], &ready[s], w, x, m, n, s * 64);
+    }
+    int dot[2][8][4] = {};
+    unsigned phase = 0;
+    #pragma unroll 1
+    for (int base = 0; base < K; base += 3 * 64) {
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            unsigned bar = __cvta_generic_to_shared(&ready[s]);
+            asm volatile("{ .reg .pred p; wait_%=: "
+                         "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;"
+                         " @!p bra wait_%=; }" :: "r"(bar), "r"(phase) : "memory");
+            #pragma unroll
+            for (int k = 0; k < 64; k += 32) {
+                uint4 a[2] = {matrix16<false, true>(stages[s].x, wm, k),
+                              matrix16<false, true>(stages[s].x, wm + 16, k)};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint4 b = matrix16<true, true>(stages[s].w, wn + 16 * j, k);
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        mma_s8(dot[i][2*j], a[i], b.x, b.y);
+                        mma_s8(dot[i][2*j+1], a[i], b.z, b.w);
+                    }
+                }
+            }
+            // Drain generic reads in every warp before the producer may
+            // overwrite this stage through the async proxy.
+            asm volatile("fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;"
+                         ::: "memory");
+            __syncthreads();
+            int next = base + (s + 3) * 64;
+            if (producer && next < K)
+                load_row_stage(stages[s], &ready[s], w, x, m, n, next);
+        }
+        phase ^= 1;
+    }
+    finish_row<Relu>(reinterpret_cast<uint16_t (*)[128]>(stages), dot, sw + n, sx + m,
+                     out + m * N + (n - first), N, wm, wn);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) int8_gemm_imma_row_qkv_tma_kernel(
+    const __grid_constant__ CUtensorMap w, const float* sw,
+    const __grid_constant__ CUtensorMap x, const float* sx,
+    uint16_t* q, uint16_t* k, uint16_t* v, int nq, int nk, int nv) {
+    QkvTile tile = qkv_tile(q, k, v, nq, nk, nv);
+    imma_row_tma<false>(&w, sw, &x, sx, tile.dst, tile.columns, 3072, tile.first);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) int8_gemm_imma_row_bf16_tma_kernel(
+    const __grid_constant__ CUtensorMap w, const float* sw,
+    const __grid_constant__ CUtensorMap x, const float* sx, uint16_t* out, int N, int K) {
+    imma_row_tma<false>(&w, sw, &x, sx, out, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) int8_ffn_imma_row_bf16_tma_kernel(
+    const __grid_constant__ CUtensorMap w, const float* sw,
+    const __grid_constant__ CUtensorMap x, const float* sx, uint16_t* out, int N, int K) {
+    imma_row_tma<true>(&w, sw, &x, sx, out, N, K);
 }

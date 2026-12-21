@@ -1331,16 +1331,16 @@ __device__ __forceinline__ void up_panel(
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 256 + warp * 16 + q;
-    __shared__ float norm[32], correction[32];
+    __shared__ float norm[Tiles == 8 ? 64 : 32], correction[32];
     // Packed panels have room for both token indices in registers. Keep
     // shared staging for the inline quantizer's higher register pressure.
     constexpr bool A8 = std::is_same_v<Input, A8Block>;
     constexpr bool Packed = std::is_same_v<Input, PackedW1> || A8;
     auto bytes8 = reinterpret_cast<uint2 (*)[32]>(stage);
-    __shared__ int dest[32], input_id[32];
+    __shared__ int dest[Tiles == 8 ? 64 : 32], input_id[32];
     if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
     int id0, id1;
-    if constexpr (Packed) {
+    if constexpr (Packed && Tiles <= 4) {
         id0 = ids[min(warp, count - 1)];
         id1 = Tiles == 4 ? ids[min(warp + 16, count - 1)] : id0;
     } else if constexpr (Tiles == 4) {
@@ -1355,7 +1355,8 @@ __device__ __forceinline__ void up_panel(
             float2 scale;
             uint4 digits;
             if constexpr (A8) {
-                const A8Block& block = x[3 * (t < 16 ? id0 : id1) + c];
+                int id = Tiles == 8 ? ids[min(t, count - 1)] : (t < 16 ? id0 : id1);
+                const A8Block& block = x[3 * id + c];
                 if (!lane) norm[t] = block.scale;
                 bytes8[t][lane ^ (lane >> 3) ^ ((t & 3) << 2)] = make_uint2(block.lo[lane], block.hi[lane]);
                 continue;
@@ -1446,17 +1447,19 @@ __device__ __forceinline__ void up_panel(
     finish_w1(acc, stage, dest, count, out);
 }
 
-template<class Input, class Output>
+template<int Width = 32, class Input, class Output>
 __device__ __forceinline__ void up_batch(
     const Input* x, const int* ids, const int* slots, const uint64_t* records,
     const int* offsets, const int* lengths, uint64_t so, int groups, Output* out) {
     int g = blockIdx.y;
-    if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
-    __shared__ uint2 table[std::is_same_v<Input, A8Block> ? 128 : 256];
-    __shared__ uint4 stage[32][32];
+    constexpr bool A8 = std::is_same_v<Input, A8Block>;
+    static_assert(Width == 32 || (A8 && Width == 64));
+    if (g >= groups || lengths[g] <= blockIdx.z * Width) return;
+    __shared__ uint2 table[A8 ? 128 : 256];
+    __shared__ uint4 stage[Width][32];
     if (threadIdx.x < 256) {
         const uint8_t* p = batched_cb4d + threadIdx.x * 4;
-        if constexpr (std::is_same_v<Input, A8Block>) {
+        if constexpr (A8) {
             uint2 entry = signed_centroid<193>(p);
             reinterpret_cast<unsigned*>(table)[threadIdx.x] = entry.x;
         } else {
@@ -1464,8 +1467,15 @@ __device__ __forceinline__ void up_batch(
         }
     }
     const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
-    for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
-        int off = offsets[g] + t, count = min(32, lengths[g] - t);
+    for (int t = blockIdx.z * Width; t < lengths[g]; t += gridDim.z * Width) {
+        int off = offsets[g] + t, count = min(Width, lengths[g] - t);
+        if constexpr (Width == 64) {
+            // Each expanded weight fragment feeds eight IMMA instructions.
+            if (count > 32) {
+                up_panel<8>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
+                continue;
+            }
+        }
         if (count <= 8)
             up_panel<1>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
         else if (count <= 16)
@@ -1661,16 +1671,18 @@ __device__ __forceinline__ void down8(
     const HiddenS8* h, const int* slots, const float* weights, const uint64_t* records,
     const int* offsets, const int* lengths, uint64_t wo, uint64_t so, int groups, DownQ39 out) {
     int g = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
+    if (g >= groups || lengths[g] <= blockIdx.z * 64) return;
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 128 + warp * 16 + q;
     const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
     __shared__ uint32_t lut[2][16][16];
-    __shared__ uint2 stage[32][32];
+    // Alternating stages let the next K tile load while other warps still
+    // read this one. The barrier for c+1 releases stage c for use at c+2.
+    __shared__ uint2 stage[2][64][32];
     // Resolve each indirect slot once per panel, rather than in every
     // output row's integer scatter epilogue. The first K barrier publishes it.
-    __shared__ float norm[32], router[32];
-    __shared__ int token[32];
+    __shared__ float norm[16][66], router[64];
+    __shared__ int token[64];
     // Expand the 128-byte codebook for all 16 possible sign nibbles.
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -1678,16 +1690,22 @@ __device__ __forceinline__ void down8(
         unsigned s = tid / 16;
         lut[j][s][tid % 16] = vq_signed_digits(signed_centroid<141>(cb), s).x;
     }
-    for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
-        int off = offsets[g] + t, count = min(32, lengths[g] - t);
+    for (int t = blockIdx.z * 64; t < lengths[g]; t += gridDim.z * 64) {
+        int off = offsets[g] + t, count = min(64, lengths[g] - t);
         if (tid < count) {
             token[tid] = out.tok_ids[slots[off + tid]];
             router[tid] = weights[off + tid];
         }
-        int src[4];
+        // Load all 16 scales per slot contiguously before entering the K loop.
         #pragma unroll
-        for (int i = 0; i < 4; ++i) src[i] = slots[off + min(8 * i + warp, count - 1)];
-        float acc[4][4] = {};
+        for (int i = 0; i < 4; ++i) {
+            int n = i * 16 + tid / 16;
+            norm[tid % 16][n] = h[slots[off + min(n, count - 1)]].scale[tid % 16];
+        }
+        int src[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) src[i] = slots[off + min(8 * i + warp, count - 1)];
+        float acc[8][4] = {};
         #pragma unroll 1
         for (int c = 0; c < 16; ++c) {
             uint32_t codes[2];
@@ -1702,13 +1720,12 @@ __device__ __forceinline__ void down8(
                 sc[r] = half_scale(rec + so + index * 2);
             }
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 8; ++i) {
                 int n = 8 * i + warp;
-                stage[n][lane ^ (lane >> 3) ^ ((warp & 3) << 2)] = h[src[i]].digits[c][lane];
-                if (!lane) norm[n] = h[src[i]].scale[c];
+                stage[c & 1][n][lane ^ (lane >> 3) ^ ((warp & 3) << 2)] = h[src[i]].digits[c][lane];
             }
             __syncthreads();
-            int dot[4][4] = {};
+            int dot[8][4] = {};
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 uint4 a;
@@ -1720,23 +1737,22 @@ __device__ __forceinline__ void down8(
                     reinterpret_cast<unsigned*>(&a)[r + 2] = lut[1][(s >> 4) & 15][ix];
                 }
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    uint2 b = stage[i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
+                for (int i = 0; i < 8; ++i) {
+                    uint2 b = stage[c & 1][i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
                     vq_imma(dot[i], a, b.x, b.y);
                 }
             }
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 8; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    float scale = sc[j / 2] * norm[8 * i + 2 * pair + j % 2];
+                    float scale = sc[j / 2] * norm[c][8 * i + 2 * pair + j % 2];
                     acc[i][j] = fmaf(float(dot[i][j]), scale, acc[i][j]);
                 }
             }
-            __syncthreads();
         }
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 int n = 8 * i + 2 * pair + j;
@@ -1754,6 +1770,12 @@ extern "C" __global__ void __launch_bounds__(512, 2) moe_w1_a8_s8_kernel(
     const A8Block* x, const int* ids, const int* slots, const uint64_t* recs, const int* offs,
     const int* lens, uint64_t so, int groups, HiddenS8* out) {
     up_batch(x, ids, slots, recs, offs, lens, so, groups, out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_a8_s8_wide_kernel(
+    const A8Block* x, const int* ids, const int* slots, const uint64_t* recs, const int* offs,
+    const int* lens, uint64_t so, int groups, HiddenS8* out) {
+    up_batch<64>(x, ids, slots, recs, offs, lens, so, groups, out);
 }
 
 extern "C" __global__ void __launch_bounds__(512) moe_w1_mx_s8_kernel(

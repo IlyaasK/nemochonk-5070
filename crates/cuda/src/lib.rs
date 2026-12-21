@@ -79,6 +79,29 @@ pub struct CUlaunchConfig {
 
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
+/// `CUtensorMap` (cuda.h): 16 opaque u64 words, 128-byte aligned.
+pub const CU_TENSOR_MAP_NUM_QWORDS: usize = 16;
+
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+pub struct CUtensorMap {
+    pub opaque: [u64; CU_TENSOR_MAP_NUM_QWORDS],
+}
+
+impl CUtensorMap {
+    pub const ZERO: CUtensorMap = CUtensorMap { opaque: [0; 16] };
+}
+
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: u32 = 0;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: u32 = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_NONE: u32 = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_32B: u32 = 1;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: u32 = 2;
+pub const CU_TENSOR_MAP_SWIZZLE_128B: u32 = 3;
+pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: u32 = 0;
+pub const CU_TENSOR_MAP_L2_PROMOTION_L2_256B: u32 = 3;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: u32 = 0;
+
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
@@ -211,6 +234,22 @@ type FnGraphInstantiate = unsafe extern "C" fn(*mut CUgraphExec, CUgraph, u64) -
 type FnGraphExecStream = unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult;
 type FnGraphDestroy = unsafe extern "C" fn(CUgraph) -> CUresult;
 type FnGraphExecDestroy = unsafe extern "C" fn(CUgraphExec) -> CUresult;
+type FnTensorMapEncodeTiled = unsafe extern "C" fn(
+    *mut CUtensorMap,
+    u32,
+    u32,
+    *mut c_void,
+    *const u64,
+    *const u64,
+    *const u32,
+    *const u32,
+    u32,
+    u32,
+    u32,
+    u32,
+) -> CUresult;
+type FnTensorMapReplaceAddress =
+    unsafe extern "C" fn(*mut CUtensorMap, *mut c_void) -> CUresult;
 type FnGetErrorString = unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult;
 
 struct Driver {
@@ -270,6 +309,8 @@ struct Driver {
     cuGraphLaunch: FnGraphExecStream,
     cuGraphDestroy: FnGraphDestroy,
     cuGraphExecDestroy: FnGraphExecDestroy,
+    cuTensorMapEncodeTiled: FnTensorMapEncodeTiled,
+    cuTensorMapReplaceAddress: FnTensorMapReplaceAddress,
     cuGetErrorString: FnGetErrorString,
 }
 
@@ -362,6 +403,8 @@ impl Driver {
             cuGraphLaunch: sym!("cuGraphLaunch"),
             cuGraphDestroy: sym!("cuGraphDestroy"),
             cuGraphExecDestroy: sym!("cuGraphExecDestroy"),
+            cuTensorMapEncodeTiled: sym!("cuTensorMapEncodeTiled"),
+            cuTensorMapReplaceAddress: sym!("cuTensorMapReplaceAddress"),
             cuGetErrorString: sym!("cuGetErrorString"),
         }))
     }
@@ -406,6 +449,53 @@ fn check(func: &'static str, rc: CUresult) -> Result<()> {
 pub fn init() -> Result<()> {
     let d = driver()?;
     check("cuInit", unsafe { (d.cuInit)(0) })
+}
+
+/// Encode a 2D row-major `uint8`/`int8` TMA tensor map (`[rows, cols]`).
+pub fn encode_tensor_map_2d_u8(
+    base: u64,
+    rows: usize,
+    cols: usize,
+    box_rows: u32,
+    box_cols: u32,
+    swizzle: u32,
+) -> Result<CUtensorMap> {
+    if base % 16 != 0 || cols == 0 || rows == 0 || cols % 16 != 0 {
+        return Err(CudaError::Invalid(format!(
+            "encode_tensor_map_2d_u8: unaligned or empty tensor base={base:#x} rows={rows} cols={cols}"
+        )));
+    }
+    let mut map = CUtensorMap::ZERO;
+    let dims = [cols as u64, rows as u64];
+    let strides = [cols as u64];
+    let box_dims = [box_cols, box_rows];
+    let elem_strides = [1u32, 1u32];
+    let d = driver()?;
+    check("cuTensorMapEncodeTiled", unsafe {
+        (d.cuTensorMapEncodeTiled)(
+            &mut map,
+            CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            2,
+            base as *mut c_void,
+            dims.as_ptr(),
+            strides.as_ptr(),
+            box_dims.as_ptr(),
+            elem_strides.as_ptr(),
+            CU_TENSOR_MAP_INTERLEAVE_NONE,
+            swizzle,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    })?;
+    Ok(map)
+}
+
+/// Update the base device address of an existing `CUtensorMap` on the host.
+pub fn replace_tensor_map_address(map: &mut CUtensorMap, base: u64) -> Result<()> {
+    let d = driver()?;
+    check("cuTensorMapReplaceAddress", unsafe {
+        (d.cuTensorMapReplaceAddress)(map, base as *mut c_void)
+    })
 }
 
 pub fn driver_version() -> Result<i32> {
