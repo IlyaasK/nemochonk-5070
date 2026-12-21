@@ -82,6 +82,110 @@ extern "C" __global__ void dsa_kv_append_nvfp4_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Mapped NVFP4 planes. Copy bytes without converting either codes or scales.
+// Dense prefill uses 16 contiguous rows per CTA. Sparse lists need only
+// one warp per token, even when the same token serves all sixteen heads.
+extern "C" __global__ void dsa_stage_visible_kernel(
+    const uint4* kq, const uint4* ks, const uint4* vq, const uint4* vs,
+    uint4* dq, uint4* ds, uint4* eq, uint4* es, int rows) {
+    int i = blockIdx.x * 128 + threadIdx.x;
+    if (i < rows * 8) {
+        uint4 k = kq[i], v = vq[i];
+        dq[i] = k;
+        eq[i] = v;
+    }
+    if (i < rows * 2) {
+        uint4 k = ks[i], v = vs[i];
+        ds[i] = k;
+        es[i] = v;
+    }
+}
+
+// One cache line is one selected token. DSA, unlike a block indexer, can
+// select isolated positions. Avoid fetching three unselected neighbours.
+// Each append starts a new claim interval. A tag holds position + 1, or
+// zero for invalid. The high bit protects a line until MQA has consumed
+// it on the same stream. No epoch counter can wrap or survive a rewrite.
+constexpr unsigned Claimed = 0x80000000u;
+extern "C" __global__ void dsa_cache_prepare_kernel(
+    unsigned* tags, int slots, int pos0, int end) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= slots) return;
+    unsigned key = tags[i] & ~Claimed;
+    tags[i] = key > pos0 && key <= end ? 0 : key;
+}
+
+// Only the CAS winner copies a line. Other warps publish its slot but
+// never read the payload in this launch. In each unsuccessful iteration
+// at least one more way is permanently claimed for this call.
+__device__ __forceinline__ int claim_token(
+    unsigned* tags, int slots, int pos, int overflow, bool& copy) {
+    unsigned key = pos + 1;
+    int set = (pos % (slots / 4)) * 4;
+    for (;;) {
+        int victim = -1;
+        unsigned expected = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            unsigned old = atomicAdd(tags + set + w, 0u);
+            if (old == (Claimed | key)) return set + w;
+            if (old == key || (!(old & Claimed) && expected != key &&
+                               (victim < 0 || old == 0))) {
+                victim = set + w;
+                expected = old;
+            }
+        }
+        if (victim < 0) {
+            copy = true;
+            return overflow;
+        }
+        if (atomicCAS(tags + victim, expected, Claimed | key) == expected) {
+            copy = expected != key;
+            return victim;
+        }
+    }
+}
+
+// With slots == 0 the zeroed position table deduplicates a prefill wave.
+// The first occurrence to claim a position supplies its own entry number
+// as slot. Thus even completely disjoint rows cannot exceed rows * 2048.
+// The selector output is private to this call and rewritten in place.
+extern "C" __global__ void dsa_stage_selected_kernel(
+    const uint4* kq, const uint4* ks, const uint4* vq, const uint4* vs,
+    uint4* dq, uint4* ds, uint4* eq, uint4* es, int* selected,
+    unsigned* tags, int slots, int overflow) {
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int pos = 0, slot = 0, copy = 0;
+    if (!lane) {
+        pos = selected[i];
+        if (slots) {
+            bool fill = false;
+            slot = claim_token(tags, slots, pos, overflow + i, fill);
+            copy = fill;
+        } else {
+            unsigned prev = atomicCAS(tags + pos, 0u, i + 1u);
+            slot = prev ? int(prev - 1) : i;
+            copy = !prev;
+        }
+        selected[i] = slot;
+    }
+    if (!__shfl_sync(0xffffffffu, copy, 0)) return;
+    pos = __shfl_sync(0xffffffffu, pos, 0);
+    slot = __shfl_sync(0xffffffffu, slot, 0);
+    if (lane < 8) {
+        uint4 k = kq[pos * 8 + lane], v = vq[pos * 8 + lane];
+        dq[slot * 8 + lane] = k;
+        eq[slot * 8 + lane] = v;
+    }
+    if (lane < 2) {
+        uint4 k = ks[pos * 2 + lane], v = vs[pos * 2 + lane];
+        ds[slot * 2 + lane] = k;
+        es[slot * 2 + lane] = v;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // DSA indexer K append FP8:
 // LayerNorm(eps=1e-6) over first 128 dims of kw [rows,132] BF16 -> amax/448 -> FP8 E4M3FN.
 // k_fp8: [capacity, 128] u8; k_scale: [capacity] F32; k_norm_w/b [128] BF16.
@@ -495,7 +599,10 @@ extern "C" __global__ void dsa_topk_hist_kernel(
     }
     __syncthreads();
     auto dst = reinterpret_cast<uint16_t*>(out_indices + blockIdx.y * topk);
-    dst[blockIdx.x * 256 + tid] = hist[tid];
+    // At 2^20 keys a CTA can see 65536 identical digits. Saturating
+    // preserves the cutoff (rank <= 2048) and still forces a full rescan
+    // of such a boundary bin (population > candidate capacity).
+    dst[blockIdx.x * 256 + tid] = min(hist[tid], 65535u);
 }
 
 template<int Threads, bool Split = false, int Items = 16>

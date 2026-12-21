@@ -105,6 +105,8 @@ pub struct EngineConfig {
     pub nchk_path: Option<PathBuf>,
     pub ram_gb: f64,
     pub ctx: usize,
+    /// Keep the NVFP4 payload in mapped host memory and the indexer on device.
+    pub kv_ram_active: bool,
     pub mtp: bool,
     pub prefetch_ahead: bool,
     pub profile: bool,
@@ -138,6 +140,7 @@ impl Default for EngineConfig {
             nchk_path: None,
             ram_gb: 10.0,
             ctx: 32768,
+            kv_ram_active: false,
             mtp: false,
             prefetch_ahead: false,
             profile: false,
@@ -205,6 +208,7 @@ pub struct EngineStats {
     pub revision: String,
     pub dense_arena_bytes: usize,
     pub kv_bytes: usize,
+    pub kv_host_bytes: usize,
     pub state_bytes: usize,
     pub snapshot_bytes: usize,
     pub scratch_bytes: usize,
@@ -696,8 +700,8 @@ fn spec_rollback_plan(
 
 impl Engine {
     pub fn new(mut config: EngineConfig) -> EResult<Engine> {
-        if config.ctx < 2048 {
-            return Err("context size must be >= 2048".into());
+        if !(2048..=state::MAX_CONTEXT).contains(&config.ctx) {
+            return Err("context size must be between 2048 and 1048576".into());
         }
         if config.chunk_size == 0 {
             config.chunk_size = 256;
@@ -742,7 +746,7 @@ impl Engine {
         let mut weights = ModelWeights::load_dense(&gpu, &cfg, &ckpt, m_cap)?;
 
         let scratch_b = scratch::scratch_bytes(m_cap, config.ctx, host_group_chunks);
-        let kv_b = state::kv_bytes(config.ctx, config.mtp);
+        let kv = state::KvPlan::new(config.ctx, config.mtp, config.kv_ram_active);
         let state_b = state::state_bytes();
         let snap_b = if config.mtp && !scratch::fits_snapshots(m_cap, host_group_chunks) {
             state::snapshot_bytes()
@@ -750,7 +754,7 @@ impl Engine {
             0
         };
         let mtp_b = if config.mtp { 512 * MTP_RECORD_SIZE } else { 0 };
-        let fixed_total = scratch_b + kv_b + state_b + snap_b + mtp_b;
+        let fixed_total = scratch_b + kv.device + state_b + snap_b + mtp_b;
         // Graph instantiation happens after hot-slab sizing.
         let graph_margin = if config.cuda_graphs { 48 * MIB } else { 0 };
         // Budget for transient display allocations as well as the device
@@ -769,7 +773,26 @@ impl Engine {
         drop(ckpt);
 
         let scratch = Scratch::alloc(m_cap, config.ctx, host_group_chunks)?;
-        let states = StateManager::allocate(&gpu, config.ctx, config.mtp, Some(&scratch))?;
+        let ram_floor = 4608 * MIB;
+        let requested_ram = if config.ram_gb_auto {
+            24 * GIB
+        } else {
+            (config.ram_gb.max(0.0) * (GIB as f64)) as u64
+        };
+        // Reserve the full payload before pinning either pool. A second
+        // sample after cuMemHostAlloc also catches concurrent desktop use.
+        let mut room = u64::MAX;
+        if config.kv_ram_active {
+            let avail = cuda::mem_available_bytes()?;
+            room = avail.saturating_sub(ram_floor + kv.host as u64);
+            if room < 2 * 2_285_568 || (!config.ram_gb_auto && requested_ram > room) {
+                return Err(format!(
+                    "--kv-ram-active --ctx {} needs {} B pinned KV, leaving {} MiB for experts (MemAvailable {} MiB, reserve 4608 MiB). Reduce --ctx or --ram-gb, or use --ram-gb auto",
+                    config.ctx, kv.host, room / MIB, avail / MIB,
+                ).into());
+            }
+        }
+        let states = StateManager::allocate(&gpu, config.ctx, config.mtp, config.kv_ram_active, Some(&scratch))?;
         {
             gpu.zero_f32(scratch.counters(), 28 * 512)?;
             gpu.zero_f32(scratch.reap_saliency(), 28 * 512)?;
@@ -788,13 +811,10 @@ impl Engine {
         // Pinned RAM budget: min(cli_ram_gb, MemAvailable - 4.5 GiB), or
         // --ram-gb auto = min(24 GiB, MemAvailable - 4.5 GiB).
         let avail = cuda::mem_available_bytes()?;
-        let ram_floor = (4.5 * (GIB as f64)) as u64;
-        let ram_room = avail.saturating_sub(ram_floor);
-        let requested_ram = if config.ram_gb_auto {
-            24 * GIB
-        } else {
-            (config.ram_gb.max(0.0) * (GIB as f64)) as u64
-        };
+        let ram_room = room.min(avail.saturating_sub(ram_floor));
+        if config.kv_ram_active && !config.ram_gb_auto && requested_ram > ram_room {
+            return Err(format!("MemAvailable changed after pinning KV. Reduce --ram-gb to fit {} MiB of expert RAM", ram_room / MIB).into());
+        }
         let ram_budget = requested_ram.min(ram_room);
         if ram_budget < 2 * 2_285_568 {
             return Err(format!(
@@ -1069,6 +1089,7 @@ impl Engine {
             revision: self.revision.clone(),
             dense_arena_bytes: self.weights.arena.len(),
             kv_bytes: self.states.kv_len_bytes(),
+            kv_host_bytes: self.states.kv_host_bytes(),
             state_bytes: self.states.state_len_bytes(),
             snapshot_bytes: self.states.snap_len_bytes(),
             scratch_bytes: self.scratch.layout.total,
@@ -1228,6 +1249,9 @@ impl Engine {
     }
 
     fn clear_recurrent(&self) -> EResult<()> {
+        if let Some(stage) = &self.states.stage {
+            stage.invalidate(&self.gpu)?;
+        }
         self.gpu.zero_f32(self.states.raw_state().ptr(), self.states.state_len_bytes() / 4)
     }
 

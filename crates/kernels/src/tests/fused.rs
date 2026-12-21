@@ -336,6 +336,43 @@ fn tiled_decay_beta_preserves_split_k_bits() -> KResult<()> {
 }
 
 #[test]
+fn megatoken_topk_matches_ordered_cpu_cutoff_and_ties() -> KResult<()> {
+    let (_guard, k) = with_gpu();
+    for n in [262_144usize, 524_288, 1_048_575, 1_048_576] {
+        // At 1M every CTA sees 65536 entries in a single interior bin.
+        // Also force an unbounded tie, a clamped radix and compact winners.
+        for pattern in 0..3 {
+            let scores: Vec<_> = (0..n).map(|i| match pattern {
+                0 => 1.0,
+                1 if i == n - 1 => f32::MAX,
+                1 => -((i * 31 % 37) as f32) * 1e-30,
+                _ => ((i * 7103) % n) as f32 / n as f32,
+            }).collect();
+            let mut ranked = scores.clone();
+            let (_, cutoff, _) = ranked.select_nth_unstable_by(2047, |a,b| b.total_cmp(a));
+            let cutoff = *cutoff;
+            let select = |strict| scores.iter().enumerate().filter_map(move |(i, s)| {
+                let ord = s.total_cmp(&cutoff);
+                (if strict { ord.is_gt() } else { ord.is_eq() }).then_some(i as i32)
+            });
+            let want: Vec<_> = select(true).chain(select(false)).take(2048).collect();
+            assert_eq!(k.dsa_indexer_topk2048(&scores, 2048)?, want);
+            assert_eq!(k.dsa_indexer_topk2048_batched(&scores, n, n-1, 1, 2048)?, want);
+            let input = k.upload(&scores)?;
+            let out = k.alloc_device(2048 * 4)?;
+            k.raw_launch(
+                RawModule::Dsa, "dsa_indexer_topk2048_medium_kernel",
+                &[Ptr(input.ptr()), I32(n as i32), I32(n as i32-1), I32(1), I32(2048), Ptr(out.ptr())],
+                (1, 1, 1), (512, 1, 1),
+            )?;
+            k.sync_stream()?;
+            assert_eq!(k.read::<i32>(&out, 2048)?, want);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn medium_topk_preserves_dense_rows_compaction_and_cutoff_order() -> KResult<()> {
     let (_guard, k) = with_gpu();
     let mut rng = Rng::new(812);

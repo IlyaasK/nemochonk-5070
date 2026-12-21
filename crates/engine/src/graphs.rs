@@ -6,7 +6,9 @@
 //! Per block: MoE router front (gate + select), router post
 //! (down projection + H256), and GDP mixer + wide-write + shared/dense FFN core
 //! (or for DSA blocks, the tail wide-write + FFN; the dynamic DSA mixer stays
-//! outside the graph because its KV position changes each token).
+//! outside the graph because its KV position changes each token). Active
+//! host K/V staging runs in this same compute-stream gap. All its pointers
+//! are engine-lifetime and no host readback separates staging and MQA.
 //! Resident MTP routing stays on device. Only the position-dependent DSA
 //! operation separates the draft front from the full/shortlisted tails.
 

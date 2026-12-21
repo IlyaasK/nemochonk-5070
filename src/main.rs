@@ -37,7 +37,7 @@ USAGE:
     nemochonk verify [--model-dir DIR] [--ram-gb 10|auto] [--ctx 32768]
                      [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
                      [--cuda-graphs] [--chunk-size 256] [--profile]
-                     [--ram-only] [--imma-prefill | --no-imma-prefill]
+                     [--ram-only] [--kv-ram-active] [--imma-prefill | --no-imma-prefill]
                      [--prefill-group-chunks 8] [--pld|--no-pld]
                      [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
                      [--temp 0] [--top-p 1.0] [--seed N]
@@ -60,6 +60,7 @@ USAGE:
     nemochonk smoke
 
 Prefix reuse (serve, verify, chat, bench):
+    --kv-ram-active                         pin active K/V in host RAM, keep indexer in VRAM
     --no-prefix-cache                       disable all tiers
     --prefix-cache-mib MiB                  pageable history budget (1024, 0 = live only)
     --prefix-cache-dir DIR                  opt in to local prompt/KV files
@@ -82,6 +83,7 @@ struct Common {
     nchk_path: Option<PathBuf>,
     ram_gb: f64,
     ctx: usize,
+    kv_ram_active: bool,
     mtp: bool,
     prefetch_ahead: bool,
     profile: bool,
@@ -119,6 +121,7 @@ impl Default for Common {
             nchk_path: None,
             ram_gb: 10.0,
             ctx: 32768,
+            kv_ram_active: false,
             mtp: false,
             prefetch_ahead: false,
             profile: false,
@@ -179,6 +182,7 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
                 }
             }
             "--ctx" => c.ctx = take(a)?.parse()?,
+            "--kv-ram-active" => c.kv_ram_active = true,
             "--chunk-size" => c.chunk_size = take(a)?.parse()?,
             "--max-tokens" => c.max_tokens = take(a)?.parse()?,
             "--temp" | "--temperature" => c.temperature = take(a)?.parse()?,
@@ -230,6 +234,7 @@ fn engine_config(c: &Common) -> EngineConfig {
         nchk_path: c.nchk_path.clone(),
         ram_gb: c.ram_gb,
         ctx: c.ctx,
+        kv_ram_active: c.kv_ram_active,
         mtp: c.mtp,
         prefetch_ahead: c.prefetch_ahead,
         profile: c.profile,
@@ -306,6 +311,12 @@ fn print_engine_banner(engine: &Engine, init_secs: f64) {
         stats.cpu_lane, stats.ram_only, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
         stats.cuda_graphs, stats.graph_count, stats.prefill_group_chunks, stats.profile_path, stats.profile_nonzero
     );
+    if cfg.kv_ram_active {
+        println!(
+            "KV: RAM active {:.2} MiB host + {:.2} MiB VRAM indexer/stage",
+            stats.kv_host_bytes as f64 / 1048576., stats.kv_bytes as f64 / 1048576.,
+        );
+    }
     println!(
         "memory: KV {:.3} GiB, state {:.3} GiB, snapshots {:.3} GiB, scratch {:.3} GiB, MTP experts {:.3} GiB",
         stats.kv_bytes as f64 / (1u64 << 30) as f64,
@@ -340,6 +351,9 @@ fn print_run_stats(stats: &EngineStats) {
         c.nvme_bytes as f64 / 1e9,
         c.nvme_resubmits
     );
+    if p.enabled {
+        println!("expert_io_bytes: NVMe={} DMA={}", c.nvme_bytes, c.dma_bytes);
+    }
     if c.group_bytes_per_direction != 0 {
         let gb = c.group_bytes_per_direction as f64 / 1e9;
         println!("group_staging: H2D {gb:.3} GB D2H {gb:.3} GB max_chunks={}", c.max_group_chunks);

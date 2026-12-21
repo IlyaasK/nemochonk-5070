@@ -297,7 +297,7 @@ impl Kernels {
                 return self.run(m, "dsa_indexer_scores_fp8_exact_kernel", grid, block, &mut params);
             }
             (RawModule::Dsa, "dsa_indexer_topk2048_kernel",
-             [_, RawArg::I32(16384..=1_000_000), RawArg::I32(2048), _]) if grid.1 <= 8 => {
+             [_, RawArg::I32(16384..=1_048_576), RawArg::I32(2048), _]) if grid.1 <= 8 => {
                 let mut params = KernelArgs::from_raw(args);
                 self.run(m, "dsa_topk_hist_kernel", (16, grid.1, 1), (256, 1, 1), &mut params)?;
                 return self.run(m, "dsa_topk_finish_kernel", (1, grid.1, 1), (1024, 1, 1), &mut params);

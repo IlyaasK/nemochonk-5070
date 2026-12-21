@@ -235,6 +235,9 @@ kernels! {
     ],
     _dsa: DSA_CUBIN => [
         dsa_kv_append_nvfp4_kernel,
+        dsa_stage_visible_kernel,
+        dsa_stage_selected_kernel,
+        dsa_cache_prepare_kernel,
         dsa_indexer_k_append_fp8_kernel,
         dsa_indexer_k_append_128_fp8_kernel,
         dsa_indexer_scores_fp8_kernel,
@@ -1690,6 +1693,42 @@ impl Gpu {
         )
     }
 
+    pub(crate) fn dsa_cache_prepare(
+        &self, tags: u64, slots: usize, start: usize, end: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_cache_prepare_kernel, (ceil_div(slots, 256), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(tags).i(slots as i32).i(start as i32).i(end as i32),
+        )
+    }
+
+    fn stage_args(src: crate::state::CachePtrs, dst: crate::state::CachePtrs) -> Args {
+        let mut a = Args::new();
+        a.p(src.k_q).p(src.k_s).p(src.v_q).p(src.v_s)
+            .p(dst.k_q).p(dst.k_s).p(dst.v_q).p(dst.v_s);
+        a
+    }
+
+    pub(crate) fn dsa_stage_visible(
+        &self, src: crate::state::CachePtrs, dst: crate::state::CachePtrs, rows: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_stage_visible_kernel, (ceil_div(rows, 16), 1, 1), (128, 1, 1),
+            &self.compute, Self::stage_args(src, dst).i(rows as i32),
+        )
+    }
+
+    pub(crate) fn dsa_stage_selected(
+        &self, src: crate::state::CachePtrs, dst: crate::state::CachePtrs, indices: u64,
+        rows: usize, tags: u64, slots: usize, overflow: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_stage_selected_kernel, ((rows * 512) as u32, 1, 1), (128, 1, 1),
+            &self.compute, Self::stage_args(src, dst).p(indices).p(tags)
+                .i(slots as i32).i(overflow as i32),
+        )
+    }
+
     /// Original padded [rows, 132] BF16 input, including four unused columns.
     pub fn dsa_indexer_k_append(
         &self, kw: u64, w: u64, b: u64, cache: u64, pos0: usize, rows: usize,
@@ -1822,7 +1861,7 @@ impl Gpu {
             .i(n_keys as i32)
             .i(topk as i32)
             .p(out_indices);
-        if topk == 2048 && (16384..=1_000_000).contains(&n_keys) {
+        if topk == 2048 && (16384..=crate::state::MAX_CONTEXT).contains(&n_keys) {
             self.go(self.k.dsa_topk_hist_kernel, (16, 1, 1), (256, 1, 1),
                     &self.compute, &mut a)?;
             return self.go(self.k.dsa_topk_finish_kernel, (1, 1, 1), (1024, 1, 1),

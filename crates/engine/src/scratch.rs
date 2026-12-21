@@ -11,6 +11,7 @@ pub const TOPK: usize = 10;
 pub const VOCAB: usize = 262144;
 pub const LOGIT_ROWS: usize = 4;
 pub const DSA_BATCH: usize = 16;
+const SCORE_KEYS: usize = 131_072;
 // 80 x 12 x 16 x 260 floats of partials occupy 15.2 MiB. Larger
 // launches start displacing KV cache traffic on the 48 MiB L2.
 pub(crate) const MQA_BATCH: usize = 80;
@@ -71,7 +72,7 @@ pub struct ScratchLayout {
     pub dsa_idx_wk: u64,       // [M,128] bf16
     pub dsa_idx_wp: u64,       // [M,4] bf16
     pub dsa_scores: u64,       // [ctx] f32
-    pub dsa_scores_b: u64,     // [DSA_BATCH, ctx] f32 (batched FP8 indexer)
+    pub dsa_scores_b: u64,     // [DSA_BATCH, min(ctx, SCORE_KEYS)] f32
     pub dsa_topk: u64,         // [2048] i32
     pub dsa_topk_b: u64,       // [DSA_BATCH, 2048] i32 (batched top-k)
     pub dsa_partials: u64,     // Split-MQA scratch: 16 heads x 48 splits x 260 f32
@@ -183,8 +184,11 @@ impl ScratchLayout {
         let dsa_qidx = b.a(m * 512 * 2);
         let dsa_idx_wk = b.a(m * 128 * 2);
         let dsa_idx_wp = b.a(m * 4 * 2);
-        let dsa_scores = b.a(ctx * 4);
-        let dsa_scores_b = b.a(DSA_BATCH * ctx * 4);
+        let dsa_scores = b.a(ctx.min(SCORE_KEYS) * 4);
+        let dsa_scores_b = b.a(DSA_BATCH * ctx.min(SCORE_KEYS) * 4);
+        // Single-row decode and batched scoring never overlap. The 8 MiB
+        // tile can hold even a full 1M-key row. Keep the A27a layout.
+        let dsa_scores = if ctx > SCORE_KEYS { dsa_scores_b } else { dsa_scores };
         let dsa_topk = b.a(2048 * 4);
         let dsa_topk_b = b.a(DSA_BATCH * 2048 * 4);
         let dsa_partials = b.a(48 * 16 * 260 * 4);
@@ -381,6 +385,17 @@ impl Scratch {
         }
         let cap = (self.layout.indexer_bytes / (keys * 4)).min(self.m_cap) & !15;
         if cap >= 32 { cap } else { DSA_BATCH }
+    }
+
+    /// A full logical batch must reach MQA together to preserve its split
+    /// count. For tiny M at deep positions, tile scores only, accumulating
+    /// the indices in the same order. At M=512 even 16 x 1M fits dense_h.
+    pub(crate) fn score_tile(&self, batch: usize, keys: usize) -> (u64, usize) {
+        if batch > DSA_BATCH || (keys > SCORE_KEYS && batch * keys * 4 <= self.layout.indexer_bytes) {
+            (self.p(self.layout.dense_h), batch)
+        } else {
+            (self.p(self.layout.dsa_scores_b), batch.min(DSA_BATCH * SCORE_KEYS / keys))
+        }
     }
 
     /// After top-k, reuse dead score storage for complete 12-split waves.

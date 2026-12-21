@@ -270,7 +270,16 @@ impl KvPrefix {
         stage: &mut PinnedBuf,
     ) -> EResult<Self> {
         let mut data = vec![0; key.kv_bytes(f)];
-        for (ptr, (off, len, _)) in states.kv_planes().zip(Self::planes(f, f, key.mtp)) {
+        // Host copies are synchronous and outside CUDA stream ordering.
+        // Placement is deliberately absent from Key and the packed format.
+        if states.stage.is_some() {
+            gpu.compute.synchronize()?;
+        }
+        for (i, (ptr, (off, len, _))) in states.kv_planes().zip(Self::planes(f, f, key.mtp)).enumerate() {
+            if let Some((buf, start)) = states.host_plane(i, ptr) {
+                data[off..off + len].copy_from_slice(&buf.as_slice()[start..start + len]);
+                continue;
+            }
             for (i, dst) in data[off..off + len].chunks_mut(stage.len()).enumerate() {
                 let src = ptr + (i * stage.len()) as u64;
                 let bytes = &mut stage.as_mut_slice()[..dst.len()];
@@ -290,10 +299,19 @@ impl KvPrefix {
         f: usize,
         stage: &mut PinnedBuf,
     ) -> EResult<()> {
-        for (ptr, (off, len, _)) in states
+        if let Some(cache) = &states.stage {
+            cache.invalidate(gpu)?;
+            gpu.compute.synchronize()?;
+        }
+        for (i, (ptr, (off, len, _))) in states
             .kv_planes()
             .zip(Self::planes(self.frontier, f, key.mtp))
+            .enumerate()
         {
+            if let Some((buf, start)) = states.host_plane(i, ptr) {
+                buf.write_bytes(start, &self.data[off..off + len])?;
+                continue;
+            }
             for (i, src) in self.data[off..off + len].chunks(stage.len()).enumerate() {
                 let dst = ptr + (i * stage.len()) as u64;
                 let bytes = &mut stage.as_mut_slice()[..src.len()];

@@ -335,6 +335,129 @@ fn fresh(e: &mut Engine, ids: &[u32], opts: &GenOptions) -> EResult<(Generation,
 }
 
 #[test]
+fn active_kv_model_logits_tokens_and_tiers() -> EResult<()> {
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TestDir::new("active");
+    let ids: Vec<_> = (0..2113).map(|i| (i * 41) % 25000 + 1000).collect();
+    for mtp in [false, true] {
+        let run = |active| -> EResult<Vec<(Generation, Vec<f32>)>> {
+            let mut e = Engine::new(EngineConfig {
+                ram_gb: 4.,
+                ctx: 131072,
+                kv_ram_active: active,
+                mtp,
+                cuda_graphs: true,
+                profile_path: Some(dir.0.join("unused.bin")),
+                ..Default::default()
+            })?;
+            e.suppress_profile_save();
+            let mut results = Vec::new();
+            for fast in [false, true] {
+                e.config.imma_prefill = fast;
+                for (len, graphs) in [(127, false), (2048, true), (ids.len(), true)] {
+                    e.graphs.enabled = graphs;
+                    for temperature in [0., 0.8] {
+                        let opts = GenOptions {
+                            max_tokens: 7,
+                            temperature,
+                            seed: 42,
+                            ..Default::default()
+                        };
+                        let result = fresh(&mut e, &ids[..len], &opts)?;
+                        assert_eq!(result.0.used_mtp, mtp);
+                        assert!(!result.0.tokens.is_empty());
+                        results.push(result);
+                    }
+                }
+                // Stable prefix math deliberately bypasses block graphs.
+                // Fast generation must have captured more than MTP tails.
+                if fast {
+                    assert!(e.graphs.count() > 6);
+                }
+                let opts = GenOptions { max_tokens: 5, seed: 17, ..Default::default() };
+                let mut follow = ids.clone();
+                follow.extend([3456, 6789, 9234]);
+                let live = generate(&mut e, &follow, &opts)?;
+                assert_eq!(live.0.cache_tier, Some(PrefixTier::Live));
+                assert_eq!(live.0.cached_tokens, ids.len());
+                results.push(live);
+                generate(&mut e, &[42, 73, 98], &opts)?;
+                let swap = generate(&mut e, &follow, &opts)?;
+                assert_eq!(swap.0.cache_tier, Some(PrefixTier::Host));
+                assert_eq!(swap.0.cached_tokens, follow.len() - 1);
+                results.push(swap);
+            }
+            // Reopen the disk index with no live or parked state. Both
+            // placements read the same checkpoint written by the first run.
+            e.config.prefix_cache_dir = Some(dir.0.join(format!("disk-{mtp}")));
+            let header = e.store.header().encode();
+            let opts = GenOptions { max_tokens: 6, seed: 42, temperature: 0.8, ..Default::default() };
+            if !active {
+                e.prefix = PrefixCache::new(&e.config, &header)?;
+                generate(&mut e, &ids, &opts)?;
+            }
+            e.prefill_tokens(&[62, 49, 70])?;
+            e.prefix = PrefixCache::new(&e.config, &header)?;
+            let disk = generate(&mut e, &ids, &opts)?;
+            assert_eq!(disk.0.cache_tier, Some(PrefixTier::Disk));
+            assert_eq!(disk.0.cached_tokens, ids.len() - 1);
+            results.push(disk);
+            assert_eq!(e.cache_stats.nvme_resubmits, 0);
+            Ok(results)
+        };
+        let device = run(false)?;
+        let host = run(true)?;
+        assert_eq!(device.len(), host.len());
+        for (a, b) in device.iter().zip(&host) {
+            same(a, b);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn active_kv_disk_packed_bytes_bidirectional() -> EResult<()> {
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TestDir::new("packed");
+    let gpu = Gpu::new()?;
+    let ctx = 2051;
+    let source = StateManager::new(&gpu, ctx, true)?;
+    let host = StateManager::allocate(&gpu, ctx, true, true, None)?;
+    let cfg = EngineConfig { ctx, mtp: true, prefix_cache_dir: Some(dir.0.clone()), ..Default::default() };
+    let key = Key::new(&[13; 32], &cfg, true);
+    assert!(key == Key::new(&[13; 32], &EngineConfig { kv_ram_active: true, ..cfg }, true));
+    let mut stage = PinnedBuf::alloc(32768)?;
+    let raw: Vec<_> = (0..source.kv_len_bytes()).map(|i| ((i*71 + i/79)%251) as u8).collect();
+    source.raw_kv().copy_from_host(&raw)?;
+    let saved = KvPrefix::capture(&gpu, &source, key, ctx, &mut stage)?;
+    // Use a smaller frontier than the packed image, including the MTP shift.
+    let f = ctx-2;
+    saved.restore(&gpu, &host, key, f, &mut stage)?;
+    let packed = KvPrefix::capture(&gpu, &host, key, f, &mut stage)?;
+    let reference = KvPrefix::capture(&gpu, &source, key, f, &mut stage)?;
+    assert!(packed.data == reference.data);
+    let image = StateImage {
+        frontier: f,
+        recurrent: vec![7; state::state_bytes()],
+        last_h_final: Some(vec![41; HIDDEN_BYTES]),
+    };
+    let ids = vec![345; f];
+    disk::Disk::open(&dir.0, 1., ctx)?.save(key, &ids, &image, &packed)?;
+    let mut disk = disk::Disk::open(&dir.0, 1., ctx)?;
+    let mut next = ids.clone();
+    next.push(101);
+    let (name, _) = disk.candidates(key, &next, 0).pop().unwrap();
+    let restored = disk.load(name, key, &ids).unwrap();
+    for dst in [&source, &host] {
+        dst.raw_kv().copy_from_host(&vec![0; dst.kv_len_bytes()])?;
+        restored.kv.restore(&gpu, dst, key, f, &mut stage)?;
+        let got = KvPrefix::capture(&gpu, dst, key, f, &mut stage)?;
+        assert!(got.data == reference.data);
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_and_live_continuations_bit_exact() -> EResult<()> {
     let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TestDir::new("live");

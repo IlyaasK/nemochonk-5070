@@ -1030,7 +1030,7 @@ impl<'a> ForwardCtx<'a> {
         pos0: usize, batch_rows: usize, rows: usize,
     ) -> EResult<()> {
         let lay = self.scratch.layout;
-        let total_keys = pos0 + batch_rows;
+        let total_keys = pos0.checked_add(batch_rows).ok_or("DSA position overflow")?;
         if total_keys > self.states.ctx {
             return Err("context capacity exceeded in DSA append".into());
         }
@@ -1050,6 +1050,10 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.dsa_kv_append(
             self.p(lay.dsa_k), self.p(lay.dsa_v), cp.k_q, cp.k_s, cp.v_q, cp.v_s, pos0, batch_rows,
         )?;
+        let visible = match &self.states.stage {
+            Some(stage) => stage.prepare(self.gpu, cp, cache_idx, pos0, total_keys, rows)?,
+            None => Some(cp),
+        };
         self.gpu.dsa_indexer_k_append_128(
             self.p(lay.dsa_idx_wk), dsa.k_norm_w, dsa.k_norm_b, cp.idx, pos0, batch_rows,
         )?;
@@ -1059,6 +1063,12 @@ impl<'a> ForwardCtx<'a> {
 
         let x = x_attn + (skip * DIM * 2) as u64;
         let pos0 = pos0 + skip;
+        let attention_kv = |indices, n| match visible {
+            Some(ptrs) => Ok(ptrs),
+            None => self.states.stage.as_ref().unwrap().selected(
+                self.gpu, cp, cache_idx, indices, n, total_keys, rows <= crate::state::MAX_VERIFY,
+            ),
+        };
         if skip != 0 {
             self.int8_linear_batch(
                 dsa.wq.w, dsa.wq.scale, x, self.p(lay.dsa_q), rows, 4096, DIM, false, batch_rows,
@@ -1089,6 +1099,7 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 (0u64, total_keys)
             };
+            let cp = attention_kv(idx_ptr, 1)?;
             self.gpu.dsa_mqa_attn(
                 self.p(lay.dsa_q), cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx_ptr, n_attend,
                 self.p(lay.dsa_attn), self.p(lay.dsa_partials),
@@ -1096,39 +1107,42 @@ impl<'a> ForwardCtx<'a> {
         } else {
             use crate::scratch::DSA_BATCH;
             let batch = self.scratch.indexer_batch(batch_rows, total_keys);
-            let (scores_base, topk_base) = if batch > DSA_BATCH {
-                (self.p(lay.dense_h), self.p(lay.gdp_k))
-            } else {
-                (self.p(lay.dsa_scores_b), self.p(lay.dsa_topk_b))
-            };
+            let (scores_base, tile) = self.scratch.score_tile(batch, total_keys);
+            let topk_base = self.p(if batch > DSA_BATCH { lay.gdp_k } else { lay.dsa_topk_b });
+            let mut bulk = self.scratch.mqa_batch();
+            if visible.is_none() {
+                bulk = bulk.min(crate::state::STAGE_ROWS);
+            }
             let mut q_off = 0usize;
             while q_off < rows {
                 let qn = (rows - q_off).min(batch);
                 let base = pos0 + q_off;
                 let stride = base + qn;
-                let q_idx_ptr = self.p(lay.dsa_qidx) + (q_off * 512 * 2) as u64;
-                let w_h_ptr = self.p(lay.dsa_idx_wp) + (q_off * 4 * 2) as u64;
                 if stride > 2048 {
-                    if self.math == PrefillMath::Fast && qn > 32 {
-                        self.gpu.indexer_qmma(
-                            q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride,
-                            scores_base, self.p(lay.x_aux),
-                        )?;
-                    } else {
-                        // Match the original final tile's score reduction tree.
-                        let tile_rows = if self.math == PrefillMath::Stable { batch.max(33) }
-                            else if skip == 0 { qn } else { skip % batch + 1 };
-                        self.gpu.dsa_indexer_score_tile(
-                            q_idx_ptr, w_h_ptr, cp.idx, total_keys, base, qn, stride, scores_base, tile_rows,
+                    for j in (0..qn).step_by(tile) {
+                        let count = (qn - j).min(tile);
+                        let q_idx_ptr = self.p(lay.dsa_qidx) + ((q_off + j) * 512 * 2) as u64;
+                        let w_h_ptr = self.p(lay.dsa_idx_wp) + ((q_off + j) * 4 * 2) as u64;
+                        if self.math == PrefillMath::Fast && qn > 32 {
+                            self.gpu.indexer_qmma(
+                                q_idx_ptr, w_h_ptr, cp.idx, total_keys, base + j, count, stride,
+                                scores_base, self.p(lay.x_aux),
+                            )?;
+                        } else {
+                            // Match the original final tile's score reduction tree.
+                            let tile_rows = if self.math == PrefillMath::Stable { batch.max(33) }
+                                else if skip == 0 { qn } else { skip % batch + 1 };
+                            self.gpu.dsa_indexer_score_tile(
+                                q_idx_ptr, w_h_ptr, cp.idx, total_keys, base + j, count, stride, scores_base, tile_rows,
+                            )?;
+                        }
+                        self.gpu.dsa_indexer_topk2048_batched(
+                            scores_base, stride, base + j, count, 2048, topk_base + (j * 2048 * 4) as u64,
                         )?;
                     }
-                    self.gpu.dsa_indexer_topk2048_batched(
-                        scores_base, stride, base, qn, 2048, topk_base,
-                    )?;
                 }
                 // Only combine whole waves: the last 1..4 rows may use a
                 // different softmax tree. Index lists live outside scores.
-                let bulk = self.scratch.mqa_batch();
                 let mut i = 0;
                 while i < qn {
                     let full = (qn - i).min(bulk) / DSA_BATCH * DSA_BATCH;
@@ -1140,6 +1154,7 @@ impl<'a> ForwardCtx<'a> {
                         topk_base + (i * 2048 * 4) as u64
                     } else { 0 };
                     let partials = self.p(if n > DSA_BATCH { lay.dense_h } else { lay.dsa_partials_b });
+                    let cp = attention_kv(idx, n)?;
                     if n >= DSA_BATCH && base + i >= 2048 {
                         self.gpu.dsa_mqa_top2048(
                             q, cp.k_q, cp.k_s, cp.v_q, cp.v_s, idx, n, out, partials,
