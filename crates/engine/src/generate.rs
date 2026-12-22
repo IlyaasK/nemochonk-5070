@@ -115,6 +115,7 @@ macro_rules! forward_ctx {
             short_verify: $sv,
             tree: $tree,
             imma_cache: Cell::new(None),
+            decode_graphs: &mut $self.decode_graphs,
         }
     };
 }

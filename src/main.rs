@@ -562,7 +562,7 @@ fn logit_agreement(reference: &[f32], candidate: &[f32]) -> Result<Agreement, &'
 }
 
 fn cmd_engine_verify(args: &[String], compare: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut c = parse_options(args, Common { imma_prefill: compare, ..Common::default() })?;
+    let mut c = parse_common(args)?;
     c.no_prefix_cache |= compare;
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;

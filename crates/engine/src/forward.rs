@@ -404,6 +404,53 @@ impl PrefillMath {
     }
 }
 
+/// Cached CUDA graphs for static decode segments (`rows in 1..=DECODE_ROWS`),
+/// keyed by `(segment_id, rows, flag_a, short_verify)`.
+///
+/// Set `NEMOCHONK_NO_GRAPHS=1` to bypass graph capture/replay for A/B checks.
+pub struct DecodeGraphs {
+    enabled: bool,
+    cache: std::collections::HashMap<(u8, u8, bool, bool), cuda::GraphExec>,
+}
+
+/// Maximum cached decode graphs (32 GDP blocks × ~5 hot shapes + MTP tail).
+/// Bounds CUDA driver graph metadata to ~35 MiB even across long server runs.
+const DECODE_GRAPH_CAP: usize = 192;
+
+impl DecodeGraphs {
+    pub fn new() -> Self {
+        let disabled = std::env::var("NEMOCHONK_NO_GRAPHS")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty());
+        Self {
+            enabled: !disabled,
+            cache: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn get(&self, key: &(u8, u8, bool, bool)) -> Option<&cuda::GraphExec> {
+        self.cache.get(key)
+    }
+
+    pub fn can_insert(&self) -> bool {
+        self.cache.len() < DECODE_GRAPH_CAP
+    }
+
+    pub fn insert(&mut self, key: (u8, u8, bool, bool), exec: cuda::GraphExec) {
+        self.cache.insert(key, exec);
+    }
+}
+
+impl Default for DecodeGraphs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct ForwardCtx<'a> {
     pub gpu: &'a Gpu,
     pub weights: &'a ModelWeights,
@@ -438,6 +485,7 @@ pub struct ForwardCtx<'a> {
     pub(crate) short_verify: bool,
     pub(crate) tree: Option<TreeSpec>,
     pub(crate) imma_cache: Cell<Option<(u64, usize, usize, bool)>>,
+    pub(crate) decode_graphs: &'a mut DecodeGraphs,
 }
 
 fn mapped_dev(buf: &PinnedBuf) -> EResult<u64> {
@@ -460,6 +508,29 @@ impl<'a> ForwardCtx<'a> {
     #[inline]
     fn p(&self, off: u64) -> u64 {
         self.scratch.p(off)
+    }
+
+    fn run_or_capture_graph(
+        &mut self,
+        key: (u8, u8, bool, bool),
+        record: impl FnOnce(&Self) -> EResult<()>,
+    ) -> EResult<()> {
+        self.imma_cache.set(None);
+        if let Some(exec) = self.decode_graphs.get(&key) {
+            return Ok(exec.launch(&self.gpu.compute)?);
+        }
+        if !self.decode_graphs.can_insert() {
+            return record(self);
+        }
+        self.gpu.compute.begin_capture(cuda::CaptureMode::ThreadLocal)?;
+        let res = record(self);
+        let graph = self.gpu.compute.end_capture();
+        res?;
+        let exec = graph?.instantiate()?;
+        exec.upload(&self.gpu.compute)?;
+        exec.launch(&self.gpu.compute)?;
+        self.decode_graphs.insert(key, exec);
+        Ok(())
     }
 
     fn s8_group(&self, rows: usize) -> bool {
@@ -2811,6 +2882,13 @@ impl<'a> ForwardCtx<'a> {
             // same written buffer (GDP/DSA input tiles).
             self.imma_cache.set(None);
             let has_moe = matches!(block.ffn, FfnWeights::Moe(_));
+            let graph_gdp = self.decode_graphs.enabled()
+                && rows <= DECODE_ROWS
+                && !stable
+                && self.tree.is_none()
+                && self.capture.is_none()
+                && !self.prof.enabled
+                && matches!(block.mixer, MixerWeights::Gdp(_));
             let mut pending_opt: Option<PendingMoe> = None;
             let mut prefill_done = false;
             let mut moe_idx_opt: Option<usize> = None;
@@ -2859,7 +2937,7 @@ impl<'a> ForwardCtx<'a> {
                 if rows <= DECODE_ROWS {
                     self.down_event.record(&self.gpu.compute)?;
                 }
-            } else {
+            } else if !graph_gdp {
                 self.gpu.wide_read_f32(
                     self.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
                     self.p(lay.x_attn), rows, DIM, 1e-5,
@@ -2875,33 +2953,48 @@ impl<'a> ForwardCtx<'a> {
             } else {
                 None
             };
-            match &block.mixer {
-                MixerWeights::Gdp(g) => {
-                    self.forward_gdp(g, self.p(lay.x_attn), block.gdp_index.unwrap_or(0), pos0, rows, save_gdp_snapshots)?;
-                }
-                MixerWeights::Dsa(d) => {
-                    self.forward_dsa(d, self.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
-                }
-            }
-            self.gpu.attention_residual(
-                &block, self.p(lay.streams), self.p(lay.trunk_out), self.p(lay.x_ffn), rows,
-            )?;
-            match &block.ffn {
-                FfnWeights::None => {}
-                FfnWeights::Dense(df) => {
-                    let ffn = block.ffn_conn.unwrap();
-                    self.dense_ffn(df, rows)?;
-                    self.gpu.wide_write_f32(
-                        self.p(lay.streams), ffn.conn.write, ffn.conn.retention,
-                        self.p(lay.trunk_out), 0, self.p(lay.streams), rows, DIM, 0.1,
+            let run_trunk = |ctx: &Self| -> EResult<()> {
+                if !has_moe && graph_gdp {
+                    ctx.gpu.wide_read_f32(
+                        ctx.p(lay.streams), block.attention.conn.read, block.attention.norm_w,
+                        ctx.p(lay.x_attn), rows, DIM, 1e-5,
                     )?;
                 }
-                FfnWeights::Moe(moe) => {
-                    self.shared_ffn(
-                        moe, self.p(lay.x_ffn), self.p(lay.moe_shared_h),
-                        self.p(lay.moe_shared_out), rows,
-                    )?;
+                match &block.mixer {
+                    MixerWeights::Gdp(g) => {
+                        ctx.forward_gdp(g, ctx.p(lay.x_attn), block.gdp_index.unwrap_or(0), pos0, rows, save_gdp_snapshots)?;
+                    }
+                    MixerWeights::Dsa(d) => {
+                        ctx.forward_dsa(d, ctx.p(lay.x_attn), block.dsa_index.unwrap_or(0), pos0, rows)?;
+                    }
                 }
+                ctx.gpu.attention_residual(
+                    &block, ctx.p(lay.streams), ctx.p(lay.trunk_out), ctx.p(lay.x_ffn), rows,
+                )?;
+                match &block.ffn {
+                    FfnWeights::None => {}
+                    FfnWeights::Dense(df) => {
+                        let ffn = block.ffn_conn.unwrap();
+                        ctx.dense_ffn(df, rows)?;
+                        ctx.gpu.wide_write_f32(
+                            ctx.p(lay.streams), ffn.conn.write, ffn.conn.retention,
+                            ctx.p(lay.trunk_out), 0, ctx.p(lay.streams), rows, DIM, 0.1,
+                        )?;
+                    }
+                    FfnWeights::Moe(moe) => {
+                        ctx.shared_ffn(
+                            moe, ctx.p(lay.x_ffn), ctx.p(lay.moe_shared_h),
+                            ctx.p(lay.moe_shared_out), rows,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            if graph_gdp {
+                let key = (bi as u8, rows as u8, save_gdp_snapshots, self.short_verify);
+                self.run_or_capture_graph(key, run_trunk)?;
+            } else {
+                run_trunk(self)?;
             }
             if let Some(s) = d_start {
                 self.timers.end(Phase::DenseTrunk, s, &self.gpu.compute);
@@ -3058,64 +3151,80 @@ impl<'a> ForwardCtx<'a> {
         let batch = rows;
         let offset = ((batch - query_rows) * DIM * 2) as u64;
         let h0 = self.p(lay.mtp_h0) + offset;
-        let rows = query_rows;
-        self.gpu.rms_norm_bf16(
-            h0, mtp.shortcut_pre_norm, self.p(lay.x_sc), rows, DIM, 1e-5,
-        )?;
-        let moe = &mtp.moe;
-        self.gpu.bf16_linear_batch(
-            moe.gate.w, self.p(lay.x_sc), self.p(lay.router_logits), rows, 512, DIM, true, self.math.projection_batch(batch),
-        )?;
-        self.gpu.router_select_from_logits(
-            self.p(lay.router_logits), moe.router_biases, self.expert_masks,
-            self.p(lay.moe_ids), self.p(lay.moe_weights), 0, rows, -1, 3.16,
-        )?;
-        self.int8_linear_batch(
-            moe.down.w, moe.down.scale, self.p(lay.x_sc), self.p(lay.moe_z),
-            rows, LATENT, DIM, false, batch,
-        )?;
-        self.gpu.fwht_256_vec(self.p(lay.moe_z), self.p(lay.moe_z_rot), rows, LATENT)?;
-        self.gpu.vec_add_bf16(
-            h0, self.p(lay.trunk_out), self.p(lay.mtp_h1), rows * DIM,
-        )?;
-        self.gpu.rms_norm_bf16(
-            self.p(lay.mtp_h1), mtp.ffn_norm, self.p(lay.x_ffn), rows, DIM, 1e-5,
-        )?;
-        self.ffn_w1(moe.shared_w1, self.p(lay.x_ffn), self.p(lay.moe_shared_h), rows, batch)?;
-        self.int8_linear_batch(
-            moe.shared_w2.w, moe.shared_w2.scale, self.p(lay.moe_shared_h),
-            self.p(lay.moe_shared_out), rows, DIM, HIDDEN, false, batch,
-        )?;
-        self.gpu.mtp_experts(
-            self.p(lay.moe_z_rot), self.p(lay.moe_ids), self.p(lay.moe_weights),
-            self.weights.mtp_record_ptr(0)?, self.p(lay.moe_record_addrs),
-            self.p(lay.moe_h_rot), self.p(lay.moe_z_out), rows,
-            self.weights.mtp_layout.to_kernel(),
-        )?;
-        self.gpu.rms_norm_f32_to_bf16(
-            self.p(lay.moe_z_out), moe.routed_norm, self.p(lay.moe_z_norm), rows, LATENT, 1e-5,
-        )?;
-        self.int8_linear_batch(
-            moe.up.w, moe.up.scale, self.p(lay.moe_z_norm), self.p(lay.moe_routed_out),
-            rows, DIM, LATENT, false, batch,
-        )?;
-        self.gpu.vec_add3_bf16(
-            self.p(lay.mtp_h1), self.p(lay.moe_routed_out), self.p(lay.moe_shared_out),
-            self.p(lay.mtp_h2), rows * DIM,
-        )?;
-        self.gpu.rms_norm_bf16(
-            self.p(lay.mtp_h2), mtp.mtp_norm, self.p(lay.mtp_h_out) + offset, rows, DIM, 1e-5,
-        )?;
-        let h_last = self.p(lay.mtp_h_out) + ((batch - 1) * DIM * 2) as u64;
-        if let Some(short) = shortlist {
-            return self.gpu.indexed_head(
-                self.weights.output.w, self.weights.output.scale, h_last,
-                self.p(lay.logits), short.ids.len(), short.device_ids.ptr(),
-            );
+        let qrows = query_rows;
+        let mtp_rec_ptr = self.weights.mtp_record_ptr(0)?;
+        let mtp_kernel_layout = self.weights.mtp_layout.to_kernel();
+        let run_mtp_tail = |ctx: &Self| -> EResult<()> {
+            ctx.gpu.rms_norm_bf16(
+                h0, mtp.shortcut_pre_norm, ctx.p(lay.x_sc), qrows, DIM, 1e-5,
+            )?;
+            let moe = &mtp.moe;
+            ctx.gpu.bf16_linear_batch(
+                moe.gate.w, ctx.p(lay.x_sc), ctx.p(lay.router_logits), qrows, 512, DIM, true,
+                ctx.math.projection_batch(batch),
+            )?;
+            ctx.gpu.router_select_from_logits(
+                ctx.p(lay.router_logits), moe.router_biases, ctx.expert_masks,
+                ctx.p(lay.moe_ids), ctx.p(lay.moe_weights), 0, qrows, -1, 3.16,
+            )?;
+            ctx.int8_linear_batch(
+                moe.down.w, moe.down.scale, ctx.p(lay.x_sc), ctx.p(lay.moe_z),
+                qrows, LATENT, DIM, false, batch,
+            )?;
+            ctx.gpu.fwht_256_vec(ctx.p(lay.moe_z), ctx.p(lay.moe_z_rot), qrows, LATENT)?;
+            ctx.gpu.vec_add_bf16(
+                h0, ctx.p(lay.trunk_out), ctx.p(lay.mtp_h1), qrows * DIM,
+            )?;
+            ctx.gpu.rms_norm_bf16(
+                ctx.p(lay.mtp_h1), mtp.ffn_norm, ctx.p(lay.x_ffn), qrows, DIM, 1e-5,
+            )?;
+            ctx.ffn_w1(moe.shared_w1, ctx.p(lay.x_ffn), ctx.p(lay.moe_shared_h), qrows, batch)?;
+            ctx.int8_linear_batch(
+                moe.shared_w2.w, moe.shared_w2.scale, ctx.p(lay.moe_shared_h),
+                ctx.p(lay.moe_shared_out), qrows, DIM, HIDDEN, false, batch,
+            )?;
+            ctx.gpu.mtp_experts(
+                ctx.p(lay.moe_z_rot), ctx.p(lay.moe_ids), ctx.p(lay.moe_weights),
+                mtp_rec_ptr, ctx.p(lay.moe_record_addrs),
+                ctx.p(lay.moe_h_rot), ctx.p(lay.moe_z_out), qrows,
+                mtp_kernel_layout,
+            )?;
+            ctx.gpu.rms_norm_f32_to_bf16(
+                ctx.p(lay.moe_z_out), moe.routed_norm, ctx.p(lay.moe_z_norm), qrows, LATENT, 1e-5,
+            )?;
+            ctx.int8_linear_batch(
+                moe.up.w, moe.up.scale, ctx.p(lay.moe_z_norm), ctx.p(lay.moe_routed_out),
+                qrows, DIM, LATENT, false, batch,
+            )?;
+            ctx.gpu.vec_add3_bf16(
+                ctx.p(lay.mtp_h1), ctx.p(lay.moe_routed_out), ctx.p(lay.moe_shared_out),
+                ctx.p(lay.mtp_h2), qrows * DIM,
+            )?;
+            ctx.gpu.rms_norm_bf16(
+                ctx.p(lay.mtp_h2), mtp.mtp_norm, ctx.p(lay.mtp_h_out) + offset, qrows, DIM, 1e-5,
+            )?;
+            let h_last = ctx.p(lay.mtp_h_out) + ((batch - 1) * DIM * 2) as u64;
+            if let Some(short) = shortlist {
+                return ctx.gpu.indexed_head(
+                    ctx.weights.output.w, ctx.weights.output.scale, h_last,
+                    ctx.p(lay.logits), short.ids.len(), short.device_ids.ptr(),
+                );
+            }
+            ctx.gpu.int8_linear(
+                ctx.weights.output.w, ctx.weights.output.scale, h_last,
+                ctx.p(lay.logits), 1, VOCAB, DIM, true,
+            )
+        };
+        if self.decode_graphs.enabled()
+            && qrows == 1
+            && batch <= DECODE_ROWS
+            && self.math != PrefillMath::Stable
+            && !self.prof.enabled
+        {
+            let key = (0xFFu8, batch as u8, shortlist.is_some(), self.short_verify);
+            self.run_or_capture_graph(key, run_mtp_tail)
+        } else {
+            run_mtp_tail(self)
         }
-        self.gpu.int8_linear(
-            self.weights.output.w, self.weights.output.scale, h_last,
-            self.p(lay.logits), 1, VOCAB, DIM, true,
-        )
     }
 }

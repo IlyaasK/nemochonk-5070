@@ -81,6 +81,26 @@ fn gdp_delta_h3_wy_fast_state_drift() -> EResult<()> {
         let (sc, yc, drift) = (cosine(&s, &t), cosine(&y, &z), dist(&s, &t));
         assert!(sc > 0.9999 && yc > 0.9999 && drift < 0.01, "n={n}: {sc} {yc} {drift}");
     }
+    // Also exercise the extreme-decay fallback (`log_g[15] <= -60`, where
+    // `-log_g` would overflow FP32 if split into `exp(a) * exp(-b)`).
+    let steep_log = upload(&[f32_to_bf16_bits(1.5); 24])?;
+    let steep_bias = upload(&[f32_to_bf16_bits(3.0); 24])?;
+    let ref_steep = upload(&initial)?;
+    let cand_steep = upload(&initial)?;
+    let launch_steep = |s: &cuda::DeviceBuf, fast| -> EResult<_> {
+        let out = cuda::DeviceBuf::alloc(128 * 1536 * 2)?;
+        gpu.gdp_recurrent(
+            q.ptr(), k.ptr(), v.ptr(), gate.ptr(), decay.ptr(), beta.ptr(),
+            steep_log.ptr(), steep_bias.ptr(), norm.ptr(), s.ptr(), 0, out.ptr(),
+            128, false, fast,
+        )?;
+        Ok((floats(&download(&gpu, s)?), bfloats(&download(&gpu, &out)?)))
+    };
+    let (s, y) = launch_steep(&ref_steep, false)?;
+    let (t, z) = launch_steep(&cand_steep, true)?;
+    assert!(s.iter().chain(&y).chain(&t).chain(&z).all(|v| v.is_finite()));
+    let (sc, yc) = (cosine(&s, &t), cosine(&y, &z));
+    assert!(sc > 0.999 && yc > 0.999, "steep decay: {sc} {yc}");
     Ok(())
 }
 

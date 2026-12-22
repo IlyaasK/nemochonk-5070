@@ -334,6 +334,7 @@ pub struct Engine {
     pub(crate) capture_prefill_logits: bool,
     pub(crate) last_prefill_logits: Vec<f32>,
     pub(crate) prefix: prefix_cache::PrefixCache,
+    pub(crate) decode_graphs: forward::DecodeGraphs,
     // Must be dropped last (context owns module/stream lifetimes).
     pub gpu: Gpu,
 }
@@ -872,6 +873,7 @@ impl Engine {
             capture_prefill_logits: false,
             last_prefill_logits: Vec::new(),
             prefix,
+            decode_graphs: forward::DecodeGraphs::new(),
         };
         let kept_total: usize = kept_class_counts(&engine.store).iter().sum();
         let resident_total = engine.hot.slots_total()

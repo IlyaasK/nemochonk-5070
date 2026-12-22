@@ -654,7 +654,7 @@ struct WyFastTile {
         float rhs[16][64];
         unsigned u[16][28];
     };
-    float inv[64], log_g[32], gain[96], scale[64], tail[48];
+    float inv[64], log_g[32], gain[96], scale[64], tail[48], inv_exp[48];
 };
 
 __device__ __forceinline__ uint4 wy_l4(const void* ptr) {
@@ -756,10 +756,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void gdp_delta_h3_wy_fast_kernel
         __syncthreads();
         if (tid < 64) {
             int token = tid < 48 ? tid/3 : tid - 48;
-            t.scale[tid] = t.inv[tid] * __expf(t.log_g[(start & 16) + token]);
-            if (tid < 48)
+            float lg = t.log_g[(start & 16) + token];
+            t.scale[tid] = t.inv[tid] * __expf(lg);
+            if (tid < 48) {
                 t.tail[tid] = t.inv[tid]
-                    * __expf(t.log_g[(start & 16) + 15] - t.log_g[(start & 16) + token]);
+                    * __expf(t.log_g[(start & 16) + 15] - lg);
+                t.inv_exp[tid] = t.inv[tid] * __expf(-lg);
+            }
         }
         float4 acc[4] = {};
         #pragma unroll
@@ -774,10 +777,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void gdp_delta_h3_wy_fast_kernel
             wy_mma(acc[3], a4.x, a4.y, a4.z, a4.w, c4.z, c4.w);
         }
         __syncthreads(); // s -> rhs
+        bool fast_exp = t.log_g[(start & 16) + 15] > -60.f;
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             int x = row + i*8, token = x < 48 ? x/3 : x - 48;
             float mul = x < 48 ? -t.gain[(start & 16)*3 + x] : 1.f;
+            float mx_scale = mul * t.scale[x];
             #pragma unroll
             for (int n = 0; n < 4; ++n)
                 #pragma unroll
@@ -786,10 +791,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void gdp_delta_h3_wy_fast_kernel
                     float dot = i ? (j ? acc[n].w : acc[n].z) : (j ? acc[n].y : acc[n].x);
                     if (n < 3) {
                         bool causal = x < 48 ? y < x : y/3 <= token;
-                        t.coeff[y][x ^ ((y & 6) << 2)] = causal
-                            ? dot * (mul * t.inv[x]) * t.inv[y]
-                              * __expf(t.log_g[(start & 16) + token] - t.log_g[(start & 16) + y/3])
-                            : 0.f;
+                        float c = 0.f;
+                        if (causal) {
+                            if (fast_exp) {
+                                c = (dot * mx_scale) * t.inv_exp[y];
+                            } else {
+                                c = dot * (mul * t.inv[x]) * t.inv[y]
+                                    * __expf(t.log_g[(start & 16) + token] - t.log_g[(start & 16) + y/3]);
+                            }
+                        }
+                        t.coeff[y][x ^ ((y & 6) << 2)] = c;
                     } else {
                         float val = bf16_to_f32_dev(packed_v[i] >> (16*j));
                         t.rhs[y][x ^ ((y & 6) << 2)] = mul * (dot * t.scale[x] - val);
