@@ -303,3 +303,30 @@ up to **1,048,576 tokens** on a single 12 GB RTX 5070:
 | 262,144 | 720 | 297.0 | 31.344 | 328.344 | **688.656** | `217,468` tok: **`4,930 tok/s`** (`44.1 s`), `"64183"`, `1,518 / 10,454 MiB` free |
 | 524,288 | 1,440 | 594.0 | 32.344 | 626.344 | **1,407.656** | `328,768` tok: **`4,339 tok/s`** (`75.8 s`), **`50.16 tok/s`** dec, `"75316"`, `1,518 / 9,192 MiB` |
 | **1,048,576** | **2,880** | **1,188.0** | **34.344** | **1,222.344** | **2,845.656** | `542,968` tok: **`2,579 tok/s`** (`210.5 s`), **`49.30 tok/s`** dec, `"82647"`, **`1,516 / 7,882 MiB`** |
+
+## 10. Final post-Rounds-A28–A33 ceilings, 1M streaming indexer, hybrid GPU+CPU bandwidth, `M=8` tree parity & dynamic Top-K (`4e98434`, 2026-12-22)
+
+Six architectural moonshot rounds (**A28–A33**, `c2d1756` through `4e98434`, **235/235** workspace
+tests, **36/36 `bench_kernels`**, **22 cubins / 358 functions / `BAD_SPILLS=0`**, `memcheck` &
+`racecheck` clean) broke through the single-stream prefill, 1M `O(N^2)` indexer, single-channel
+PCIe H2D, linear `M=4` speculation, and low-RAM NVMe-tail decode walls on one RTX 5070 12 GB +
+Core Ultra 9 285:
+
+| Subsystem / path | Final `4e98434` achieved | Physical ceiling / bound | Notes |
+|---|---:|---:|---|
+| SM120 3-stage 2D TMA (`BK=64`, `SWIZZLE_64B`, 2 CTAs/SM) on `row_qkv`/`row_bf16`/`ffn_row_bf16` (A29) | **`243.4–258.6 TOPS`** IMMA (`+17–20%` vs A28 `203–214 TOPS`) | `287.62 TOPS` IMMA / `250 W` TDP | **`84.6–89.9%`** of peak SM120 INT8 Tensor Core ceiling |
+| `gdp_delta_h3_wy_fast_kernel` (`96×256`, 2 CTAs/SM, 128 regs) + 4-split FP8 `QMMA.16832` DSA MQA (A28) | **-30%/-38% GDP** (`155.6/163.3 µs`); **-29.4%/-27.7% MQA** (`361.5/388.1 µs` @ 86K) | `72.02 TF` BF16 / `144.00 TF` FP8 TC | `0` spills; fused BF16 `HostGroup` cuts PCIe bounce & RAM `-42.9%` (`103.8 → 59.3 GB/dir`) |
+| 64-tok `moe_w1_a8_s8_wide_kernel` + double-buffered `norm[16][66]` `moe_w2_s8_kernel` (A29) | **`+6.6–7.1%` W1** (`101.2 TOPS`); **`+13.7–28.9%` W2** (`128.9 TOPS`) | `287.62 TOPS` IMMA + AbsVQ LUT dequant | `reap_28k` hits **`8,718.9 tok/s`** (`3.30 s`, `nvme_wait = 0.02 ms`); `u75_87k` **`7,611–7,952 tok/s`** |
+| 5× exact fused streaming-threshold FP8 QMMA indexer (`>192K`) + 2-stream async host K/V staging (A30) | **`4,947 tok/s` @ 543K** (`+77.5%` vs A29 `2,787`); **`4,128 tok/s` @ 1,028,068 tok** | Eliminates `O(N^2)` score-matrix traffic (`72+ MB/chunk`) | Single-pass streaming top-2048 threshold + double-buffered staging hiding host PCIe fetch behind MQA |
+| Simultaneous hybrid GPU + 14-core Arrow Lake VEX-only CPU execution for RAM-hit MoE (A31) | **`50.8 GB/s` DDR5 CPU** + **`53.8 GB/s` PCIe Gen5 H2D** in parallel (`104+ GB/s` eff.) | `76.5 GB/s` DDR5 + `53.8 GB/s` PCIe Gen5 | Strictly VEX-encoded AVX2+FMA+F16C (0 EVEX/`SIGILL`); REAP-384 @ 15 GiB **`121.6 tok/s`** (`+20.8%`), @ 12 GiB **`98.3 tok/s`** (`+17.9%`), unpruned @ 15 GiB **`95.9 tok/s`** (`+7.3%`) |
+| Lossless `M=8` tree (`MTP + PLD` & top-2 MTP) + 8-col `narrow_mma` (`m16n8k16`) + `L2::evict_first` `lm_head` (A32) | **`+45.1%` `code_r75`** (`tpr 2.10→3.68`); **`+39.1%` `json_r10`**; **`max_diff = 0.000000`** | Free `n=8` Tensor Core columns (`M=5..8` matches `M=4` latency) | Logical-depth `nth_set_bit8` DSA remapping preserves bitwise split/lane parity; `ScratchLayout = 472,646,656 B` (`0.440 GiB`, `+8 MiB`, 0 extra snapshot VRAM via `s2_off` past 240 KiB `moe_z_slots`) |
+| Opt-in calibrated dynamic Top-K routing (`--dynamic-topk`, `--nvme-tail-threshold 0.25`, A33) | **`130.8 tok/s` JSON** (`+76.7%`, peak `148.5`), **`99.0 tok/s` `T=0.8` prose** (`+79.0%`) | Cuts NVMe reads **`-55% to -65%`** & unlocks A31 hybrid CPU on NVMe-free layers | Sharp quality phase transition: dropping Rank-0 (`min_rank=0`) breaks arithmetic (`19*24=476`), while protecting Rank-0 (`min_rank=1`, `k_min=4`, `max_drop=0.65`, ~83–85% mass kept) + free batch piggyback + exact mass renormalization passes all math/code/JSON/22K-needle gates |
+
+### Updated single-RTX-5070 `--kv-ram-active` long-context performance (post-Round A30, `--ram-gb 7.5`)
+
+| Configured context | Real prompt tokens | A27b (`5ae0346`) | A29 (`612bb0b`) | A30–A33 (`4e98434`) | Gain vs A29 | Decode / Min headroom |
+|---:|---:|---:|---:|---:|---:|---|
+| 262,144 | 217,468 | 4,930 tok/s | 4,598 tok/s | **`5,656 tok/s`** (`38.45 s`) | `+23.0%` | `36.95 tok/s` / `1.483 GiB VRAM`, `10.42 GiB RAM` |
+| 524,288 | 328,768 | 4,339 tok/s | 4,868 tok/s | **`5,492 tok/s`** (`59.86 s`) | `+12.8%` | **`56.38 tok/s`** / `1.485 GiB VRAM`, `10.22 GiB RAM` |
+| 1,048,576 | 542,968 | 2,579 tok/s | 2,787 tok/s | **`4,947 tok/s`** (`109.75 s`) | **`+77.5%`** | `42.47 tok/s` / `1.481 GiB VRAM`, `9.26 GiB RAM` |
+| **1,048,576** | **1,028,068** | — | — | **`4,128 tok/s`** (`249.04 s`) | **true 1M** | **`48.84 tok/s`** / **`1.481 GiB VRAM`, `9.12 GiB RAM`** |

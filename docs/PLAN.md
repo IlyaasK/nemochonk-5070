@@ -570,3 +570,39 @@ Invocation: `RAM_GB=7.5 NEEDS_HOST_RAM_GB=12.0 SERVE_FLAGS="--mtp --imma-prefill
 | Recipe | **520 B** (`<= 1,024 B`), `log: sha256:993429520d889434` | **520 B** (`<= 1,024 B`), `log: sha256:6f86acc0bde8f6bd` | **520 B** (`<= 1,024 B`), `log: sha256:2f7ffc80185335b0` |
 
 Note: Interim Round A27a (`5f88ea0`) also passed 2/2 Omarchy 6-Gate `SAFE` proofs (`20261221T121030Z` / `20261221T121332Z`: **69.6 / 59.4 tok/s** decode, **6,463 / 5,816 tok/s** prefill, `host_ram_gb_candidate 9.24 / 10.96 GiB`), motivating the clean `needs.host_ram_gb: 12.0` budget proved above on `5ae0346`.
+
+---
+
+## Milestone 11 — Rounds A28–A33 Six Moonshot Optimizations & Final 2/2 Omarchy 6-Gate Proof (`4e98434`, 2026-12-22)
+
+Host: RTX 5070 12,227 MiB (`sm_120a`), Intel Core Ultra 9 285 (24c Arrow Lake), 31.03 GiB DDR5, PM9F1 2 TB NVMe (`6.44 GB/s`), CUDA 13.5, Driver 620.85.02. Desktop safety floors (`free VRAM >= 1,024 MiB`, `MemAvailable >= 4,096 MiB`) held across every experiment and qualification run.
+
+### Complete `KEEP` commit progression (`c2d1756` → `4e98434`)
+
+Every commit passed `cuobjdump --dump-resource-usage` (**0 spills / `STACK:0 LOCAL:0`** across all **22 cubins / 358 functions**), `cargo test --release --workspace -- --test-threads=1` (ending at **235/235**), `bench_kernels` (**36/36 `ALL_KERNELS_PASSED`**), `compute-sanitizer` `memcheck`/`racecheck` (**0 errors / 0 hazards**), `verify-prefill` (fast KL/cosine PASS & exact `--no-imma-prefill` `cos=1.0000000000`), and interleaved `A -> B -> A` qualification.
+
+| Commit | Round | Key change | Verified measured delta | Verdict |
+|---|---|---|---|---|
+| `c2d1756` | A28 | Fast `96×256` WY GDP (`2 CTAs/SM`, `128` regs, `-30%/-38%`), 4-split FP8 `QMMA.16832` DSA MQA + `merge4` (`-29.4%/-27.7%` @ 86K), fused BF16 `HostGroup` (`-42.9%` PCIe bounce `103.8→59.3 GB/dir` & pinned RAM `1.31→0.75 GiB`) | `u75_87k` **`7,611–7,952 tok/s`** (`+10.7–24.3%`), `u10_28k` **`8,070 tok/s`** (`+23.4%`), `reap_28k` **`8,116–8,242 tok/s`** (`+10.9–15.0%`) | KEEP |
+| `612bb0b` | A29 | SM120 3-stage 2D TMA (`BK=64`, `SWIZZLE_64B`, `2 CTAs/SM`) on `row_qkv`/`row_bf16`/`ffn_row_bf16` (**`243.4–258.6 TOPS`**, `85–90%` of IMMA ceiling), 64-tok `moe_w1_a8_s8_wide_kernel` (`+6.6–7.1%` warm), double-buffered `norm[16][66]` `moe_w2_s8_kernel` (`+13.7–28.9%`, `128.9 TOPS`) | `reap_28k` **`8,718.9 tok/s`** (`3.30 s`, `dense 1,959→1,805 ms`, `moe 1,083→1,000 ms`, `nvme_wait = 0.02 ms`); `u75_87k` `moe 3,289→3,027 ms` (`-8.0%`) | KEEP |
+| `679ce10` | A30 | 5× exact fused streaming-threshold FP8 QMMA indexer (`>192K`) + 2-stream double-buffered async host K/V staging (`--kv-ram-active`) | `262K` **`5,656 tok/s`** (`+23.0%`), `524K` **`5,492 tok/s`** (`+12.8%`, `56.4 tok/s` dec), `543K` @ 1M ctx **`4,947 tok/s`** (**`+77.5%`**, `194.8→109.8 s`), **true 1M (`1,028,068` tok) `4,128 tok/s`** (`249.0 s`, `48.8 tok/s` dec, `1.481 GiB VRAM / 9.12 GiB RAM` free) | KEEP |
+| `a43345e` | A31 | Simultaneous hybrid GPU + 14-core Arrow Lake VEX-only AVX2+FMA+F16C CPU execution (`50.8 GB/s` DDR5 alongside `53.8 GB/s` PCIe Gen5 H2D) for transient RAM-hit MoE experts during decode; preemption-immune lock-free worker pool reserving 2 P-cores for CUDA/`io_uring`; null-pointer guard in `moe_w2_absvq8d16_routed_kernel` (`96` regs, `0` spills) | REAP-384 @ 15 GiB **`100.6 → 121.6 tok/s` (`+20.8%` quiet; `88.8 → 106.3 tok/s` `+19.7%` interleaved)**, REAP-384 @ 12 GiB **`83.4 → 98.3 tok/s` (`+17.9%`)**, REAP-384 @ 10 GiB **`+5.3–11.4%`** (up to `90.2 tok/s`), unpruned 95B @ 15 GiB **`89.3 → 95.9 tok/s` (`+7.3%`)**; NVMe-bound & prefill 100% bit-exact | KEEP |
+| `e8f5417` | A32 | Lossless `M=8` tree-structured & depth-7 speculative verification (`SpecTree`, adaptive 3-gram/4-gram + `pld_streak` horizon, unified 2-branch `PLD + MTP` tree, uncertain-root top-2 MTP branch, in-place `compact_winning_path`, `gpu_spec_verify_multi_kernel` `k=1..=7`, logical-depth `nth_set_bit8` DSA remapping achieving bitwise `max_diff = 0.000000` across all 40 blocks, 0 extra snapshot VRAM via `s2_off` past 240 KiB `moe_z_slots`), 8-column `m16n8k16` `narrow_mma` Tensor Core decode (`M=5..8`) + `L2::evict_first` streaming `lm_head` | `code_r75` **`+45.11%`** (`21.02 → 30.51 tok/s`, `tpr 2.10 → 3.68`, `-42.3%` rounds), `json_r10` **`+39.13%`** (`22.67 → 31.54 tok/s`, `dense -13.1%`, `moe -41.8%`, `pcie -23.7%`), `json_u75` **`+12.87%`** (`67.17 tok/s` quiet `+28.02%`, `exact_hash=True`), `u75_greedy` **`+11.60%`**, `reap_graphs` **`+10.34%`**, `rust_edit_r10` **`+4.86%`** | KEEP |
+| `4e98434` | A33 | Opt-in calibrated cache-aware dynamic Top-K routing (`--dynamic-topk`, `--nvme-tail-threshold 0.25`, default off = 100% bit-exact vs A32): Rank-0 protected (`min_rank=1`, `k_min=4`, `max_drop_mass=0.65`), free batch piggyback via 512-bit `[u64; 8]` bitset, exact mass-preserving weight renormalization for both GPU `DecodeRoutes` & Round A31 hybrid CPU tasks (automatically unlocking CPU offload on newly NVMe-free layers) | Unpruned 95B @ 7.5 GiB RAM: `json` **`130.81 tok/s` (`+76.7%`, peak `148.48`)**, `stoch` (`T=0.8`) **`99.01 tok/s` (`+79.0%`)**, `std` **`75.37 tok/s` (`+64.9%`, peak `109.35`)**, NVMe **`-55% to -65%`**, `nvme_wait` **`-80%`** (`2,740 → 551 ms`); passes all math, Python/Rust code, JSON, and 22K-needle (`"58213"`) quality gates | KEEP |
+
+### Final Official Omarchy Local AI 6-gate proof (`4e98434`, supersedes Milestone 10)
+
+Invocation: `RAM_GB=7.5 NEEDS_HOST_RAM_GB=12.0 SERVE_FLAGS="--mtp --imma-prefill" bash scripts/run-omarchy-gates.sh` (run twice consecutively on binary SHA-256 `0bc2cf028bb2727cbdaeee28c803a7d15e01c8acd1e2711b55cefe45e3f9f789`). Byte-identical `launch.json` and `launch_sha256` both passes: **`80ea30c17992f870aef530e177f7dbfe6e0d3aca353d22f7273d9329f5c426ba`** (host pin `nemochonk-nano-siphon-5090-128k@ecf7d102ab14`).
+
+| Metric | Pass 1 (`SAFE`, authoritative PR recipe) | Pass 2 (consecutive 4 s later) |
+|---|---:|---:|
+| Run dir | `scripts/omarchy-runs/20261222T013701Z` | `scripts/omarchy-runs/20261222T013906Z` |
+| Gates `load/chat/reasoning/tools/context/speed` | all **True** | all **True** |
+| Launch SHA-256 | `80ea30c17992f870aef530e177f7dbfe6e0d3aca353d22f7273d9329f5c426ba` | identical |
+| Speed gate (`lab.py`, 30 s tokenizer) | **65.7 tok/s** (1,972 / 30.0 s; whole **65.9 tok/s**, 6,262 / 95.0 s) | **40.2 tok/s** (1,205 / 30.0 s; whole **55.1 tok/s**, 6,918 / 125.6 s) |
+| Prefill (`context` gate, 87,244 tok) | **7,331 tok/s** (`11.9 s`, exact `"58213"` — **all-time Omarchy record**) | **6,816 tok/s** (`12.8 s`, exact `"58213"`) |
+| VRAM `min_free` | **1,581 MiB** (peak `10,246 MiB`, `+557 MiB` above floor) | **1,519 MiB** (peak `10,308 MiB`, `+495 MiB` above floor) |
+| `MemAvailable` min | **6,551 MiB** (`before=16,848`, drop `10.06 GiB`, `+2,455 MiB` above floor) | **5,631 MiB** (`before=15,690`, drop `9.82 GiB`, `+1,535 MiB` above floor) |
+| `host_ram_gb_candidate` | **10.06 GiB** (`needs.host_ram_gb=12.0`) | **9.82 GiB** (`needs.host_ram_gb=12.0`) |
+| `watchdog_killed` / `floor_verdict` | `no` / **SAFE** | `no` / `TIGHT` (baseline `15,690 MiB` from concurrent host builds; drop `9.82 GiB` < Pass 1) |
+| Recipe | **520 B** (`<= 1,024 B`), `log: sha256:87b191ed206c8996` | **520 B** (`<= 1,024 B`), `log: sha256:20da76e7853cef04` |
