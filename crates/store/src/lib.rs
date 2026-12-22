@@ -266,7 +266,7 @@ fn derive_layer_layout(header: &NchkHeader) -> Result<([usize; NUM_CLASSES], [us
         }
         kept_class[class] += kept;
     }
-    if record_sizes.iter().any(|&r| r == 0) {
+    if record_sizes.contains(&0) {
         return Err(StoreError::Invalid("missing slab class in header".into()));
     }
     Ok((record_sizes, kept_class))
@@ -423,7 +423,7 @@ impl ExpertStore {
             Some(s) => s,
             None => ram_slots_with_coverage(config.ram_budget_bytes, record_sizes, kept_class, hot),
         };
-        if ram_slots.iter().any(|&s| s == 0) {
+        if ram_slots.contains(&0) {
             return Err(StoreError::Invalid(format!(
                 "RAM budget {} is too small; need >= 1 slot per slab class (record sizes {:?})",
                 config.ram_budget_bytes, record_sizes
@@ -507,11 +507,8 @@ impl ExpertStore {
             ram_slots[1] as usize * record_sizes[1],
         ];
         let ram0 = cuda::PinnedBuf::alloc(arena_bytes[0])?;
-        let ram1 = match cuda::PinnedBuf::alloc(arena_bytes[1]) {
-            Ok(b) => b,
-            Err(e) => return Err(e.into()),
-        };
-        if ram0.as_ptr() as usize % 4096 != 0 || ram1.as_ptr() as usize % 4096 != 0 {
+        let ram1 = cuda::PinnedBuf::alloc(arena_bytes[1])?;
+        if !(ram0.as_ptr() as usize).is_multiple_of(4096) || !(ram1.as_ptr() as usize).is_multiple_of(4096) {
             return Err(StoreError::Invalid(
                 "PinnedBuf allocation is not 4K aligned".into(),
             ));
@@ -921,9 +918,8 @@ impl ExpertStore {
                 None => deferred.push_back((layer, expert)),
             }
         }
-        for class in 0..2 {
-            submitted += submit_pending(dma, ledger, class, &mut batch_ops[class],
-                |key| deferred.push_front(key))?;
+        for (class, ops) in batch_ops.iter_mut().enumerate() {
+            submitted += submit_pending(dma, ledger, class, ops, |key| deferred.push_front(key))?;
         }
         std::mem::swap(work, deferred);
         Ok((submitted, self.dma_queue.len()))
@@ -1055,12 +1051,11 @@ impl ExpertStore {
         let mut rep = MaintenanceReport::default();
         let plans = self.ledger.plan_promotions(64);
         let mut deferred: Vec<(usize, usize)> = Vec::new();
-        if !plans.is_empty() && self.dma.is_some() {
+        if let Some(dma) = self.dma.as_mut().filter(|_| !plans.is_empty()) {
             let ram_base_ptrs = [
                 self.ram_arenas[0].as_ptr() as usize,
                 self.ram_arenas[1].as_ptr() as usize,
             ];
-            let dma = self.dma.as_mut().unwrap();
             let ledger = &mut self.ledger;
             let batches = &mut self.batches;
             for p in plans {
@@ -1080,9 +1075,9 @@ impl ExpertStore {
                         submit_pending(dma, ledger, class, &mut batches[class], |key| deferred.push(key))?;
                 }
             }
-            for class in 0..2 {
+            for (class, batch) in batches.iter_mut().enumerate() {
                 rep.dma_submitted +=
-                    submit_pending(dma, ledger, class, &mut batches[class], |key| deferred.push(key))?;
+                    submit_pending(dma, ledger, class, batch, |key| deferred.push(key))?;
             }
             rep.promoted = rep.dma_submitted;
         }
@@ -1120,9 +1115,7 @@ pub(crate) mod test_support {
                 return Some(pb);
             }
         }
-        let model = PathBuf::from(
-            "/home/ilyaas/models/nemochonk-nano-siphon-5090-8d90b7b0/experts.nchk",
-        );
+        let model = nemochonk_model::test_checkpoint_dir().join("experts.nchk");
         if model.exists() {
             return Some(model);
         }
@@ -1679,8 +1672,8 @@ mod tests {
                 let n = file.drain_cqes(&mut uds, &mut ress).unwrap();
                 if n > 0 {
                     non_empty_calls += 1;
-                    for i in 0..n {
-                        assert_eq!(ress[i] as usize, rec);
+                    for &r in &ress[..n] {
+                        assert_eq!(r as usize, rec);
                     }
                     total += n;
                 } else {

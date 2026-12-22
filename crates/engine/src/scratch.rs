@@ -23,7 +23,7 @@ pub(crate) const INLINE_CHUNKS: usize = RESIDENT_CHUNKS * DIM / LATENT;
 pub(crate) const READOUT_CHUNKS: usize = RESIDENT_CHUNKS * 6;
 pub const PREFILL_GROUP_MAX: usize = 64;
 const _: () = assert!(DIM * 2 == LATENT * 8);
-const _: () = assert!(READOUT_CHUNKS % PROJECTION_CHUNKS == 0);
+const _: () = assert!(READOUT_CHUNKS.is_multiple_of(PROJECTION_CHUNKS));
 pub const PREFILL_STAGE_BUFFERS: usize = 2;
 /// One current wave plus two future reads, and space for the DMA banks.
 pub const PREFILL_READ_WAVES: usize = 3;
@@ -92,9 +92,7 @@ pub struct ScratchLayout {
     pub moe_shared_out: u64,   // [M,3072] bf16
     pub moe_ids: u64,          // [M,10] i32
     pub moe_weights: u64,      // [M,10] f32
-    pub moe_weights_dev: u64,  // [M,10] f32
-    pub moe_record_addrs: u64, // [M,10] u64
-    pub moe_h_addrs: u64,      // [M,10] u64
+    pub moe_record_addrs: u64, // [M,10] u64 (MTP record pointers)
     pub pf_tok_ids: u64,       // [M*10] i32 compact grouped routing
     pub pf_slot_ids: u64,      // [M*10] i32 routed slot (m*10+rank)
     pub pf_weights: u64,       // [M*10] f32 compact grouped weights
@@ -118,9 +116,6 @@ pub struct ScratchLayout {
     pub mtp_h2: u64,           // [M,3072] bf16
     pub mtp_h_out: u64,        // [M,3072] bf16
     pub mtp_h_in: u64,         // [3072] bf16
-    pub look_x: u64,           // [M,3072] bf16 (prefetch-ahead lookahead)
-    pub look_ids: u64,         // [M,10] i32
-    pub look_weights: u64,     // [M,10] f32
     pub logits: u64,           // [LOGIT_ROWS, 262144] f32
     pub probs: u64,            // [262144] f32
     pub mtp_draft_probs: u64,  // [3, 262144] f32 normalized draft distributions
@@ -216,9 +211,7 @@ impl ScratchLayout {
         let moe_shared_out = b.a(m * DIM * 2);
         let moe_ids = b.a(m * TOPK * 4);
         let moe_weights = b.a(m * TOPK * 4);
-        let moe_weights_dev = b.a(m * TOPK * 4);
         let moe_record_addrs = b.a(m * TOPK * 8);
-        let moe_h_addrs = b.a(m * TOPK * 8);
         let pf_tok_ids = b.a(m * TOPK * 4);
         let pf_slot_ids = b.a(m * TOPK * 4);
         let pf_weights = b.a(m * TOPK * 4);
@@ -247,11 +240,6 @@ impl ScratchLayout {
         let reap_saliency = b.a(28 * 512 * 4);
         let router_logits = b.a(m * 512 * 4);
         let mtp_h_in = b.a(DIM * 2);
-        // Lookahead consumes its input on compute before DSA can start.
-        // Both it and the packed indexer queries fit in the norm workspace.
-        let look_x = x_aux;
-        let look_ids = b.a(m * TOPK * 4);
-        let look_weights = b.a(m * TOPK * 4);
         let logits = b.a(LOGIT_ROWS * VOCAB * 4);
         let probs = b.a(VOCAB * 4);
         let mtp_draft_probs = b.a((LOGIT_ROWS - 1) * VOCAB * 4);
@@ -307,9 +295,7 @@ impl ScratchLayout {
             moe_shared_out,
             moe_ids,
             moe_weights,
-            moe_weights_dev,
             moe_record_addrs,
-            moe_h_addrs,
             pf_tok_ids,
             pf_slot_ids,
             pf_weights,
@@ -333,9 +319,6 @@ impl ScratchLayout {
             mtp_h2,
             mtp_h_out,
             mtp_h_in,
-            look_x,
-            look_ids,
-            look_weights,
             logits,
             probs,
             mtp_draft_probs,
@@ -433,7 +416,7 @@ impl Scratch {
     }
     #[inline]
     pub fn base(&self) -> u64 {
-        self.buf.ptr() as u64
+        self.buf.ptr()
     }
     #[inline]
     pub fn p(&self, off: u64) -> u64 {

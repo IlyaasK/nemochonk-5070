@@ -53,8 +53,8 @@ fn active_memory_plan_and_short_chunk_scores() -> EResult<()> {
         let plan = KvPlan::new(ctx, true, true);
         assert_eq!(plan.host, ctx * 9 * 320);
         assert!(plan.device - ctx * 9 * 132 < 35 << 20);
-        // +8 MiB vs A31 (464_258_048) for M=8 logits (+4 MiB) + draft probs (+4 MiB).
-        assert_eq!(ScratchLayout::new(512, ctx, 64).total, 472_646_656);
+        // Saved 100 KiB vs A33 (472_646_656) by removing dead lookahead/cpu-lane scratch.
+        assert_eq!(ScratchLayout::new(512, ctx, 64).total, 472_544_256);
         for m in [8, 16, 32, 128, 256, 512] {
             let s = Scratch::alloc(m, ctx, 1)?;
             for n in [131072, 131073, 262145, 524289, ctx]
@@ -417,7 +417,7 @@ fn tree_dsa_and_gdp_kernels_sanitizer_check() -> EResult<()> {
     let lay = scratch.layout;
     let rows = 6usize;
     // Tree: 0 -> 1 -> 2 -> 3 and 0 -> 4 -> 5
-    let parent_packed: u32 = 0xF | (0 << 4) | (1 << 8) | (2 << 12) | (0 << 16) | (4 << 20);
+    let parent_packed: u32 = (0xF | (1 << 8) | (2 << 12)) | (4 << 20);
     let mask_packed: u64 = 0x01
         | (0x03u64 << 8)
         | (0x07u64 << 16)
@@ -477,7 +477,7 @@ fn tree_dsa_and_gdp_kernels_sanitizer_check() -> EResult<()> {
     gpu.dsa_indexer_topk2048_batched(
         scratch.p(lay.dsa_scores_b), total_keys, pos0, rows, 2048, scratch.p(lay.dsa_topk_b),
     )?;
-    let nodes_packed: u32 = 0 | (4 << 4) | (5 << 8);
+    let nodes_packed: u32 = (4 << 4) | (5 << 8);
     gpu.dsa_kv_compact_tree(cp, pos0, 3, nodes_packed)?;
     gpu.compute.synchronize()?;
     Ok(())

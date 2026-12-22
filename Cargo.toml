@@ -22,6 +22,10 @@ memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+too_many_arguments = "allow"
+
 [package]
 name = "nemochonk"
 version.workspace = true
@@ -30,13 +34,16 @@ license.workspace = true
 repository.workspace = true
 description = "NemoChonk-Nano local inference runtime for RTX 5070 (sm_120a)"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "nemochonk"
 path = "src/main.rs"
 
 [dependencies]
- nemochonk-cuda = { path = "crates/cuda" }
- nemochonk-model = { path = "crates/model" }
- nemochonk-kernels = { path = "crates/kernels" }
- nemochonk-engine = { path = "crates/engine" }
+nemochonk-cuda = { path = "crates/cuda" }
+nemochonk-model = { path = "crates/model" }
+nemochonk-kernels = { path = "crates/kernels" }
+nemochonk-engine = { path = "crates/engine" }
 nemochonk-server = { path = "crates/server" }

@@ -401,8 +401,8 @@ impl Config {
             // MXFP4 W1 layers and map to raw keys layers.23 and layers.25.
             let expect_mxfp4 = block.index == 13 || block.index == 14;
             if expect_mxfp4 {
-                if !(block.index == 13 && raw_layer == 23)
-                    && !(block.index == 14 && raw_layer == 25)
+                if !(block.index == 13 && raw_layer == 23
+                    || block.index == 14 && raw_layer == 25)
                 {
                     return Err(ModelError::Invalid(format!(
                         "MXFP4 block {} has unexpected raw layer {raw_layer}",
@@ -560,9 +560,7 @@ mod tests {
     use super::*;
 
     fn checkpoint_dir() -> std::path::PathBuf {
-        std::env::var("NEMOCHONK_MODEL_DIR")
-            .unwrap_or_else(|_| crate::DEFAULT_CHECKPOINT_DIR.to_string())
-            .into()
+        crate::test_checkpoint_dir()
     }
 
     #[test]
@@ -575,7 +573,8 @@ mod tests {
         let cfg = Config::load(&dir).expect("load config");
         assert_eq!(cfg.blocks.len(), 40);
 
-        let expected: [(u32, &str, u32, Option<u32>, MixerKind, FfnKind); 40] = [
+        type ExpectedBlock = (u32, &'static str, u32, Option<u32>, MixerKind, FfnKind);
+        let expected: [ExpectedBlock; 40] = [
             (0, "M-", 0, Some(1), MixerKind::Gdp, FfnKind::Dense),
             (1, "M-", 2, Some(3), MixerKind::Gdp, FfnKind::Dense),
             (2, "M", 4, None, MixerKind::Gdp, FfnKind::None),

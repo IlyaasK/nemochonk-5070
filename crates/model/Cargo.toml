@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "NemoChonk-Nano config, AbsVQ codebooks, CPU references, safetensors reader, nchk packer"
 
+[lints]
+workspace = true
+
 [dependencies]
 memmap2.workspace = true
 serde.workspace = true

@@ -27,7 +27,7 @@ const fn b64_val(c: u8) -> u32 {
 
 const fn decode_b64<const N: usize>(src: &str) -> [u8; N] {
     let bytes = src.as_bytes();
-    assert!(bytes.len() % 4 == 0);
+    assert!(bytes.len().is_multiple_of(4));
     let mut out = [0u8; N];
     let mut i = 0usize;
     let mut o = 0usize;
@@ -41,18 +41,16 @@ const fn decode_b64<const N: usize>(src: &str) -> [u8; N] {
             out[o] = (v >> 16) as u8;
             o += 1;
         }
-        if b2 != b'=' {
-            if o < N {
+        if b2 != b'='
+            && o < N {
                 out[o] = (v >> 8) as u8;
                 o += 1;
             }
-        }
-        if b3 != b'=' {
-            if o < N {
+        if b3 != b'='
+            && o < N {
                 out[o] = v as u8;
                 o += 1;
             }
-        }
         i += 4;
     }
     assert!(o == N);
@@ -279,7 +277,7 @@ pub fn clamped_relu2(x: f32) -> f32 {
 
 /// In-place `H_256 = (1/16) * H_2^{⊗8}` on every contiguous 256-element chunk.
 pub fn fwht_256_inplace(v: &mut [f32]) {
-    assert!(!v.is_empty() && v.len() % 256 == 0);
+    assert!(!v.is_empty() && v.len().is_multiple_of(256));
     for chunk in v.chunks_exact_mut(256) {
         let mut stride = 1usize;
         while stride < 256 {
@@ -332,7 +330,7 @@ fn validate_absvq(
     out_len: usize,
     chunk_bytes: usize,
 ) -> Result<usize> {
-    if out_len == 0 || out_len % 256 != 0 {
+    if out_len == 0 || !out_len.is_multiple_of(256) {
         return Err(ModelError::Invalid(format!(
             "{name}: out length {out_len} must be a positive multiple of 256"
         )));
@@ -351,7 +349,7 @@ fn validate_absvq(
         )));
     }
     let group = 1usize << group_shift;
-    if out_len % group != 0 {
+    if !out_len.is_multiple_of(group) {
         return Err(ModelError::Invalid(format!(
             "{name}: out length {out_len} not divisible by group {group}"
         )));
@@ -484,7 +482,7 @@ pub fn dequant_mxfp4(payload: &[u8], scales: &[u8], out: &mut [f32]) -> Result<(
             payload.len() * 2
         )));
     }
-    if out.len() % 32 != 0 {
+    if !out.len().is_multiple_of(32) {
         return Err(ModelError::Invalid(format!(
             "mxfp4: out length {} not a multiple of 32",
             out.len()

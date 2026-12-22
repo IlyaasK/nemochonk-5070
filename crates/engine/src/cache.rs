@@ -65,6 +65,8 @@ enum Promotion {
     Ram(usize),
 }
 
+type LfuVictimSearch = (Option<(usize, u16)>, Option<u16>);
+
 // The plan is consumed one layer at a time. Only cold starts accumulate
 // counts across groups. A warm, single-chunk prompt uses its route counts.
 struct PrefillPlan {
@@ -125,7 +127,7 @@ impl HotCache {
         let [c0, c1] = Self::capacity(budget_bytes, requested_chunk, mtp)?;
         let buf0 = DeviceBuf::alloc(c0 * RECORD_SIZE_ABSVQ)?;
         let buf1 = DeviceBuf::alloc(c1 * RECORD_SIZE_MXFP4)?;
-        let bases = [buf0.ptr() as u64, buf1.ptr() as u64];
+        let bases = [buf0.ptr(), buf1.ptr()];
         let slots = [c0, c1];
         let mut cache = HotCache::from_parts(
             Some([buf0, buf1]),
@@ -133,10 +135,7 @@ impl HotCache {
             slots,
             *layer_classes,
         );
-        cache.free = [Vec::new(), Vec::new()];
-        for class in 0..2 {
-            cache.free[class] = (0..slots[class]).rev().collect();
-        }
+        cache.free = slots.map(|n| (0..n).rev().collect());
         Ok(cache)
     }
 
@@ -195,9 +194,7 @@ impl HotCache {
             slots[0] as u64 * RECORD_SIZE_ABSVQ as u64,
         ];
         let mut cache = HotCache::from_parts(None, bases, slots, *layer_classes);
-        for class in 0..2 {
-            cache.free[class] = (0..slots[class]).rev().collect();
-        }
+        cache.free = slots.map(|n| (0..n).rev().collect());
         cache
     }
 
@@ -413,10 +410,8 @@ impl HotCache {
         for s in &mut self.lfu {
             *s >>= 1;
         }
-        for m in &mut self.class_min {
-            if let Some(v) = m {
-                *v >>= 1;
-            }
+        for v in self.class_min.iter_mut().flatten() {
+            *v >>= 1;
         }
     }
 
@@ -429,7 +424,7 @@ impl HotCache {
     /// break by oldest access tick (LRU), then lowest slot index. Also returns
     /// the lowest score across all non-protected residents (including active
     /// ones) as a safe lower bound for `class_min`.
-    fn choose_lfu_victim(&self, class: usize) -> Option<(Option<(usize, u16)>, Option<u16>)> {
+    fn choose_lfu_victim(&self, class: usize) -> Option<LfuVictimSearch> {
         let mut best: Option<(u16, u64, usize)> = None;
         let mut overall_min: Option<u16> = None;
         for slot in 0..self.slots[class] {
@@ -748,7 +743,7 @@ mod tests {
     fn short_prompt_exchanges_scan_roles_by_demand_without_moving_records() -> EResult<()> {
         let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gpu = Gpu::new()?;
-        let path = std::path::Path::new(nemochonk_model::DEFAULT_CHECKPOINT_DIR).join("experts.nchk");
+        let path = nemochonk_model::test_checkpoint_dir().join("experts.nchk");
         let mut store = ExpertStore::open(
             nemochonk_store::StoreConfig::new(path)
                 .with_slots([6, 1], [0, 0]).with_budgets(16 << 20, 0),

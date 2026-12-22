@@ -270,7 +270,7 @@ impl StateManager {
 
         let st_total = state_bytes();
         let state_buf = DeviceBuf::alloc(st_total)?;
-        let st_base = state_buf.ptr() as u64;
+        let st_base = state_buf.ptr();
         let mut gdp_offs = Vec::with_capacity(GDP_LAYERS);
         for l in 0..GDP_LAYERS {
             gdp_offs.push(GdpPtrs::at(st_base + (l * GDP_LAYER_BYTES) as u64));

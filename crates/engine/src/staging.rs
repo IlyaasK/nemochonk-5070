@@ -308,18 +308,18 @@ impl MetaSlot {
         let ib = offs.len() * 4;
         let lb = lens.len() * 4;
         gpu.h2d(
-            self.rec_dev.ptr() as u64,
+            self.rec_dev.ptr(),
             &self.rec_host.as_slice()[..rb],
             stream,
         )?;
         if ib > 0 {
             gpu.h2d(
-                self.off_dev.ptr() as u64,
+                self.off_dev.ptr(),
                 &self.off_host.as_slice()[..ib],
                 stream,
             )?;
             gpu.h2d(
-                self.len_dev.ptr() as u64,
+                self.len_dev.ptr(),
                 &self.len_host.as_slice()[..lb],
                 stream,
             )?;
@@ -331,9 +331,9 @@ impl MetaSlot {
 
     pub fn batch(&self, slot_ids: u64, num_groups: usize) -> MoeBatch {
         MoeBatch {
-            rec_ptrs: self.rec_dev.ptr() as u64,
-            group_offs: self.off_dev.ptr() as u64,
-            group_lens: self.len_dev.ptr() as u64,
+            rec_ptrs: self.rec_dev.ptr(),
+            group_offs: self.off_dev.ptr(),
+            group_lens: self.len_dev.ptr(),
             slot_ids,
             num_groups,
         }
@@ -409,10 +409,7 @@ pub struct UploadStaging {
     pub pf_slot_ids: UploadSlot<i32>,
     pub pf_weights: UploadSlot<f32>,
     pub pf_expert_ids: UploadSlot<i32>,
-    pub moe_weights_dev: UploadRing<f32>,
     pub moe_cpu_out: UploadRing<f32>,
-    pub moe_record_addrs: UploadRing<u64>,
-    pub moe_h_addrs: UploadRing<u64>,
 }
 
 impl UploadStaging {
@@ -422,10 +419,7 @@ impl UploadStaging {
             pf_slot_ids: UploadSlot::new(base + lay.pf_slot_ids, max_entries)?,
             pf_weights: UploadSlot::new(base + lay.pf_weights, max_entries)?,
             pf_expert_ids: UploadSlot::new(base + lay.pf_expert_ids, max_entries)?,
-            moe_weights_dev: UploadRing::new(base + lay.moe_weights_dev, max_entries)?,
             moe_cpu_out: UploadRing::new(base + lay.moe_cpu_out, max_entries.max(DECODE_ROWS * LATENT))?,
-            moe_record_addrs: UploadRing::new(base + lay.moe_record_addrs, max_entries)?,
-            moe_h_addrs: UploadRing::new(base + lay.moe_h_addrs, max_entries)?,
         })
     }
 }

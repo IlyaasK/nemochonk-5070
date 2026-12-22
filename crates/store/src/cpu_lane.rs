@@ -13,7 +13,6 @@ use nemochonk_model::codebooks::{
 };
 use nemochonk_model::config::ExpertFormat;
 use nemochonk_model::pack::{LayerMeta, W1_K, W1_ROWS, W2_K, W2_ROWS};
-use rayon::prelude::*;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread;
@@ -159,9 +158,9 @@ static ABSVQ8D_F32: LazyLock<Aligned8D> = LazyLock::new(|| {
 
 static SIGN_XOR_U32: LazyLock<AlignedSign> = LazyLock::new(|| {
     let mut t = [[0u32; 8]; 256];
-    for s in 0..256usize {
-        for j in 0..8 {
-            t[s][j] = if (s >> j) & 1 != 0 { 0x8000_0000 } else { 0 };
+    for (s, row) in t.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = if (s >> j) & 1 != 0 { 0x8000_0000 } else { 0 };
         }
     }
     AlignedSign(t)
@@ -772,33 +771,19 @@ pub fn expert_forward(
         None
     };
     let x1: &[f32] = rotated_z.as_deref().unwrap_or(z);
-    let x1_ptr = x1.as_ptr() as usize;
-    let h_base = scratch_h.as_mut_ptr() as usize;
-    const W1_TILE: usize = 128;
-    let n_w1_tiles = W1_ROWS as usize / W1_TILE;
-    (0..n_w1_tiles).into_par_iter().for_each(|ti| {
-        let r0 = ti * W1_TILE;
-        let xs = [x1_ptr as *const f32];
-        let hp = [h_base as *mut f32];
-        run_w1_chunk(layout, &rec, &xs, &hp, r0, r0 + W1_TILE, avx2);
-    });
+    let xs = [x1.as_ptr()];
+    let hp = [scratch_h.as_mut_ptr()];
+    run_w1_chunk(layout, &rec, &xs, &hp, 0, W1_ROWS as usize, avx2);
 
     fwht_256_inplace(&mut scratch_h[..W1_ROWS as usize]);
-    let hx2_ptr = scratch_h.as_ptr() as usize;
-    let y_base = out.as_mut_ptr() as usize;
-    const W2_TILE: usize = 32;
-    let n_w2_tiles = W2_ROWS as usize / W2_TILE;
-    (0..n_w2_tiles).into_par_iter().for_each(|ti| {
-        let r0 = ti * W2_TILE;
-        let xs = [hx2_ptr as *const f32];
-        let yp = [y_base as *mut f32];
-        run_w2_chunk(layout, &rec, &xs, &yp, r0, r0 + W2_TILE, avx2);
-    });
+    let hx2 = [scratch_h.as_ptr()];
+    let yp = [out.as_mut_ptr()];
+    run_w2_chunk(layout, &rec, &hx2, &yp, 0, W2_ROWS as usize, avx2);
     Ok(())
 }
 
-/// Multi-expert forward with weighted combination (parallel across experts and
-/// coarse row tiles via rayon): `out = sum_i weights[i] * expert_i(z)`.
+/// Multi-expert forward with weighted combination on the persistent CPU pool:
+/// `out = sum_i weights[i] * expert_i(z)`.
 pub fn expert_batch_forward(
     layout: &ExpertLayout,
     records: &[&[u8]],
@@ -982,8 +967,8 @@ impl PoolShared {
                 job.avx2,
             );
             // Fused in-L1 FWHT_256: W1_TILE == 256 is one exact Hadamard block!
-            for j in 0..task.count {
-                let blk = unsafe { std::slice::from_raw_parts_mut(hp[j].add(r0), W1_TILE) };
+            for &ptr in hp.iter().take(task.count) {
+                let blk = unsafe { std::slice::from_raw_parts_mut(ptr.add(r0), W1_TILE) };
                 fwht_256_inplace(blk);
             }
             self.w1_tiles_done.fetch_add(1, Ordering::Release);
@@ -1152,39 +1137,21 @@ fn select_worker_cores(_n_workers: usize) -> Vec<usize> {
 #[cfg(not(target_os = "linux"))]
 fn set_worker_mask(_allowed: &[usize], _cpus: usize) {}
 
-static CPU_DIAG_CALLS: AtomicU64 = AtomicU64::new(0);
-static CPU_DIAG_WAKEUPS: AtomicU64 = AtomicU64::new(0);
-static CPU_DIAG_FINISH_NS: AtomicU64 = AtomicU64::new(0);
-static CPU_DIAG_MAX_NS: AtomicU64 = AtomicU64::new(0);
-
-fn cpu_diag_enabled() -> bool {
-    static EN: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("NEMOCHONK_CPU_DIAG").map_or(false, |v| v == "1")
-    });
-    *EN
-}
+const CPU_POOL_MAX_SPINS: u32 = 350_000;
 
 static CPU_POOL: LazyLock<CpuExpertPool> = LazyLock::new(|| {
     let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     // Default: 14 workers spanning 6 P-cores + 8 spread E-cores on 24-core
     // Arrow Lake, leaving the 2 fastest 5.6 GHz P-cores + 8 E-cores free
     // for main thread, CUDA driver, io_uring/NVMe IRQs, and desktop!
-    let default_workers = if cpus >= 20 {
+    let n_workers = if cpus >= 20 {
         14
     } else if cpus >= 12 {
         cpus.saturating_sub(4).max(4)
     } else {
         cpus.saturating_sub(2).max(1)
     };
-    let n_workers = std::env::var("NEMOCHONK_CPU_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|n| n.clamp(1, cpus.saturating_sub(1).max(1)))
-        .unwrap_or(default_workers);
-    let max_spins = std::env::var("NEMOCHONK_CPU_SPINS")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(350_000);
+    let max_spins = CPU_POOL_MAX_SPINS;
     let allowed_cores = select_worker_cores(cpus);
     let shared = std::sync::Arc::new(PoolShared {
         epoch: AtomicU64::new(0),
@@ -1286,8 +1253,6 @@ impl CpuExpertJob {
             out[..out_len].fill(0.0);
             return Ok(());
         }
-        let diag = cpu_diag_enabled();
-        let t0 = diag.then(std::time::Instant::now);
         let s = &CPU_POOL.shared;
         if s.w1_tiles_done.load(Ordering::Acquire) < self.total_w1 {
             s.run_w1_work(self.cur_epoch);
@@ -1319,27 +1284,6 @@ impl CpuExpertJob {
                 for (d, &v) in dst.iter_mut().zip(y_slice) {
                     *d += w * v;
                 }
-            }
-        }
-        if let Some(t) = t0 {
-            let ns = t.elapsed().as_nanos() as u64;
-            let c = CPU_DIAG_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-            let tot = CPU_DIAG_FINISH_NS.fetch_add(ns, Ordering::Relaxed) + ns;
-            let mut prev = CPU_DIAG_MAX_NS.load(Ordering::Relaxed);
-            while ns > prev
-                && CPU_DIAG_MAX_NS
-                    .compare_exchange_weak(prev, ns, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_err()
-            {
-                prev = CPU_DIAG_MAX_NS.load(Ordering::Relaxed);
-            }
-            if c % 500 == 0 {
-                let wk = CPU_DIAG_WAKEUPS.load(Ordering::Relaxed);
-                eprintln!(
-                    "CPU_DIAG calls={c} wakeups={wk} avg_finish={:.1}us max_finish={:.1}us",
-                    (tot as f64 / c as f64) / 1e3,
-                    CPU_DIAG_MAX_NS.load(Ordering::Relaxed) as f64 / 1e3,
-                );
             }
         }
         Ok(())
@@ -1466,9 +1410,6 @@ pub fn start_cpu_experts_async(
     s.epoch.store(next_epoch, Ordering::SeqCst);
     // Zero-syscall fast path when all workers are actively spinning!
     if s.parked.load(Ordering::SeqCst) > 0 {
-        if cpu_diag_enabled() {
-            CPU_DIAG_WAKEUPS.fetch_add(1, Ordering::Relaxed);
-        }
         let mut g = s.mu.lock().unwrap();
         *g = next_epoch;
         s.cv.notify_all();
@@ -1638,7 +1579,7 @@ mod tests {
         let layout = test_layout_absvq();
         let rec = make_absvq_record(0x1234_5678_9abc_def0);
         let z: Vec<f32> = (0..768)
-            .map(|i| (((i as f32) * 0.017).sin() * 0.02) as f32)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.02)
             .collect();
         let (ref_h, ref_y) = reference_forward(&rec, &layout, &z);
         let mut h = vec![0f32; 4096];
@@ -1660,7 +1601,7 @@ mod tests {
         let layout = test_layout_mxfp4();
         let rec = make_mxfp4_record(0x0fed_cba9_8765_4321);
         let z: Vec<f32> = (0..768)
-            .map(|i| (((i as f32) * 0.011).cos() * 0.02) as f32)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.02)
             .collect();
         let (_ref_h, ref_y) = reference_forward(&rec, &layout, &z);
         let mut h = vec![0f32; 4096];
@@ -1705,15 +1646,15 @@ mod tests {
         let recs: Vec<Vec<u8>> = (0..8).map(|i| make_absvq_record(100 + i)).collect();
         let rows = 4usize;
         let z_rows: Vec<f32> = (0..rows * 768)
-            .map(|i| (((i as f32) * 0.013).sin() * 0.02) as f32)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.02)
             .collect();
         // Mix of 1, 2, 3, 4 tokens sharing experts.
         let mut tasks = Vec::new();
         for (ei, rec) in recs.iter().enumerate() {
             let mut tokens = [(0u8, 0f32); MAX_CPU_EXPERT_TOKENS];
             let k = (ei % 4) + 1;
-            for j in 0..k {
-                tokens[j] = (((ei + j) % rows) as u8, 0.1 + 0.05 * (j as f32));
+            for (j, slot) in tokens.iter_mut().enumerate().take(k) {
+                *slot = (((ei + j) % rows) as u8, 0.1 + 0.05 * (j as f32));
             }
             tasks.push(CpuExpertTask {
                 record: rec.as_slice(),

@@ -1,3 +1,4 @@
+use crate::staging::HostGroup;
 use super::*;
 use crate::ops::EngineOps;
 use crate::scratch::DSA_BATCH;

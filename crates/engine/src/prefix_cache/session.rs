@@ -10,7 +10,6 @@ impl Engine {
         &mut self,
         ids: &[u32],
         mtp: bool,
-        greedy: bool,
         generation: bool,
     ) -> EResult<Option<PrefixTier>> {
         self.prepare_sequence(false)?;
@@ -24,7 +23,7 @@ impl Engine {
         // A fresh reference generation and a resumed one must use the same
         // reductions, even when prefix storage is disabled. Calibration and
         // verify-prefill deliberately measure the original whole-batch paths.
-        self.prefix.stable_math = generation && !self.config.imma_prefill && !self.config.cpu_lane;
+        self.prefix.stable_math = generation && !self.config.imma_prefill;
         let Some((tier, image)) = hit else {
             self.clear_recurrent()?;
             return Ok(None);
@@ -43,7 +42,6 @@ impl Engine {
                 &ids[self.main_pos..=self.main_pos],
                 h,
                 false,
-                !greedy,
             )?;
             self.mtp_pos = self.main_pos;
         }
@@ -57,7 +55,6 @@ impl Engine {
         ids: &[u32],
         breaks: &[usize],
         mtp: bool,
-        greedy: bool,
     ) -> EResult<GroupChunkSpec> {
         let n = ids.len();
         let chunk = self.chunk_size.max(1);
@@ -111,7 +108,7 @@ impl Engine {
                 }
                 let last = if batch.len() >= 2 {
                     self.run_main_forward_group(&batch, ids, host.as_mut())?;
-                    self.finalize_group_prefill(&batch, ids, mtp, greedy)?;
+                    self.finalize_group_prefill(&batch, ids, mtp)?;
                     *batch.last().unwrap()
                 } else {
                     let rows = chunk.min(end - start);
@@ -130,7 +127,6 @@ impl Engine {
                             &ids[start + 1..=start + rows],
                             self.scratch.p(lay.h_final),
                             false,
-                            !greedy,
                         )?;
                         self.mtp_pos = start + rows;
                     }
@@ -177,7 +173,6 @@ impl Engine {
         drafts: &[u32],
         snap_row: usize,
         mv: usize,
-        greedy: bool,
     ) -> EResult<usize> {
         let row = committed - base - 1;
         if mv > 1 && snap_row < mv - 1 {
@@ -187,7 +182,7 @@ impl Engine {
         if row > 0 {
             // Replace any speculative MTP KV with the teacher-forced tokens.
             let h = self.scratch.p(self.scratch.layout.h_final);
-            self.run_mtp_forward(row, base, &drafts[..row], h, false, !greedy)?;
+            self.run_mtp_forward(row, base, &drafts[..row], h, false)?;
         }
         self.mtp_pos = committed - 1;
         Ok(row)

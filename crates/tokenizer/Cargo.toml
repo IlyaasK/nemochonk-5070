@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Pure Rust Tekken v15 BPE tokenizer and Mistral v15 chat renderer/parser"
 
+[lints]
+workspace = true
+
 [dependencies]
 serde.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }

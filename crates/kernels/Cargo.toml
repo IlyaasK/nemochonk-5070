@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "CUDA sm_120a cubin build scaffold and driver smoke test (incl. OMMA.SF MXFP4)"
 
+[lints]
+workspace = true
+
 [dependencies]
 nemochonk-cuda = { path = "../cuda" }
 nemochonk-model = { path = "../model" }

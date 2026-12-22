@@ -208,7 +208,7 @@ impl IoUringFile {
             if a.is_null() || l == 0 {
                 return Err(StoreError::Invalid("null/zero registered buffer".into()));
             }
-            if (a as usize) % 4096 != 0 || l % 4096 != 0 {
+            if !(a as usize).is_multiple_of(4096) || l % 4096 != 0 {
                 return Err(StoreError::Invalid(format!(
                     "registered buffer must be 4K aligned: addr={:p} len={l}",
                     a
@@ -268,7 +268,7 @@ impl IoUringFile {
                     self.buffers.len()
                 ))
             })?;
-            if r.offset % 4096 != 0 || r.len as usize % 4096 != 0 {
+            if r.offset % 4096 != 0 || !(r.len as usize).is_multiple_of(4096) {
                 return Err(StoreError::Invalid(format!(
                     "O_DIRECT request not 4K aligned: offset={} len={}",
                     r.offset, r.len

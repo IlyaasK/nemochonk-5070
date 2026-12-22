@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "OpenAI-compatible HTTP server with strict single-request serialization and SSE streaming"
 
+[lints]
+workspace = true
+
 [dependencies]
 nemochonk-tokenizer = { path = "../tokenizer" }
 serde = { workspace = true }

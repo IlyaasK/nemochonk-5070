@@ -166,8 +166,8 @@ impl ExpertLedger {
             record_sizes[class] = rs;
             layer_class[i] = class as u8;
         }
-        for class in 0..NUM_CLASSES {
-            if record_sizes[class] == 0 {
+        for (class, &sz) in record_sizes.iter().enumerate() {
+            if sz == 0 {
                 return Err(StoreError::Invalid(format!(
                     "no layers in slab class {class}"
                 )));
@@ -336,7 +336,7 @@ impl ExpertLedger {
 
     pub fn step(&mut self) -> u64 {
         self.tick += 1;
-        if self.tick % 8 == 0 {
+        if self.tick.is_multiple_of(8) {
             for hits in &mut self.decode_hits {
                 *hits >>= 1;
             }
@@ -360,7 +360,7 @@ impl ExpertLedger {
             return;
         }
         let eid = expert_eid(layer, expert);
-        let s = score.max(0.0).min(1.0e6);
+        let s = score.clamp(0.0, 1.0e6);
         if s > self.ema[eid] {
             self.ema[eid] = s;
         }

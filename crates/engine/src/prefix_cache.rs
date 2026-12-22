@@ -48,7 +48,6 @@ impl Key {
             mtp as u8,
             cfg.mtp as u8,
             cfg.imma_prefill as u8,
-            cfg.cpu_lane as u8,
         ]);
         for v in [
             cfg.ctx,

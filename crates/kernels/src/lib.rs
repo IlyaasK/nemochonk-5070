@@ -111,7 +111,7 @@ const SAMPLE_SCRATCH_BYTES: usize = 320 * 1024;
 const ARGMAX_BLOCKS: u32 = 96;
 
 fn ceil_div(a: usize, b: usize) -> u32 {
-    ((a + b - 1) / b) as u32
+    a.div_ceil(b) as u32
 }
 
 pub const DECODE_ROWS: usize = 8;
@@ -179,8 +179,8 @@ impl Args {
         smem: u32,
     ) -> EResult<()> {
         let mut ptrs: [*mut c_void; 24] = [std::ptr::null_mut(); 24];
-        for i in 0..self.count {
-            ptrs[i] = (&mut self.vals[i] as *mut u64) as *mut c_void;
+        for (ptr, val) in ptrs.iter_mut().zip(self.vals.iter_mut()).take(self.count) {
+            *ptr = (val as *mut u64).cast();
         }
         let mut n = self.count;
         if let Some(routes) = routes {
@@ -291,10 +291,6 @@ kernels! {
     ],
     _moe: MOE_CUBIN => [
         fwht_256_vec_kernel,
-        moe_w1_absvq4d256_multi_kernel,
-        moe_w1_mxfp4_multi_kernel,
-        moe_w1_absvq8d256_multi_kernel,
-        moe_w2_absvq8d16_accum_multi_kernel,
         moe_w1_absvq4d256_routed_kernel,
         moe_w1_mxfp4_routed_kernel,
         moe_w2_absvq8d16_routed_kernel,
@@ -837,7 +833,7 @@ impl Gpu {
     pub fn quantize_bf16_to_int8_g128(
         &self, x: u64, x_q: u64, x_scale: u64, m: usize, k: usize,
     ) -> EResult<()> {
-        if m == 0 || k == 0 || k % 128 != 0 || x % 16 != 0 || x_q % 16 != 0 {
+        if m == 0 || k == 0 || !k.is_multiple_of(128) || !x.is_multiple_of(16) || !x_q.is_multiple_of(16) {
             return Err("quantize_bf16_to_int8_g128: invalid shape or unaligned buffer".into());
         }
         let mut a = Args::new();
@@ -861,8 +857,8 @@ impl Gpu {
     pub fn row_gemm_raw(
         &self, w: Int8Mat, q: u64, s: u64, out: u64, m: usize, relu: bool,
     ) -> EResult<()> {
-        debug_assert!(m % 128 == 0 && w.n % 128 == 0 && w.k % 384 == 0);
-        if (w.w | q) % 16 == 0 {
+        debug_assert!(m.is_multiple_of(128) && w.n.is_multiple_of(128) && w.k.is_multiple_of(384));
+        if (w.w | q).is_multiple_of(16) {
             let mut tw = cuda::encode_tensor_map_2d_u8(
                 w.w, w.n, w.k, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
             )?;
@@ -908,7 +904,7 @@ impl Gpu {
         let [(wq, oq), (wk, ok), (wv, ov)] = p else { return Err("QKV requires three outputs".into()) };
         debug_assert!(p.iter().all(|(w, _)| w.k == 3072 && w.n % 128 == 0));
         let n = wq.n + wk.n + wv.n;
-        if row && (wq.w | q) % 16 == 0 {
+        if row && (wq.w | q).is_multiple_of(16) {
             let mut tw = cuda::encode_tensor_map_2d_u8(
                 wq.w, n, 3072, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
             )?;
@@ -956,7 +952,7 @@ impl Gpu {
 
     // Same complete-rotation and single-wave rules as nemochonk-kernels.
     pub fn wide_imma(m: usize, n: usize, k: usize) -> bool {
-        m % 64 == 0 && n % 128 == 0 && k % 256 == 0
+        m.is_multiple_of(64) && n.is_multiple_of(128) && k.is_multiple_of(256)
             && (m / 64) * (n / 128) > 48 && n / 128 <= 65535
     }
 
@@ -965,15 +961,15 @@ impl Gpu {
         &self, w: u64, w_scale: u64, x_q: u64, x_scale: u64, out: u64,
         m: usize, n: usize, k: usize, out_f32: bool,
     ) -> EResult<()> {
-        if m == 0 || n == 0 || k == 0 || k % 128 != 0 || (w | x_q) % 16 != 0
-            || out % (if out_f32 { 8 } else { 4 }) != 0
+        if m == 0 || n == 0 || k == 0 || !k.is_multiple_of(128) || !(w | x_q).is_multiple_of(16)
+            || !out.is_multiple_of(if out_f32 { 8 } else { 4 })
         {
             return Err("int8_gemm_imma_g128: invalid shape or unaligned buffer".into());
         }
         let mut a = Args::new();
         a.p(w).p(w_scale).p(x_q).p(x_scale).p(out)
             .i(m.try_into()?).i(n.try_into()?).i(k.try_into()?);
-        let wide = Self::wide_imma(m, n, k) && (out_f32 || x_scale % 8 == 0);
+        let wide = Self::wide_imma(m, n, k) && (out_f32 || x_scale.is_multiple_of(8));
         let func = match (wide, out_f32) {
             (true, true) => self.k.int8_gemm_imma_g128_f32_wide_kernel,
             (true, false) => self.k.int8_gemm_imma_g128_bf16_wide_kernel,
@@ -1188,103 +1184,6 @@ impl Gpu {
         self.go(
             self.k.moe_w2_absvq8d16_mtp_kernel, (96, rows as u32, 1),
             (256, 1, 1), &self.compute, &mut a,
-        )
-    }
-
-    pub fn w1_absvq4d_multi(
-        &self,
-        z_rot: u64,
-        record_addrs: u64,
-        out: u64,
-        m: usize,
-        e: usize,
-    ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(z_rot)
-            .p(record_addrs)
-            .p(self.cb4d.ptr())
-            .p(out)
-            .i(m as i32)
-            .i(e as i32);
-        self.go(
-            self.k.moe_w1_absvq4d256_multi_kernel,
-            (16, e as u32, m as u32),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
-    }
-
-    pub fn w1_mxfp4_multi(
-        &self,
-        z_bf16: u64,
-        record_addrs: u64,
-        out: u64,
-        m: usize,
-        e: usize,
-    ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(z_bf16).p(record_addrs).p(out).i(m as i32).i(e as i32);
-        self.go(
-            self.k.moe_w1_mxfp4_multi_kernel,
-            (16, e as u32, m as u32),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
-    }
-
-    pub fn w1_absvq8d256_multi(
-        &self,
-        z_rot: u64,
-        record_addrs: u64,
-        out: u64,
-        m: usize,
-        e: usize,
-    ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(z_rot)
-            .p(record_addrs)
-            .p(self.cb8d256.ptr())
-            .p(out)
-            .i(m as i32)
-            .i(e as i32);
-        self.go(
-            self.k.moe_w1_absvq8d256_multi_kernel,
-            (16, e as u32, m as u32),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
-        )
-    }
-
-    pub fn w2_absvq8d16_multi(
-        &self,
-        h_addrs: u64,
-        record_addrs: u64,
-        weights: u64,
-        e: usize,
-        w2_weight_off: usize,
-        w2_scale_off: usize,
-        z_out: u64,
-        add_existing: bool,
-    ) -> EResult<()> {
-        let mut a = Args::new();
-        a.p(h_addrs)
-            .p(record_addrs)
-            .p(weights)
-            .i(e as i32)
-            .i(w2_weight_off as i32)
-            .i(w2_scale_off as i32)
-            .p(self.cb8d16.ptr())
-            .p(z_out)
-            .i(if add_existing { 1 } else { 0 });
-        self.go(
-            self.k.moe_w2_absvq8d16_accum_multi_kernel,
-            (96, 1, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut a,
         )
     }
 

@@ -219,7 +219,7 @@ impl ModelWeights {
         if expert >= 512 {
             return Err("MTP expert out of range".into());
         }
-        Ok(buf.ptr() as u64 + (expert * MTP_RECORD_SIZE) as u64)
+        Ok(buf.ptr() + (expert * MTP_RECORD_SIZE) as u64)
     }
 }
 
@@ -431,7 +431,7 @@ impl ModelWeights {
         let mut staging = Staging::new()?;
         for (name, off) in names.iter().zip(offs.iter()) {
             let view = ckpt.tensor(name)?;
-            let dst = arena.ptr() as u64 + *off as u64;
+            let dst = arena.ptr() + *off as u64;
             staging.upload(gpu, dst, view.data)?;
             tensors.insert(
                 name.to_string(),
@@ -667,7 +667,7 @@ impl ModelWeights {
         ok(&w2s, Dtype::F16, &[512, 768, 16])?;
         let total = 512 * MTP_RECORD_SIZE;
         let arena = DeviceBuf::alloc(total)?;
-        let base = arena.ptr() as u64;
+        let base = arena.ptr();
         let mut staging = Staging::new()?;
         let w1w_e = MTP_W1_WEIGHT_BYTES;
         let w1s_e = MTP_W1_SCALE_BYTES;

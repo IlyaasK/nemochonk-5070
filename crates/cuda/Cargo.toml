@@ -6,4 +6,7 @@ license.workspace = true
 repository.workspace = true
 description = "Raw CUDA Driver API FFI (libcuda.so.1 dlopen) with desktop safety floors"
 
+[lints]
+workspace = true
+
 [dependencies]

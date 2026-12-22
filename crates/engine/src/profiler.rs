@@ -40,9 +40,6 @@ pub struct Profiler {
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub total_secs: f64,
-    pub graph_capture: Duration,
-    /// Net observed free-memory decrease across graph capture batches.
-    pub graph_vram_delta: i64,
     pub vram_free_min: usize,
     pub ram_avail_min: u64,
 }
@@ -50,7 +47,7 @@ pub struct Profiler {
 impl Profiler {
     pub fn new(enabled: bool) -> Self {
         let free = nemochonk_cuda::mem_get_info().map(|(f, _)| f).unwrap_or(0);
-        let ram = nemochonk_cuda::mem_available_bytes().unwrap_or(0) as u64;
+        let ram = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
         Profiler {
             enabled,
             collect_saliency: false,
@@ -64,8 +61,6 @@ impl Profiler {
             prefill_secs: 0.0,
             decode_secs: 0.0,
             total_secs: 0.0,
-            graph_capture: Duration::ZERO,
-            graph_vram_delta: 0,
             vram_free_min: free,
             ram_avail_min: ram,
         }
@@ -90,7 +85,7 @@ impl Profiler {
             self.vram_free_min = self.vram_free_min.min(free);
         }
         if let Ok(av) = nemochonk_cuda::mem_available_bytes() {
-            self.ram_avail_min = self.ram_avail_min.min(av as u64);
+            self.ram_avail_min = self.ram_avail_min.min(av);
         }
     }
     pub fn acceptance_rate(&self) -> f64 {

@@ -343,6 +343,7 @@ impl Driver {
                 if p.is_null() {
                     return Err(format!("missing CUDA driver symbol {}", $name));
                 }
+                #[allow(clippy::missing_transmute_annotations)]
                 unsafe { std::mem::transmute::<*mut c_void, _>(p) }
             }};
         }
@@ -460,7 +461,7 @@ pub fn encode_tensor_map_2d_u8(
     box_cols: u32,
     swizzle: u32,
 ) -> Result<CUtensorMap> {
-    if base % 16 != 0 || cols == 0 || rows == 0 || cols % 16 != 0 {
+    if !base.is_multiple_of(16) || cols == 0 || rows == 0 || !cols.is_multiple_of(16) {
         return Err(CudaError::Invalid(format!(
             "encode_tensor_map_2d_u8: unaligned or empty tensor base={base:#x} rows={rows} cols={cols}"
         )));
@@ -945,7 +946,7 @@ impl PinnedBuf {
     /// must serialize access (the engine reuses its embedding staging buffer
     /// only after the previous H2D event has completed).
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<()> {
-        if offset.checked_add(src.len()).map_or(true, |end| end > self.len) {
+        if offset.checked_add(src.len()).is_none_or(|end| end > self.len) {
             return Err(CudaError::Invalid("PinnedBuf::write_bytes out of range".into()));
         }
         unsafe {

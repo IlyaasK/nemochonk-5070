@@ -32,7 +32,7 @@ impl MockBackend {
         MockBackend {
             model_id: model_id.to_string(),
             max_context,
-            tok: TekkenTokenizer::load_default().expect("load real tekken.json"),
+            tok: TekkenTokenizer::load_test_default().expect("load real tekken.json"),
             scripts: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),

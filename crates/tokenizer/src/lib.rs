@@ -55,8 +55,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-pub const DEFAULT_TEKKEN_PATH: &str =
-    "/home/ilyaas/models/nemochonk-nano-siphon-5090-8d90b7b0/tekken.json";
+pub const DEFAULT_TEKKEN_PATH: &str = "tekken.json";
 
 pub const TEKKEN_VERSION: &str = "v15";
 pub const TEKKEN_NUM_SPECIAL_TOKENS: usize = 1000;
@@ -275,11 +274,37 @@ impl Tekken {
         Self::from_json_str(&text)
     }
 
-    /// Load from `DEFAULT_TEKKEN_PATH` (or `NEMOCHONK_TEKKEN_PATH` override).
+    /// Load from `NEMOCHONK_TEKKEN_PATH`, `$NEMOCHONK_MODEL_DIR/tekken.json`,
+    /// or `DEFAULT_TEKKEN_PATH`.
     pub fn load_default() -> Result<Self> {
-        let path = std::env::var("NEMOCHONK_TEKKEN_PATH")
-            .unwrap_or_else(|_| DEFAULT_TEKKEN_PATH.to_string());
-        Self::from_file(path)
+        if let Ok(path) = std::env::var("NEMOCHONK_TEKKEN_PATH") {
+            return Self::from_file(path);
+        }
+        if let Ok(dir) = std::env::var("NEMOCHONK_MODEL_DIR") {
+            let candidate = std::path::PathBuf::from(dir).join(DEFAULT_TEKKEN_PATH);
+            if candidate.exists() {
+                return Self::from_file(candidate);
+            }
+        }
+        Self::from_file(DEFAULT_TEKKEN_PATH)
+    }
+
+    /// Test helper: checks `NEMOCHONK_TEKKEN_PATH`, `$NEMOCHONK_MODEL_DIR/tekken.json`,
+    /// `$HOME/models/nemochonk-nano-siphon-5090-8d90b7b0/tekken.json`, then `DEFAULT_TEKKEN_PATH`.
+    pub fn load_test_default() -> Result<Self> {
+        if let Ok(t) = Self::load_default() {
+            return Ok(t);
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let local = std::path::PathBuf::from(home)
+                .join("models")
+                .join("nemochonk-nano-siphon-5090-8d90b7b0")
+                .join(DEFAULT_TEKKEN_PATH);
+            if local.exists() {
+                return Self::from_file(local);
+            }
+        }
+        Self::from_file(DEFAULT_TEKKEN_PATH)
     }
 
     pub fn from_json_str(text: &str) -> Result<Self> {
@@ -481,13 +506,13 @@ impl Tekken {
             alive: bool,
         }
         let mut nodes: Vec<Node> = Vec::with_capacity(len);
-        for i in 0..len {
+        for (i, &b) in bytes.iter().enumerate() {
             nodes.push(Node {
                 start: i as u32,
                 end: i as u32 + 1,
                 prev: i as i32 - 1,
                 next: if i + 1 < len { i as i32 + 1 } else { -1 },
-                rank: self.byte_ranks[bytes[i] as usize],
+                rank: self.byte_ranks[b as usize],
                 alive: true,
             });
         }
@@ -699,7 +724,7 @@ pub fn split_pieces(text: &str) -> Vec<&str> {
             let mut pos = 0usize;
             while pos < n {
                 let remaining = n - pos;
-                let take = if remaining % 3 == 0 { 3 } else { remaining % 3 };
+                let take = if remaining.is_multiple_of(3) { 3 } else { remaining % 3 };
                 out.push(&piece[boundaries[pos]..boundaries[pos + take]]);
                 pos += take;
             }
@@ -849,7 +874,7 @@ mod tests {
     use super::*;
 
     fn tok() -> Tekken {
-        Tekken::load_default().expect("load real tekken.json")
+        Tekken::load_test_default().expect("load real tekken.json")
     }
 
     #[test]

@@ -166,7 +166,7 @@ impl SuffixDrafter {
             if !matches {
                 continue;
             }
-            if best.map_or(true, |(ba, _)| age < ba) {
+            if best.is_none_or(|(ba, _)| age < ba) {
                 best = Some((age, p));
             }
         }

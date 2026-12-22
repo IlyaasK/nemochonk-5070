@@ -254,40 +254,17 @@ __device__ __forceinline__ void w1_vq_decode(const float* z_rot, const uint8_t* 
     w1_finish(dots, out + chunk * 256);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq4d256_multi_kernel(const float* __restrict__ z_rot,
-                                                           const uint64_t* __restrict__ record_addrs,
-                                                           const uint8_t* __restrict__ cb4d,
-                                                           float* __restrict__ out,
-                                                           int M, int E) {
-    int token = blockIdx.z;
-    int slot = blockIdx.y;
-    if (token >= M || slot >= E) return;
-    const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[(size_t)token * E + slot];
-    const float* z = z_rot + (size_t)token * 768;
-    float* o = out + ((size_t)token * E + slot) * 4096;
-    if (M == 1) w1_vq_decode<4, true>(z, record, cb4d, o, blockIdx.x);
-    else w1_vq_decode<4>(z, record, cb4d, o, blockIdx.x);
-}
-
 // ---------------------------------------------------------------------------
-// W1 MXFP4 (blocks 13/14): unrotated z BF16 [768] -> clamped_relu2 -> H_256 -> F32 [4096].
+// W1 MXFP4 (blocks 13/14): unrotated z BF16 [768] -> clamped_relu2 -> H_256 -> FP16 [4096].
 // Record layout: w1_weight at 0 (4096*384 u8), w1_scale at 4096*384 (4096*24 u8 UE8M0).
 // ---------------------------------------------------------------------------
-// Blackwell converts a pair of E2M1 nibbles exactly, including signed zero.
-__device__ __forceinline__ float2 decode_pair(uint32_t byte) {
-    uint32_t pair;
-    asm("{ .reg .b8 low, high; mov.b16 {low, high}, %1; "
-        "cvt.rn.bf16x2.e2m1x2 %0, low; }" : "=r"(pair) : "h"((uint16_t)byte));
-    return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
-}
-
 __device__ __forceinline__ uint32_t load_weight_word(const void* p) {
     uint32_t v;
     asm("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 
-template<bool Stream = false, class Out>
+template<class Out>
 __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict__ z_bf16,
                                                      const uint8_t* __restrict__ record,
                                                      Out* __restrict__ out,
@@ -320,11 +297,7 @@ __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict_
         #pragma unroll
         for (int c = 0; c < 3; ++c) {
             const uint8_t* p = record + row * 384 + c * 128 + lane * 4;
-            uint32_t bits;
-            if constexpr (Stream)
-                asm("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(bits) : "l"(p));
-            else
-                bits = load_weight_word(p);
+            uint32_t bits = load_weight_word(p);
             float scale = e8m0_to_f32_dev(scales[c * 8 + lane / 4]);
             // E2M1 is exactly representable in BF16. FHFMA keeps both FP32
             // accumulation chains and applies the UE8M0 scale only at the end.
@@ -346,42 +319,6 @@ __device__ __forceinline__ void w1_mxfp4_chunk_block(const uint16_t* __restrict_
         if (lane == 0) dots[local] = y;
     }
     w1_finish(dots, out + chunk * 256);
-}
-
-extern "C" __global__ void moe_w1_mxfp4_multi_kernel(const uint16_t* __restrict__ z_bf16,
-                                                     const uint64_t* __restrict__ record_addrs,
-                                                     float* __restrict__ out,
-                                                     int M, int E) {
-    int token = blockIdx.z;
-    int slot = blockIdx.y;
-    if (token >= M || slot >= E) return;
-    const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[(size_t)token * E + slot];
-    const uint16_t* z = z_bf16 + (size_t)token * 768;
-    float* o = out + ((size_t)token * E + slot) * 4096;
-    // Large rectangular waves can stream more than GB205's 48 MiB L2.
-    // Keep short and potentially duplicate-heavy routed waves cacheable.
-    constexpr int Cached = (48 << 20) / (4096 * (384 + 24));
-    if (M * E > Cached) w1_mxfp4_chunk_block<true>(z, record, o, blockIdx.x);
-    else w1_mxfp4_chunk_block(z, record, o, blockIdx.x);
-}
-
-// ---------------------------------------------------------------------------
-// W1 AbsVQ-8D-256 (MTP): rotated z F32 [768] -> clamped_relu2 -> H_256 -> F32 [4096].
-// Record layout: w1_weight at 0 (4096*192 u8 = 32 u16 LE codes/row/chunk),
-// w1_scale at 4096*192 (4096*3 f16).
-// ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_multi_kernel(const float* __restrict__ z_rot,
-                                                           const uint64_t* __restrict__ record_addrs,
-                                                           const uint8_t* __restrict__ cb8d256,
-                                                           float* __restrict__ out,
-                                                           int M, int E) {
-    int token = blockIdx.z;
-    int slot = blockIdx.y;
-    if (token >= M || slot >= E) return;
-    const uint8_t* record = (const uint8_t*)(uintptr_t)record_addrs[(size_t)token * E + slot];
-    const float* z = z_rot + (size_t)token * 768;
-    float* o = out + ((size_t)token * E + slot) * 4096;
-    w1_vq_decode<8>(z, record, cb8d256, o, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,46 +355,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_mtp_kerne
 }
 
 // ---------------------------------------------------------------------------
-// W2 AbsVQ-8D-16. Split K across all eight warps. A lane owns two adjacent
-// vectors, so a single byte contains both indices and a ushort both signs.
-// Each of the 4096 activations is loaded once per block and reused for 8 rows.
+// W2 AbsVQ-8D-16 top-10 decode. Split K across all eight warps. A lane owns two
+// adjacent vectors, so a single byte contains both indices and a ushort both
+// signs. Keep both halves of a dot product packed in FP16 until the scale; the
+// codebook is exact in FP16, then expert sums accumulate in F32.
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void init_w2_table(const uint8_t* cb8d16, uint4 (&table)[16]) {
-    int tid = threadIdx.x;
-    if (tid < 16) {
-        const uint8_t* p = cb8d16 + tid * 8;
-        table[tid] = make_uint4(packed_pair(p[0] / 64.f, p[1] / 64.f),
-                                packed_pair(p[2] / 64.f, p[3] / 64.f),
-                                packed_pair(p[4] / 64.f, p[5] / 64.f),
-                                packed_pair(p[6] / 64.f, p[7] / 64.f));
-    }
-    __syncthreads();
-}
-
-__device__ __forceinline__ float w2_dot8(const uint2 (&table)[2][16],
-                                        unsigned idx, unsigned signs,
-                                        float4 x0, float4 x1) {
-    uint2 a = table[0][idx], b = table[1][idx];
-    float4 lo = unpack_four(apply_pair_signs<0>(a.x, signs), apply_pair_signs<1>(a.y, signs));
-    float4 hi = unpack_four(apply_pair_signs<2>(b.x, signs), apply_pair_signs<3>(b.y, signs));
-    float dot = dot4(lo, x0);
-    dot = fmaf(hi.x, x1.x, dot);
-    dot = fmaf(hi.y, x1.y, dot);
-    dot = fmaf(hi.z, x1.z, dot);
-    return fmaf(hi.w, x1.w, dot);
-}
-
-// For top-10 decode, keep both halves of a dot product packed until the
-// scale. The codebook is exact in FP16. Only four products contribute to
-// either half sum, then the two halves and expert sums accumulate in F32.
 __device__ __forceinline__ uint32_t half_pair(float a, float b) {
     uint32_t v;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(v) : "f"(b), "f"(a));
     return v;
-}
-
-__device__ __forceinline__ uint2 half_four(float4 v) {
-    return make_uint2(half_pair(v.x, v.y), half_pair(v.z, v.w));
 }
 
 __device__ __forceinline__ uint32_t half_fma(uint32_t a, uint32_t b, uint32_t c) {
@@ -479,73 +385,43 @@ __device__ __forceinline__ float half_dot8(const uint2 (&table)[2][16], unsigned
     return lo + hi;
 }
 
-template<bool MULTI, bool Top10 = false, class Input = float>
-__device__ __forceinline__ void w2_block(
-    const Input* h, const uint8_t* record, float weight,
-    const uint64_t* h_addrs, const uint64_t* record_addrs, const float* weights,
-    int E, int w2_weight_off, int w2_scale_off, const uint8_t* cb8d16,
-    float* z_out, bool add_existing) {
-    constexpr bool Packed = sizeof(Input) == 2;
-    static_assert(!Packed || Top10);
+__device__ __forceinline__ void w2_top10_8d16_block(
+    const uint16_t* h, const uint64_t* record_addrs, const float* weights,
+    int w2_weight_off, int w2_scale_off, const uint8_t* cb8d16, float* z_out) {
     int tid = threadIdx.x;
     int lane = tid & 31, warp = tid >> 5;
     int c = tid / 16, pair = tid % 16;
     int first_row = blockIdx.x * 8;
     // 16 uint2 entries span exactly 32 banks. Repeated indices broadcast.
     __shared__ uint2 table[2][16];
-    if constexpr (Top10) {
-        // Issue this warp's first record read while building the centroid LUT.
-        int first = (warp + blockIdx.x) % 10;
-        auto p = reinterpret_cast<const uint8_t*>(record_addrs[first]);
-        if (p) {
-            asm volatile("prefetch.global.L2 [%0];" ::
-                         "l"(p + w2_weight_off + first_row * 768 + c * 48 + pair));
-        }
+    // Issue this warp's first record read while building the centroid LUT.
+    int first = (warp + blockIdx.x) % 10;
+    auto p0 = reinterpret_cast<const uint8_t*>(record_addrs[first]);
+    if (p0) {
+        asm volatile("prefetch.global.L2 [%0];" ::
+                     "l"(p0 + w2_weight_off + first_row * 768 + c * 48 + pair));
     }
     if (tid < 32) {
         const uint8_t* p = cb8d16 + tid * 4;
-        if constexpr (Top10) {
-            table[tid % 2][tid / 2] = make_uint2(half_pair(p[0] / 64.f, p[1] / 64.f),
-                                                 half_pair(p[2] / 64.f, p[3] / 64.f));
-        } else {
-            table[tid % 2][tid / 2] = make_uint2(packed_pair(p[0] / 64.f, p[1] / 64.f),
-                                                 packed_pair(p[2] / 64.f, p[3] / 64.f));
-        }
+        table[tid % 2][tid / 2] = make_uint2(half_pair(p[0] / 64.f, p[1] / 64.f),
+                                             half_pair(p[2] / 64.f, p[3] / 64.f));
     }
     __syncthreads();
 
-    // Overlap independent record and activation loads for the next experts.
+    // Overlap independent record and activation loads across all 10 experts.
     float sums[8] = {};
-    constexpr int Unroll = Top10 ? 10 : 5;
-    #pragma unroll Unroll
-    for (int i = 0; i < (Top10 ? 10 : E); ++i) {
+    #pragma unroll 10
+    for (int i = 0; i < 10; ++i) {
         // Preserve the staggered record order for every K partition.
-        int e = Top10 ? (i + warp + blockIdx.x) % 10 : i;
-        if constexpr (MULTI) {
-            record = reinterpret_cast<const uint8_t*>(record_addrs[e]);
-            if constexpr (Top10 && Packed) {
-                if (!record) continue;
-            }
-            if constexpr (!Packed) h = reinterpret_cast<const float*>(h_addrs[e]);
-            weight = weights[e];
-        }
-        float4 x0, x1, x2, x3;
+        int e = (i + warp + blockIdx.x) % 10;
+        const uint8_t* record = reinterpret_cast<const uint8_t*>(record_addrs[e]);
+        if (!record) continue;
+        float weight = weights[e];
         uint2 z0, z1, z2, z3;
-        if constexpr (Packed) {
-            asm("ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
-                : "=r"(z0.x), "=r"(z0.y), "=r"(z1.x), "=r"(z1.y),
-                  "=r"(z2.x), "=r"(z2.y), "=r"(z3.x), "=r"(z3.y)
-                : "l"(h + e * 4096 + tid * 16));
-        } else {
-            load_eight(h + tid * 16, x0, x1);
-            load_eight(h + tid * 16 + 8, x2, x3);
-            if constexpr (Top10) {
-                z0 = half_four(x0);
-                z1 = half_four(x1);
-                z2 = half_four(x2);
-                z3 = half_four(x3);
-            }
-        }
+        asm("ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(z0.x), "=r"(z0.y), "=r"(z1.x), "=r"(z1.y),
+              "=r"(z2.x), "=r"(z2.y), "=r"(z3.x), "=r"(z3.y)
+            : "l"(h + e * 4096 + tid * 16));
         const uint8_t* w = record + w2_weight_off + first_row * 768 + c * 48;
         const uint8_t* scales = record + w2_scale_off + first_row * 32 + c * 2;
         #pragma unroll
@@ -554,14 +430,8 @@ __device__ __forceinline__ void w2_block(
             unsigned codes, signs;
             asm("ld.global.nc.L2::256B.u8 %0, [%1];" : "=r"(codes) : "l"(chunk + pair));
             asm("ld.global.nc.L2::256B.u16 %0, [%1];" : "=r"(signs) : "l"(chunk + 16 + pair * 2));
-            float a, b;
-            if constexpr (Top10) {
-                a = half_dot8(table, codes & 15, signs & 255, z0, z1);
-                b = half_dot8(table, codes >> 4, signs >> 8, z2, z3);
-            } else {
-                a = w2_dot8(table, codes & 15, signs & 255, x0, x1);
-                b = w2_dot8(table, codes >> 4, signs >> 8, x2, x3);
-            }
+            float a = half_dot8(table, codes & 15, signs & 255, z0, z1);
+            float b = half_dot8(table, codes >> 4, signs >> 8, z2, z3);
             sums[r] = fmaf(a + b, weight * half_scale(scales + r * 32), sums[r]);
         }
     }
@@ -578,42 +448,23 @@ __device__ __forceinline__ void w2_block(
     #pragma unroll
     for (int d = 4; d > 0; d >>= 1) total += __shfl_down_sync(0xffffffffu, total, d);
     int row = first_row + warp;
-    if (lane == 0) z_out[row] = add_existing ? z_out[row] + total : total;
-}
-
-extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_accum_multi_kernel(
-    const uint64_t* __restrict__ h_addrs,
-    const uint64_t* __restrict__ record_addrs,
-    const float* __restrict__ weights,
-    int E,
-    int w2_weight_off,
-    int w2_scale_off,
-    const uint8_t* __restrict__ cb8d16,
-    float* __restrict__ z_out,
-    int add_existing) {
-    if (E == 10) {
-        w2_block<true, true, float>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, 10,
-                                    w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
-    } else {
-        w2_block<true, false, float>(nullptr, nullptr, 0, h_addrs, record_addrs, weights, E,
-                                     w2_weight_off, w2_scale_off, cb8d16, z_out, add_existing);
-    }
+    if (lane == 0) z_out[row] = total;
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_routed_kernel(
     const uint16_t* h, int wo, int so, const uint8_t* cb, float* out,
     const __grid_constant__ DecodeRoutes routes) {
     int first = blockIdx.y * 10;
-    w2_block<true, true>(h + first * 4096, nullptr, 0, nullptr, routes.records + first,
-                         routes.weights + first, 10, wo, so, cb, out + blockIdx.y * 768, false);
+    w2_top10_8d16_block(h + first * 4096, routes.records + first,
+                        routes.weights + first, wo, so, cb, out + blockIdx.y * 768);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_mtp_kernel(
     const uint16_t* h, const uint64_t* records, const float* weights, int wo, int so,
     const uint8_t* cb, float* out) {
     int first = blockIdx.y * 10;
-    w2_block<true, true>(h + first * 4096, nullptr, 0, nullptr, records + first,
-                         weights + first, 10, wo, so, cb, out + blockIdx.y * 768, false);
+    w2_top10_8d16_block(h + first * 4096, records + first,
+                        weights + first, wo, so, cb, out + blockIdx.y * 768);
 }
 
 // Native Blackwell OMMA.SF m16n8k64 block-scaled MXFP4 MMA helper.

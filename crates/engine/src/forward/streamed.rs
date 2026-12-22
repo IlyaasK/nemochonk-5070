@@ -118,7 +118,7 @@ impl ForwardCtx<'_> {
         let ids = mapped_dev(self.group_router_host_ids)?;
         let weights = mapped_dev(self.group_router_host_weights)?;
         let spans = projection_spans(chunks, self.math.imma());
-        let count = if chunks.len() >= 16 && !self.ram_only {
+        let count = if chunks.len() >= 16 {
             (chunks.len() - 1) / ROUTE_STRIDE
         } else {
             0

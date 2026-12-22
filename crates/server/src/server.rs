@@ -149,7 +149,7 @@ pub fn serve_listener(
     let thread = std::thread::Builder::new()
         .name("nemochonk-http".into())
         .spawn(move || accept_loop(listener, shared2))
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     Ok(ServerHandle {
         addr,
         shared,

@@ -331,9 +331,7 @@ mod tests {
     use super::*;
 
     fn checkpoint_dir() -> PathBuf {
-        std::env::var("NEMOCHONK_MODEL_DIR")
-            .unwrap_or_else(|_| crate::DEFAULT_CHECKPOINT_DIR.to_string())
-            .into()
+        crate::test_checkpoint_dir()
     }
 
     #[test]

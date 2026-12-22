@@ -732,7 +732,7 @@ impl StopFilter {
         let mut earliest: Option<usize> = None;
         for stop in &self.stops {
             if let Some(pos) = combined.find(stop.as_str()) {
-                if earliest.map_or(true, |e| pos < e) {
+                if earliest.is_none_or(|e| pos < e) {
                     earliest = Some(pos);
                 }
             }

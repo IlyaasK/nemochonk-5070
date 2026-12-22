@@ -182,15 +182,6 @@ pub(crate) trait EngineOps {
         rows: usize,
     ) -> EResult<()>;
 
-    fn gdp_decay_beta(
-        &self,
-        x: u64,
-        gdp: &GdpWeights,
-        decay: u64,
-        beta: u64,
-        rows: usize,
-    ) -> EResult<()>;
-
     fn decay_beta(
         &self,
         x: u64,
@@ -466,17 +457,6 @@ impl EngineOps for Gpu {
                 w2_scale_off: MTP_W2_SCALE_OFF,
             },
         )
-    }
-
-    fn gdp_decay_beta(
-        &self,
-        x: u64,
-        gdp: &GdpWeights,
-        decay: u64,
-        beta: u64,
-        rows: usize,
-    ) -> EResult<()> {
-        self.gdp_decay_beta_raw(x, gdp.w_decay.w, gdp.w_beta.w, decay, beta, rows, false)
     }
 
     fn decay_beta(

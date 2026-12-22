@@ -6,11 +6,13 @@ license.workspace = true
 repository.workspace = true
 description = "Forward engine, KV cache, MTP drafting"
 
+[lints]
+workspace = true
+
 [dependencies]
 smallvec.workspace = true
 sha2 = "0.10"
 libc = "0.2"
-rayon = "1"
 nemochonk-cuda = { path = "../cuda" }
 nemochonk-kernels = { path = "../kernels" }
 nemochonk-model = { path = "../model" }

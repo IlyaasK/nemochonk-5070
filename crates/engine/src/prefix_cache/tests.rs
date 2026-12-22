@@ -1,7 +1,6 @@
 use super::*;
-use crate::{
-    tests::ENGINE_TEST_LOCK, ChatMessage, Engine, GenFinish, GenOptions, Generation, RenderRequest,
-};
+use crate::{tests::ENGINE_TEST_LOCK, Engine, GenFinish, GenOptions, Generation};
+use nemochonk_tokenizer::{ChatMessage, RenderRequest};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -347,7 +346,6 @@ fn active_kv_model_logits_tokens_and_tiers() -> EResult<()> {
                 ctx: 131072,
                 kv_ram_active: active,
                 mtp,
-                cuda_graphs: true,
                 profile_path: Some(dir.0.join("unused.bin")),
                 ..Default::default()
             })?;
@@ -355,8 +353,7 @@ fn active_kv_model_logits_tokens_and_tiers() -> EResult<()> {
             let mut results = Vec::new();
             for fast in [false, true] {
                 e.config.imma_prefill = fast;
-                for (len, graphs) in [(127, false), (2048, true), (ids.len(), true)] {
-                    e.graphs.enabled = graphs;
+                for len in [127, 2048, ids.len()] {
                     for temperature in [0., 0.8] {
                         let opts = GenOptions {
                             max_tokens: 7,
@@ -369,11 +366,6 @@ fn active_kv_model_logits_tokens_and_tiers() -> EResult<()> {
                         assert!(!result.0.tokens.is_empty());
                         results.push(result);
                     }
-                }
-                // Stable prefix math deliberately bypasses block graphs.
-                // Fast generation must have captured more than MTP tails.
-                if fast {
-                    assert!(e.graphs.count() > 6);
                 }
                 let opts = GenOptions { max_tokens: 5, seed: 17, ..Default::default() };
                 let mut follow = ids.clone();

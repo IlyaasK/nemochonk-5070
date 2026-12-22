@@ -203,12 +203,12 @@ impl NchkHeader {
                     "nchk layer num_experts mismatch".into(),
                 ));
             }
-            if record_size % NCHK_RECORD_ALIGN as u32 != 0 {
+            if !record_size.is_multiple_of(NCHK_RECORD_ALIGN as u32) {
                 return Err(ModelError::Invalid(format!(
                     "nchk record_size {record_size} not 4K-aligned"
                 )));
             }
-            if offset % NCHK_RECORD_ALIGN as u64 != 0 {
+            if !offset.is_multiple_of(NCHK_RECORD_ALIGN as u64) {
                 return Err(ModelError::Invalid(format!(
                     "nchk layer offset {offset} not 4K-aligned"
                 )));
@@ -931,8 +931,7 @@ fn copy_runs_buffered(src: &File, dst: &File, runs: &[CloneRun]) -> Result<()> {
                 }
                 Err(_) => {
                     if first_err.is_none() {
-                        first_err = Some(std::io::Error::new(
-                            std::io::ErrorKind::Other,
+                        first_err = Some(std::io::Error::other(
                             "repack copy thread panicked",
                         ));
                     }
@@ -1427,9 +1426,7 @@ mod tests {
 
     #[test]
     fn layout_header_matches_checkpoint_constants() {
-        let dir: PathBuf = std::env::var("NEMOCHONK_MODEL_DIR")
-            .unwrap_or_else(|_| crate::DEFAULT_CHECKPOINT_DIR.to_string())
-            .into();
+        let dir = crate::test_checkpoint_dir();
         if !dir.join("params.json").exists() {
             eprintln!("skipping (checkpoint not at {})", dir.display());
             return;
@@ -1585,9 +1582,7 @@ mod tests {
 
     #[test]
     fn reap_json_real_nivvis_384_matches_checkpoint_layers() {
-        let dir: PathBuf = std::env::var("NEMOCHONK_MODEL_DIR")
-            .unwrap_or_else(|_| crate::DEFAULT_CHECKPOINT_DIR.to_string())
-            .into();
+        let dir = crate::test_checkpoint_dir();
         let json_path = dir.join("nivvis_reap_384.json");
         if !dir.join("params.json").exists() || !json_path.exists() {
             eprintln!("skipping (checkpoint/reap json not at {})", dir.display());

@@ -95,7 +95,7 @@ impl DmaManager {
         }
         let mut total_bytes: usize = 0;
         for c in 0..2 {
-            if record_sizes[c] == 0 || record_sizes[c] % 4096 != 0 {
+            if record_sizes[c] == 0 || !record_sizes[c].is_multiple_of(4096) {
                 return Err(StoreError::Invalid(format!(
                     "slab class {c}: record size {} invalid",
                     record_sizes[c]

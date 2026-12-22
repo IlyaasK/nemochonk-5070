@@ -274,7 +274,7 @@ impl Tekken {
                 if msg
                     .reasoning_content
                     .as_deref()
-                    .map_or(false, |r| !r.is_empty())
+                    .is_some_and(|r| !r.is_empty())
                 {
                     return Err(ChatError::Unsupported(
                         "thinking chunk in system message".into(),
@@ -342,7 +342,7 @@ impl Tekken {
                     if msg
                         .reasoning_content
                         .as_deref()
-                        .map_or(false, |r| !r.is_empty())
+                        .is_some_and(|r| !r.is_empty())
                         || !msg.tool_calls.is_empty()
                     {
                         return Err(ChatError::Unsupported(
@@ -360,7 +360,7 @@ impl Tekken {
                     if msg
                         .reasoning_content
                         .as_deref()
-                        .map_or(false, |r| !r.is_empty())
+                        .is_some_and(|r| !r.is_empty())
                         || !msg.tool_calls.is_empty()
                     {
                         return Err(ChatError::Unsupported(
@@ -438,7 +438,7 @@ mod tests {
     use serde_json::json;
 
     fn tok() -> Tekken {
-        Tekken::load_default().expect("load real tekken.json")
+        Tekken::load_test_default().expect("load real tekken.json")
     }
 
     #[test]

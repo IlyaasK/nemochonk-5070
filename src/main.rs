@@ -9,7 +9,7 @@ use nemochonk_model::pack::{
     repack_experts_subset, verify_experts, NCHK_HEADER_BYTES, PackOptions, VerifyMode,
 };
 use nemochonk_model::safetensors::Checkpoint;
-use nemochonk_model::DEFAULT_CHECKPOINT_DIR;
+use nemochonk_model::default_checkpoint_dir;
 use nemochonk_server::{
     serve, FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, TokenEvent,
 };
@@ -34,21 +34,14 @@ fn usage() {
         "nemochonk — NemoChonk-Nano-95B-A7B-Siphon-5090 (RTX 5070 / sm_120a)
 
 USAGE:
-    nemochonk verify [--model-dir DIR] [--ram-gb 10|auto] [--ctx 32768]
-                     [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
-                     [--cuda-graphs] [--chunk-size 256] [--profile]
-                     [--ram-only] [--kv-ram-active] [--imma-prefill | --no-imma-prefill]
-                     [--dynamic-topk] [--nvme-tail-threshold 0.25]
-                     [--prefill-group-chunks 8] [--pld|--no-pld]
-                     [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
-                     [--temp 0] [--top-p 1.0] [--seed N]
+    nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
+    nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
+    nemochonk verify [common flags] [--prompt TEXT | --prompt-file PATH]
     nemochonk verify-prefill [common flags] [--prompt TEXT | --prompt-file PATH]
                      Compare exact and IMMA prefill (or repeat exact with
                      --no-imma-prefill). Require cosine >= 0.985 short /
                      0.968084 long, same top-1, >= 4 shared top-5, KL < 0.08 nats.
-    nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
     nemochonk bench  [common flags] [--prompt TEXT]
-    nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
 
     nemochonk inspect [checkpoint_dir]
     nemochonk pack [checkpoint_dir] [out_path]
@@ -60,20 +53,28 @@ USAGE:
                            --scores-out <reap_scores.bin> [--ram-gb ...]
     nemochonk smoke
 
-Prefix reuse (serve, verify, chat, bench):
-    --kv-ram-active                         pin active K/V in host RAM, keep indexer in VRAM
-    --no-prefix-cache                       disable all tiers
-    --prefix-cache-mib MiB                  pageable history budget (1024, 0 = live only)
-    --prefix-cache-dir DIR                  opt in to local prompt/KV files
-    --prefix-cache-disk-gb GB               disk budget (16, requires DIR)
+Common flags:
+    --model-dir DIR                 checkpoint directory (default: $NEMOCHONK_MODEL_DIR or .)
+    --nchk PATH                     packed experts.nchk (auto-packed on first run if omitted)
+    --ram-gb GB|auto                pinned RAM expert cache budget (default: auto)
+    --ctx N                         context window (default: 131072 for serve, 32768 else)
+    --kv-ram-active                 pin active K/V in host RAM (auto-enabled when ctx > 131072)
+    --mtp | --no-mtp                MTP + suffix-tree speculative decode (default: on)
+    --imma-prefill | --no-imma-prefill
+                                    INT8/FP8 Blackwell Tensor Core prefill (default: on)
+    --dynamic-topk                  prune low-weight NVMe-miss tail experts during decode
+    --nvme-tail-threshold F         dynamic-topk pruning threshold (default: 0.25)
+    --chunk-size N                  prefill chunk size (default: 512)
+    --prefill-group-chunks N        grouped layer-major prefill chunks (default: 64)
+    --pld | --no-pld                prompt-lookup suffix drafter for greedy decode (default: on)
+    --profile                       enable per-phase GPU/CPU profiler
+    --max-tokens N --temp F --top-p F --seed N --effort off|low|high|max
 
-Defaults:
-    model_dir = {DEFAULT_CHECKPOINT_DIR}
-    cuda_graphs = off (opt in with --cuda-graphs; --no-cuda-graphs also accepted)
-    prefill chunk_size = 512 (wave-streamed grouped MoE)
-    prefill_group_chunks = 64 (REAP caps at 32, up to 8 device-resident, larger groups use spare host RAM, 1 = chunk-major)
-    pld = on for greedy MTP decode (--no-pld disables prompt-lookup drafter)
-    prefetch-ahead = off (E054: capped k=1 lookahead lost to the static hot set)
+Prefix reuse (serve, verify, chat, bench):
+    --no-prefix-cache               disable all prefix reuse tiers
+    --prefix-cache-mib MiB          pageable host cache budget (default: 1024, 0 = live only)
+    --prefix-cache-dir DIR          opt in to local prompt/KV disk cache
+    --prefix-cache-disk-gb GB       disk budget (default: 16, requires DIR)
 "
     );
 }
@@ -86,7 +87,6 @@ struct Common {
     ctx: usize,
     kv_ram_active: bool,
     mtp: bool,
-    prefetch_ahead: bool,
     profile: bool,
     chunk_size: usize,
     max_tokens: usize,
@@ -99,17 +99,12 @@ struct Common {
     host: String,
     port: u16,
     profile_path: Option<PathBuf>,
-    cpu_lane: bool,
-    prefetch_depth: usize,
-    prefetch_cap: usize,
     ram_gb_auto: bool,
-    cuda_graphs: bool,
     imma_prefill: bool,
     no_prefix_cache: bool,
     prefix_cache_mib: usize,
     prefix_cache_dir: Option<PathBuf>,
     prefix_cache_disk_gb: f64,
-    ram_only: bool,
     dynamic_topk: bool,
     nvme_tail_threshold: f32,
     prompt_file: Option<PathBuf>,
@@ -120,13 +115,12 @@ struct Common {
 impl Default for Common {
     fn default() -> Self {
         Common {
-            model_dir: PathBuf::from(DEFAULT_CHECKPOINT_DIR),
+            model_dir: default_checkpoint_dir(),
             nchk_path: None,
-            ram_gb: 10.0,
+            ram_gb: 0.0,
             ctx: 32768,
             kv_ram_active: false,
-            mtp: false,
-            prefetch_ahead: false,
+            mtp: true,
             profile: false,
             chunk_size: 512,
             max_tokens: 128,
@@ -139,17 +133,12 @@ impl Default for Common {
             host: "127.0.0.1".to_string(),
             port: 8080,
             profile_path: None,
-            cpu_lane: false,
-            prefetch_depth: 1,
-            prefetch_cap: 3,
-            ram_gb_auto: false,
-            cuda_graphs: false,
-            imma_prefill: false,
+            ram_gb_auto: true,
+            imma_prefill: true,
             no_prefix_cache: false,
             prefix_cache_mib: 1024,
             prefix_cache_dir: None,
             prefix_cache_disk_gb: 16.0,
-            ram_only: false,
             dynamic_topk: false,
             nvme_tail_threshold: 0.25,
             prompt_file: None,
@@ -198,11 +187,7 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
             "--system" => c.system = Some(take(a)?),
             "--effort" => c.effort = Some(take(a)?),
             "--profile-path" => c.profile_path = Some(PathBuf::from(take(a)?)),
-            "--cpu-lane" => c.cpu_lane = true,
-            "--prefetch-depth" => c.prefetch_depth = take(a)?.parse()?,
-            "--prefetch-cap" => c.prefetch_cap = take(a)?.parse()?,
-            "--no-cuda-graphs" => c.cuda_graphs = false,
-            "--cuda-graphs" => c.cuda_graphs = true,
+            "--no-cuda-graphs" | "--cuda-graphs" => {}
             "--imma-prefill" => c.imma_prefill = true,
             "--no-imma-prefill" => c.imma_prefill = false,
             "--no-prefix-cache" => c.no_prefix_cache = true,
@@ -214,7 +199,6 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
                     return Err("--prefix-cache-disk-gb must be positive and finite".into());
                 }
             }
-            "--ram-only" => c.ram_only = true,
             "--dynamic-topk" => c.dynamic_topk = true,
             "--no-dynamic-topk" => c.dynamic_topk = false,
             "--nvme-tail-threshold" => {
@@ -235,7 +219,6 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
             "--port" => c.port = take(a)?.parse()?,
             "--mtp" => c.mtp = true,
             "--no-mtp" => c.mtp = false,
-            "--prefetch-ahead" => c.prefetch_ahead = true,
             "--profile" => c.profile = true,
             _ => return Err(format!("unknown option {a:?}").into()),
         }
@@ -250,22 +233,16 @@ fn engine_config(c: &Common) -> EngineConfig {
         nchk_path: c.nchk_path.clone(),
         ram_gb: c.ram_gb,
         ctx: c.ctx,
-        kv_ram_active: c.kv_ram_active,
+        kv_ram_active: c.kv_ram_active || c.ctx > 131_072,
         mtp: c.mtp,
-        prefetch_ahead: c.prefetch_ahead,
         profile: c.profile,
         chunk_size: c.chunk_size,
-        cpu_lane: c.cpu_lane,
-        prefetch_depth: c.prefetch_depth,
-        prefetch_cap: c.prefetch_cap,
         ram_gb_auto: c.ram_gb_auto,
-        cuda_graphs: c.cuda_graphs,
         imma_prefill: c.imma_prefill,
         no_prefix_cache: c.no_prefix_cache,
         prefix_cache_mib: c.prefix_cache_mib,
         prefix_cache_dir: c.prefix_cache_dir.clone(),
         prefix_cache_disk_gb: c.prefix_cache_disk_gb,
-        ram_only: c.ram_only,
         dynamic_topk: c.dynamic_topk,
         nvme_tail_threshold: c.nvme_tail_threshold,
         profile_path: c.profile_path.clone(),
@@ -325,9 +302,9 @@ fn print_engine_banner(engine: &Engine, init_secs: f64) {
         stats.effective_chunk_size
     );
     println!(
-        "options: cpu_lane={} ram_only={} prefetch_depth={} prefetch_cap={} ram_auto={} cuda_graphs={} graphs={} prefill_group_chunks={} profile_path={} (nonzero {})",
-        stats.cpu_lane, stats.ram_only, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
-        stats.cuda_graphs, stats.graph_count, stats.prefill_group_chunks, stats.profile_path, stats.profile_nonzero
+        "options: mtp={} imma_prefill={} ram_auto={} prefill_group_chunks={} profile_path={} (nonzero {})",
+        cfg.mtp, cfg.imma_prefill, stats.ram_gb_auto,
+        stats.prefill_group_chunks, stats.profile_path, stats.profile_nonzero
     );
     if cfg.dynamic_topk {
         println!(
@@ -395,10 +372,6 @@ fn print_run_stats(stats: &EngineStats) {
     if c.group_bytes_per_direction != 0 {
         let gb = c.group_bytes_per_direction as f64 / 1e9;
         println!("group_staging: H2D {gb:.3} GB D2H {gb:.3} GB max_chunks={}", c.max_group_chunks);
-    }
-    if !p.graph_capture.is_zero() {
-        println!("graph_capture: {:.3} ms {} bytes (net VRAM delta, {} graphs)",
-            p.graph_capture.as_secs_f64() * 1000., p.graph_vram_delta, stats.graph_count);
     }
     if p.mtp_rounds > 0 || p.mtp_drafts > 0 {
         println!(
@@ -829,7 +802,7 @@ impl Drop for ServeBackend {
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let c = parse_common(args)?;
+    let c = parse_options(args, Common { ctx: 131_072, ..Common::default() })?;
     let t_init = Instant::now();
     let engine = Engine::new(engine_config(&c))?;
     let init_secs = t_init.elapsed().as_secs_f64();
@@ -858,7 +831,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let dir = args
         .first()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CHECKPOINT_DIR));
+        .unwrap_or_else(default_checkpoint_dir);
     let cfg = Config::load(&dir)?;
     let ckpt = Checkpoint::open(&dir)?;
     let stats = ckpt.stats();
@@ -913,7 +886,7 @@ fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let dir = positional
         .first()
         .map(|s| PathBuf::from(s.as_str()))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CHECKPOINT_DIR));
+        .unwrap_or_else(default_checkpoint_dir);
     let out = positional
         .get(1)
         .map(|s| PathBuf::from(s.as_str()))
@@ -939,7 +912,7 @@ fn cmd_verify_nchk(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let full = args.iter().any(|a| a == "--all");
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let (dir, nchk) = match positional.as_slice() {
-        [one] => (PathBuf::from(DEFAULT_CHECKPOINT_DIR), PathBuf::from(one.as_str())),
+        [one] => (default_checkpoint_dir(), PathBuf::from(one.as_str())),
         [dir, nchk, ..] => (PathBuf::from(dir.as_str()), PathBuf::from(nchk.as_str())),
         [] => return Err("verify-nchk: missing <experts.nchk> path".into()),
     };
@@ -972,7 +945,7 @@ fn cmd_smoke() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_reap_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut checkpoint_dir = PathBuf::from(DEFAULT_CHECKPOINT_DIR);
+    let mut checkpoint_dir = default_checkpoint_dir();
     let mut reap_json: Option<PathBuf> = None;
     let mut scores: Option<PathBuf> = None;
     let mut keep: Option<usize> = None;
@@ -1101,16 +1074,14 @@ fn cmd_reap_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut model_dir = PathBuf::from(DEFAULT_CHECKPOINT_DIR);
+    let mut model_dir = default_checkpoint_dir();
     let mut nchk_path: Option<PathBuf> = None;
     let mut prompt_file: Option<PathBuf> = None;
     let mut scores_out: Option<PathBuf> = None;
-    let mut ram_gb = 10.0f64;
-    let mut ram_gb_auto = false;
+    let mut ram_gb = 0.0f64;
+    let mut ram_gb_auto = true;
     let mut ctx = 32768usize;
     let mut chunk_size = 512usize;
-    let mut cpu_lane = false;
-    let mut ram_only = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -1137,8 +1108,6 @@ fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--ctx" => ctx = take(a)?.parse()?,
             "--chunk-size" => chunk_size = take(a)?.parse()?,
-            "--cpu-lane" => cpu_lane = true,
-            "--ram-only" => ram_only = true,
             _ => return Err(format!("unknown option {a:?} for reap-profile").into()),
         }
         i += 1;
@@ -1162,16 +1131,10 @@ fn cmd_reap_profile(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ram_gb,
         ctx: ctx.max(2048),
         mtp: false,
-        prefetch_ahead: false,
         profile: true,
         chunk_size,
-        cpu_lane,
-        prefetch_depth: 1,
-        prefetch_cap: 3,
         ram_gb_auto,
-        cuda_graphs: false,
         imma_prefill: false,
-        ram_only,
         profile_path: Some(profile_path.clone()),
         prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
         pld: true,
@@ -1288,6 +1251,18 @@ mod tests {
         for invalid in ["NaN", "inf", "0", "-1"] {
             assert!(parse_common(&["--prefix-cache-disk-gb".into(), invalid.into()]).is_err());
         }
+    }
+
+    #[test]
+    fn fast_cli_defaults_and_auto_kv_ram_active() {
+        let def = engine_config(&parse_common(&[]).unwrap());
+        assert!(def.mtp && def.imma_prefill && def.ram_gb_auto && def.pld);
+        assert!(!def.kv_ram_active);
+        let long = engine_config(&parse_common(&["--ctx".into(), "262144".into()]).unwrap());
+        assert!(long.kv_ram_active);
+        let serve_def = engine_config(&parse_options(&[], Common { ctx: 131_072, ..Common::default() }).unwrap());
+        assert_eq!(serve_def.ctx, 131_072);
+        assert!(serve_def.mtp && serve_def.imma_prefill && serve_def.ram_gb_auto);
     }
 
     #[test]
