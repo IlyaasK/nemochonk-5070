@@ -1115,3 +1115,182 @@ fn finish_reason_tool_calls_typed() {
     assert_eq!(FinishReason::Length.as_str(), "length");
     assert_eq!(FinishReason::ToolCalls.as_str(), "tool_calls");
 }
+
+#[test]
+fn openai_response_format_and_parallel_tool_calls() {
+    let server = TestServer::start("nemochonk-test", 131_072);
+    let addr = server.addr();
+    server.backend().push_script("{\"ok\":true}</s>");
+    let resp = post_json(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "model": "nemochonk-test",
+            "messages": [{"role": "user", "content": "json please"}],
+            "parallel_tool_calls": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "status",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            }
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    assert!(server.backend().last_request().prompt_text.contains("JSON schema"));
+    let bad = post_json(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "model": "nemochonk-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "yaml"}
+        }),
+    );
+    assert_eq!(bad.status, 400);
+    server.shutdown();
+}
+
+#[test]
+fn anthropic_messages_non_streaming_thinking_tools_and_stop_sequence() {
+    let server = TestServer::start("nemochonk-test", 131_072);
+    let addr = server.addr();
+    server.backend().push_script(
+        "[THINK]plan read[/THINK]Checking file.[TOOL_CALLS]read_file[ARGS]{\"path\":\"Cargo.toml\"}</s>",
+    );
+    let resp = post_json(
+        addr,
+        "/v1/messages",
+        &json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "Be concise."}],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a file",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }],
+            "tool_choice": {"type": "auto"},
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [
+                {"role": "user", "content": "Check Cargo.toml"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "prior"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "contents"},
+                    {"type": "text", "text": "Now Cargo.toml"}
+                ]}
+            ]
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let body = resp.json();
+    assert_eq!(body["type"], "message");
+    assert_eq!(body["role"], "assistant");
+    assert_eq!(body["model"], "nemochonk-test");
+    assert_eq!(body["stop_reason"], "tool_use");
+    let content = body["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0], json!({"type": "thinking", "thinking": "plan read"}));
+    assert_eq!(content[1], json!({"type": "text", "text": "Checking file."}));
+    assert_eq!(content[2]["type"], "tool_use");
+    assert_eq!(content[2]["name"], "read_file");
+    assert_eq!(content[2]["input"], json!({"path": "Cargo.toml"}));
+    assert!(body["usage"]["input_tokens"].as_u64().unwrap() > 0);
+    assert!(body["usage"]["output_tokens"].as_u64().unwrap() > 0);
+
+    // Stop sequence returns stop_reason = "stop_sequence" + exact matched sequence.
+    server.backend().push_script("hello STOP trailing</s>");
+    let resp2 = post_json(
+        addr,
+        "/v1/messages",
+        &json!({
+            "model": "nemochonk-test",
+            "max_tokens": 64,
+            "thinking": {"type": "disabled"},
+            "stop_sequences": ["STOP"],
+            "messages": [{"role": "user", "content": "say hello"}]
+        }),
+    );
+    assert_eq!(resp2.status, 200, "{}", resp2.text());
+    let b2 = resp2.json();
+    assert_eq!(b2["stop_reason"], "stop_sequence");
+    assert_eq!(b2["stop_sequence"], "STOP");
+    assert_eq!(b2["content"][0], json!({"type": "text", "text": "hello "}));
+
+    // Invalid Anthropic request returns Anthropic error envelope.
+    let bad = post_json(addr, "/v1/messages", &json!({"model": "nemochonk-test"}));
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.json()["type"], "error");
+    assert_eq!(bad.json()["error"]["type"], "invalid_request_error");
+    server.shutdown();
+}
+
+#[test]
+fn anthropic_messages_sse_streaming_events() {
+    let server = TestServer::start("nemochonk-test", 131_072);
+    let addr = server.addr();
+    server.backend().push_script(
+        "[THINK]hmm[/THINK]Done.[TOOL_CALLS]bash[ARGS]{\"cmd\":\"ls\"}</s>",
+    );
+    let resp = post_json(
+        addr,
+        "/v1/messages",
+        &json!({
+            "model": "nemochonk-test",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "run ls"}]
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let raw = resp.text();
+    let mut events: Vec<(String, Value)> = Vec::new();
+    for block in raw.split("\n\n") {
+        let block = block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        let mut ev = String::new();
+        let mut data = String::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("event: ") {
+                ev = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("data: ") {
+                data = rest.to_string();
+            }
+        }
+        if !ev.is_empty() {
+            events.push((ev, serde_json::from_str(&data).expect("valid SSE JSON")));
+        }
+    }
+    assert_eq!(events.first().unwrap().0, "message_start");
+    assert_eq!(events.last().unwrap().0, "message_stop");
+    let mut thinking = String::new();
+    let mut text = String::new();
+    let mut tool_json = String::new();
+    let mut stop_reason = None;
+    for (name, val) in &events {
+        if name == "content_block_delta" {
+            match val["delta"]["type"].as_str().unwrap_or("") {
+                "thinking_delta" => thinking.push_str(val["delta"]["thinking"].as_str().unwrap()),
+                "text_delta" => text.push_str(val["delta"]["text"].as_str().unwrap()),
+                "input_json_delta" => {
+                    tool_json.push_str(val["delta"]["partial_json"].as_str().unwrap())
+                }
+                _ => {}
+            }
+        } else if name == "message_delta" {
+            stop_reason = val["delta"]["stop_reason"].as_str().map(str::to_string);
+        }
+    }
+    assert_eq!(thinking, "hmm");
+    assert_eq!(text, "Done.");
+    assert_eq!(serde_json::from_str::<Value>(&tool_json).unwrap(), json!({"cmd": "ls"}));
+    assert_eq!(stop_reason.as_deref(), Some("tool_use"));
+    server.shutdown();
+}

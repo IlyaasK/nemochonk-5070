@@ -9,7 +9,7 @@
 use crate::StoreError;
 use nemochonk_model::codebooks::{
     clamped_relu2, e2m1_decode_nibble, e8m0_to_f32, f16_from_le_bytes, fwht_256_inplace,
-    ABSVQ4D_U8_K256, ABSVQ8D_U8_K16,
+    ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256,
 };
 use nemochonk_model::config::ExpertFormat;
 use nemochonk_model::pack::{LayerMeta, W1_K, W1_ROWS, W2_K, W2_ROWS};
@@ -37,13 +37,16 @@ impl ExpertLayout {
     pub fn from_layer_meta(meta: &LayerMeta) -> Result<Self, StoreError> {
         let format_w1 = meta.format_w1()?;
         let format_w2 = meta.format_w2()?;
-        if !matches!(format_w1, ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4) {
+        if !matches!(
+            format_w1,
+            ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 | ExpertFormat::AbsVq8d256
+        ) {
             return Err(StoreError::Invalid(format!(
                 "unsupported W1 format {}",
                 format_w1.as_str()
             )));
         }
-        if format_w2 != ExpertFormat::AbsVq8d16 {
+        if !matches!(format_w2, ExpertFormat::AbsVq8d16 | ExpertFormat::AbsVq8d256) {
             return Err(StoreError::Invalid(format!(
                 "unsupported W2 format {}",
                 format_w2.as_str()
@@ -131,6 +134,9 @@ struct Aligned4D([[f32; 4]; 256]);
 struct Aligned8D([[f32; 8]; 16]);
 
 #[repr(C, align(32))]
+struct Aligned8D256([[f32; 8]; 256]);
+
+#[repr(C, align(32))]
 struct AlignedSign([[u32; 8]; 256]);
 
 #[repr(C, align(32))]
@@ -154,6 +160,16 @@ static ABSVQ8D_F32: LazyLock<Aligned8D> = LazyLock::new(|| {
         }
     }
     Aligned8D(t)
+});
+
+static ABSVQ8D256_F32: LazyLock<Aligned8D256> = LazyLock::new(|| {
+    let mut t = [[0f32; 8]; 256];
+    for (i, row) in t.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = ABSVQ8D_U8_K256[i * 8 + j] as f32 * (1.0 / 64.0);
+        }
+    }
+    Aligned8D256(t)
 });
 
 static SIGN_XOR_U32: LazyLock<AlignedSign> = LazyLock::new(|| {
@@ -238,6 +254,33 @@ fn dot_absvq8d16_scalar(
             let idx = if lane % 2 == 0 { nib & 0xf } else { nib >> 4 } as usize;
             let sgn = chunk[16 + lane];
             let cb = &ABSVQ8D_U8_K16[idx * 8..idx * 8 + 8];
+            let base = c * 256 + lane * 8;
+            let scale = scale_for_elem(row_scales, base, group_shift);
+            let hv = &hx[base..base + 8];
+            let mut dot = 0.0f32;
+            for j in 0..8 {
+                let v = (cb[j] as f32 / 64.0) * if (sgn >> j) & 1 != 0 { -1.0 } else { 1.0 };
+                dot += v * hv[j];
+            }
+            acc += dot * scale;
+        }
+    }
+    acc
+}
+
+fn dot_absvq8d256_scalar<const CHUNKS: usize>(
+    row_payload: &[u8],
+    row_scales: &[u8],
+    hx: &[f32],
+    group_shift: u32,
+) -> f32 {
+    let mut acc = 0.0f32;
+    for c in 0..CHUNKS {
+        let chunk = &row_payload[c * 64..(c + 1) * 64];
+        for lane in 0..32usize {
+            let idx = chunk[lane * 2] as usize;
+            let sgn = chunk[lane * 2 + 1];
+            let cb = &ABSVQ8D_U8_K256[idx * 8..idx * 8 + 8];
             let base = c * 256 + lane * 8;
             let scale = scale_for_elem(row_scales, base, group_shift);
             let hv = &hx[base..base + 8];
@@ -472,6 +515,65 @@ mod avx2 {
         out[0]
     }
 
+    /// Multi-token (`K` in 1..=4) AbsVQ-8D-256 row dot (shared by W1 CHUNKS=3
+    /// and W2 CHUNKS=16) using 8 KiB L1-resident centroid table and VEX AVX2+FMA.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_absvq8d256_k<const K: usize, const CHUNKS: usize>(
+        row_payload: &[u8],
+        row_scales: &[u8],
+        xs: &[*const f32; K],
+        group_shift: u32,
+        out: &mut [f32; K],
+    ) {
+        if group_shift != 8 {
+            for t in 0..K {
+                let x = std::slice::from_raw_parts(xs[t], CHUNKS * 256);
+                out[t] = dot_absvq8d256_scalar::<CHUNKS>(row_payload, row_scales, x, group_shift);
+            }
+            return;
+        }
+        let cb8 = ABSVQ8D256_F32.0.as_ptr();
+        let sgn_tbl = SIGN_XOR_U32.0.as_ptr();
+        let p_base = row_payload.as_ptr();
+        let s_base = row_scales.as_ptr();
+        let mut total = [_mm256_setzero_ps(); K];
+        for c in 0..CHUNKS {
+            let chunk = p_base.add(c * 64);
+            let scale = _mm256_set1_ps(f16_fast(s_base.add(c * 2)));
+            let mut acc0 = [_mm256_setzero_ps(); K];
+            let mut acc1 = [_mm256_setzero_ps(); K];
+            let x_off = c * 256;
+            for pair in 0..16usize {
+                let l0 = pair * 2;
+                let l1 = l0 + 1;
+                let idx0 = *chunk.add(l0 * 2) as usize;
+                let sgn0 = *chunk.add(l0 * 2 + 1) as usize;
+                let idx1 = *chunk.add(l1 * 2) as usize;
+                let sgn1 = *chunk.add(l1 * 2 + 1) as usize;
+                let v0 = _mm256_xor_ps(
+                    _mm256_load_ps(cb8.add(idx0) as *const f32),
+                    _mm256_load_ps(sgn_tbl.add(sgn0) as *const f32),
+                );
+                let v1 = _mm256_xor_ps(
+                    _mm256_load_ps(cb8.add(idx1) as *const f32),
+                    _mm256_load_ps(sgn_tbl.add(sgn1) as *const f32),
+                );
+                let off0 = x_off + l0 * 8;
+                let off1 = off0 + 8;
+                for t in 0..K {
+                    acc0[t] = _mm256_fmadd_ps(v0, _mm256_loadu_ps(xs[t].add(off0)), acc0[t]);
+                    acc1[t] = _mm256_fmadd_ps(v1, _mm256_loadu_ps(xs[t].add(off1)), acc1[t]);
+                }
+            }
+            for t in 0..K {
+                total[t] = _mm256_fmadd_ps(_mm256_add_ps(acc0[t], acc1[t]), scale, total[t]);
+            }
+        }
+        for t in 0..K {
+            out[t] = hsum256(total[t]);
+        }
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_mxfp4(row_payload: &[u8], row_scales: &[u8], z: &[f32]) -> f32 {
         let mut out = [0f32; 1];
@@ -506,6 +608,9 @@ mod avx2 {
                 ExpertFormat::AbsVq4d256 => {
                     dot_absvq4d_k::<K>(payload, scales, xs, group_shift, &mut dots);
                 }
+                ExpertFormat::AbsVq8d256 => {
+                    dot_absvq8d256_k::<K, W1_CHUNKS>(payload, scales, xs, group_shift, &mut dots);
+                }
                 ExpertFormat::Mxfp4 => {
                     dot_mxfp4_k::<K>(payload, scales, xs, &mut dots);
                 }
@@ -519,6 +624,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn w2_range_k<const K: usize>(
+        format: ExpertFormat,
         w2_weight: &[u8],
         w2_scale: &[u8],
         w2_row_w: usize,
@@ -539,7 +645,15 @@ mod avx2 {
             }
             let payload = &w2_weight[r * w2_row_w..(r + 1) * w2_row_w];
             let scales = &w2_scale[r * w2_row_s..(r + 1) * w2_row_s];
-            dot_absvq8d16_k::<K>(payload, scales, xs, group_shift, &mut dots);
+            match format {
+                ExpertFormat::AbsVq8d16 => {
+                    dot_absvq8d16_k::<K>(payload, scales, xs, group_shift, &mut dots);
+                }
+                ExpertFormat::AbsVq8d256 => {
+                    dot_absvq8d256_k::<K, W2_CHUNKS>(payload, scales, xs, group_shift, &mut dots);
+                }
+                _ => unreachable!(),
+            }
             for t in 0..K {
                 *y_ptrs[t].add(r) = dots[t];
             }
@@ -578,6 +692,9 @@ fn dot_w1_row(
             }
             dot_absvq4d_scalar(row_payload, row_scales, x, group_shift)
         }
+        ExpertFormat::AbsVq8d256 => {
+            dot_absvq8d256_scalar::<W1_CHUNKS>(row_payload, row_scales, x, group_shift)
+        }
         ExpertFormat::Mxfp4 => {
             #[cfg(target_arch = "x86_64")]
             if avx2 {
@@ -590,12 +707,27 @@ fn dot_w1_row(
 }
 
 #[inline]
-fn dot_w2_row(row_payload: &[u8], row_scales: &[u8], hx: &[f32], group_shift: u32, avx2: bool) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        return unsafe { avx2::dot_absvq8d16(row_payload, row_scales, hx, group_shift) };
+fn dot_w2_row(
+    format: ExpertFormat,
+    row_payload: &[u8],
+    row_scales: &[u8],
+    hx: &[f32],
+    group_shift: u32,
+    avx2: bool,
+) -> f32 {
+    match format {
+        ExpertFormat::AbsVq8d16 => {
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                return unsafe { avx2::dot_absvq8d16(row_payload, row_scales, hx, group_shift) };
+            }
+            dot_absvq8d16_scalar(row_payload, row_scales, hx, group_shift)
+        }
+        ExpertFormat::AbsVq8d256 => {
+            dot_absvq8d256_scalar::<W2_CHUNKS>(row_payload, row_scales, hx, group_shift)
+        }
+        _ => unreachable!("validated layout"),
     }
-    dot_absvq8d16_scalar(row_payload, row_scales, hx, group_shift)
 }
 
 #[inline]
@@ -688,7 +820,7 @@ fn run_w2_chunk(
                     let xp = [xs[off], xs[off + 1], xs[off + 2], xs[off + 3]];
                     let yp = [y_ptrs[off], y_ptrs[off + 1], y_ptrs[off + 2], y_ptrs[off + 3]];
                     avx2::w2_range_k::<4>(
-                        rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
+                        layout.format_w2, rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
                         &xp, layout.group_shift, r0, r1, &yp,
                     );
                     off += 4;
@@ -696,7 +828,7 @@ fn run_w2_chunk(
                     let xp = [xs[off], xs[off + 1], xs[off + 2]];
                     let yp = [y_ptrs[off], y_ptrs[off + 1], y_ptrs[off + 2]];
                     avx2::w2_range_k::<3>(
-                        rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
+                        layout.format_w2, rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
                         &xp, layout.group_shift, r0, r1, &yp,
                     );
                     off += 3;
@@ -704,7 +836,7 @@ fn run_w2_chunk(
                     let xp = [xs[off], xs[off + 1]];
                     let yp = [y_ptrs[off], y_ptrs[off + 1]];
                     avx2::w2_range_k::<2>(
-                        rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
+                        layout.format_w2, rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
                         &xp, layout.group_shift, r0, r1, &yp,
                     );
                     off += 2;
@@ -712,7 +844,7 @@ fn run_w2_chunk(
                     let xp = [xs[off]];
                     let yp = [y_ptrs[off]];
                     avx2::w2_range_k::<1>(
-                        rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
+                        layout.format_w2, rec.w2_weight, rec.w2_scale, w2_row_w, w2_row_s,
                         &xp, layout.group_shift, r0, r1, &yp,
                     );
                     off += 1;
@@ -727,7 +859,7 @@ fn run_w2_chunk(
             let payload = &rec.w2_weight[r * w2_row_w..(r + 1) * w2_row_w];
             let scales = &rec.w2_scale[r * w2_row_s..(r + 1) * w2_row_s];
             unsafe {
-                *y_ptrs[t].add(r) = dot_w2_row(payload, scales, x, layout.group_shift, false);
+                *y_ptrs[t].add(r) = dot_w2_row(layout.format_w2, payload, scales, x, layout.group_shift, false);
             }
         }
     }
@@ -763,7 +895,7 @@ pub fn expert_forward(
     let rec = split_record(record, layout)?;
     let avx2 = use_avx2();
 
-    let rotated_z = if layout.format_w1 == ExpertFormat::AbsVq4d256 {
+    let rotated_z = if layout.format_w1 != ExpertFormat::Mxfp4 {
         let mut v = z.to_vec();
         fwht_256_inplace(&mut v);
         Some(v)
@@ -1362,11 +1494,11 @@ pub fn start_cpu_experts_async(
         total_pairs += t.count;
     }
     let avx2 = use_avx2();
-    let _ = (&*ABSVQ4D_F32, &*ABSVQ8D_F32, &*SIGN_XOR_U32, &*E2M1_BYTE_F32);
+    let _ = (&*ABSVQ4D_F32, &*ABSVQ8D_F32, &*ABSVQ8D256_F32, &*SIGN_XOR_U32, &*E2M1_BYTE_F32);
 
     sc.x1.resize(rows * W1_K as usize, 0.0);
     sc.x1.copy_from_slice(&z_rows[..rows * W1_K as usize]);
-    if layout.format_w1 == ExpertFormat::AbsVq4d256 && !pre_rotated {
+    if layout.format_w1 != ExpertFormat::Mxfp4 && !pre_rotated {
         for m in 0..rows {
             fwht_256_inplace(&mut sc.x1[m * W1_K as usize..(m + 1) * W1_K as usize]);
         }
@@ -1441,7 +1573,7 @@ mod tests {
     use super::*;
     use crate::ledger::{CLASS_ABSVQ, CLASS_MXFP4, RECORD_SIZE_ABSVQ, RECORD_SIZE_MXFP4};
     use nemochonk_model::codebooks::{
-        dequant_absvq4d256, dequant_absvq8d16, dequant_mxfp4, f32_to_f16_bits,
+        dequant_absvq4d256, dequant_absvq8d16, dequant_absvq8d256, dequant_mxfp4, f32_to_f16_bits,
     };
 
     fn xorshift(state: &mut u64) -> u64 {
@@ -1520,6 +1652,13 @@ mod tests {
                 &mut w1,
             )
             .unwrap(),
+            ExpertFormat::AbsVq8d256 => dequant_absvq8d256(
+                rec.w1_weight,
+                rec.w1_scale,
+                layout.group_shift,
+                &mut w1,
+            )
+            .unwrap(),
             ExpertFormat::Mxfp4 => {
                 dequant_mxfp4(rec.w1_weight, rec.w1_scale, &mut w1).unwrap()
             }
@@ -1535,7 +1674,16 @@ mod tests {
             h[r] = clamped_relu2(dot);
         }
         let mut w2 = vec![0f32; 768 * 4096];
-        dequant_absvq8d16(rec.w2_weight, rec.w2_scale, layout.group_shift, &mut w2).unwrap();
+        match layout.format_w2 {
+            ExpertFormat::AbsVq8d16 => {
+                dequant_absvq8d16(rec.w2_weight, rec.w2_scale, layout.group_shift, &mut w2).unwrap()
+            }
+            ExpertFormat::AbsVq8d256 => {
+                dequant_absvq8d256(rec.w2_weight, rec.w2_scale, layout.group_shift, &mut w2)
+                    .unwrap()
+            }
+            _ => unreachable!(),
+        }
         let mut y = vec![0f32; 768];
         for r in 0..768 {
             let row = &w2[r * 4096..(r + 1) * 4096];
@@ -1572,6 +1720,54 @@ mod tests {
             w2_scale_bytes: 768 * 32,
             record_size: RECORD_SIZE_ABSVQ,
         }
+    }
+
+    #[test]
+    fn avx2_absvq8d256_matches_model_reference() {
+        let w1w = 4096usize * 192;
+        let w1s = 4096usize * 6;
+        let w2w = 768usize * 1024;
+        let w2s = 768usize * 32;
+        let rec_len = w1w + w1s + w2w + w2s;
+        let layout = ExpertLayout {
+            format_w1: ExpertFormat::AbsVq8d256,
+            format_w2: ExpertFormat::AbsVq8d256,
+            group_shift: 8,
+            w1_weight_bytes: w1w,
+            w1_scale_bytes: w1s,
+            w2_weight_bytes: w2w,
+            w2_scale_bytes: w2s,
+            record_size: rec_len,
+        };
+        let mut rec = vec![0u8; rec_len];
+        let mut st = 0x55aa_33cc_9966_11eeu64;
+        for b in &mut rec[..w1w] {
+            *b = xorshift(&mut st) as u8;
+        }
+        for (i, s) in rec[w1w..w1w + w1s].chunks_exact_mut(2).enumerate() {
+            let v = 0.005 + ((i % 11) as f32) * 0.0004;
+            s.copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        let w2o = w1w + w1s;
+        for b in &mut rec[w2o..w2o + w2w] {
+            *b = xorshift(&mut st) as u8;
+        }
+        for (i, s) in rec[w2o + w2w..].chunks_exact_mut(2).enumerate() {
+            let v = 0.004 + ((i % 13) as f32) * 0.0003;
+            s.copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        let z: Vec<f32> = (0..768)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.025)
+            .collect();
+        let (_ref_h, ref_y) = reference_forward(&rec, &layout, &z);
+        let mut h = vec![0f32; 4096];
+        let mut y = vec![0f32; 768];
+        expert_forward(&rec, &layout, &z, &mut y, &mut h).unwrap();
+        let mut max_err = 0f32;
+        for (a, b) in y.iter().zip(&ref_y) {
+            max_err = max_err.max((a - b).abs());
+        }
+        assert!(max_err <= 2e-4, "AbsVQ-8D-256 W1+W2 mismatch {max_err}");
     }
 
     #[test]

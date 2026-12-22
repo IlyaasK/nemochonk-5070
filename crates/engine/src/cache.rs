@@ -89,6 +89,7 @@ pub struct HotCache {
     cold: Option<Box<PrefillPlan>>,
     bufs: Option<[DeviceBuf; 2]>,
     bases: [u64; 2],
+    record_sizes: [usize; 2],
     slots: [usize; 2],
     layer_class: [u8; 28],
     map: Vec<u16>,
@@ -121,17 +122,23 @@ impl HotCache {
         _gpu: &Gpu,
         budget_bytes: usize,
         layer_classes: &[u8; 28],
+        record_sizes: [usize; 2],
         requested_chunk: usize,
         mtp: bool,
     ) -> EResult<HotCache> {
-        let [c0, c1] = Self::capacity(budget_bytes, requested_chunk, mtp)?;
-        let buf0 = DeviceBuf::alloc(c0 * RECORD_SIZE_ABSVQ)?;
-        let buf1 = DeviceBuf::alloc(c1 * RECORD_SIZE_MXFP4)?;
+        let mut layer_counts = [0usize; 2];
+        for &c in layer_classes {
+            layer_counts[c as usize] += 1;
+        }
+        let [c0, c1] = Self::capacity(budget_bytes, layer_counts, record_sizes, requested_chunk, mtp)?;
+        let buf0 = DeviceBuf::alloc(c0 * record_sizes[0])?;
+        let buf1 = DeviceBuf::alloc(c1 * record_sizes[1])?;
         let bases = [buf0.ptr(), buf1.ptr()];
         let slots = [c0, c1];
         let mut cache = HotCache::from_parts(
             Some([buf0, buf1]),
             bases,
+            record_sizes,
             slots,
             *layer_classes,
         );
@@ -139,14 +146,37 @@ impl HotCache {
         Ok(cache)
     }
 
-    pub(crate) fn capacity(budget_bytes: usize, chunk: usize, mtp: bool) -> EResult<[usize; 2]> {
-        Self::slab_slots(budget_bytes, (chunk.max(1) * 10).min(384), mtp)
+    pub(crate) fn capacity(
+        budget_bytes: usize,
+        layer_counts: [usize; 2],
+        record_sizes: [usize; 2],
+        chunk: usize,
+        mtp: bool,
+    ) -> EResult<[usize; 2]> {
+        // Keep V1's proven [26, 2] target bit-identical; for V3 ([18, 10]) or
+        // other splits, allocate proportional equal-slots-per-layer coverage.
+        let target_c1 = if layer_counts == [26, 2] {
+            (chunk.max(1) * 10).min(384)
+        } else {
+            let denom = layer_counts[0] as u128 * record_sizes[0] as u128
+                + layer_counts[1] as u128 * record_sizes[1] as u128;
+            (budget_bytes as u128 * layer_counts[1] as u128)
+                .checked_div(denom)
+                .map_or_else(|| (chunk.max(1) * 10).min(384), |v| v as usize)
+        };
+        Self::slab_slots(budget_bytes, target_c1, record_sizes, mtp)
     }
 
-    fn slab_slots(budget_bytes: usize, target_c1: usize, mtp: bool) -> EResult<[usize; 2]> {
+    fn slab_slots(
+        budget_bytes: usize,
+        target_c1: usize,
+        record_sizes: [usize; 2],
+        mtp: bool,
+    ) -> EResult<[usize; 2]> {
+        let [r0, r1] = record_sizes;
         let min_c1 = if mtp { 40 } else { 10 };
         let mut c1 = target_c1.max(min_c1);
-        while c1 * RECORD_SIZE_MXFP4 + 10 * RECORD_SIZE_ABSVQ > budget_bytes {
+        while c1 * r1 + 10 * r0 > budget_bytes {
             if c1 == min_c1 {
                 return Err(format!(
                     "VRAM hot-expert budget {budget_bytes} too small for 2-class slabs"
@@ -155,13 +185,14 @@ impl HotCache {
             }
             c1 = c1.saturating_sub(10).max(min_c1);
         }
-        let c0 = (budget_bytes - c1 * RECORD_SIZE_MXFP4) / RECORD_SIZE_ABSVQ;
+        let c0 = (budget_bytes - c1 * r1) / r0;
         Ok([c0, c1])
     }
 
     fn from_parts(
         bufs: Option<[DeviceBuf; 2]>,
         bases: [u64; 2],
+        record_sizes: [usize; 2],
         slots: [usize; 2],
         layer_class: [u8; 28],
     ) -> HotCache {
@@ -169,6 +200,7 @@ impl HotCache {
         HotCache {
             bufs,
             bases,
+            record_sizes,
             slots,
             layer_class,
             map: vec![u16::MAX; LFU_N],
@@ -193,7 +225,7 @@ impl HotCache {
             0,
             slots[0] as u64 * RECORD_SIZE_ABSVQ as u64,
         ];
-        let mut cache = HotCache::from_parts(None, bases, slots, *layer_classes);
+        let mut cache = HotCache::from_parts(None, bases, RECORD_SIZES, slots, *layer_classes);
         cache.free = slots.map(|n| (0..n).rev().collect());
         cache
     }
@@ -212,15 +244,15 @@ impl HotCache {
     pub fn class_of_layer(&self, layer: usize) -> usize {
         self.layer_class[layer] as usize
     }
-    pub fn record_size_for_class(class: usize) -> usize {
-        RECORD_SIZES[class]
+    pub fn record_size(&self, class: usize) -> usize {
+        self.record_sizes[class]
     }
     pub fn slot_ptr(&self, layer: usize, slot: usize) -> u64 {
         let class = self.class_of_layer(layer);
-        self.bases[class] + (slot * RECORD_SIZES[class]) as u64
+        self.bases[class] + (slot * self.record_sizes[class]) as u64
     }
     pub fn slot_ptr_class(&self, class: usize, slot: usize) -> u64 {
-        self.bases[class] + (slot * RECORD_SIZES[class]) as u64
+        self.bases[class] + (slot * self.record_sizes[class]) as u64
     }
 
     pub fn get(&self, layer: usize, expert: usize) -> Option<usize> {
@@ -652,18 +684,22 @@ mod tests {
     #[test]
     fn balanced_slab_target_fits_equal_slots_per_layer() {
         let budget = 60 * (26 * RECORD_SIZE_ABSVQ + 2 * RECORD_SIZE_MXFP4);
-        let balanced = HotCache::slab_slots(budget, 120, true).unwrap();
+        let balanced = HotCache::slab_slots(budget, 120, RECORD_SIZES, true).unwrap();
         assert_eq!(balanced, [1560, 120]);
-        let legacy = HotCache::slab_slots(budget, 384, true).unwrap();
+        let legacy = HotCache::slab_slots(budget, 384, RECORD_SIZES, true).unwrap();
         assert!(balanced.iter().sum::<usize>() > legacy.iter().sum::<usize>());
 
         // A partial record cannot fund an extra slot in either slab.
-        assert_eq!(HotCache::slab_slots(budget - 1, 120, true).unwrap(), [1559, 120]);
+        assert_eq!(HotCache::slab_slots(budget - 1, 120, RECORD_SIZES, true).unwrap(), [1559, 120]);
         for (mtp, floor) in [(false, 10), (true, 40)] {
             let minimum = 10 * RECORD_SIZE_ABSVQ + floor * RECORD_SIZE_MXFP4;
-            assert_eq!(HotCache::slab_slots(minimum, 120, mtp).unwrap(), [10, floor]);
-            assert!(HotCache::slab_slots(minimum - 1, 120, mtp).is_err());
+            assert_eq!(HotCache::slab_slots(minimum, 120, RECORD_SIZES, mtp).unwrap(), [10, floor]);
+            assert!(HotCache::slab_slots(minimum - 1, 120, RECORD_SIZES, mtp).is_err());
         }
+        // V3 proportional [18, 10] slab sizing gives equal slots per layer across both classes.
+        let v3_sizes = [2_015_232, 1_622_016];
+        let v3_budget = 80 * (18 * v3_sizes[0] + 10 * v3_sizes[1]);
+        assert_eq!(HotCache::capacity(v3_budget, [18, 10], v3_sizes, 512, true).unwrap(), [1440, 800]);
     }
 
     fn test_cache(slots: [usize; 2]) -> HotCache {

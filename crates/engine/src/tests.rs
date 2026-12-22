@@ -30,7 +30,7 @@ fn mirrored_hot_eviction_requires_no_nvme_read() -> EResult<()> {
     )?;
     let classes = std::array::from_fn(|l| store.ledger().class_of_layer(l) as u8);
     let layer = classes.iter().position(|&c| c == 0).unwrap();
-    let mut hot = HotCache::new(&gpu, 10 * cache::RECORD_SIZES.iter().sum::<usize>(), &classes, 1, false)?;
+    let mut hot = HotCache::new(&gpu, 10 * cache::RECORD_SIZES.iter().sum::<usize>(), &classes, cache::RECORD_SIZES, 1, false)?;
     let ranked: Vec<_> = (0..12).map(|e| (layer, e)).collect();
     assert_eq!(prewarm_class(&gpu, &mut store, &mut hot, None, &ranked, 8)?, (12, 10));
     hot.begin_decode_block();
@@ -55,7 +55,7 @@ fn partial_mirrors_protect_only_the_sole_copies() -> EResult<()> {
     let classes = std::array::from_fn(|l| store.ledger().class_of_layer(l) as u8);
     let layer = classes.iter().position(|&c| c == 0).unwrap();
     let budget = 14 * cache::RECORD_SIZE_ABSVQ + 10 * cache::RECORD_SIZE_MXFP4;
-    let mut hot = HotCache::new(&gpu, budget, &classes, 1, false)?;
+    let mut hot = HotCache::new(&gpu, budget, &classes, cache::RECORD_SIZES, 1, false)?;
     // Two prewarm batches, two non-hot records and ten mirrored records.
     let ranked: Vec<_> = (0..16).map(|e| (layer, e)).collect();
     let profile = HotProfile {
@@ -833,7 +833,7 @@ fn moe_routed_and_mtp_match_cpu_reference() -> EResult<()> {
         let so = wo + sizes[2];
         let stride = so + sizes[3];
         if mtp {
-            assert_eq!(stride, MTP_RECORD_SIZE);
+            assert_eq!(stride, weights::MTP_RECORD_SIZE);
         }
         let mut records = Vec::with_capacity(stride * 11);
         for expert in 0..11 {
@@ -909,13 +909,14 @@ fn moe_routed_and_mtp_match_cpu_reference() -> EResult<()> {
                     packed.ptr(),
                     actual.ptr(),
                     rows,
+                    weights::MtpLayout::from_formats(w1_fmt, ExpertFormat::AbsVq8d16)?.to_kernel(),
                 )?;
             } else {
                 // Ragged hot, RAM and NVMe splits cross token boundaries.
                 for range in [0..3, 3..n - 2, n - 2..n] {
-                    gpu.routed_w1(&routes, mx, x, packed.ptr(), range)?;
+                    gpu.routed_w1(&routes, w1_fmt, x, packed.ptr(), range)?;
                 }
-                gpu.routed_w2(&routes, packed.ptr(), wo, so, actual.ptr(), rows)?;
+                gpu.routed_w2(&routes, ExpertFormat::AbsVq8d16, packed.ptr(), wo, so, actual.ptr(), rows)?;
             }
             gpu.compute.synchronize()?;
             let mut got_bytes = vec![0u8; rows * LATENT * 4];
@@ -991,7 +992,7 @@ fn packed_w1_matches_inline_quantization_bitwise() -> EResult<()> {
     gpu.fwht_256_vec(x_bf16.ptr(), x_rot.ptr(), rows as usize, LATENT)?;
     gpu.w1_batched_absvq4d_bf16(x_rot.ptr(), ids.ptr(), &batch, scale_off as u64, reference.ptr())?;
     gpu.rotate_pack_w1(x_bf16.ptr(), packed.ptr(), rows as usize)?;
-    gpu.w1_packed(packed.ptr(), ids.ptr(), &batch, scale_off as u64, actual.ptr())?;
+    gpu.w1_packed(nemochonk_model::config::ExpertFormat::AbsVq4d256, packed.ptr(), ids.ptr(), &batch, scale_off as u64, actual.ptr())?;
     gpu.compute.synchronize()?;
     let mut a = vec![0; reference.len()];
     let mut b = vec![0; actual.len()];
@@ -999,6 +1000,199 @@ fn packed_w1_matches_inline_quantization_bitwise() -> EResult<()> {
     actual.copy_to_host(&mut b)?;
     assert!(a.iter().any(|&v| v != 0));
     assert!(a == b, "packed W1 changed BF16 results");
+    Ok(())
+}
+
+#[test]
+fn v3_absvq8d256_and_mtp_8d16_match_cpu_reference() -> EResult<()> {
+    use crate::ops::{DecodeRoutes, DECODE_ROWS};
+    use nemochonk_model::codebooks::{
+        bf16_to_f32, clamped_relu2, dequant_absvq8d16, dequant_absvq8d256, f32_to_bf16_bits,
+        f32_to_f16_bits,
+    };
+    use nemochonk_model::config::ExpertFormat;
+
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let rows = DECODE_ROWS;
+    let inputs: Vec<u16> = (0..rows * LATENT)
+        .map(|i| f32_to_bf16_bits(((37 * i % 173) as f32 - 86.) / 128.))
+        .collect();
+    let inputs_f32: Vec<f32> = inputs.iter().map(|&b| bf16_to_f32(b)).collect();
+    let z = upload(&inputs)?;
+    let rotated = cuda::DeviceBuf::alloc(inputs.len() * 4)?;
+    gpu.fwht_256_vec(z.ptr(), rotated.ptr(), rows, LATENT)?;
+
+    // Test both V3 main (AbsVq8d256 W1 + AbsVq8d256 W2) and V3 MTP (AbsVq8d16 W1 + AbsVq8d16 W2).
+    for (w1_fmt, w2_fmt, mtp) in [
+        (ExpertFormat::AbsVq8d256, ExpertFormat::AbsVq8d256, false),
+        (ExpertFormat::AbsVq8d16, ExpertFormat::AbsVq8d16, true),
+    ] {
+        let (w1w_b, w1s_b) = w1_fmt.main_w1_layout()?;
+        let (w2w_b, w2s_b) = w2_fmt.main_w2_layout()?;
+        let wo = w1w_b + w1s_b;
+        let so = wo + w2w_b;
+        let stride = so + w2s_b;
+        let n_exp = 10usize;
+        let mut seed = if mtp { 991u32 } else { 577u32 };
+        let mut next_u8 = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut records = vec![0u8; n_exp * stride];
+        for e in 0..n_exp {
+            let rec = &mut records[e * stride..(e + 1) * stride];
+            for b in &mut rec[..w1w_b] {
+                *b = next_u8();
+            }
+            for (i, c) in rec[w1w_b..wo].chunks_exact_mut(2).enumerate() {
+                c.copy_from_slice(&f32_to_f16_bits(0.004 + (i % 7) as f32 * 0.0005).to_le_bytes());
+            }
+            for b in &mut rec[wo..so] {
+                *b = next_u8();
+            }
+            for (i, c) in rec[so..stride].chunks_exact_mut(2).enumerate() {
+                c.copy_from_slice(&f32_to_f16_bits(0.003 + (i % 9) as f32 * 0.0004).to_le_bytes());
+            }
+        }
+        // Compute exact CPU reference via model::codebooks.
+        let mut ref_y = vec![0f32; n_exp * rows * LATENT];
+        let (w1_rw, w1_rs) = (w1w_b / HIDDEN, w1s_b / HIDDEN);
+        let (w2_rw, w2_rs) = (w2w_b / LATENT, w2s_b / LATENT);
+        let mut row_w1 = vec![0f32; LATENT];
+        let mut row_w2 = vec![0f32; HIDDEN];
+        let mut h_buf = vec![0f32; rows * HIDDEN];
+        for e in 0..n_exp {
+            let rec = &records[e * stride..(e + 1) * stride];
+            for r in 0..HIDDEN {
+                let p = &rec[r * w1_rw..(r + 1) * w1_rw];
+                let s = &rec[w1w_b + r * w1_rs..w1w_b + (r + 1) * w1_rs];
+                match w1_fmt {
+                    ExpertFormat::AbsVq8d256 => dequant_absvq8d256(p, s, 8, &mut row_w1)?,
+                    ExpertFormat::AbsVq8d16 => dequant_absvq8d16(p, s, 8, &mut row_w1)?,
+                    other => unreachable!("{other:?}"),
+                }
+                for t in 0..rows {
+                    let x = &inputs_f32[t * LATENT..(t + 1) * LATENT];
+                    let dot: f32 = row_w1.iter().zip(x).map(|(&a, &b)| a * b).sum();
+                    h_buf[t * HIDDEN + r] = clamped_relu2(dot);
+                }
+            }
+            for r in 0..LATENT {
+                let p = &rec[wo + r * w2_rw..wo + (r + 1) * w2_rw];
+                let s = &rec[so + r * w2_rs..so + (r + 1) * w2_rs];
+                match w2_fmt {
+                    ExpertFormat::AbsVq8d256 => dequant_absvq8d256(p, s, 8, &mut row_w2)?,
+                    ExpertFormat::AbsVq8d16 => dequant_absvq8d16(p, s, 8, &mut row_w2)?,
+                    other => unreachable!("{other:?}"),
+                }
+                for t in 0..rows {
+                    let h = &h_buf[t * HIDDEN..(t + 1) * HIDDEN];
+                    let dot: f32 = row_w2.iter().zip(h).map(|(&a, &b)| a * b).sum();
+                    ref_y[(e * rows + t) * LATENT + r] = dot;
+                }
+            }
+        }
+        let base = upload(&records)?;
+        let n = rows * TOPK;
+        let ids: Vec<i32> = (0..n).map(|i| ((i * 3 + i / TOPK) % n_exp) as i32).collect();
+        let weights: Vec<f32> = (0..n).map(|i| (2 + (5 * i) % 17) as f32 / 64.).collect();
+        let mut expected = vec![0f32; rows * LATENT];
+        for t in 0..rows {
+            for r in 0..TOPK {
+                let e = ids[t * TOPK + r] as usize;
+                let w = weights[t * TOPK + r];
+                let y = &ref_y[(e * rows + t) * LATENT..(e * rows + t + 1) * LATENT];
+                for (dst, &v) in expected[t * LATENT..(t + 1) * LATENT].iter_mut().zip(y) {
+                    *dst += w * v;
+                }
+            }
+        }
+        let actual = cuda::DeviceBuf::alloc(rows * LATENT * 4)?;
+        let h_dev = cuda::DeviceBuf::alloc(n * HIDDEN * 2)?;
+        if mtp {
+            let ids_dev = upload(&ids)?;
+            let w_dev = upload(&weights)?;
+            let addrs = cuda::DeviceBuf::alloc(n * 8)?;
+            gpu.mtp_experts(
+                rotated.ptr(), ids_dev.ptr(), w_dev.ptr(), base.ptr(),
+                addrs.ptr(), h_dev.ptr(), actual.ptr(), rows,
+                weights::MtpLayout::from_formats(w1_fmt, w2_fmt)?.to_kernel(),
+            )?;
+        } else {
+            let mut routes = DecodeRoutes::new(&weights);
+            for (i, &id) in ids.iter().enumerate() {
+                routes.records[i] = base.ptr() + (id as usize * stride) as u64;
+                routes.order[i] = ((i * 7 + 3) % n) as u8;
+            }
+            for range in [0..5, 5..n - 7, n - 7..n] {
+                gpu.routed_w1(&routes, w1_fmt, rotated.ptr(), h_dev.ptr(), range)?;
+            }
+            gpu.routed_w2(&routes, w2_fmt, h_dev.ptr(), wo, so, actual.ptr(), rows)?;
+        }
+        let got: Vec<f32> = download(&gpu, &actual)?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let cos = cosine(&expected, &got);
+        assert!(cos > 0.9999, "V3 decode w1={w1_fmt:?} w2={w2_fmt:?} mtp={mtp} cos={cos}");
+
+        // For V3 main (8D-256 W1 + 8D-256 W2), also check batched prefill (unpacked + packed + slots + q39).
+        if !mtp {
+            let mut buckets: Vec<Vec<(i32, i32, f32)>> = (0..n_exp).map(|_| Vec::new()).collect();
+            for t in 0..rows {
+                for r in 0..TOPK {
+                    let slot = t * TOPK + r;
+                    buckets[ids[slot] as usize].push((t as i32, slot as i32, weights[slot]));
+                }
+            }
+            let (mut f_toks, mut f_slots, mut f_w, mut recs, mut offs, mut lens) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (e, list) in buckets.iter().enumerate() {
+                if list.is_empty() { continue; }
+                offs.push(f_toks.len() as i32);
+                lens.push(list.len() as i32);
+                recs.push(base.ptr() + (e * stride) as u64);
+                for &(t, s, w) in list {
+                    f_toks.push(t);
+                    f_slots.push(s);
+                    f_w.push(w);
+                }
+            }
+            let d_toks = upload(&f_toks)?;
+            let d_slots = upload(&f_slots)?;
+            let d_w = upload(&f_w)?;
+            let d_recs = upload(&recs)?;
+            let d_offs = upload(&offs)?;
+            let d_lens = upload(&lens)?;
+            let batch = ops::MoeBatch {
+                rec_ptrs: d_recs.ptr(), group_offs: d_offs.ptr(), group_lens: d_lens.ptr(),
+                slot_ids: d_slots.ptr(), num_groups: recs.len(),
+            };
+            let h_pf = cuda::DeviceBuf::alloc(n * HIDDEN * 2)?;
+            let z_slots = cuda::DeviceBuf::alloc(n * LATENT * 4)?;
+            let z_out = cuda::DeviceBuf::alloc(rows * LATENT * 4)?;
+            let z_i64 = cuda::DeviceBuf::alloc(rows * LATENT * 8)?;
+            gpu.w1_batched_absvq8d256_bf16(rotated.ptr(), d_toks.ptr(), &batch, w1w_b as u64, h_pf.ptr())?;
+            gpu.w2_batched_slots_bf16(w2_fmt, h_pf.ptr(), d_w.ptr(), &batch, wo as u64, so as u64, z_slots.ptr())?;
+            gpu.combine_slots(z_slots.ptr(), z_out.ptr(), rows, LATENT, TOPK)?;
+            let got_slots: Vec<f32> = download(&gpu, &z_out)?
+                .chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let cos_slots = cosine(&expected, &got_slots);
+            assert!(cos_slots > 0.9999, "V3 prefill batched slots cos={cos_slots}");
+
+            let packed = cuda::DeviceBuf::alloc(rows * 1568)?;
+            let d_toks_by_slot = upload(&(0..n).map(|s| (s / TOPK) as i32).collect::<Vec<_>>())?;
+            gpu.rotate_pack_w1(z.ptr(), packed.ptr(), rows)?;
+            gpu.w1_packed(w1_fmt, packed.ptr(), d_toks.ptr(), &batch, w1w_b as u64, h_pf.ptr())?;
+            gpu.zero_i64(z_i64.ptr(), rows * LATENT)?;
+            gpu.w2_batched_q39_bf16(w2_fmt, h_pf.ptr(), d_w.ptr(), &batch, wo as u64, so as u64, d_toks_by_slot.ptr(), z_i64.ptr())?;
+            let got_q39: Vec<f32> = download(&gpu, &z_i64)?
+                .chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as f32 / 16777216.).collect();
+            let cos_q39 = cosine(&expected, &got_q39);
+            assert!(cos_q39 > 0.9999, "V3 prefill packed+Q39 cos={cos_q39}");
+        }
+    }
     Ok(())
 }
 
@@ -1068,12 +1262,21 @@ fn prefill_s8_moe_matches_bf16_and_is_order_independent() -> EResult<()> {
             .map(|v| i64::from_le_bytes(v.try_into().unwrap()) as f32 / 16777216.)
             .collect())
     };
-    for mx in [false, true] {
-        let so = HIDDEN * if mx { 384 } else { 288 };
-        let wo = so + HIDDEN * if mx { 24 } else { 6 };
-        let ws = wo + LATENT * 16 * 48;
+    use nemochonk_model::config::ExpertFormat;
+    for (w1_fmt, w2_fmt) in [
+        (ExpertFormat::AbsVq4d256, ExpertFormat::AbsVq8d16),
+        (ExpertFormat::Mxfp4, ExpertFormat::AbsVq8d16),
+        (ExpertFormat::AbsVq4d256, ExpertFormat::AbsVq8d256),
+        (ExpertFormat::AbsVq8d256, ExpertFormat::AbsVq8d256),
+    ] {
+        let mx = w1_fmt == ExpertFormat::Mxfp4;
+        let (w1w_b, w1s_b) = w1_fmt.main_w1_layout()?;
+        let (w2w_b, w2s_b) = w2_fmt.main_w2_layout()?;
+        let so = w1w_b;
+        let wo = so + w1s_b;
+        let ws = wo + w2w_b;
         let mut seed = 117u32;
-        let mut data = (0..ws + LATENT * 16 * 2)
+        let mut data = (0..ws + w2s_b)
             .map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 (seed >> 24) as u8
@@ -1102,10 +1305,11 @@ fn prefill_s8_moe_matches_bf16_and_is_order_independent() -> EResult<()> {
         if mx {
             gpu.w1_batched_mxfp4_bf16(x.ptr(), ids.ptr(), &batch, so, reference.ptr())?;
         } else {
-            gpu.w1_packed(packed.ptr(), ids.ptr(), &batch, so, reference.ptr())?;
+            gpu.w1_packed(w1_fmt, packed.ptr(), ids.ptr(), &batch, so, reference.ptr())?;
         }
         gpu.zero_i64(z.ptr(), count)?;
-        gpu.w2_batched_absvq8d16_q39_bf16(
+        gpu.w2_batched_q39_bf16(
+            w2_fmt,
             reference.ptr(),
             weights.ptr(),
             &batch,
@@ -1116,12 +1320,12 @@ fn prefill_s8_moe_matches_bf16_and_is_order_independent() -> EResult<()> {
         )?;
         let expected = read()?;
         let input = if mx { x.ptr() } else { a8.ptr() };
-        gpu.w1_s8(mx, input, ids.ptr(), &batch, so, h8.ptr())?;
+        gpu.w1_s8(w1_fmt, input, ids.ptr(), &batch, so, h8.ptr())?;
         gpu.zero_i64(z.ptr(), count)?;
-        gpu.w2_s8(h8.ptr(), weights.ptr(), &batch, wo, ws, ids.ptr(), z.ptr())?;
+        gpu.w2_s8(w2_fmt, h8.ptr(), weights.ptr(), &batch, wo, ws, ids.ptr(), z.ptr())?;
         let actual = download(&gpu, &z)?;
         let cos = cosine(&expected, &read()?);
-        assert!(cos > 0.998, "S8 mx={mx} cosine={cos}");
+        assert!(cos > 0.998, "S8 w1={w1_fmt:?} w2={w2_fmt:?} cosine={cos}");
         // Reorder groups without changing the slot or token mapping.
         let mut lens_rev = lengths;
         lens_rev.reverse();
@@ -1133,7 +1337,7 @@ fn prefill_s8_moe_matches_bf16_and_is_order_independent() -> EResult<()> {
         let lens_rev = upload(&lens_rev)?;
         let batch = ops::MoeBatch { group_offs: reverse.ptr(), group_lens: lens_rev.ptr(), ..batch };
         gpu.zero_i64(z.ptr(), count)?;
-        gpu.w2_s8(h8.ptr(), weights.ptr(), &batch, wo, ws, ids.ptr(), z.ptr())?;
+        gpu.w2_s8(w2_fmt, h8.ptr(), weights.ptr(), &batch, wo, ws, ids.ptr(), z.ptr())?;
         assert!(actual == download(&gpu, &z)?, "order-dependent Q39.24 result");
     }
     Ok(())
@@ -1360,12 +1564,14 @@ fn fused_q39_w2_matches_slots_scatter() -> EResult<()> {
     let got = cuda::DeviceBuf::alloc(count * 8)?;
     gpu.zero_i64(expected.ptr(), count)?;
     gpu.zero_i64(got.ptr(), count)?;
-    gpu.w2_batched_absvq8d16_slots_bf16(
+    gpu.w2_batched_slots_bf16(
+        nemochonk_model::config::ExpertFormat::AbsVq8d16,
         h.ptr(), w.ptr(), &batch, wo as u64, so as u64, z.ptr(),
     )?;
     for _ in 0..2 {
         gpu.scatter_add_slots_i64(z.ptr(), tok.ptr(), n, expected.ptr(), LATENT)?;
-        gpu.w2_batched_absvq8d16_q39_bf16(
+        gpu.w2_batched_q39_bf16(
+            nemochonk_model::config::ExpertFormat::AbsVq8d16,
             h.ptr(), w.ptr(), &batch, wo as u64, so as u64, tok.ptr(), got.ptr(),
         )?;
     }

@@ -856,10 +856,19 @@ fn cmd_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for (name, count, bytes) in &stats.per_shard {
         println!("  shard {name}: {count} tensors, {bytes} bytes ({})", fmt_gib(*bytes));
     }
-    let mxfp4: Vec<_> = cfg.moe_blocks.iter().filter(|m| m.w1.as_str() == "mxfp4").collect();
+    let mut w1_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut w2_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for m in &cfg.moe_blocks {
+        *w1_counts.entry(m.w1.as_str()).or_default() += 1;
+        *w2_counts.entry(m.w2.as_str()).or_default() += 1;
+    }
     println!(
-        "expert formats: 26 absvq4d256 W1, 2 mxfp4 W1 -> {:?}, 28 absvq8d16 W2",
-        mxfp4.iter().map(|m| (m.block_index, m.raw_layer)).collect::<Vec<_>>()
+        "expert formats: recipe={} W1={:?} W2={:?} MTP=({},{})",
+        cfg.quant.recipe,
+        w1_counts,
+        w2_counts,
+        cfg.quant.mtp_moe.w1.as_str(),
+        cfg.quant.mtp_moe.w2.as_str(),
     );
     let index_bytes = std::fs::read(dir.join("model.safetensors.index.json"))?;
     let sha = nemochonk_model::sha256::sha256(&index_bytes);

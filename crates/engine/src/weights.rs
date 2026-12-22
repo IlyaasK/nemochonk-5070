@@ -10,12 +10,55 @@ use nemochonk_model::safetensors::{Checkpoint, Dtype};
 use std::collections::HashMap;
 
 pub const MTP_RECORD_SIZE: usize = 1_425_408;
-pub const MTP_W1_WEIGHT_BYTES: usize = 4096 * 192;
-pub const MTP_W1_SCALE_BYTES: usize = 4096 * 6;
-pub const MTP_W2_WEIGHT_BYTES: usize = 768 * 768;
-pub const MTP_W2_SCALE_BYTES: usize = 768 * 32;
-pub const MTP_W2_WEIGHT_OFF: usize = MTP_W1_WEIGHT_BYTES + MTP_W1_SCALE_BYTES;
-pub const MTP_W2_SCALE_OFF: usize = MTP_W2_WEIGHT_OFF + MTP_W2_WEIGHT_BYTES;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MtpLayout {
+    pub w1_format: ExpertFormat,
+    pub w2_format: ExpertFormat,
+    pub w1_weight_bytes: usize,
+    pub w1_scale_bytes: usize,
+    pub w2_weight_bytes: usize,
+    pub w2_scale_bytes: usize,
+    pub w2_weight_off: usize,
+    pub w2_scale_off: usize,
+    pub record_size: usize,
+}
+
+impl MtpLayout {
+    pub fn from_formats(w1: ExpertFormat, w2: ExpertFormat) -> EResult<Self> {
+        let (w1_weight_bytes, w1_scale_bytes) = w1.main_w1_layout()?;
+        if !matches!(w1, ExpertFormat::AbsVq8d256 | ExpertFormat::AbsVq8d16) {
+            return Err(format!("unsupported MTP W1 format {}", w1.as_str()).into());
+        }
+        if w2 != ExpertFormat::AbsVq8d16 {
+            return Err(format!("unsupported MTP W2 format {}", w2.as_str()).into());
+        }
+        let (w2_weight_bytes, w2_scale_bytes) = w2.main_w2_layout()?;
+        let w2_weight_off = w1_weight_bytes + w1_scale_bytes;
+        let w2_scale_off = w2_weight_off + w2_weight_bytes;
+        let record_size = w2_scale_off + w2_scale_bytes;
+        Ok(Self {
+            w1_format: w1,
+            w2_format: w2,
+            w1_weight_bytes,
+            w1_scale_bytes,
+            w2_weight_bytes,
+            w2_scale_bytes,
+            w2_weight_off,
+            w2_scale_off,
+            record_size,
+        })
+    }
+
+    pub fn to_kernel(self) -> nemochonk_kernels::MtpExpertLayout {
+        nemochonk_kernels::MtpExpertLayout {
+            w1_format: self.w1_format,
+            record_size: self.record_size,
+            w2_weight_off: self.w2_weight_off,
+            w2_scale_off: self.w2_scale_off,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TensorRef {
@@ -164,6 +207,7 @@ pub struct ModelWeights {
     embed_event: Event,
     pub tok_rows: usize,
     pub tok_dim: usize,
+    pub mtp_layout: MtpLayout,
     pub mtp_experts: Option<DeviceBuf>,
 }
 
@@ -219,7 +263,7 @@ impl ModelWeights {
         if expert >= 512 {
             return Err("MTP expert out of range".into());
         }
-        Ok(buf.ptr() + (expert * MTP_RECORD_SIZE) as u64)
+        Ok(buf.ptr() + (expert * self.mtp_layout.record_size) as u64)
     }
 }
 
@@ -620,7 +664,10 @@ impl ModelWeights {
             moe: mtp_moe,
         };
 
-        let _ = ExpertFormat::AbsVq8d256;
+        let mtp_layout = MtpLayout::from_formats(
+            ExpertFormat::from_name(&config.quant.mtp_moe.w1)?,
+            ExpertFormat::from_name(&config.quant.mtp_moe.w2)?,
+        )?;
         Ok(ModelWeights {
             arena,
             tensors,
@@ -634,12 +681,13 @@ impl ModelWeights {
             embed_event,
             tok_rows: 262144,
             tok_dim: 3072,
+            mtp_layout,
             mtp_experts: None,
         })
     }
 
-    /// Allocate and upload MTP routed experts (AbsVQ-8D-256 W1 + AbsVQ-8D-16 W2)
-    /// interleaved into one contiguous record arena. Caller should pre-check VRAM.
+    /// Allocate and upload MTP routed experts (V1 AbsVQ-8D-256 or V3 AbsVQ-8D-16 W1
+    /// + AbsVQ-8D-16 W2) interleaved into one contiguous record arena.
     pub fn load_mtp_experts(&mut self, gpu: &Gpu, ckpt: &Checkpoint) -> EResult<()> {
         let w1w_name = "mtp_layers.0.experts.w1.weight";
         let w1s_name = "mtp_layers.0.experts.w1.scale";
@@ -661,34 +709,35 @@ impl ModelWeights {
             }
             Ok(())
         };
-        ok(&w1w, Dtype::U8, &[512, 4096, 192])?;
-        ok(&w1s, Dtype::F16, &[512, 4096, 3])?;
-        ok(&w2w, Dtype::U8, &[512, 768, 768])?;
-        ok(&w2s, Dtype::F16, &[512, 768, 16])?;
-        let total = 512 * MTP_RECORD_SIZE;
+        let ml = self.mtp_layout;
+        ok(&w1w, Dtype::U8, &[512, 4096, ml.w1_weight_bytes / 4096])?;
+        ok(&w1s, Dtype::F16, &[512, 4096, ml.w1_scale_bytes / (4096 * 2)])?;
+        ok(&w2w, Dtype::U8, &[512, 768, ml.w2_weight_bytes / 768])?;
+        ok(&w2s, Dtype::F16, &[512, 768, ml.w2_scale_bytes / (768 * 2)])?;
+        let total = 512 * ml.record_size;
         let arena = DeviceBuf::alloc(total)?;
         let base = arena.ptr();
         let mut staging = Staging::new()?;
-        let w1w_e = MTP_W1_WEIGHT_BYTES;
-        let w1s_e = MTP_W1_SCALE_BYTES;
-        let w2w_e = MTP_W2_WEIGHT_BYTES;
-        let w2s_e = MTP_W2_SCALE_BYTES;
+        let w1w_e = ml.w1_weight_bytes;
+        let w1s_e = ml.w1_scale_bytes;
+        let w2w_e = ml.w2_weight_bytes;
+        let w2s_e = ml.w2_scale_bytes;
         for e in 0..512usize {
-            let dst = base + (e * MTP_RECORD_SIZE) as u64;
+            let dst = base + (e * ml.record_size) as u64;
             staging.upload(gpu, dst, &w1w.data[e * w1w_e..(e + 1) * w1w_e])?;
             staging.upload(
                 gpu,
-                dst + MTP_W1_WEIGHT_BYTES as u64,
+                dst + ml.w1_weight_bytes as u64,
                 &w1s.data[e * w1s_e..(e + 1) * w1s_e],
             )?;
             staging.upload(
                 gpu,
-                dst + MTP_W2_WEIGHT_OFF as u64,
+                dst + ml.w2_weight_off as u64,
                 &w2w.data[e * w2w_e..(e + 1) * w2w_e],
             )?;
             staging.upload(
                 gpu,
-                dst + MTP_W2_SCALE_OFF as u64,
+                dst + ml.w2_scale_off as u64,
                 &w2s.data[e * w2s_e..(e + 1) * w2s_e],
             )?;
         }

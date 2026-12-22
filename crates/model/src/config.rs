@@ -192,7 +192,7 @@ impl ExpertFormat {
         self as u32
     }
 
-    /// Main-store W1 is `[4096 rows, 768 in]`. Returns `(weight_bytes, scale_bytes)` per expert.
+    /// W1 is `[4096 rows, 768 in]`. Returns `(weight_bytes, scale_bytes)` per expert.
     pub fn main_w1_layout(self) -> Result<(usize, usize)> {
         const ROWS: usize = 4096;
         const K: usize = 768;
@@ -200,21 +200,23 @@ impl ExpertFormat {
             ExpertFormat::AbsVq4d256 => Ok((ROWS * K / 256 * 96, ROWS * K / 256 * 2)),
             ExpertFormat::Mxfp4 => Ok((ROWS * K / 2, ROWS * K / 32)),
             ExpertFormat::AbsVq8d256 => Ok((ROWS * K / 256 * 64, ROWS * K / 256 * 2)),
+            ExpertFormat::AbsVq8d16 => Ok((ROWS * K / 256 * 48, ROWS * K / 256 * 2)),
             other => Err(ModelError::Invalid(format!(
-                "format {} is not valid for main W1 (K=768, N=4096)",
+                "format {} is not valid for W1 (K=768, N=4096)",
                 other.as_str()
             ))),
         }
     }
 
-    /// Main-store W2 is `[768 rows, 4096 in]`. Returns `(weight_bytes, scale_bytes)` per expert.
+    /// W2 is `[768 rows, 4096 in]`. Returns `(weight_bytes, scale_bytes)` per expert.
     pub fn main_w2_layout(self) -> Result<(usize, usize)> {
         const ROWS: usize = 768;
         const K: usize = 4096;
         match self {
             ExpertFormat::AbsVq8d16 => Ok((ROWS * K / 256 * 48, ROWS * K / 256 * 2)),
+            ExpertFormat::AbsVq8d256 => Ok((ROWS * K / 256 * 64, ROWS * K / 256 * 2)),
             other => Err(ModelError::Invalid(format!(
-                "format {} is not valid for main W2 (K=4096, N=768)",
+                "format {} is not valid for W2 (K=4096, N=768)",
                 other.as_str()
             ))),
         }
@@ -222,10 +224,10 @@ impl ExpertFormat {
 
     pub fn w1_scale_is_f16(self) -> Result<bool> {
         match self {
-            ExpertFormat::AbsVq4d256 | ExpertFormat::AbsVq8d256 => Ok(true),
+            ExpertFormat::AbsVq4d256 | ExpertFormat::AbsVq8d256 | ExpertFormat::AbsVq8d16 => Ok(true),
             ExpertFormat::Mxfp4 => Ok(false),
             other => Err(ModelError::Invalid(format!(
-                "format {} unsupported for main W1",
+                "format {} unsupported for W1",
                 other.as_str()
             ))),
         }
@@ -369,6 +371,7 @@ impl Config {
         }
 
         let mut moe_blocks = Vec::with_capacity(28);
+        let mut distinct_classes = BTreeSet::new();
         for block in blocks.iter().filter(|b| b.ffn == FfnKind::Moe) {
             let raw_layer = block.raw_ffn.ok_or_else(|| {
                 ModelError::Invalid(format!("MoE block {} has no raw FFN key", block.index))
@@ -390,41 +393,25 @@ impl Config {
                     block.index, q.group_shift
                 )));
             }
-            if w2 != ExpertFormat::AbsVq8d16 {
+            if !matches!(
+                w1,
+                ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 | ExpertFormat::AbsVq8d256
+            ) {
                 return Err(ModelError::Invalid(format!(
-                    "block {} W2 format {} != absvq8d16",
-                    block.index,
-                    w2.as_str()
-                )));
-            }
-            // Verify the exact Siphon-5090 MXFP4 exception: blocks 13 & 14 are the only
-            // MXFP4 W1 layers and map to raw keys layers.23 and layers.25.
-            let expect_mxfp4 = block.index == 13 || block.index == 14;
-            if expect_mxfp4 {
-                if !(block.index == 13 && raw_layer == 23
-                    || block.index == 14 && raw_layer == 25)
-                {
-                    return Err(ModelError::Invalid(format!(
-                        "MXFP4 block {} has unexpected raw layer {raw_layer}",
-                        block.index
-                    )));
-                }
-                if w1 != ExpertFormat::Mxfp4 {
-                    return Err(ModelError::Invalid(format!(
-                        "block {} (raw layers.{}) must be MXFP4 W1, got {}",
-                        block.index,
-                        raw_layer,
-                        w1.as_str()
-                    )));
-                }
-            } else if w1 != ExpertFormat::AbsVq4d256 {
-                return Err(ModelError::Invalid(format!(
-                    "block {} (raw layers.{}) must be absvq4d256 W1, got {}",
+                    "block {} (raw layers.{}) unsupported main W1 format {}",
                     block.index,
                     raw_layer,
                     w1.as_str()
                 )));
             }
+            if !matches!(w2, ExpertFormat::AbsVq8d16 | ExpertFormat::AbsVq8d256) {
+                return Err(ModelError::Invalid(format!(
+                    "block {} unsupported W2 format {}",
+                    block.index,
+                    w2.as_str()
+                )));
+            }
+            distinct_classes.insert((w1.as_u32(), w2.as_u32()));
             moe_blocks.push(MoEBlock {
                 block_index: block.index,
                 raw_layer,
@@ -436,20 +423,17 @@ impl Config {
             });
         }
 
-        let mxfp4_count = moe_blocks
-            .iter()
-            .filter(|m| m.w1 == ExpertFormat::Mxfp4)
-            .count();
-        if mxfp4_count != 2 {
+        if distinct_classes.is_empty() || distinct_classes.len() > 2 {
             return Err(ModelError::Invalid(format!(
-                "expected exactly 2 MXFP4 W1 blocks, got {mxfp4_count}"
+                "expected 1 or 2 MoE slab classes across 28 layers, got {}",
+                distinct_classes.len()
             )));
         }
 
         let mtp_w1 = ExpertFormat::from_name(&quant.mtp_moe.w1)?;
         let mtp_w2 = ExpertFormat::from_name(&quant.mtp_moe.w2)?;
-        if mtp_w1 != ExpertFormat::AbsVq8d256
-            || mtp_w2 != ExpertFormat::AbsVq8d16
+        if !matches!(mtp_w1, ExpertFormat::AbsVq8d256 | ExpertFormat::AbsVq8d16)
+            || !matches!(mtp_w2, ExpertFormat::AbsVq8d16 | ExpertFormat::AbsVq8d256)
             || quant.mtp_moe.group_shift != 8
         {
             return Err(ModelError::Invalid(format!(

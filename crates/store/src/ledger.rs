@@ -148,7 +148,7 @@ impl ExpertLedger {
             let fmt = ExpertFormat::from_u32(layer.format_w1)?;
             let class = match fmt {
                 ExpertFormat::AbsVq4d256 => CLASS_ABSVQ,
-                ExpertFormat::Mxfp4 => CLASS_MXFP4,
+                ExpertFormat::Mxfp4 | ExpertFormat::AbsVq8d256 => CLASS_MXFP4,
                 other => {
                     return Err(StoreError::Invalid(format!(
                         "layer {i}: unsupported W1 format {}",

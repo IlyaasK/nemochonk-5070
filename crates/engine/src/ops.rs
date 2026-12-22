@@ -8,10 +8,7 @@ use crate::state::{
     snapshot_layer_bytes, state_bytes, CachePtrs, GdpPtrs, GdpSnapPtrs, CONV_K_ELEMS,
     CONV_Q_ELEMS, CONV_V_ELEMS, GDP_LAYERS, MAX_SNAPS, S_ELEMS,
 };
-use crate::weights::{
-    BlockWeights, GdpWeights, Int8Linear, WideConn, WideNorm, MTP_RECORD_SIZE, MTP_W2_SCALE_OFF,
-    MTP_W2_WEIGHT_OFF,
-};
+use crate::weights::{BlockWeights, GdpWeights, Int8Linear, WideConn, WideNorm};
 use nemochonk_kernels::{
     GdpConvArg, GdpSnapLayout, Int8Mat, KvPtrs, MtpExpertLayout, WideConnPtrs, WideNormPtrs,
 };
@@ -180,6 +177,7 @@ pub(crate) trait EngineOps {
         h: u64,
         out: u64,
         rows: usize,
+        layout: MtpExpertLayout,
     ) -> EResult<()>;
 
     fn decay_beta(
@@ -441,22 +439,9 @@ impl EngineOps for Gpu {
         h: u64,
         out: u64,
         rows: usize,
+        layout: MtpExpertLayout,
     ) -> EResult<()> {
-        self.mtp_experts_raw(
-            z,
-            ids,
-            weights,
-            base,
-            records,
-            h,
-            out,
-            rows,
-            MtpExpertLayout {
-                record_size: MTP_RECORD_SIZE,
-                w2_weight_off: MTP_W2_WEIGHT_OFF,
-                w2_scale_off: MTP_W2_SCALE_OFF,
-            },
-        )
+        self.mtp_experts_raw(z, ids, weights, base, records, h, out, rows, layout)
     }
 
     fn decay_beta(

@@ -274,6 +274,25 @@ pub(crate) fn write_error(
     write_json_response(stream, status, &error_body(message, err_type, code))
 }
 
+pub(crate) fn anthropic_error_body(err_type: &str, message: impl Into<String>) -> Value {
+    serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": err_type,
+            "message": message.into(),
+        }
+    })
+}
+
+pub(crate) fn write_anthropic_error(
+    stream: &mut TcpStream,
+    status: u16,
+    err_type: &str,
+    message: impl Into<String>,
+) -> io::Result<()> {
+    write_json_response(stream, status, &anthropic_error_body(err_type, message))
+}
+
 /// Chunked SSE writer + lazy start + standalone error fallback before start.
 pub(crate) struct SseWriter {
     stream: TcpStream,
@@ -319,6 +338,43 @@ impl SseWriter {
             size >>= 4;
         }
         self.stream.write_all(&buf[start..])
+    }
+
+    pub(crate) fn send_event(&mut self, event: &str, value: &Value) -> io::Result<()> {
+        self.start()?;
+        const HEX: usize = 2 * std::mem::size_of::<usize>();
+        let buf = &mut self.frame;
+        buf.clear();
+        buf.resize(HEX, 0);
+        buf.extend_from_slice(b"\r\nevent: ");
+        buf.extend_from_slice(event.as_bytes());
+        buf.extend_from_slice(b"\ndata: ");
+        serde_json::to_writer(&mut *buf, value)?;
+        buf.extend_from_slice(b"\n\n\r\n");
+        let mut size = buf.len() - HEX - 4;
+        let mut start = HEX;
+        while size > 0 {
+            start -= 1;
+            buf[start] = b"0123456789abcdef"[size & 15];
+            size >>= 4;
+        }
+        self.stream.write_all(&buf[start..])
+    }
+
+    pub(crate) fn write_unstarted_anthropic_error(
+        &mut self,
+        status: u16,
+        err_type: &str,
+        message: impl Into<String>,
+    ) -> io::Result<()> {
+        if self.started {
+            let payload = anthropic_error_body(err_type, message);
+            let _ = self.send_event("error", &payload);
+            let _ = self.finish();
+            Ok(())
+        } else {
+            write_anthropic_error(&mut self.stream, status, err_type, message)
+        }
     }
 
     pub(crate) fn send_done(&mut self) -> io::Result<()> {

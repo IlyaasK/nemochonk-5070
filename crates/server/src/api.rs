@@ -1,7 +1,9 @@
 //! OpenAI-compatible API endpoint handling, chat rendering, token streaming,
 //! live structured parsing, stop filtering, and SSE response formatting.
 
-use crate::http::{write_error, write_json_response, HttpRequest, SseWriter};
+use crate::http::{
+    write_anthropic_error, write_error, write_json_response, HttpRequest, SseWriter,
+};
 use crate::{
     FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, AppState, TekkenTokenizer,
     Timings, TokenEvent, ToolChoice,
@@ -72,6 +74,7 @@ pub(crate) fn handle_request(
         }
         ("GET", "/v1/models") => handle_models(state, &mut stream),
         ("POST", "/v1/chat/completions") => handle_chat(state, stream, &req),
+        ("POST", "/v1/messages") => handle_messages(state, stream, &req),
         ("POST", "/v1/token/encode")
         | ("POST", "/tokenize")
         | ("POST", "/v1/tokenize") => handle_tokenize(state, &mut stream, &req),
@@ -81,6 +84,7 @@ pub(crate) fn handle_request(
                 "/health"
                     | "/v1/models"
                     | "/v1/chat/completions"
+                    | "/v1/messages"
                     | "/v1/token/encode"
                     | "/tokenize"
                     | "/v1/tokenize"
@@ -516,6 +520,59 @@ fn parse_chat_request(body: &[u8], model_id: &str) -> Result<ParsedChatRequest, 
             }
         },
     };
+    if let Some(v) = obj.get("parallel_tool_calls") {
+        if !v.is_null() && !v.is_boolean() {
+            return Err(ApiError::bad("`parallel_tool_calls` must be a boolean"));
+        }
+    }
+    if let Some(rf) = obj.get("response_format") {
+        if !rf.is_null() {
+            let rf_obj = rf
+                .as_object()
+                .ok_or_else(|| ApiError::bad("`response_format` must be an object"))?;
+            let typ = rf_obj
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad("`response_format.type` must be a string"))?;
+            let instruction = match typ {
+                "text" => None,
+                "json_object" => Some("Respond with a single valid JSON object only.".to_string()),
+                "json_schema" => {
+                    let js = rf_obj
+                        .get("json_schema")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| ApiError::bad("`response_format.json_schema` must be an object"))?;
+                    let schema = js
+                        .get("schema")
+                        .filter(|v| v.is_object())
+                        .ok_or_else(|| ApiError::bad("`response_format.json_schema.schema` must be an object"))?;
+                    Some(format!(
+                        "Respond with a single valid JSON value matching this JSON schema:\n{}",
+                        serde_json::to_string(schema).unwrap_or_default()
+                    ))
+                }
+                other => {
+                    return Err(ApiError::bad(format!(
+                        "unsupported response_format.type `{other}` (expected text, json_object, or json_schema)"
+                    )));
+                }
+            };
+            if let Some(instr) = instruction {
+                if let Some(sys) = messages
+                    .iter_mut()
+                    .find(|m| matches!(m.role, Role::System | Role::Developer))
+                {
+                    let existing = sys.content.get_or_insert_with(String::new);
+                    if !existing.is_empty() {
+                        existing.push_str("\n\n");
+                    }
+                    existing.push_str(&instr);
+                } else {
+                    messages.insert(0, ChatMessage::system(instr));
+                }
+            }
+        }
+    }
     Ok(ParsedChatRequest {
         messages,
         tools,
@@ -701,6 +758,7 @@ struct StopFilter {
     stops: Vec<String>,
     pending: String,
     matched: bool,
+    matched_seq: Option<String>,
 }
 
 impl StopFilter {
@@ -709,6 +767,7 @@ impl StopFilter {
             stops,
             pending: String::new(),
             matched: false,
+            matched_seq: None,
         }
     }
     fn is_empty(&self) -> bool {
@@ -729,16 +788,17 @@ impl StopFilter {
             s.push_str(text);
             s
         };
-        let mut earliest: Option<usize> = None;
+        let mut earliest: Option<(usize, &str)> = None;
         for stop in &self.stops {
             if let Some(pos) = combined.find(stop.as_str()) {
-                if earliest.is_none_or(|e| pos < e) {
-                    earliest = Some(pos);
+                if earliest.is_none_or(|(e, _)| pos < e) {
+                    earliest = Some((pos, stop.as_str()));
                 }
             }
         }
-        if let Some(pos) = earliest {
+        if let Some((pos, seq)) = earliest {
             self.matched = true;
+            self.matched_seq = Some(seq.to_string());
             self.pending.clear();
             return (combined[..pos].to_string(), true);
         }
@@ -1063,6 +1123,7 @@ struct GenOutcome {
     content: String,
     tool_calls: Vec<AccToolCall>,
     finish_reason: FinishReason,
+    stop_sequence: Option<String>,
     prompt_tokens: usize,
     completion_tokens: usize,
     timings: Timings,
@@ -1209,6 +1270,7 @@ fn execute_generation(
         content: pipeline.acc.content,
         tool_calls: if allow_tool_calls { tool_calls } else { Vec::new() },
         finish_reason,
+        stop_sequence: pipeline.stop_filter.matched_seq.take(),
         prompt_tokens,
         completion_tokens,
         timings,
@@ -1522,6 +1584,650 @@ fn handle_chat(state: &AppState, stream: TcpStream, req: &HttpRequest) -> io::Re
             return write_error(&mut stream, 500, err, "server_error", None);
         }
         let body = build_completion_response(&response_id, created, &model_id, &outcome, seq);
+        write_json_response(&mut stream, 200, &body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages API (`POST /v1/messages`)
+// ---------------------------------------------------------------------------
+
+fn anthropic_tool_id(seq: u64, index: usize) -> String {
+    format!("toolu_{:016x}{:08x}", seq, index)
+}
+
+fn anthropic_stop_reason(outcome: &GenOutcome) -> &'static str {
+    if outcome.stop_sequence.is_some() {
+        "stop_sequence"
+    } else {
+        match outcome.finish_reason {
+            FinishReason::Length => "max_tokens",
+            FinishReason::ToolCalls => "tool_use",
+            FinishReason::Stop => "end_turn",
+        }
+    }
+}
+
+fn anthropic_text_from_content(value: Option<&Value>, field: &str) -> Result<String, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(arr)) => {
+            let mut out = String::new();
+            for block in arr {
+                let obj = block
+                    .as_object()
+                    .ok_or_else(|| ApiError::bad(format!("`{field}` blocks must be objects")))?;
+                if obj.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                        out.push_str(t);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ApiError::bad(format!(
+            "`{field}` must be a string or array of content blocks"
+        ))),
+    }
+}
+
+fn parse_anthropic_request(body: &[u8]) -> Result<ParsedChatRequest, ApiError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad(format!("invalid JSON body: {e}")))?;
+    let Some(obj) = value.as_object() else {
+        return Err(ApiError::bad("request body must be a JSON object"));
+    };
+    let model = opt_string(obj, "model")?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad("`model` is required"))?;
+    let _ = model;
+    let max_tokens = obj
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| ApiError::bad("`max_tokens` must be a positive integer"))?
+        as usize;
+
+    let mut messages = Vec::new();
+    if let Some(sys_val) = obj.get("system") {
+        if !sys_val.is_null() {
+            let sys = anthropic_text_from_content(Some(sys_val), "system")?;
+            if !sys.is_empty() {
+                messages.push(ChatMessage::system(sys));
+            }
+        }
+    }
+    let msg_arr = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| ApiError::bad("`messages` must be a non-empty array"))?;
+    for m in msg_arr {
+        let mobj = m
+            .as_object()
+            .ok_or_else(|| ApiError::bad("each message must be a JSON object"))?;
+        let role = mobj
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad("message missing string `role`"))?;
+        let content = mobj
+            .get("content")
+            .ok_or_else(|| ApiError::bad("message missing `content`"))?;
+        match role {
+            "user" => match content {
+                Value::String(s) => messages.push(ChatMessage::user(s.clone())),
+                Value::Array(blocks) => {
+                    let mut user_text = String::new();
+                    for b in blocks {
+                        let bobj = b.as_object().ok_or_else(|| {
+                            ApiError::bad("user message content blocks must be objects")
+                        })?;
+                        match bobj.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "text" => {
+                                if let Some(t) = bobj.get("text").and_then(Value::as_str) {
+                                    user_text.push_str(t);
+                                }
+                            }
+                            "tool_result" => {
+                                if !user_text.is_empty() {
+                                    messages.push(ChatMessage::user(std::mem::take(&mut user_text)));
+                                }
+                                let res =
+                                    anthropic_text_from_content(bobj.get("content"), "tool_result.content")?;
+                                messages.push(ChatMessage::tool(res));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !user_text.is_empty() || blocks.is_empty() {
+                        messages.push(ChatMessage::user(user_text));
+                    }
+                }
+                _ => {
+                    return Err(ApiError::bad(
+                        "user `content` must be a string or array of blocks",
+                    ))
+                }
+            },
+            "assistant" => match content {
+                Value::String(s) => messages.push(ChatMessage::assistant(s.clone())),
+                Value::Array(blocks) => {
+                    let mut reasoning = String::new();
+                    let mut text = String::new();
+                    let mut tool_calls = Vec::new();
+                    for b in blocks {
+                        let bobj = b.as_object().ok_or_else(|| {
+                            ApiError::bad("assistant message content blocks must be objects")
+                        })?;
+                        match bobj.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "thinking" => {
+                                if let Some(t) = bobj.get("thinking").and_then(Value::as_str) {
+                                    reasoning.push_str(t);
+                                }
+                            }
+                            "text" => {
+                                if let Some(t) = bobj.get("text").and_then(Value::as_str) {
+                                    text.push_str(t);
+                                }
+                            }
+                            "tool_use" => {
+                                let name = bobj
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| ApiError::bad("tool_use block missing `name`"))?;
+                                let input = bobj.get("input").cloned().unwrap_or_else(|| json!({}));
+                                tool_calls.push(ToolCall::new(name, input));
+                            }
+                            _ => {}
+                        }
+                    }
+                    messages.push(ChatMessage {
+                        role: Role::Assistant,
+                        content: (!text.is_empty()).then_some(text),
+                        reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                        tool_calls,
+                        prefix: false,
+                    });
+                }
+                _ => {
+                    return Err(ApiError::bad(
+                        "assistant `content` must be a string or array of blocks",
+                    ))
+                }
+            },
+            other => {
+                return Err(ApiError::bad(format!(
+                    "unsupported Anthropic message role `{other}` (expected user or assistant)"
+                )))
+            }
+        }
+    }
+
+    let mut tools = Vec::new();
+    if let Some(tval) = obj.get("tools") {
+        if !tval.is_null() {
+            let arr = tval
+                .as_array()
+                .ok_or_else(|| ApiError::bad("`tools` must be an array"))?;
+            for t in arr {
+                let tobj = t
+                    .as_object()
+                    .ok_or_else(|| ApiError::bad("each tool must be an object"))?;
+                let name = tobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ApiError::bad("tool missing string `name`"))?;
+                let mut func = Map::new();
+                func.insert("name".into(), Value::String(name.to_string()));
+                if let Some(desc) = tobj.get("description").and_then(Value::as_str) {
+                    func.insert("description".into(), Value::String(desc.to_string()));
+                }
+                let params = tobj
+                    .get("input_schema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                func.insert("parameters".into(), params);
+                tools.push(json!({"type": "function", "function": Value::Object(func)}));
+            }
+        }
+    }
+
+    let tool_choice = match obj.get("tool_choice") {
+        None | Some(Value::Null) => (!tools.is_empty()).then_some(ToolChoice::Auto),
+        Some(Value::Object(tc)) => {
+            let typ = tc.get("type").and_then(Value::as_str).unwrap_or("");
+            match typ {
+                "auto" => (!tools.is_empty()).then_some(ToolChoice::Auto),
+                "any" => {
+                    if tools.is_empty() {
+                        return Err(ApiError::bad("tool_choice `any` requires `tools`"));
+                    }
+                    Some(ToolChoice::Required)
+                }
+                "none" => Some(ToolChoice::None),
+                "tool" => {
+                    let name = tc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| ApiError::bad("tool_choice `tool` requires `name`"))?;
+                    if !tools.iter().any(|t| tool_function_name(t) == Some(name)) {
+                        return Err(ApiError::bad(format!(
+                            "tool_choice references unknown tool `{name}`"
+                        )));
+                    }
+                    Some(ToolChoice::Function(name.to_string()))
+                }
+                other => {
+                    return Err(ApiError::bad(format!(
+                        "invalid Anthropic tool_choice.type `{other}`"
+                    )))
+                }
+            }
+        }
+        Some(_) => return Err(ApiError::bad("`tool_choice` must be an object")),
+    };
+
+    let reasoning_effort = match obj.get("thinking") {
+        None | Some(Value::Null) => Some(ReasoningEffort::High),
+        Some(Value::Object(th)) => match th.get("type").and_then(Value::as_str).unwrap_or("") {
+            "disabled" => None,
+            "enabled" | "adaptive" => match th.get("budget_tokens").and_then(Value::as_u64) {
+                Some(b) if b <= 2048 => Some(ReasoningEffort::Low),
+                Some(b) if b >= 16384 => Some(ReasoningEffort::Max),
+                _ => Some(ReasoningEffort::High),
+            },
+            other => {
+                return Err(ApiError::bad(format!(
+                    "invalid thinking.type `{other}` (expected enabled, adaptive, or disabled)"
+                )))
+            }
+        },
+        Some(_) => return Err(ApiError::bad("`thinking` must be an object")),
+    };
+
+    let temperature = match obj.get("temperature") {
+        None | Some(Value::Null) => 1.0f32,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| ApiError::bad("`temperature` must be a number"))?;
+            if !f.is_finite() || f < 0.0 {
+                return Err(ApiError::bad("`temperature` must be finite and >= 0"));
+            }
+            f as f32
+        }
+    };
+    let top_p = match obj.get("top_p") {
+        None | Some(Value::Null) => 1.0f32,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| ApiError::bad("`top_p` must be a number"))?;
+            if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                return Err(ApiError::bad("`top_p` must be within 0.0..=1.0"));
+            }
+            f as f32
+        }
+    };
+    let stop = match obj.get("stop_sequences") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| ApiError::bad("`stop_sequences` entries must be strings"))?;
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            out
+        }
+        Some(_) => return Err(ApiError::bad("`stop_sequences` must be an array of strings")),
+    };
+    let stream = match obj.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ApiError::bad("`stream` must be a boolean"))?,
+    };
+
+    Ok(ParsedChatRequest {
+        messages,
+        tools,
+        tool_choice,
+        temperature,
+        top_p,
+        max_tokens: Some(max_tokens),
+        stop,
+        stream,
+        include_usage: true,
+        reasoning_effort,
+        seed: None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnthropicBlock {
+    Thinking,
+    Text,
+    ToolUse(usize),
+}
+
+struct AnthropicStreamSink {
+    writer: SseWriter,
+    id: String,
+    model: String,
+    seq: u64,
+    prompt_tokens: usize,
+    started: bool,
+    open_block: Option<(usize, AnthropicBlock)>,
+    next_block: usize,
+    client_gone: bool,
+}
+
+impl AnthropicStreamSink {
+    fn new(stream: TcpStream, id: String, model: String, seq: u64, prompt_tokens: usize) -> Self {
+        AnthropicStreamSink {
+            writer: SseWriter::new(stream),
+            id,
+            model,
+            seq,
+            prompt_tokens,
+            started: false,
+            open_block: None,
+            next_block: 0,
+            client_gone: false,
+        }
+    }
+
+    fn send(&mut self, event: &str, payload: &Value) -> bool {
+        if self.client_gone {
+            return false;
+        }
+        if self.writer.send_event(event, payload).is_err() {
+            self.client_gone = true;
+            return false;
+        }
+        true
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.started {
+            return true;
+        }
+        let payload = json!({
+            "type": "message_start",
+            "message": {
+                "id": self.id,
+                "type": "message",
+                "role": "assistant",
+                "model": self.model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": self.prompt_tokens,
+                    "output_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                }
+            }
+        });
+        if !self.send("message_start", &payload) {
+            return false;
+        }
+        self.started = true;
+        true
+    }
+
+    fn close_block(&mut self) -> bool {
+        if let Some((idx, _)) = self.open_block.take() {
+            return self.send(
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": idx}),
+            );
+        }
+        true
+    }
+
+    fn open_kind(&mut self, kind: AnthropicBlock, block_json: Value) -> Option<usize> {
+        if !self.ensure_started() {
+            return None;
+        }
+        if let Some((idx, cur)) = self.open_block {
+            if cur == kind {
+                return Some(idx);
+            }
+            if !self.close_block() {
+                return None;
+            }
+        }
+        let idx = self.next_block;
+        self.next_block += 1;
+        let payload = json!({
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": block_json,
+        });
+        if !self.send("content_block_start", &payload) {
+            return None;
+        }
+        self.open_block = Some((idx, kind));
+        Some(idx)
+    }
+
+    fn finish_success(&mut self, outcome: &GenOutcome) -> io::Result<()> {
+        if !self.ensure_started() || !self.close_block() {
+            return Ok(());
+        }
+        let delta = json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": anthropic_stop_reason(outcome),
+                "stop_sequence": outcome.stop_sequence,
+            },
+            "usage": {
+                "output_tokens": outcome.completion_tokens,
+                "cache_read_input_tokens": outcome.timings.cached_tokens,
+            }
+        });
+        self.writer.send_event("message_delta", &delta)?;
+        self.writer
+            .send_event("message_stop", &json!({"type": "message_stop"}))?;
+        self.writer.finish()
+    }
+}
+
+impl EventSink for AnthropicStreamSink {
+    fn on_event(&mut self, event: &AssistantEvent) -> bool {
+        match event {
+            AssistantEvent::ReasoningDelta(text) => {
+                if text.is_empty() {
+                    return true;
+                }
+                let Some(idx) = self.open_kind(
+                    AnthropicBlock::Thinking,
+                    json!({"type": "thinking", "thinking": ""}),
+                ) else {
+                    return false;
+                };
+                self.send(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "thinking_delta", "thinking": text},
+                    }),
+                )
+            }
+            AssistantEvent::ContentDelta(text) => {
+                if text.is_empty() {
+                    return true;
+                }
+                let Some(idx) =
+                    self.open_kind(AnthropicBlock::Text, json!({"type": "text", "text": ""}))
+                else {
+                    return false;
+                };
+                self.send(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "text_delta", "text": text},
+                    }),
+                )
+            }
+            AssistantEvent::ToolCallStart { index, name } => {
+                self.open_kind(
+                    AnthropicBlock::ToolUse(*index),
+                    json!({
+                        "type": "tool_use",
+                        "id": anthropic_tool_id(self.seq, *index),
+                        "name": name,
+                        "input": {},
+                    }),
+                )
+                .is_some()
+            }
+            AssistantEvent::ToolCallArgsDelta { index, delta } => {
+                if delta.is_empty() {
+                    return true;
+                }
+                let Some((idx, AnthropicBlock::ToolUse(cur))) = self.open_block else {
+                    return true;
+                };
+                if cur != *index {
+                    return true;
+                }
+                self.send(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "input_json_delta", "partial_json": delta},
+                    }),
+                )
+            }
+            AssistantEvent::ToolCallEnd { .. } => self.close_block(),
+        }
+    }
+}
+
+fn build_anthropic_response(
+    response_id: &str,
+    model: &str,
+    outcome: &GenOutcome,
+    seq: u64,
+) -> Value {
+    let mut content = Vec::new();
+    if !outcome.reasoning.is_empty() {
+        content.push(json!({"type": "thinking", "thinking": outcome.reasoning}));
+    }
+    if !outcome.content.is_empty() || (outcome.reasoning.is_empty() && outcome.tool_calls.is_empty()) {
+        content.push(json!({"type": "text", "text": outcome.content}));
+    }
+    for (i, call) in outcome.tool_calls.iter().enumerate() {
+        let input = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+        content.push(json!({
+            "type": "tool_use",
+            "id": anthropic_tool_id(seq, i),
+            "name": call.name,
+            "input": input,
+        }));
+    }
+    json!({
+        "id": response_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": anthropic_stop_reason(outcome),
+        "stop_sequence": outcome.stop_sequence,
+        "usage": {
+            "input_tokens": outcome.prompt_tokens,
+            "output_tokens": outcome.completion_tokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": outcome.timings.cached_tokens,
+        }
+    })
+}
+
+fn handle_messages(state: &AppState, stream: TcpStream, req: &HttpRequest) -> io::Result<()> {
+    let backend = state.backend.as_ref();
+    let parsed = match parse_anthropic_request(&req.body) {
+        Ok(p) => p,
+        Err(e) => {
+            let mut stream = stream;
+            return write_anthropic_error(&mut stream, e.status, e.err_type, e.message);
+        }
+    };
+    let tokenizer = backend.tokenizer();
+    let plan = match build_generation_plan(backend, tokenizer, parsed) {
+        Ok(p) => p,
+        Err(e) => {
+            let mut stream = stream;
+            return write_anthropic_error(&mut stream, e.status, e.err_type, e.message);
+        }
+    };
+    let seq = state.next_seq.fetch_add(1, Ordering::Relaxed);
+    let created = unix_secs();
+    let response_id = format!("msg_{created:08x}{seq:016x}");
+    let model_id = backend.model_id().to_string();
+
+    if plan.stream {
+        let prompt_tokens = plan.gen_req.prompt_tokens.len();
+        let mut sink =
+            AnthropicStreamSink::new(stream, response_id, model_id, seq, prompt_tokens);
+        let outcome = {
+            let _guard = state
+                .inference_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sink_opt: Option<&mut dyn EventSink> = Some(&mut sink);
+            execute_generation(
+                backend,
+                tokenizer,
+                plan.gen_req,
+                plan.allow_tool_calls,
+                plan.stops,
+                &mut sink_opt,
+            )
+        };
+        if outcome.client_gone {
+            return Ok(());
+        }
+        if let Some(err) = outcome.error {
+            return sink
+                .writer
+                .write_unstarted_anthropic_error(500, "api_error", err);
+        }
+        sink.finish_success(&outcome)
+    } else {
+        let mut stream = stream;
+        let outcome = {
+            let _guard = state
+                .inference_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut sink_opt: Option<&mut dyn EventSink> = None;
+            execute_generation(
+                backend,
+                tokenizer,
+                plan.gen_req,
+                plan.allow_tool_calls,
+                plan.stops,
+                &mut sink_opt,
+            )
+        };
+        if let Some(err) = outcome.error {
+            return write_anthropic_error(&mut stream, 500, "api_error", err);
+        }
+        let body = build_anthropic_response(&response_id, &model_id, &outcome, seq);
         write_json_response(&mut stream, 200, &body)
     }
 }

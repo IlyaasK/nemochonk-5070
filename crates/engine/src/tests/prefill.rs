@@ -412,8 +412,8 @@ fn hybrid_routed_w2_null_skip_matches_gpu_only() -> EResult<()> {
     }
     let d_h_full = cuda::DeviceBuf::alloc(rows * 10 * 4096 * 2)?;
     let d_out_full = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
-    gpu.routed_w1(&routes_full, false, d_z_rot.ptr(), d_h_full.ptr(), 0..rows * 10)?;
-    gpu.routed_w2(&routes_full, d_h_full.ptr(), wo, so, d_out_full.ptr(), rows)?;
+    gpu.routed_w1(&routes_full, nemochonk_model::config::ExpertFormat::AbsVq4d256, d_z_rot.ptr(), d_h_full.ptr(), 0..rows * 10)?;
+    gpu.routed_w2(&routes_full, nemochonk_model::config::ExpertFormat::AbsVq8d16, d_h_full.ptr(), wo, so, d_out_full.ptr(), rows)?;
     let ref_bytes = download(&gpu, &d_out_full)?;
     let ref_out: Vec<f32> = ref_bytes
         .chunks_exact(4)
@@ -459,8 +459,8 @@ fn hybrid_routed_w2_null_skip_matches_gpu_only() -> EResult<()> {
     }
     let d_h_split = cuda::DeviceBuf::alloc(rows * 10 * 4096 * 2)?;
     let d_out_split = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
-    gpu.routed_w1(&routes_split, false, d_z_rot.ptr(), d_h_split.ptr(), 0..gpu_n)?;
-    gpu.routed_w2(&routes_split, d_h_split.ptr(), wo, so, d_out_split.ptr(), rows)?;
+    gpu.routed_w1(&routes_split, nemochonk_model::config::ExpertFormat::AbsVq4d256, d_z_rot.ptr(), d_h_split.ptr(), 0..gpu_n)?;
+    gpu.routed_w2(&routes_split, nemochonk_model::config::ExpertFormat::AbsVq8d16, d_h_split.ptr(), wo, so, d_out_split.ptr(), rows)?;
     let mut cpu_out = vec![0f32; rows * 768];
     nemochonk_store::start_cpu_experts_async(&layout, &cpu_tasks, &z_rot_f32, true, rows)?
         .finish(&mut cpu_out)?;

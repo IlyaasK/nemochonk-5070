@@ -254,9 +254,9 @@ impl ForwardCtx<'_> {
             }
             let Some((_, moe, layer, fmt)) = next else { break };
             if wide || s8 {
-                if fmt == ExpertFormat::AbsVq4d256 && s8 {
+                if fmt != ExpertFormat::Mxfp4 && s8 {
                     gpu.rotate_pack_w1_a8(input, rot, rows)?;
-                } else if fmt == ExpertFormat::AbsVq4d256 {
+                } else if fmt != ExpertFormat::Mxfp4 {
                     gpu.rotate_pack_w1(input, rot, rows)?;
                 } else {
                     gpu.d2d(rot, input, rows * LATENT * 2, &gpu.compute)?;

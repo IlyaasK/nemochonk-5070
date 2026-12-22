@@ -254,6 +254,58 @@ __device__ __forceinline__ void w1_vq_decode(const float* z_rot, const uint8_t* 
     w1_finish(dots, out + chunk * 256);
 }
 
+// AbsVQ-8D-16 W1 decode (V3 MTP): 48 B per 256-chunk (16 B nibble indices + 32 B signs).
+template<class Out>
+__device__ __forceinline__ void w1_vq_decode_8d16(const float* z_rot, const uint8_t* record,
+                                                  const uint8_t* cb8d16, Out* out, int chunk) {
+    constexpr int Stride = 48;
+    __shared__ __align__(16) uint2 table[16][2];
+    __shared__ float scale[256][3], dots[256];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    uint2 z[3][2];
+    float norm[3];
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float4 a, b;
+        load_eight(z_rot + c * 256 + lane * 8, a, b);
+        float peak = vq_absmax(a, b);
+        float inv = __fdividef(32512.f, fmaxf(peak, 1.e-20f));
+        norm[c] = peak * (1.f / (64.f * 32512.f));
+        z[c][0] = vq_quantize(a, inv);
+        z[c][1] = vq_quantize(b, inv);
+    }
+    const uint8_t* scales = record + 4096 * 3 * Stride + (chunk * 256 + tid) * 6;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) scale[tid][c] = half_scale(scales + c * 2) * norm[c];
+    if (tid < 16) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint2 d = vq_halves(cb8d16 + tid * 8 + j * 4);
+            table[tid][j] = make_uint2(d.x, d.x ^ d.y);
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int local = warp * 32 + i;
+        int row = chunk * 256 + local;
+        float acc = 0;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const uint8_t* p = record + (row * 3 + c) * Stride;
+            unsigned nib, signs;
+            asm("ld.global.nc.L2::256B.u8 %0, [%1];" : "=r"(nib) : "l"(p + (lane >> 1)));
+            asm("ld.global.nc.L2::256B.u8 %0, [%1];" : "=r"(signs) : "l"(p + 16 + lane));
+            unsigned idx = (lane & 1) ? (nib >> 4) : (nib & 15);
+            int dot = vq_dot8(table[idx][0], table[idx][1], signs, z[c][0], z[c][1]);
+            acc = fmaf(float(__reduce_add_sync(0xffffffffu, dot)), scale[local][c], acc);
+        }
+        if (lane == 0) dots[local] = acc;
+    }
+    w1_finish(dots, out + chunk * 256);
+}
+
 // ---------------------------------------------------------------------------
 // W1 MXFP4 (blocks 13/14): unrotated z BF16 [768] -> clamped_relu2 -> H_256 -> FP16 [4096].
 // Record layout: w1_weight at 0 (4096*384 u8), w1_scale at 4096*384 (4096*24 u8 UE8M0).
@@ -345,6 +397,14 @@ extern "C" __global__ void moe_w1_mxfp4_routed_kernel(
     w1_mxfp4_chunk_block(z + slot / 10 * 768, record, h + slot * 4096, blockIdx.x);
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_routed_kernel(
+    const float* z, const uint8_t* cb, uint16_t* h, int first,
+    const __grid_constant__ DecodeRoutes routes) {
+    int slot = routes.order[first + blockIdx.y];
+    const uint8_t* record = reinterpret_cast<const uint8_t*>(routes.records[slot]);
+    w1_vq_decode<8>(z + slot / 10 * 768, record, cb, h + slot * 4096, blockIdx.x);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_mtp_kernel(
     const float* z, const int* ids, const uint8_t* base, int stride, const uint8_t* cb,
     uint16_t* h, uint64_t* records) {
@@ -352,6 +412,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d256_mtp_kerne
     const uint8_t* record = base + ids[slot] * stride;
     if (!blockIdx.x && !threadIdx.x) records[slot] = reinterpret_cast<uint64_t>(record);
     w1_vq_decode<8>(z + blockIdx.z * 768, record, cb, h + slot * 4096, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) moe_w1_absvq8d16_mtp_kernel(
+    const float* z, const int* ids, const uint8_t* base, int stride, const uint8_t* cb,
+    uint16_t* h, uint64_t* records) {
+    int slot = blockIdx.z * 10 + blockIdx.y;
+    const uint8_t* record = base + ids[slot] * stride;
+    if (!blockIdx.x && !threadIdx.x) records[slot] = reinterpret_cast<uint64_t>(record);
+    w1_vq_decode_8d16(z + blockIdx.z * 768, record, cb, h + slot * 4096, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +441,8 @@ __device__ __forceinline__ uint32_t half_fma(uint32_t a, uint32_t b, uint32_t c)
     return v;
 }
 
-__device__ __forceinline__ float half_dot8(const uint2 (&table)[2][16], unsigned idx,
+template<int N>
+__device__ __forceinline__ float half_dot8(const uint2 (&table)[2][N], unsigned idx,
                                            unsigned signs, uint2 x0, uint2 x1) {
     uint2 a = table[0][idx], b = table[1][idx];
     uint32_t v = half_fma(apply_pair_signs<0>(a.x, signs), x0.x, 0);
@@ -465,6 +535,75 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_mtp_kernel
     int first = blockIdx.y * 10;
     w2_top10_8d16_block(h + first * 4096, records + first,
                         weights + first, wo, so, cb, out + blockIdx.y * 768);
+}
+
+// W2 AbsVQ-8D-256 top-10 decode (V3): 64 B per 256-chunk (32 LE u16 {idx, sign}).
+// Each thread loads one u32 = two adjacent 8-elem vectors per row!
+__device__ __forceinline__ void w2_top10_8d256_block(
+    const uint16_t* h, const uint64_t* record_addrs, const float* weights,
+    int w2_weight_off, int w2_scale_off, const uint8_t* cb8d256, float* z_out) {
+    int tid = threadIdx.x;
+    int lane = tid & 31, warp = tid >> 5;
+    int c = tid / 16, pair = tid % 16;
+    int first_row = blockIdx.x * 8;
+    __shared__ uint2 table[2][256];
+    int first = (warp + blockIdx.x) % 10;
+    auto p0 = reinterpret_cast<const uint8_t*>(record_addrs[first]);
+    if (p0) {
+        asm volatile("prefetch.global.L2 [%0];" ::
+                     "l"(p0 + w2_weight_off + first_row * 1024 + c * 64 + pair * 4));
+    }
+    const uint8_t* cp = cb8d256 + tid * 8;
+    table[0][tid] = make_uint2(half_pair(cp[0] / 64.f, cp[1] / 64.f),
+                               half_pair(cp[2] / 64.f, cp[3] / 64.f));
+    table[1][tid] = make_uint2(half_pair(cp[4] / 64.f, cp[5] / 64.f),
+                               half_pair(cp[6] / 64.f, cp[7] / 64.f));
+    __syncthreads();
+
+    float sums[8] = {};
+    #pragma unroll 10
+    for (int i = 0; i < 10; ++i) {
+        int e = (i + warp + blockIdx.x) % 10;
+        const uint8_t* record = reinterpret_cast<const uint8_t*>(record_addrs[e]);
+        if (!record) continue;
+        float weight = weights[e];
+        uint2 z0, z1, z2, z3;
+        asm("ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(z0.x), "=r"(z0.y), "=r"(z1.x), "=r"(z1.y),
+              "=r"(z2.x), "=r"(z2.y), "=r"(z3.x), "=r"(z3.y)
+            : "l"(h + e * 4096 + tid * 16));
+        const uint8_t* w = record + w2_weight_off + first_row * 1024 + c * 64;
+        const uint8_t* scales = record + w2_scale_off + first_row * 32 + c * 2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            uint32_t word;
+            asm("ld.global.nc.L2::256B.u32 %0, [%1];"
+                : "=r"(word) : "l"(w + r * 1024 + pair * 4));
+            float a = half_dot8<256>(table, word & 255, (word >> 8) & 255, z0, z1);
+            float b = half_dot8<256>(table, (word >> 16) & 255, word >> 24, z2, z3);
+            sums[r] = fmaf(a + b, weight * half_scale(scales + r * 32), sums[r]);
+        }
+    }
+    __shared__ float partial[8][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = warp_sum(sums[r]);
+        if (lane == 0) partial[r][warp] = v;
+    }
+    __syncthreads();
+    float total = partial[warp][lane & 7];
+    #pragma unroll
+    for (int d = 4; d > 0; d >>= 1) total += __shfl_down_sync(0xffffffffu, total, d);
+    int row = first_row + warp;
+    if (lane == 0) z_out[row] = total;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d256_routed_kernel(
+    const uint16_t* h, int wo, int so, const uint8_t* cb, float* out,
+    const __grid_constant__ DecodeRoutes routes) {
+    int first = blockIdx.y * 10;
+    w2_top10_8d256_block(h + first * 4096, routes.records + first,
+                         routes.weights + first, wo, so, cb, out + blockIdx.y * 768);
 }
 
 // Native Blackwell OMMA.SF m16n8k64 block-scaled MXFP4 MMA helper.
@@ -1367,4 +1506,397 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_sl
     uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups, float* z_slots_out) {
     down_batch(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
                w2_weight_off, w2_scale_off, num_groups, DownSlots{z_slots_out});
+}
+
+// ---------------------------------------------------------------------------
+// Siphon-5090 V3 Prefill Kernels: AbsVQ-8D-256 W1 (exact + fast A8 S8) and
+// AbsVQ-8D-256 W2 (exact HMMA BF16 + fast S8 IMMA). All magnitudes in
+// ABSVQ8D_U8_K256 lie in [18, 203] (zeros == 0), so two's-complement negation
+// via prmt.b32 has zero cross-lane carry.
+// ---------------------------------------------------------------------------
+
+template<int Tiles, class Input, class Output>
+__device__ __forceinline__ void up_panel_8d256(
+    const Input* x, const int* ids, const int* slots, const uint8_t* bytes, const uint8_t* scales,
+    const uint2* table_a8, const uint2 (*table_ex)[2], uint4 (*stage)[32], int count, Output* out) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int q = lane / 4, pair = lane % 4;
+    int row = blockIdx.x * 256 + warp * 16 + q;
+    __shared__ float norm[Tiles == 8 ? 64 : 32], correction[32];
+    constexpr bool A8 = std::is_same_v<Input, A8Block>;
+    constexpr bool Packed = std::is_same_v<Input, PackedW1> || A8;
+    auto bytes8 = reinterpret_cast<uint2 (*)[32]>(stage);
+    __shared__ int dest[Tiles == 8 ? 64 : 32], input_id[32];
+    if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
+    int id0, id1;
+    if constexpr (Packed && Tiles <= 4) {
+        id0 = ids[min(warp, count - 1)];
+        id1 = Tiles == 4 ? ids[min(warp + 16, count - 1)] : id0;
+    } else if constexpr (Tiles == 4) {
+        if (threadIdx.x < 32) input_id[threadIdx.x] = ids[min(int(threadIdx.x), count - 1)];
+        __syncthreads();
+    }
+    float acc[Tiles][4] = {};
+    #pragma unroll 1
+    for (int c = 0; c < 3; ++c) {
+        #pragma unroll
+        for (int t = warp; t < Tiles * 8; t += 16) {
+            float2 scale;
+            uint4 digits;
+            if constexpr (A8) {
+                int id = Tiles == 8 ? ids[min(t, count - 1)] : (t < 16 ? id0 : id1);
+                const A8Block& block = x[3 * id + c];
+                if (!lane) norm[t] = block.scale;
+                bytes8[t][lane ^ (lane >> 3) ^ ((t & 3) << 2)] = make_uint2(block.lo[lane], block.hi[lane]);
+                continue;
+            } else if constexpr (Packed) {
+                int id = t < 16 ? id0 : id1;
+                scale = x[id].scale[c];
+                digits = x[id].digits[c][lane];
+            } else {
+                int id = Tiles == 4 ? input_id[t] : ids[min(t, count - 1)];
+                digits = pack_w1_block(x + (size_t)id * 768 + c * 256 + lane * 8, scale);
+            }
+            if (lane == 0) {
+                correction[t] = scale.y;
+                norm[t] = scale.x;
+            }
+            stage[t][stage_col(t, lane)] = digits;
+        }
+
+        uint4 raw[2];
+        float sc[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int index = (row + r * 8) * 3 + c;
+            raw[r] = reinterpret_cast<const uint4*>(bytes + index * 64)[pair];
+            float s = half_scale(scales + index * 2);
+            // A8Block::scale folds 193 (4D max); rescale cleanly to 203 (8D-256 max).
+            sc[r] = A8 ? s * (203.f / 193.f) : s;
+        }
+        __syncthreads();
+
+        int high[Tiles][4] = {}, low[Tiles][4] = {};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint4 a, b;
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                unsigned word = (reinterpret_cast<const uint32_t*>(&raw[r])[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
+                unsigned code = word & 255u, s = word >> 8;
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    unsigned sign = (s >> (4 * j)) & 15u;
+                    if constexpr (A8) {
+                        uint2 mag2 = table_a8[code];
+                        unsigned mag = j == 0 ? mag2.x : mag2.y;
+                        unsigned mask;
+                        asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(sign * 0x10204080u));
+                        unsigned w = (mag ^ mask) + (mask & 0x01010101u);
+                        reinterpret_cast<unsigned*>(&a)[j * 2 + r] = w;
+                    } else {
+                        uint2 w = vq_signed_digits(table_ex[code][j], sign);
+                        reinterpret_cast<unsigned*>(&a)[j * 2 + r] = w.x;
+                        reinterpret_cast<unsigned*>(&b)[j * 2 + r] = w.y;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                if constexpr (A8) {
+                    uint2 z = bytes8[i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
+                    vq_imma(high[i], a, z.x, z.y);
+                } else {
+                    uint4 z = stage[i * 8 + q][stage_col(q, pair * 8 + k)];
+                    vq_imma(high[i], a, z.x, z.y);
+                    vq_imma(low[i], a, z.z, z.w);
+                    vq_imma(low[i], b, z.x, z.y);
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < Tiles; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int t = i * 8 + 2 * pair + j % 2;
+                float sum = A8 ? float(high[i][j]) : Packed
+                    ? float(high[i][j] * 256 + low[i][j]) * 2.f + correction[t]
+                    : float(high[i][j] * 512 + low[i][j] * 2) + correction[t];
+                acc[i][j] = fmaf(sum, sc[j / 2] * norm[t], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    finish_w1(acc, stage, dest, count, out);
+}
+
+template<int Width = 32, class Input, class Output>
+__device__ __forceinline__ void up_batch_8d256(
+    const Input* x, const int* ids, const int* slots, const uint64_t* records,
+    const int* offsets, const int* lengths, uint64_t so, const uint8_t* cb8d256,
+    int groups, Output* out) {
+    int g = blockIdx.y;
+    constexpr bool A8 = std::is_same_v<Input, A8Block>;
+    static_assert(Width == 32 || (A8 && Width == 64));
+    if (g >= groups || lengths[g] <= blockIdx.z * Width) return;
+    __shared__ uint2 table_a8[A8 ? 256 : 1];
+    __shared__ uint2 table_ex[A8 ? 1 : 256][2];
+    __shared__ uint4 stage[Width][32];
+    if (threadIdx.x < 256) {
+        const uint8_t* p = cb8d256 + threadIdx.x * 8;
+        if constexpr (A8) {
+            table_a8[threadIdx.x] = make_uint2(signed_centroid<203>(p).x, signed_centroid<203>(p + 4).x);
+        } else {
+            table_ex[threadIdx.x][0] = vq_halves(p);
+            table_ex[threadIdx.x][1] = vq_halves(p + 4);
+        }
+    }
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
+    for (int t = blockIdx.z * Width; t < lengths[g]; t += gridDim.z * Width) {
+        int off = offsets[g] + t, count = min(Width, lengths[g] - t);
+        if constexpr (Width == 64) {
+            if (count > 32) {
+                up_panel_8d256<8>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+                continue;
+            }
+        }
+        if (count <= 8)
+            up_panel_8d256<1>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+        else if (count <= 16)
+            up_panel_8d256<2>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+        else
+            up_panel_8d256<4>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_absvq8d256_batched_bf16_kernel(
+    const float* z_rot_all, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out, const uint8_t* cb8d256) {
+    up_batch_8d256(z_rot_all, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+                   w1_scale_off, cb8d256, num_groups, h_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_8d256_packed_kernel(
+    const PackedW1* x, const int32_t* tok_ids, const int32_t* slot_ids,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w1_scale_off, int num_groups, uint16_t* h_slots_out, const uint8_t* cb8d256) {
+    up_batch_8d256(x, tok_ids, slot_ids, rec_ptrs, group_offs, group_lens,
+                   w1_scale_off, cb8d256, num_groups, h_slots_out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) moe_w1_8d256_a8_s8_wide_kernel(
+    const A8Block* x, const int* ids, const int* slots, const uint64_t* recs, const int* offs,
+    const int* lens, uint64_t so, int groups, HiddenS8* out, const uint8_t* cb8d256) {
+    up_batch_8d256<64>(x, ids, slots, recs, offs, lens, so, cb8d256, groups, out);
+}
+
+template<int Tiles>
+__device__ __forceinline__ void down_chunk_8d256(
+    const uint8_t* bytes, const uint8_t* scales, const uint2 (*table)[256],
+    int row, int c, const uint4 (*stage)[32], float (&acc)[Tiles][4]) {
+    constexpr int Stride = 64, Chunks = 16;
+    int q = threadIdx.x % 32 / 4, pair = threadIdx.x % 4;
+    uint4 raw[2];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        int index = (row + r * 8) * Chunks + c;
+        raw[r] = reinterpret_cast<const uint4*>(bytes + index * Stride)[pair];
+    }
+    float partial[Tiles][4] = {};
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint4 a[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            unsigned word = (reinterpret_cast<const uint32_t*>(&raw[r])[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
+            unsigned idx = word & 255u, s = word >> 8;
+            uint2 lo = table[0][idx], hi = table[1][idx];
+            a[r] = make_uint4(apply_pair_signs<0>(lo.x, s), apply_pair_signs<1>(lo.y, s),
+                              apply_pair_signs<2>(hi.x, s), apply_pair_signs<3>(hi.y, s));
+        }
+        #pragma unroll
+        for (int i = 0; i < Tiles; ++i) {
+            uint4 b = stage[i * 8 + q][stage_col(q, pair * 8 + k)];
+            grouped_mma(partial[i], a[0].x, a[1].x, a[0].y, a[1].y, b.x, b.y);
+            grouped_mma(partial[i], a[0].z, a[1].z, a[0].w, a[1].w, b.z, b.w);
+        }
+    }
+    float sc[2];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        sc[r] = half_scale(scales + ((row + r * 8) * Chunks + c) * 2);
+    }
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = fmaf(partial[i][j], sc[j / 2], acc[i][j]);
+    }
+}
+
+template<int Tiles, class Input, class Output>
+__device__ __forceinline__ void down_panel_8d256(
+    const Input* h, const int* slots, const float* weights, const uint8_t* bytes,
+    const uint8_t* scales, const uint2 (*table)[256], uint4 (*stage)[32], int count, Output out) {
+    int warp = threadIdx.x / 32, pair = threadIdx.x % 4;
+    int row = blockIdx.x * 128 + warp * 16 + threadIdx.x % 32 / 4;
+    int slot[Tiles];
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) slot[i] = slots[min(i * 8 + warp, count - 1)];
+    float acc[Tiles][4] = {};
+    stage_down(h, slot, 0, stage);
+    #pragma unroll 1
+    for (int c = 0; c < 16; ++c) {
+        if constexpr (sizeof(Input) == 2) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (c != 15) stage_down(h, slot, c + 1, stage + ((c + 1) & 1) * 32);
+        down_chunk_8d256<Tiles>(bytes, scales, table, row, c, stage + (c & 1) * 32, acc);
+    }
+    #pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int t = i * 8 + 2 * pair + j;
+            if (t < count) {
+                out.store(slots[t], row, weights[t] * acc[i][j], weights[t] * acc[i][j + 2]);
+            }
+        }
+    }
+}
+
+template<class Input, class Output>
+__device__ __forceinline__ void down_batch_8d256(
+    const Input* h, const int* slots, const float* weights, const uint64_t* records,
+    const int* offsets, const int* lengths, uint64_t wo, uint64_t so,
+    const uint8_t* cb8d256, int groups, Output out) {
+    int g = blockIdx.y;
+    if (g >= groups || lengths[g] <= blockIdx.z * 32) return;
+    __shared__ uint2 table[2][256];
+    __shared__ uint4 stage[64][32];
+    const uint8_t* cp = cb8d256 + threadIdx.x * 8;
+    table[0][threadIdx.x] = make_uint2(packed_pair(cp[0] / 64.f, cp[1] / 64.f),
+                                       packed_pair(cp[2] / 64.f, cp[3] / 64.f));
+    table[1][threadIdx.x] = make_uint2(packed_pair(cp[4] / 64.f, cp[5] / 64.f),
+                                       packed_pair(cp[6] / 64.f, cp[7] / 64.f));
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(records[g]);
+    for (int t = blockIdx.z * 32; t < lengths[g]; t += gridDim.z * 32) {
+        int off = offsets[g] + t, count = min(32, lengths[g] - t);
+        if (count <= 8)
+            down_panel_8d256<1>(h, slots + off, weights + off, rec + wo, rec + so, table, stage, count, out);
+        else if (count <= 16)
+            down_panel_8d256<2>(h, slots + off, weights + off, rec + wo, rec + so, table, stage, count, out);
+        else
+            down_panel_8d256<4>(h, slots + off, weights + off, rec + wo, rec + so, table, stage, count, out);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d256_batched_q39_bf16_kernel(
+    const uint16_t* h_slots, const int32_t* slot_ids, const float* weights,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups,
+    const int32_t* tok_ids, unsigned long long* z_acc, const uint8_t* cb8d256) {
+    down_batch_8d256(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
+                     w2_weight_off, w2_scale_off, cb8d256, num_groups, DownQ39{tok_ids, z_acc});
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d256_batched_slots_bf16_kernel(
+    const uint16_t* h_slots, const int32_t* slot_ids, const float* weights,
+    const uint64_t* rec_ptrs, const int32_t* group_offs, const int32_t* group_lens,
+    uint64_t w2_weight_off, uint64_t w2_scale_off, int num_groups,
+    float* z_slots_out, const uint8_t* cb8d256) {
+    down_batch_8d256(h_slots, slot_ids, weights, rec_ptrs, group_offs, group_lens,
+                     w2_weight_off, w2_scale_off, cb8d256, num_groups, DownSlots{z_slots_out});
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_8d256_s8_kernel(
+    const HiddenS8* h, const int* slots, const float* weights, const uint64_t* recs,
+    const int* offs, const int* lens, uint64_t wo, uint64_t so, int groups,
+    const int* tokens, unsigned long long* z, const uint8_t* cb8d256) {
+    int g = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    if (g >= groups || lens[g] <= blockIdx.z * 64) return;
+    int q = lane / 4, pair = lane % 4;
+    int row = blockIdx.x * 128 + warp * 16 + q;
+    const uint8_t* rec = reinterpret_cast<const uint8_t*>(recs[g]);
+    __shared__ uint2 table[256];
+    __shared__ uint2 stage[2][64][32];
+    __shared__ float norm[16][66], router[64];
+    __shared__ int token[64];
+    const uint8_t* cb = cb8d256 + tid * 8;
+    table[tid] = make_uint2(signed_centroid<203>(cb).x, signed_centroid<203>(cb + 4).x);
+    for (int t = blockIdx.z * 64; t < lens[g]; t += gridDim.z * 64) {
+        int off = offs[g] + t, count = min(64, lens[g] - t);
+        if (tid < count) {
+            token[tid] = tokens[slots[off + tid]];
+            router[tid] = weights[off + tid];
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int n = i * 16 + tid / 16;
+            norm[tid % 16][n] = h[slots[off + min(n, count - 1)]].scale[tid % 16];
+        }
+        int src[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) src[i] = slots[off + min(8 * i + warp, count - 1)];
+        float acc[8][4] = {};
+        #pragma unroll 1
+        for (int c = 0; c < 16; ++c) {
+            uint4 raw[2];
+            float sc[2];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int index = (row + 8 * r) * 16 + c;
+                raw[r] = reinterpret_cast<const uint4*>(rec + wo + index * 64)[pair];
+                // HiddenS8::scale folds 141 (8D-16 max); rescale cleanly to 203 (8D-256 max).
+                sc[r] = half_scale(rec + so + index * 2) * (203.f / 141.f);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int n = 8 * i + warp;
+                stage[c & 1][n][lane ^ (lane >> 3) ^ ((warp & 3) << 2)] = h[src[i]].digits[c][lane];
+            }
+            __syncthreads();
+            int dot[8][4] = {};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint4 a;
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    unsigned word = (reinterpret_cast<const uint32_t*>(&raw[r])[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
+                    unsigned idx = word & 255u, s = word >> 8;
+                    uint2 mag = table[idx];
+                    unsigned m0, m1;
+                    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m0) : "r"((s & 15u) * 0x10204080u));
+                    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m1) : "r"((s >> 4) * 0x10204080u));
+                    reinterpret_cast<unsigned*>(&a)[r] = (mag.x ^ m0) + (m0 & 0x01010101u);
+                    reinterpret_cast<unsigned*>(&a)[r + 2] = (mag.y ^ m1) + (m1 & 0x01010101u);
+                }
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    uint2 b = stage[c & 1][i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
+                    vq_imma(dot[i], a, b.x, b.y);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float scale = sc[j / 2] * norm[c][8 * i + 2 * pair + j % 2];
+                    acc[i][j] = fmaf(float(dot[i][j]), scale, acc[i][j]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int n = 8 * i + 2 * pair + j;
+                if (n < count) {
+                    float w = router[n];
+                    DownQ39{token, z}.store(n, row, w * acc[i][j], w * acc[i][j + 2]);
+                }
+            }
+        }
+        __syncthreads();
+    }
 }

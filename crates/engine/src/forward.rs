@@ -223,6 +223,7 @@ struct GroupPlan<'a> {
     class: usize,
     rec_len: usize,
     w1_fmt: ExpertFormat,
+    w2_fmt: ExpertFormat,
     w1_scale: u64,
     w2_weight: u64,
     w2_scale: u64,
@@ -914,7 +915,7 @@ impl<'a> ForwardCtx<'a> {
         }
         let cpu_z_absvq = !cpu_hybrid.is_empty()
             && ExpertFormat::from_u32(self.store.header().layers[moe_idx].format_w1)?
-                == ExpertFormat::AbsVq4d256;
+                != ExpertFormat::Mxfp4;
         Ok(PendingMoe {
             cold,
             layer: moe_idx,
@@ -1097,12 +1098,12 @@ impl<'a> ForwardCtx<'a> {
     fn launch_routed_w1(&self, pending: &PendingMoe, range: std::ops::Range<usize>) -> EResult<()> {
         let lay = self.scratch.layout;
         let fmt = ExpertFormat::from_u32(self.store.header().layers[pending.layer].format_w1)?;
-        let (mx, z) = match fmt {
-            ExpertFormat::AbsVq4d256 => (false, lay.moe_z_rot),
-            ExpertFormat::Mxfp4 => (true, lay.moe_z),
+        let z = match fmt {
+            ExpertFormat::AbsVq4d256 | ExpertFormat::AbsVq8d256 => lay.moe_z_rot,
+            ExpertFormat::Mxfp4 => lay.moe_z,
             other => return Err(format!("unsupported main W1 format {other:?}").into()),
         };
-        self.gpu.routed_w1(&pending.routes, mx, self.p(z), self.p(lay.moe_h_rot), range)
+        self.gpu.routed_w1(&pending.routes, fmt, self.p(z), self.p(lay.moe_h_rot), range)
     }
 
     fn forward_dsa(
@@ -1638,10 +1639,11 @@ impl<'a> ForwardCtx<'a> {
         let lay = self.scratch.layout;
         self.launch_routed_w1(pending, pending.ram_end..pending.gpu_end)?;
         let meta = &self.store.header().layers[moe_idx];
+        let w2_fmt = ExpertFormat::from_u32(meta.format_w2)?;
         let wo = meta.w1_weight_bytes as usize + meta.w1_scale_bytes as usize;
         let so = wo + meta.w2_weight_bytes as usize;
         self.gpu.routed_w2(
-            &pending.routes, self.p(lay.moe_h_rot), wo, so, self.p(lay.moe_z_out), rows,
+            &pending.routes, w2_fmt, self.p(lay.moe_h_rot), wo, so, self.p(lay.moe_z_out), rows,
         )?;
         if let Some(job) = cpu_job {
             let mut cpu_out = [0f32; DECODE_ROWS * LATENT];
@@ -1846,6 +1848,7 @@ impl<'a> ForwardCtx<'a> {
         wave: &[PrefillGroup],
         buf: usize,
         w1_fmt: ExpertFormat,
+        w2_fmt: ExpertFormat,
         class: usize,
         rec_len: usize,
         w1_weights: u64,
@@ -1932,6 +1935,13 @@ impl<'a> ForwardCtx<'a> {
                 w1_weights,
                 h_slots,
             )?,
+            ExpertFormat::AbsVq8d256 => gpu.w1_batched_absvq8d256_bf16(
+                self.p(lay.moe_z_rot),
+                tok_ids_dev,
+                &batch,
+                w1_weights,
+                h_slots,
+            )?,
             ExpertFormat::Mxfp4 => gpu.w1_batched_mxfp4_bf16(
                 self.p(lay.moe_z),
                 tok_ids_dev,
@@ -1941,7 +1951,8 @@ impl<'a> ForwardCtx<'a> {
             )?,
             other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
         }
-        gpu.w2_batched_absvq8d16_slots_bf16(
+        gpu.w2_batched_slots_bf16(
+            w2_fmt,
             h_slots,
             weights_dev,
             &batch,
@@ -2062,8 +2073,9 @@ impl<'a> ForwardCtx<'a> {
         let lay = self.scratch.layout;
         let meta = self.store.header().layers[moe_idx].clone();
         let w1_fmt = ExpertFormat::from_u32(meta.format_w1)?;
+        let w2_fmt = ExpertFormat::from_u32(meta.format_w2)?;
         match w1_fmt {
-            ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 => {}
+            ExpertFormat::AbsVq4d256 | ExpertFormat::Mxfp4 | ExpertFormat::AbsVq8d256 => {}
             other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
         }
         let rec_len = meta.record_size as usize;
@@ -2178,6 +2190,13 @@ impl<'a> ForwardCtx<'a> {
                     w1_weights,
                     h_slots,
                 )?,
+                ExpertFormat::AbsVq8d256 => gpu.w1_batched_absvq8d256_bf16(
+                    self.p(lay.moe_z_rot),
+                    tok_ids_dev,
+                    &batch,
+                    w1_weights,
+                    h_slots,
+                )?,
                 ExpertFormat::Mxfp4 => gpu.w1_batched_mxfp4_bf16(
                     self.p(lay.moe_z),
                     tok_ids_dev,
@@ -2187,7 +2206,8 @@ impl<'a> ForwardCtx<'a> {
                 )?,
                 other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
             }
-            gpu.w2_batched_absvq8d16_slots_bf16(
+            gpu.w2_batched_slots_bf16(
+                w2_fmt,
                 h_slots,
                 weights_dev,
                 &batch,
@@ -2205,7 +2225,7 @@ impl<'a> ForwardCtx<'a> {
                 moe_idx, class, rec_len, &ram_waves, &nvme_waves,
                 |_, _| Ok(()),
                 |this, wave, buf, pins, _| this.run_prefill_cold_wave(
-                    moe_idx, wave, buf, w1_fmt, class, rec_len, w1_weights, w2_weights, w2_scales,
+                    moe_idx, wave, buf, w1_fmt, w2_fmt, class, rec_len, w1_weights, w2_weights, w2_scales,
                     tok_ids_dev, slot_ids_dev, weights_dev, h_slots, z_slots, pins,
                 ),
             )?;
@@ -2335,6 +2355,7 @@ impl<'a> ForwardCtx<'a> {
             nvme.sort_by_key(|&e| !matches!(self.store.state(layer, e as usize), ExpertState::InFlightNvme(_)));
         }
         let meta = &self.store.header().layers[layer];
+        let w2_fmt = ExpertFormat::from_u32(meta.format_w2)?;
         let rec_len = meta.record_size as usize;
         if rec_len > RECORD_SIZE_MXFP4 {
             return Err("expert record exceeds prefill staging slot capacity".into());
@@ -2348,6 +2369,7 @@ impl<'a> ForwardCtx<'a> {
             class: self.store.ledger().class_of_layer(layer),
             rec_len,
             w1_fmt,
+            w2_fmt,
             w1_scale,
             w2_weight,
             w2_scale: w2_weight + meta.w2_weight_bytes as u64,
@@ -2367,20 +2389,18 @@ impl<'a> ForwardCtx<'a> {
         let acc = plan.buffers.acc;
         let batch = &wave.batch;
         if plan.buffers.s8 {
-            let mx = match plan.w1_fmt {
-                ExpertFormat::AbsVq4d256 => false,
-                ExpertFormat::Mxfp4 => true,
-                other => return Err(format!("unsupported prefill W1 format {other:?}").into()),
-            };
-            gpu.w1_s8(mx, x, wave.tok_ids, batch, plan.w1_scale, h)?;
-            gpu.w2_s8(h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc)?;
+            gpu.w1_s8(plan.w1_fmt, x, wave.tok_ids, batch, plan.w1_scale, h)?;
+            gpu.w2_s8(plan.w2_fmt, h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc)?;
         } else {
             match plan.w1_fmt {
-                ExpertFormat::AbsVq4d256 if plan.buffers.packed => {
-                    gpu.w1_packed(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+                ExpertFormat::AbsVq4d256 | ExpertFormat::AbsVq8d256 if plan.buffers.packed => {
+                    gpu.w1_packed(plan.w1_fmt, x, wave.tok_ids, batch, plan.w1_scale, h)?;
                 }
                 ExpertFormat::AbsVq4d256 => {
                     gpu.w1_batched_absvq4d_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
+                }
+                ExpertFormat::AbsVq8d256 => {
+                    gpu.w1_batched_absvq8d256_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
                 }
                 ExpertFormat::Mxfp4 => {
                     gpu.w1_batched_mxfp4_bf16(x, wave.tok_ids, batch, plan.w1_scale, h)?;
@@ -2389,16 +2409,16 @@ impl<'a> ForwardCtx<'a> {
             }
             if self.prof.collect_saliency {
                 let z = plan.buffers.slots;
-                gpu.w2_batched_absvq8d16_slots_bf16(
-                    h, wave.weights, batch, plan.w2_weight, plan.w2_scale, z,
+                gpu.w2_batched_slots_bf16(
+                    plan.w2_fmt, h, wave.weights, batch, plan.w2_weight, plan.w2_scale, z,
                 )?;
                 gpu.reap_saliency_accum(
                     z, wave.expert_ids, wave.nslots, plan.layer as i32, self.p(lay.reap_saliency), LATENT,
                 )?;
                 gpu.scatter_add_slots_i64(z, wave.tok_ids, wave.nslots, acc, LATENT)?;
             } else {
-                gpu.w2_batched_absvq8d16_q39_bf16(
-                    h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc,
+                gpu.w2_batched_q39_bf16(
+                    plan.w2_fmt, h, wave.weights, batch, plan.w2_weight, plan.w2_scale, wave.tok_ids, acc,
                 )?;
             }
         }
@@ -3055,6 +3075,7 @@ impl<'a> ForwardCtx<'a> {
             self.p(lay.moe_z_rot), self.p(lay.moe_ids), self.p(lay.moe_weights),
             self.weights.mtp_record_ptr(0)?, self.p(lay.moe_record_addrs),
             self.p(lay.moe_h_rot), self.p(lay.moe_z_out), rows,
+            self.weights.mtp_layout.to_kernel(),
         )?;
         self.gpu.rms_norm_f32_to_bf16(
             self.p(lay.moe_z_out), moe.routed_norm, self.p(lay.moe_z_norm), rows, LATENT, 1e-5,

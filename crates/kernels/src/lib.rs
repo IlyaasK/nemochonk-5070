@@ -4,6 +4,7 @@
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{Context, Device, Event, Module, Stream};
 use nemochonk_model::codebooks::{ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256};
+use nemochonk_model::config::ExpertFormat;
 use std::ffi::c_void;
 
 pub type EResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -76,6 +77,7 @@ pub struct GdpSnapLayout {
 /// MTP resident expert record layout.
 #[derive(Debug, Clone, Copy)]
 pub struct MtpExpertLayout {
+    pub w1_format: ExpertFormat,
     pub record_size: usize,
     pub w2_weight_off: usize,
     pub w2_scale_off: usize,
@@ -293,19 +295,28 @@ kernels! {
         fwht_256_vec_kernel,
         moe_w1_absvq4d256_routed_kernel,
         moe_w1_mxfp4_routed_kernel,
+        moe_w1_absvq8d256_routed_kernel,
         moe_w2_absvq8d16_routed_kernel,
+        moe_w2_absvq8d256_routed_kernel,
         moe_w1_absvq8d256_mtp_kernel,
+        moe_w1_absvq8d16_mtp_kernel,
         moe_w2_absvq8d16_mtp_kernel,
         moe_w1_absvq4d256_batched_bf16_kernel,
+        moe_w1_absvq8d256_batched_bf16_kernel,
         moe_rotate_pack_w1_kernel,
         moe_rotate_pack_w1_a8_kernel,
         moe_w1_a8_s8_wide_kernel,
+        moe_w1_8d256_a8_s8_wide_kernel,
         moe_w1_mx_s8_kernel,
         moe_w2_s8_kernel,
+        moe_w2_8d256_s8_kernel,
         moe_w1_packed_kernel,
+        moe_w1_8d256_packed_kernel,
         moe_w1_mxfp4_batched_bf16_kernel,
         moe_w2_absvq8d16_batched_slots_bf16_kernel,
         moe_w2_absvq8d16_batched_q39_bf16_kernel,
+        moe_w2_absvq8d256_batched_slots_bf16_kernel,
+        moe_w2_absvq8d256_batched_q39_bf16_kernel,
     ],
     _gdp: GDP_CUBIN => [
         gdp_conv1d_silu_qkv_kernel,
@@ -1120,7 +1131,7 @@ impl Gpu {
     pub fn routed_w1(
         &self,
         routes: &DecodeRoutes,
-        mxfp4: bool,
+        fmt: ExpertFormat,
         z: u64,
         h: u64,
         range: std::ops::Range<usize>,
@@ -1130,11 +1141,17 @@ impl Gpu {
         }
         let mut a = Args::new();
         a.p(z);
-        let func = if mxfp4 {
-            &self.k.moe_w1_mxfp4_routed_kernel
-        } else {
-            a.p(self.cb4d.ptr());
-            &self.k.moe_w1_absvq4d256_routed_kernel
+        let func = match fmt {
+            ExpertFormat::Mxfp4 => &self.k.moe_w1_mxfp4_routed_kernel,
+            ExpertFormat::AbsVq4d256 => {
+                a.p(self.cb4d.ptr());
+                &self.k.moe_w1_absvq4d256_routed_kernel
+            }
+            ExpertFormat::AbsVq8d256 => {
+                a.p(self.cb8d256.ptr());
+                &self.k.moe_w1_absvq8d256_routed_kernel
+            }
+            other => return Err(format!("unsupported routed_w1 format {other:?}").into()),
         };
         a.p(h).i(range.start as i32);
         a.launch(func, (16, range.len() as u32, 1), (256, 1, 1), &self.compute, Some(routes), 0)
@@ -1143,16 +1160,22 @@ impl Gpu {
     pub fn routed_w2(
         &self,
         routes: &DecodeRoutes,
+        fmt: ExpertFormat,
         h: u64,
         weight_off: usize,
         scale_off: usize,
         out: u64,
         rows: usize,
     ) -> EResult<()> {
+        let (func, cb) = match fmt {
+            ExpertFormat::AbsVq8d16 => (&self.k.moe_w2_absvq8d16_routed_kernel, self.cb8d16.ptr()),
+            ExpertFormat::AbsVq8d256 => (&self.k.moe_w2_absvq8d256_routed_kernel, self.cb8d256.ptr()),
+            other => return Err(format!("unsupported routed_w2 format {other:?}").into()),
+        };
         let mut a = Args::new();
-        a.p(h).i(weight_off as i32).i(scale_off as i32).p(self.cb8d16.ptr()).p(out);
+        a.p(h).i(weight_off as i32).i(scale_off as i32).p(cb).p(out);
         a.launch(
-            &self.k.moe_w2_absvq8d16_routed_kernel, (96, rows as u32, 1),
+            func, (96, rows as u32, 1),
             (256, 1, 1), &self.compute, Some(routes), 0,
         )
     }
@@ -1172,10 +1195,15 @@ impl Gpu {
         rows: usize,
         layout: MtpExpertLayout,
     ) -> EResult<()> {
+        let (w1_func, w1_cb) = match layout.w1_format {
+            ExpertFormat::AbsVq8d256 => (self.k.moe_w1_absvq8d256_mtp_kernel, self.cb8d256.ptr()),
+            ExpertFormat::AbsVq8d16 => (self.k.moe_w1_absvq8d16_mtp_kernel, self.cb8d16.ptr()),
+            other => return Err(format!("unsupported MTP W1 format {other:?}").into()),
+        };
         let mut a = Args::new();
-        a.p(z).p(ids).p(base).i(layout.record_size as i32).p(self.cb8d256.ptr()).p(h).p(records);
+        a.p(z).p(ids).p(base).i(layout.record_size as i32).p(w1_cb).p(h).p(records);
         self.go(
-            self.k.moe_w1_absvq8d256_mtp_kernel, (16, TOPK as u32, rows as u32),
+            w1_func, (16, TOPK as u32, rows as u32),
             (256, 1, 1), &self.compute, &mut a,
         )?;
         let mut a = Args::new();
@@ -1203,6 +1231,27 @@ impl Gpu {
             batch,
             scale_off,
             h_slots_bf16,
+            None,
+        )
+    }
+
+    /// AbsVQ-8D-256 batched W1 (V3): F32 rotated input, BF16 h_slots output.
+    pub fn w1_batched_absvq8d256_bf16(
+        &self,
+        z_rot: u64,
+        tok_ids: u64,
+        batch: &MoeBatch,
+        scale_off: u64,
+        h_slots_bf16: u64,
+    ) -> EResult<()> {
+        self.batched_w1(
+            self.k.moe_w1_absvq8d256_batched_bf16_kernel,
+            z_rot,
+            tok_ids,
+            batch,
+            scale_off,
+            h_slots_bf16,
+            Some(self.cb8d256.ptr()),
         )
     }
 
@@ -1222,9 +1271,14 @@ impl Gpu {
     }
 
     pub fn w1_packed(
-        &self, packed: u64, tok_ids: u64, batch: &MoeBatch, scale_off: u64, h: u64,
+        &self, fmt: ExpertFormat, packed: u64, tok_ids: u64, batch: &MoeBatch, scale_off: u64, h: u64,
     ) -> EResult<()> {
-        self.batched_w1(self.k.moe_w1_packed_kernel, packed, tok_ids, batch, scale_off, h)
+        let (f, cb) = match fmt {
+            ExpertFormat::AbsVq4d256 => (self.k.moe_w1_packed_kernel, None),
+            ExpertFormat::AbsVq8d256 => (self.k.moe_w1_8d256_packed_kernel, Some(self.cb8d256.ptr())),
+            other => return Err(format!("unsupported packed W1 format {other:?}").into()),
+        };
+        self.batched_w1(f, packed, tok_ids, batch, scale_off, h, cb)
     }
 
     /// MXFP4 batched W1: BF16 input and BF16 h_slots output.
@@ -1243,6 +1297,7 @@ impl Gpu {
             batch,
             scale_off,
             h_slots_bf16,
+            None,
         )
     }
 
@@ -1255,14 +1310,15 @@ impl Gpu {
     }
 
     pub fn w1_s8(
-        &self, mx: bool, x: u64, ids: u64, batch: &MoeBatch, scale: u64, h: u64,
+        &self, fmt: ExpertFormat, x: u64, ids: u64, batch: &MoeBatch, scale: u64, h: u64,
     ) -> EResult<()> {
-        let f = if mx {
-            self.k.moe_w1_mx_s8_kernel
-        } else {
-            self.k.moe_w1_a8_s8_wide_kernel
+        let (f, cb) = match fmt {
+            ExpertFormat::Mxfp4 => (self.k.moe_w1_mx_s8_kernel, None),
+            ExpertFormat::AbsVq4d256 => (self.k.moe_w1_a8_s8_wide_kernel, None),
+            ExpertFormat::AbsVq8d256 => (self.k.moe_w1_8d256_a8_s8_wide_kernel, Some(self.cb8d256.ptr())),
+            other => return Err(format!("unsupported s8 W1 format {other:?}").into()),
         };
-        self.batched_w1(f, x, ids, batch, scale, h)
+        self.batched_w1(f, x, ids, batch, scale, h, cb)
     }
 
     pub fn row_gemm_legacy_raw(
@@ -1287,12 +1343,19 @@ impl Gpu {
             .launch(&self.k.int8_gemm_imma_row_qkv_kernel, ((m / 128) as u32, (n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn w2_s8(
-        &self, h: u64, weights: u64, batch: &MoeBatch, wo: u64, so: u64, ids: u64, z: u64,
+        &self, fmt: ExpertFormat, h: u64, weights: u64, batch: &MoeBatch, wo: u64, so: u64, ids: u64, z: u64,
     ) -> EResult<()> {
-        self.batched_w2_q39(self.k.moe_w2_s8_kernel, h, weights, batch, wo, so, ids, z)
+        let (f, cb) = match fmt {
+            ExpertFormat::AbsVq8d16 => (self.k.moe_w2_s8_kernel, None),
+            ExpertFormat::AbsVq8d256 => (self.k.moe_w2_8d256_s8_kernel, Some(self.cb8d256.ptr())),
+            other => return Err(format!("unsupported s8 W2 format {other:?}").into()),
+        };
+        self.batched_w2_q39(f, h, weights, batch, wo, so, ids, z, cb)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn batched_w1(
         &self,
         func: cuda::Function,
@@ -1301,6 +1364,7 @@ impl Gpu {
         batch: &MoeBatch,
         scale_off: u64,
         h_slots: u64,
+        extra_cb: Option<u64>,
     ) -> EResult<()> {
         if batch.num_groups == 0 {
             return Ok(());
@@ -1315,6 +1379,9 @@ impl Gpu {
             .p(scale_off)
             .i(batch.num_groups as i32)
             .p(h_slots);
+        if let Some(cb) = extra_cb {
+            a.p(cb);
+        }
         self.go(
             func,
             (16, batch.num_groups as u32, if batch.num_groups <= 16 { 2 } else { 1 }),
@@ -1324,9 +1391,11 @@ impl Gpu {
         )
     }
 
-    /// AbsVQ-8D-16 batched W2 reading BF16 h_slots; writes F32 z_slots.
-    pub fn w2_batched_absvq8d16_slots_bf16(
+    /// Batched W2 reading BF16 h_slots; writes F32 z_slots (8D-16 or 8D-256).
+    #[allow(clippy::too_many_arguments)]
+    pub fn w2_batched_slots_bf16(
         &self,
+        fmt: ExpertFormat,
         h_slots_bf16: u64,
         weights: u64,
         batch: &MoeBatch,
@@ -1337,6 +1406,14 @@ impl Gpu {
         if batch.num_groups == 0 {
             return Ok(());
         }
+        let (func, extra_cb) = match fmt {
+            ExpertFormat::AbsVq8d16 => (self.k.moe_w2_absvq8d16_batched_slots_bf16_kernel, None),
+            ExpertFormat::AbsVq8d256 => (
+                self.k.moe_w2_absvq8d256_batched_slots_bf16_kernel,
+                Some(self.cb8d256.ptr()),
+            ),
+            other => return Err(format!("unsupported batched W2 format {other:?}").into()),
+        };
         let mut a = Args::new();
         a.p(h_slots_bf16)
             .p(batch.slot_ids)
@@ -1348,8 +1425,11 @@ impl Gpu {
             .p(scale_off)
             .i(batch.num_groups as i32)
             .p(z_slots);
+        if let Some(cb) = extra_cb {
+            a.p(cb);
+        }
         self.go(
-            self.k.moe_w2_absvq8d16_batched_slots_bf16_kernel,
+            func,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
             &self.compute,
@@ -1357,9 +1437,11 @@ impl Gpu {
         )
     }
 
-    /// Fused grouped-prefill W2: reduce to the token selected by each slot.
-    pub fn w2_batched_absvq8d16_q39_bf16(
+    /// Fused grouped-prefill W2: reduce to the token selected by each slot (8D-16 or 8D-256).
+    #[allow(clippy::too_many_arguments)]
+    pub fn w2_batched_q39_bf16(
         &self,
+        fmt: ExpertFormat,
         h_slots: u64,
         weights: u64,
         batch: &MoeBatch,
@@ -1368,15 +1450,21 @@ impl Gpu {
         tok_ids: u64,
         acc: u64,
     ) -> EResult<()> {
-        self.batched_w2_q39(
-            self.k.moe_w2_absvq8d16_batched_q39_bf16_kernel, h_slots, weights, batch,
-            weight_off, scale_off, tok_ids, acc,
-        )
+        let (func, extra_cb) = match fmt {
+            ExpertFormat::AbsVq8d16 => (self.k.moe_w2_absvq8d16_batched_q39_bf16_kernel, None),
+            ExpertFormat::AbsVq8d256 => (
+                self.k.moe_w2_absvq8d256_batched_q39_bf16_kernel,
+                Some(self.cb8d256.ptr()),
+            ),
+            other => return Err(format!("unsupported batched W2 Q39 format {other:?}").into()),
+        };
+        self.batched_w2_q39(func, h_slots, weights, batch, weight_off, scale_off, tok_ids, acc, extra_cb)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn batched_w2_q39(
         &self, func: cuda::Function, h_slots: u64, weights: u64, batch: &MoeBatch,
-        weight_off: u64, scale_off: u64, tok_ids: u64, acc: u64,
+        weight_off: u64, scale_off: u64, tok_ids: u64, acc: u64, extra_cb: Option<u64>,
     ) -> EResult<()> {
         if batch.num_groups == 0 {
             return Ok(());
@@ -1393,6 +1481,9 @@ impl Gpu {
             .i(batch.num_groups as i32)
             .p(tok_ids)
             .p(acc);
+        if let Some(cb) = extra_cb {
+            a.p(cb);
+        }
         self.go(
             func,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),

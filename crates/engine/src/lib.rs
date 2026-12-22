@@ -27,10 +27,10 @@ use crate::scratch::{Scratch, TOPK, VOCAB};
 use crate::spec::{DraftShortlist, DRAFT_SHORTLIST_CAP};
 use crate::staging::PrefillStaging;
 use crate::state::StateManager;
-use crate::weights::{ModelWeights, MTP_RECORD_SIZE};
+use crate::weights::ModelWeights;
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{Event, PinnedBuf};
-use nemochonk_model::config::Config;
+use nemochonk_model::config::{Config, ExpertFormat};
 use nemochonk_model::pack::{
     mask_contains, pack_experts, subset_mask_to_u32, PackOptions, FLAG_REAP_SUBSET, FULL_MASK,
 };
@@ -462,7 +462,7 @@ pub(crate) fn prewarm_class(
     // when it straddles a batch boundary. No re-read or VRAM->RAM copy.
     let release_count = hot_count - mirrors;
     let streaming = ram_count < rest.len();
-    let rec_len = HotCache::record_size_for_class(class);
+    let rec_len = hot.record_size(class);
     for (i, batch) in hot_set.chunks(ram_slots).enumerate() {
         fetch_experts_to_ram(store, batch)?;
         let release = release_count.saturating_sub(i * ram_slots);
@@ -621,7 +621,7 @@ impl Engine {
         } else {
             0
         };
-        let mtp_b = if config.mtp { 512 * MTP_RECORD_SIZE } else { 0 };
+        let mtp_b = if config.mtp { 512 * weights.mtp_layout.record_size } else { 0 };
         let fixed_total = scratch_b + kv.device + state_b + snap_b + mtp_b;
         // Budget for transient display allocations as well as the device
         // buffers created after the hot slabs. Neither is free headroom.
@@ -703,12 +703,31 @@ impl Engine {
         if ram_budget < 2 * 2_285_568 {
             return Err(format!("pinned RAM budget too small: {ram_budget} B (avail={avail})").into());
         }
+        let mut hdr_counts = [0usize; 2];
+        let mut hdr_sizes = [0usize; 2];
+        for m in &cfg.moe_blocks {
+            let class = match m.w1 {
+                ExpertFormat::AbsVq4d256 => 0,
+                ExpertFormat::Mxfp4 | ExpertFormat::AbsVq8d256 => 1,
+                other => return Err(format!("unsupported W1 format {other:?}").into()),
+            };
+            let (w1w, w1s) = m.w1.main_w1_layout()?;
+            let (w2w, w2s) = m.w2.main_w2_layout()?;
+            hdr_counts[class] += 1;
+            hdr_sizes[class] = (w1w + w1s + w2w + w2s).next_multiple_of(4096);
+        }
         let store_cfg = StoreConfig::new(&nchk_path).with_budgets(ram_budget, 0);
         // Size RAM before pinning. The final hot allocation below still uses
         // a fresh free-memory sample, and prewarm checks actual slot counts.
         let mut store = if config.ram_gb_auto {
             let (free, _) = cuda::mem_get_info()?;
-            let hot = HotCache::capacity(free.saturating_sub(reserve), config.chunk_size, config.mtp)?;
+            let hot = HotCache::capacity(
+                free.saturating_sub(reserve),
+                hdr_counts,
+                hdr_sizes,
+                config.chunk_size,
+                config.mtp,
+            )?;
             ExpertStore::open_with_hot_coverage(store_cfg, hot.map(|n| n.saturating_sub(8 * TOPK)))?
         } else {
             ExpertStore::open(store_cfg)?
@@ -721,6 +740,7 @@ impl Engine {
         // Two-class exact-slab VRAM hot pool (store layer classes).
         let layer_classes: [u8; 28] =
             std::array::from_fn(|l| store.ledger().class_of_layer(l) as u8);
+        let record_sizes = [store.ledger().record_size(0), store.ledger().record_size(1)];
         let (free_now, _total) = cuda::mem_get_info()?;
         if free_now < reserve {
             return Err(format!(
@@ -729,7 +749,14 @@ impl Engine {
             .into());
         }
         let hot_budget = free_now - reserve;
-        let mut hot = HotCache::new(&gpu, hot_budget, &layer_classes, config.chunk_size, config.mtp)?;
+        let mut hot = HotCache::new(
+            &gpu,
+            hot_budget,
+            &layer_classes,
+            record_sizes,
+            config.chunk_size,
+            config.mtp,
+        )?;
         let min_per_class = if config.mtp { 40usize } else { 10usize };
         if hot.slots_class(0) < min_per_class || hot.slots_class(1) < min_per_class {
             return Err(format!(
