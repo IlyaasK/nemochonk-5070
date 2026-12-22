@@ -1,6 +1,6 @@
 //! KV caches (NVFP4 K/V + FP8 indexer K), GDP recurrent states, and MTP rollback snapshots.
 
-use crate::ops::{EResult, Gpu};
+use crate::ops::{EngineOps, EResult, Gpu};
 use nemochonk_cuda::{DeviceBuf, PinnedBuf};
 use std::sync::Arc;
 

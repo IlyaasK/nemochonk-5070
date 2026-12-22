@@ -12,6 +12,7 @@ sha2 = "0.10"
 libc = "0.2"
 rayon = "1"
 nemochonk-cuda = { path = "../cuda" }
+nemochonk-kernels = { path = "../kernels" }
 nemochonk-model = { path = "../model" }
 nemochonk-store = { path = "../store" }
 nemochonk-tokenizer = { path = "../tokenizer" }

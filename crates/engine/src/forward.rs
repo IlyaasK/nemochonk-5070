@@ -3,7 +3,7 @@
 
 use crate::cache::{CacheStats, HotCache, RamPins, RECORD_SIZE_MXFP4};
 use crate::graphs::EngineGraphs;
-use crate::ops::{DecodeRoutes, EResult, Gpu, DECODE_ROWS};
+use crate::ops::{DecodeRoutes, EngineOps, EResult, Gpu, DECODE_ROWS};
 use crate::profiler::{GpuTimers, Phase, Profiler};
 use crate::scratch::{
     Scratch, DIM, HIDDEN, LATENT, LOGIT_ROWS, PREFILL_FIFO_WAVES, PREFILL_READ_WAVES,

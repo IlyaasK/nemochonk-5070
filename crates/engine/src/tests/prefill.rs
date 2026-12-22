@@ -1,4 +1,5 @@
 use super::*;
+use crate::ops::EngineOps;
 use crate::scratch::DSA_BATCH;
 use nemochonk_model::codebooks::{
     bf16_to_f32, e2m1_decode_nibble, f16_to_f32, f32_to_bf16_bits, f32_to_f16_bits, round_bf16,

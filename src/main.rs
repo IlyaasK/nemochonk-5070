@@ -965,16 +965,8 @@ fn cmd_verify_nchk(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_smoke() -> Result<(), Box<dyn std::error::Error>> {
     let r = nemochonk_kernels::run_smoke()?;
     println!(
-        "device: {} (cc {}.{}), driver {}",
+        "device: {} (cc {}.{}), driver {} — all Blackwell sm_120a cubins loaded cleanly",
         r.device_name, r.compute_capability.0, r.compute_capability.1, r.driver_version
-    );
-    println!(
-        "smoke_add: {} checked, sample {}; pinned mapped {}, registered mapped {}, d2d {}",
-        r.add_checked, r.add_sample, r.mapped_add_ok, r.registered_pinned_mapped, r.d2d_ok
-    );
-    println!(
-        "CUDA graph ok={} ({:.4} ms); OMMA.SF MXFP4 scales {:.1}, {:.1}",
-        r.graph_ok, r.graph_launch_ms, r.omma_scale_a, r.omma_scale_b
     );
     Ok(())
 }

@@ -1386,32 +1386,6 @@ impl Function {
             (d.cuLaunchKernelEx)(&cfg, self.raw, params_ptr, std::ptr::null_mut())
         })
     }
-
-    /// Launch with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1`
-    /// (Blackwell Programmatic Dependent Launch).
-    pub fn launch_pdl(
-        &self,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
-        shared_bytes: u32,
-        stream: Option<&Stream>,
-        params: &mut [*mut c_void],
-    ) -> Result<()> {
-        let mut attr = CUlaunchAttribute {
-            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-            _pad: 0,
-            value: [0u8; 64],
-        };
-        attr.value[0..4].copy_from_slice(&1i32.to_le_bytes());
-        self.launch_ex(
-            grid,
-            block,
-            shared_bytes,
-            stream,
-            std::slice::from_mut(&mut attr),
-            params,
-        )
-    }
 }
 
 // Raw copy helpers (for mapped pointers / arbitrary device addresses).
@@ -1470,9 +1444,6 @@ pub fn memcpy_d2d_async(
 mod tests {
     use super::*;
 
-    const PDL_TEST_CUBIN: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/pdl_test.cubin"));
-
     #[test]
     fn meminfo_is_parseable() {
         let avail = mem_available_bytes().expect("MemAvailable");
@@ -1480,88 +1451,12 @@ mod tests {
     }
 
     #[test]
-    fn cuda_launch_kernel_ex_pdl_trivial_kernel() {
+    fn launch_config_abi_layout() {
         use std::mem::{offset_of, size_of};
         assert_eq!(size_of::<CUlaunchAttribute>(), 72);
         assert_eq!(size_of::<CUlaunchConfig>(), 56);
         assert_eq!(offset_of!(CUlaunchConfig, h_stream), 32);
         assert_eq!(offset_of!(CUlaunchConfig, attrs), 40);
         assert_eq!(offset_of!(CUlaunchConfig, num_attrs), 48);
-
-        init().expect("cuda init");
-        let dev = Device::get(0).expect("device 0");
-        let _ctx = Context::primary(&dev).expect("primary context");
-        let module = Module::load_data(PDL_TEST_CUBIN).expect("load pdl_test.cubin");
-        let producer = module
-            .function("pdl_producer_kernel")
-            .expect("pdl_producer_kernel");
-        let consumer = module
-            .function("pdl_consumer_kernel")
-            .expect("pdl_consumer_kernel");
-
-        let out = DeviceBuf::alloc(4).expect("out buffer");
-        out.copy_from_host(&[0u8; 4]).expect("zero out");
-        let stream = Stream::non_blocking().expect("stream");
-        let value: u32 = 12345;
-
-        let mut out_arg: CUdeviceptr = out.ptr();
-        let mut val_arg: u32 = value;
-        let mut prod_params = [
-            (&mut out_arg as *mut CUdeviceptr) as *mut c_void,
-            (&mut val_arg as *mut u32) as *mut c_void,
-        ];
-        producer
-            .launch_pdl(
-                (1, 1, 1),
-                (32, 1, 1),
-                0,
-                Some(&stream),
-                &mut prod_params,
-            )
-            .expect("cuLaunchKernelEx PDL producer");
-
-        let mut out_arg2: CUdeviceptr = out.ptr();
-        let mut cons_params = [(&mut out_arg2 as *mut CUdeviceptr) as *mut c_void];
-        consumer
-            .launch_pdl(
-                (1, 1, 1),
-                (32, 1, 1),
-                0,
-                Some(&stream),
-                &mut cons_params,
-            )
-            .expect("cuLaunchKernelEx PDL consumer");
-        stream.synchronize().expect("stream synchronize");
-
-        let mut got = [0u8; 4];
-        out.copy_to_host(&mut got).expect("read out");
-        assert_eq!(u32::from_le_bytes(got), value + 1);
-
-        // Direct launch_ex with the serialization attribute set to 1.
-        let mut attr = CUlaunchAttribute {
-            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-            _pad: 0,
-            value: [0u8; 64],
-        };
-        attr.value[0..4].copy_from_slice(&1i32.to_le_bytes());
-        let mut out_arg3: CUdeviceptr = out.ptr();
-        let mut val2: u32 = 777;
-        let mut params = [
-            (&mut out_arg3 as *mut CUdeviceptr) as *mut c_void,
-            (&mut val2 as *mut u32) as *mut c_void,
-        ];
-        producer
-            .launch_ex(
-                (1, 1, 1),
-                (32, 1, 1),
-                0,
-                Some(&stream),
-                std::slice::from_mut(&mut attr),
-                &mut params,
-            )
-            .expect("cuLaunchKernelEx direct");
-        stream.synchronize().expect("stream sync 2");
-        out.copy_to_host(&mut got).expect("read out 2");
-        assert_eq!(u32::from_le_bytes(got), 777);
     }
 }

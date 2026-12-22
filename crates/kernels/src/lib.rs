@@ -1,1120 +1,1304 @@
-//! NemoChonk-Nano sm_120a CUDA kernels, typed Rust wrappers and smoke test.
+//! Raw CUDA kernel launches owned by the engine. All memory is caller-managed
+//! static scratch/arenas; no allocations happen in these methods.
 
 use nemochonk_cuda as cuda;
-use nemochonk_cuda::{
-    CaptureMode, Context, Device, DeviceBuf, Event, Function, Module, PinnedBuf, Stream,
-};
-use nemochonk_model::codebooks::{
-    ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256,
-};
+use nemochonk_cuda::{Context, Device, Event, Module, Stream};
+use nemochonk_model::codebooks::{ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256};
 use std::ffi::c_void;
 
-pub const SMOKE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/smoke.cubin"));
-const NORM_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/norm_resid.cubin"));
-const DENSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_int8.cubin"));
-const MOE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_absvq.cubin"));
-const GDP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp.cubin"));
-const DSA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsa.cubin"));
-const SAMPLE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample.cubin"));
+pub type EResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-pub type KResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub const DIM: usize = 3072;
+pub const TOPK: usize = 10;
+pub const VOCAB: usize = 262_144;
+pub const LOGIT_ROWS: usize = 8;
+pub const DSA_BATCH: usize = 32;
+pub const MQA_BATCH: usize = 80;
+pub const MAX_CONTEXT: usize = 1_048_576;
 
-// ---------------------------------------------------------------------------
-// Kernel argument packer (heterogeneous values in one aligned buffer)
-// ---------------------------------------------------------------------------
-
-#[repr(C, align(8))]
-struct ArgBuf {
-    bytes: [u8; 256],
-}
-
-struct KernelArgs {
-    buf: ArgBuf,
-    offsets: [usize; 20],
-    count: usize,
-    len: usize,
-}
-
-impl KernelArgs {
-    fn from_raw(args: &[RawArg]) -> Self {
-        let mut a = Self::new();
-        for arg in args {
-            match *arg {
-                RawArg::Ptr(p) => a.push_ptr(p),
-                RawArg::I32(v) => a.push_i32(v),
-                RawArg::U32(v) => a.push_u32(v),
-                RawArg::F32(v) => a.push_f32(v),
-            }
-        }
-        a
-    }
-
-    fn new() -> Self {
-        KernelArgs {
-            buf: ArgBuf { bytes: [0u8; 256] },
-            offsets: [0usize; 20],
-            count: 0,
-            len: 0,
-        }
-    }
-
-    fn alloc(&mut self, size: usize, align: usize) -> usize {
-        let off = (self.len + align - 1) & !(align - 1);
-        assert!(off + size <= self.buf.bytes.len(), "kernel arg buffer overflow");
-        assert!(self.count < 20, "too many kernel args");
-        self.len = off + size;
-        off
-    }
-
-    fn push_u64(&mut self, v: u64) {
-        let off = self.alloc(8, 8);
-        self.buf.bytes[off..off + 8].copy_from_slice(&v.to_le_bytes());
-        self.offsets[self.count] = off;
-        self.count += 1;
-    }
-
-    fn push_ptr(&mut self, p: u64) {
-        self.push_u64(p);
-    }
-
-    fn push_i32(&mut self, v: i32) {
-        let off = self.alloc(4, 4);
-        self.buf.bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        self.offsets[self.count] = off;
-        self.count += 1;
-    }
-
-    fn push_u32(&mut self, v: u32) {
-        let off = self.alloc(4, 4);
-        self.buf.bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        self.offsets[self.count] = off;
-        self.count += 1;
-    }
-
-    fn push_f32(&mut self, v: f32) {
-        self.push_u32(v.to_bits());
-    }
-
-    fn launch(
-        &mut self,
-        func: &Function,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
-        stream: &Stream,
-    ) -> Result<(), cuda::CudaError> {
-        let mut ptrs: [*mut c_void; 20] = [std::ptr::null_mut(); 20];
-        for i in 0..self.count {
-            ptrs[i] = unsafe { self.buf.bytes.as_mut_ptr().add(self.offsets[i]) } as *mut c_void;
-        }
-        func.launch(grid, block, 0, Some(stream), &mut ptrs[..self.count])
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernels: loaded modules + codebooks on a dedicated context/priority stream
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug)]
-pub enum RawArg {
-    Ptr(u64),
-    I32(i32),
-    U32(u32),
-    F32(f32),
-}
-
+/// Device pointers for an INT8 weight matrix [n, k] with per-row FP32 scales.
 #[derive(Debug, Clone, Copy)]
-pub enum RawModule {
-    Norm,
-    Dense,
-    Moe,
-    Gdp,
-    Dsa,
-    Sample,
+pub struct Int8Mat {
+    pub w: u64,
+    pub scale: u64,
+    pub n: usize,
+    pub k: usize,
 }
 
-/// Device-side routing for a single expert format. Group offsets address the
-/// token, slot and weight arrays, not the record pointer array. Active slots
-/// must be unique. W1 and W2 share the same F32 [num_slots,4096] allocation.
-pub struct MoeBatch<'a> {
-    pub rec_ptrs: &'a DeviceBuf,
-    pub group_offs: &'a DeviceBuf,
-    pub group_lens: &'a DeviceBuf,
-    pub slot_ids: &'a DeviceBuf,
-    pub num_groups: usize,
+/// Device pointers for 3-stream wide residual connection weights.
+#[derive(Debug, Clone, Copy)]
+pub struct WideConnPtrs {
+    pub read: u64,
+    pub write: u64,
+    pub retention: u64,
 }
 
-// Match PartialStride in dsa.cu. A batched launch can use four waves of
-// 48 splits (or up to 256 in total), independent of the KV cache length.
-const DSA_SPLITS: u32 = 48;
-const DSA_MAX_PARTIALS: usize = 256;
-const DSA_PARTIAL_BYTES: usize = DSA_MAX_PARTIALS * 16 * (256 + 4) * size_of::<f32>();
-// Match Blocks in sample.cu: four rows of IDs precede the maxima.
-const ARGMAX_BLOCKS: u32 = 96;
+/// Wide residual read + RMSNorm weight pointers.
+#[derive(Debug, Clone, Copy)]
+pub struct WideNormPtrs {
+    pub conn: WideConnPtrs,
+    pub norm_w: u64,
+}
+
+/// Device/mapped pointers for one DSA layer's NVFP4 KV cache and FP8 indexer.
+#[derive(Debug, Clone, Copy)]
+pub struct KvPtrs {
+    pub k_q: u64,
+    pub k_s: u64,
+    pub v_q: u64,
+    pub v_s: u64,
+    pub idx: u64,
+}
+
+/// One Q/K/V conv1d channel-group argument bundle for `gdp_conv_qkv_raw`.
+#[derive(Debug, Clone, Copy)]
+pub struct GdpConvArg {
+    pub input: u64,
+    pub weight: u64,
+    pub output: u64,
+    pub state: u64,
+    pub snap: u64,
+}
+
+/// GDP state snapshot layout counts (in F32 elements / bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct GdpSnapLayout {
+    pub gdp_layers: usize,
+    pub max_snaps: usize,
+    pub snapshot_layer_bytes: usize,
+    pub state_layer_bytes: usize,
+    pub s_elems: usize,
+    pub conv_q_elems: usize,
+    pub conv_k_elems: usize,
+    pub conv_v_elems: usize,
+}
+
+/// MTP resident expert record layout.
+#[derive(Debug, Clone, Copy)]
+pub struct MtpExpertLayout {
+    pub record_size: usize,
+    pub w2_weight_off: usize,
+    pub w2_scale_off: usize,
+}
+
+/// Summary returned by `run_smoke` (`nemochonk smoke`).
+pub struct SmokeReport {
+    pub device_name: String,
+    pub compute_capability: (i32, i32),
+    pub driver_version: i32,
+}
+
+pub fn run_smoke() -> EResult<SmokeReport> {
+    let _gpu = Gpu::new()?;
+    let dev = Device::get(0)?;
+    Ok(SmokeReport {
+        device_name: dev.name()?,
+        compute_capability: dev.compute_capability()?,
+        driver_version: cuda::driver_version()?,
+    })
+}
+
+
+pub const NORM_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/norm_resid.cubin"));
+pub const DENSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_int8.cubin"));
+pub const MOE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_absvq.cubin"));
+pub const GDP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp.cubin"));
+pub const DSA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsa.cubin"));
+pub const SAMPLE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample.cubin"));
+pub const OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine_ops.cubin"));
+// sample.cu Scratch plus up to eight parallel target distributions for M=8 verify.
 const SAMPLE_SCRATCH_BYTES: usize = 320 * 1024;
-
-pub struct Kernels {
-    m_norm: Module,
-    m_dense: Module,
-    m_moe: Module,
-    m_gdp: Module,
-    m_dsa: Module,
-    dsa_partials: DeviceBuf,
-    m_sample: Module,
-    sample_scratch: DeviceBuf,
-    pub cb4d: DeviceBuf,
-    pub cb8d16: DeviceBuf,
-    pub cb8d256: DeviceBuf,
-    stream: Stream,
-    // Must be dropped last (struct fields drop in declaration order).
-    _ctx: Context,
-}
+const ARGMAX_BLOCKS: u32 = 96;
 
 fn ceil_div(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
 }
 
-impl Kernels {
-    pub fn new() -> KResult<Kernels> {
+pub const DECODE_ROWS: usize = 8;
+const DECODE_SLOTS: usize = DECODE_ROWS * TOPK;
+
+/// By-value kernel argument, matching DecodeRoutes in moe_absvq.cu. Only
+/// `order` is partitioned by readiness; records and weights stay rank-major
+/// within each token. cuLaunchKernel copies the packet before it returns.
+#[repr(C)]
+pub struct DecodeRoutes {
+    pub records: [u64; DECODE_SLOTS],
+    pub weights: [f32; DECODE_SLOTS],
+    pub order: [u8; DECODE_SLOTS],
+}
+
+const _: () = assert!(std::mem::size_of::<DecodeRoutes>() == 1040);
+
+impl DecodeRoutes {
+    pub fn new(weights: &[f32]) -> Self {
+        let mut routes = Self {
+            records: [0; DECODE_SLOTS],
+            weights: [0.; DECODE_SLOTS],
+            order: [0; DECODE_SLOTS],
+        };
+        routes.weights[..weights.len()].copy_from_slice(weights);
+        routes
+    }
+}
+
+#[repr(C, align(8))]
+struct Args {
+    vals: [u64; 24],
+    count: usize,
+}
+
+const ROW_SMEM: u32 = 3 * 128 * 128 * 2;
+const ROW_TMA_SMEM: u32 = 3 * 128 * 64 * 2;
+
+impl Args {
+    fn new() -> Self {
+        Args {
+            vals: [0; 24],
+            count: 0,
+        }
+    }
+    fn p(&mut self, v: u64) -> &mut Self {
+        assert!(self.count < 24);
+        self.vals[self.count] = v;
+        self.count += 1;
+        self
+    }
+    fn i(&mut self, v: i32) -> &mut Self {
+        self.p(v as u32 as u64)
+    }
+    fn f(&mut self, v: f32) -> &mut Self {
+        self.p(v.to_bits() as u64)
+    }
+    fn launch(
+        &mut self,
+        func: &cuda::Function,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        stream: &Stream,
+        routes: Option<&DecodeRoutes>,
+        smem: u32,
+    ) -> EResult<()> {
+        let mut ptrs: [*mut c_void; 24] = [std::ptr::null_mut(); 24];
+        for i in 0..self.count {
+            ptrs[i] = (&mut self.vals[i] as *mut u64) as *mut c_void;
+        }
+        let mut n = self.count;
+        if let Some(routes) = routes {
+            ptrs[n] = std::ptr::from_ref(routes).cast_mut().cast();
+            n += 1;
+        }
+        func.launch(grid, block, smem, Some(stream), &mut ptrs[..n])?;
+        Ok(())
+    }
+}
+
+/// One same-format wave. Offsets index the flattened routing arrays, and
+/// every active slot must be unique across all groups in the wave.
+pub struct MoeBatch {
+    pub rec_ptrs: u64,
+    pub group_offs: u64,
+    pub group_lens: u64,
+    pub slot_ids: u64,
+    pub num_groups: usize,
+}
+
+// Each field is resolved exactly once. Keeping its module alive is mandatory
+// even when CUDA graphs, rather than direct launches, use the handle.
+macro_rules! kernels {
+    ($($module:ident: $image:ident => [$($kernel:ident),+ $(,)?]),+ $(,)?) => {
+        struct Kernels {
+            $($module: Module, $( $kernel: cuda::Function, )+)+
+        }
+        impl Kernels {
+            fn load() -> EResult<Self> {
+                $(let $module = Module::load_data($image)?;)+
+                Ok(Self {
+                    $($( $kernel: $module.function(stringify!($kernel))?, )+ $module,)+
+                })
+            }
+        }
+        #[test]
+        fn all_launch_handles_resolve_at_startup() {
+            let gpu = Gpu::new().unwrap();
+            $($(assert!(!gpu.k.$kernel.raw().is_null(), stringify!($kernel));)+)+
+        }
+    };
+}
+
+kernels! {
+    _norm: NORM_CUBIN => [
+        rms_norm_bf16_kernel,
+        rms_norm_f32_to_bf16_kernel,
+        layer_norm_bf16_kernel,
+        wide_residual_read_norm_f32_kernel,
+        wide_residual_write_f32_kernel,
+        wide_residual_write_read_norm_f32_kernel,
+        wide_residual_write_dual_read_norm_f32_kernel,
+        host_pack_residual_kernel,
+        host_unpack_dual_kernel,
+        host_unpack_kernel,
+        wide_residual_dual_read_norm_f32_kernel,
+        clamped_relu2_inplace_kernel,
+        mtp_embed_concat_norm_kernel,
+    ],
+    _dense: DENSE_CUBIN => [
+        int8_attention_bf16_kernel,
+        int8_verify_bf16_kernel,
+        int8_ffn_bf16_kernel,
+        int8_verify_ffn_bf16_kernel,
+        int8_ffn_imma_bf16_kernel,
+        int8_gemv_f32_indexed_kernel,
+        int8_gemv_f32_kernel,
+        int8_gemv_bf16_kernel,
+        int8_gemm_f32_kernel,
+        int8_gemm_bf16_kernel,
+        quantize_bf16_to_int8_g128_kernel,
+        quantize_bf16_to_int8_row_kernel,
+        int8_gemm_imma_row_bf16_kernel,
+        int8_ffn_imma_row_bf16_kernel,
+        int8_gemm_imma_row_qkv_kernel,
+        int8_gemm_imma_row_bf16_tma_kernel,
+        int8_ffn_imma_row_bf16_tma_kernel,
+        int8_gemm_imma_row_qkv_tma_kernel,
+        int8_gemm_imma_g128_qkv_kernel,
+        int8_gemm_imma_g128_f32_wide_kernel,
+        int8_gemm_imma_g128_bf16_wide_kernel,
+        int8_gemm_imma_g128_f32_kernel,
+        int8_gemm_imma_g128_bf16_kernel,
+        bf16_gemv_f32_kernel,
+        bf16_gemv_bf16_kernel,
+        bf16_gemm_narrow_f32_kernel,
+        gdp_decay_beta_kernel,
+        gdp_decay_beta_tiled_kernel,
+        bf16_gemm_f32_kernel,
+        bf16_gemm_bf16_kernel,
+    ],
+    _ops: OPS_CUBIN => [
+        router_select_from_logits_kernel,
+        router_select_bulk_kernel,
+        zero_f32_kernel,
+        add_f32_kernel,
+        gdp_snapshot_restore_kernel,
+        embed_to_streams_f32_kernel,
+        reap_saliency_accum_kernel,
+        moe_combine_slots_kernel,
+        moe_combine_slots_q39_kernel,
+        moe_scatter_add_slots_kernel,
+        moe_scatter_add_slots_i64_kernel,
+        i64_to_f32_scale_kernel,
+        vec_add_bf16_kernel,
+        vec_add3_bf16_kernel,
+    ],
+    _moe: MOE_CUBIN => [
+        fwht_256_vec_kernel,
+        moe_w1_absvq4d256_multi_kernel,
+        moe_w1_mxfp4_multi_kernel,
+        moe_w1_absvq8d256_multi_kernel,
+        moe_w2_absvq8d16_accum_multi_kernel,
+        moe_w1_absvq4d256_routed_kernel,
+        moe_w1_mxfp4_routed_kernel,
+        moe_w2_absvq8d16_routed_kernel,
+        moe_w1_absvq8d256_mtp_kernel,
+        moe_w2_absvq8d16_mtp_kernel,
+        moe_w1_absvq4d256_batched_bf16_kernel,
+        moe_rotate_pack_w1_kernel,
+        moe_rotate_pack_w1_a8_kernel,
+        moe_w1_a8_s8_wide_kernel,
+        moe_w1_mx_s8_kernel,
+        moe_w2_s8_kernel,
+        moe_w1_packed_kernel,
+        moe_w1_mxfp4_batched_bf16_kernel,
+        moe_w2_absvq8d16_batched_slots_bf16_kernel,
+        moe_w2_absvq8d16_batched_q39_bf16_kernel,
+    ],
+    _gdp: GDP_CUBIN => [
+        gdp_conv1d_silu_qkv_kernel,
+        gdp_conv1d_silu_qkv_tree_kernel,
+        gdp_delta_h3_wy_kernel,
+        gdp_delta_h3_wy_fast_kernel,
+        gdp_delta_h3_split_kernel,
+        gdp_gate_norm_kernel,
+        gdp_delta_h3_gate_norm_kernel,
+        gdp_delta_h3_gate_norm_tree_kernel,
+    ],
+    _dsa: DSA_CUBIN => [
+        dsa_kv_append_nvfp4_kernel,
+        dsa_kv_compact_tree_kernel,
+        dsa_stage_visible_kernel,
+        dsa_stage_selected_kernel,
+        dsa_stage_selected_persistent_kernel,
+        dsa_cache_prepare_kernel,
+        dsa_indexer_k_append_128_fp8_kernel,
+        dsa_indexer_scores_fp8_kernel,
+        dsa_indexer_scores_fp8_exact_kernel,
+        dsa_indexer_scores_fp8_tree_kernel,
+        dsa_indexer_scores_fp8_batched_kernel,
+        dsa_pack_queries_fp8_kernel,
+        dsa_indexer_qmma_kernel,
+        dsa_indexer_qmma_stream_topk_kernel,
+        dsa_topk_merge_splits_kernel,
+        dsa_topk_hist_kernel,
+        dsa_topk_finish_kernel,
+        dsa_indexer_topk2048_kernel,
+        dsa_indexer_topk2048_batched_kernel,
+        dsa_indexer_topk2048_medium_kernel,
+        dsa_mqa_top2048_split_kernel,
+        dsa_mqa_top2048_qmma_kernel,
+        dsa_mqa_merge12_kernel,
+        dsa_mqa_merge4_kernel,
+        dsa_mqa_attn_nvfp4_batched_split_kernel,
+        dsa_mqa_attn_nvfp4_tree_split_kernel,
+        dsa_mqa_attn_nvfp4_batched_merge_kernel,
+        dsa_mqa_split_kernel,
+        dsa_mqa_merge_kernel,
+        dsa_mqa_attn_nvfp4_kernel,
+    ],
+    _sample: SAMPLE_CUBIN => [
+        gpu_argmax_f32_kernel,
+        gpu_greedy_verify_kernel,
+        gpu_argmax_rows_merge_kernel,
+        gpu_argmax_margin_f32_kernel,
+        gpu_argmax_margin_merge_kernel,
+        gpu_argmax_top2_merge_kernel,
+        gpu_argmax_merge_kernel,
+        gpu_sample_top_p_kernel,
+        gpu_sample_from_probs_kernel,
+        gpu_cdf_finish_kernel,
+        gpu_logits_to_probs_kernel,
+        gpu_top_p_digit_kernel,
+        gpu_normalize_kernel,
+        gpu_spec_verify_kernel,
+        gpu_spec_verify_multi_kernel,
+        gpu_spec_distribution_kernel,
+    ],
+}
+
+pub struct Gpu {
+    k: Kernels,
+    sample_scratch: cuda::DeviceBuf,
+    pub cb4d: cuda::DeviceBuf,
+    pub cb8d16: cuda::DeviceBuf,
+    pub cb8d256: cuda::DeviceBuf,
+    pub compute: Stream,
+    pub dma: Stream,
+    pub stage_stream: Stream,
+    pub stage_done: [Event; 2],
+    pub mqa_done: [Event; 2],
+    pub idx_done: Event,
+    _ctx: Context,
+}
+
+impl Gpu {
+    pub fn new() -> EResult<Gpu> {
         cuda::init()?;
-        let device = Device::get(0)?;
-        let ctx = Context::new(&device)?;
-        let (_least, greatest) = Stream::priority_range()?;
-        let stream = Stream::with_priority(greatest)?;
-        let m_norm = Module::load_data(NORM_CUBIN)?;
-        let m_dense = Module::load_data(DENSE_CUBIN)?;
-        let m_moe = Module::load_data(MOE_CUBIN)?;
-        let m_gdp = Module::load_data(GDP_CUBIN)?;
-        let m_dsa = Module::load_data(DSA_CUBIN)?;
-        let m_sample = Module::load_data(SAMPLE_CUBIN)?;
-
-        let cb4d = DeviceBuf::alloc(ABSVQ4D_U8_K256.len())?;
+        let dev = Device::get(0)?;
+        let ctx = Context::new(&dev)?;
+        let (least, greatest) = Stream::priority_range()?;
+        let compute = Stream::with_priority(least)?;
+        let dma = Stream::with_priority(greatest)?;
+        let stage_stream = Stream::with_priority(greatest)?;
+        let stage_done = [Event::new()?, Event::new()?];
+        let mqa_done = [Event::new()?, Event::new()?];
+        let idx_done = Event::new()?;
+        let k = Kernels::load()?;
+        for f in [k.int8_gemm_imma_row_bf16_kernel, k.int8_ffn_imma_row_bf16_kernel, k.int8_gemm_imma_row_qkv_kernel] {
+            f.set_max_dynamic_shared(ROW_SMEM as i32)?;
+        }
+        for f in [k.int8_gemm_imma_row_bf16_tma_kernel, k.int8_ffn_imma_row_bf16_tma_kernel, k.int8_gemm_imma_row_qkv_tma_kernel] {
+            f.set_max_dynamic_shared(ROW_TMA_SMEM as i32)?;
+        }
+        let cb4d = cuda::DeviceBuf::alloc(ABSVQ4D_U8_K256.len())?;
         cb4d.copy_from_host(&ABSVQ4D_U8_K256)?;
-        let cb8d16 = DeviceBuf::alloc(ABSVQ8D_U8_K16.len())?;
+        let cb8d16 = cuda::DeviceBuf::alloc(ABSVQ8D_U8_K16.len())?;
         cb8d16.copy_from_host(&ABSVQ8D_U8_K16)?;
-        let cb8d256 = DeviceBuf::alloc(ABSVQ8D_U8_K256.len())?;
+        let cb8d256 = cuda::DeviceBuf::alloc(ABSVQ8D_U8_K256.len())?;
         cb8d256.copy_from_host(&ABSVQ8D_U8_K256)?;
-
-        Ok(Kernels {
-            m_norm,
-            m_dense,
-            m_moe,
-            m_gdp,
-            m_dsa,
-            dsa_partials: DeviceBuf::alloc(DSA_PARTIAL_BYTES)?,
-            m_sample,
-            sample_scratch: DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES)?,
+        Ok(Gpu {
+            k,
+            sample_scratch: cuda::DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES + LOGIT_ROWS * VOCAB * 4)?,
             cb4d,
             cb8d16,
             cb8d256,
-            stream,
+            compute,
+            dma,
+            stage_stream,
+            stage_done,
+            mqa_done,
+            idx_done,
             _ctx: ctx,
         })
     }
 
-    pub fn stream(&self) -> &Stream {
-        &self.stream
-    }
-
-    /// Launch with pre-uploaded device pointers and typed args. DSA accepts
-    /// the original launch shapes and uses grid.y for the query row count.
-    pub fn raw_launch(
+    fn go(
         &self,
-        module: RawModule,
-        name: &str,
-        args: &[RawArg],
+        func: cuda::Function,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
-    ) -> KResult<()> {
-        let m = match module {
-            RawModule::Norm => &self.m_norm,
-            RawModule::Dense => &self.m_dense,
-            RawModule::Moe => &self.m_moe,
-            RawModule::Gdp => &self.m_gdp,
-            RawModule::Dsa => &self.m_dsa,
-            RawModule::Sample => &self.m_sample,
-        };
-        // Keep the original launch ABI for callers. The wide kernels
-        // assign eight values per thread at the model width of 3072.
-        let (grid, block) = match (module, name, args) {
-            (RawModule::Gdp, "gdp_conv1d_silu_kernel",
-             [_, RawArg::Ptr(w), _, _, RawArg::Ptr(0), RawArg::I32(rows), _])
-                if *rows > 16 && w & 7 == 0 => {
-                let mut params = KernelArgs::from_raw(args);
-                return self.run(m, "gdp_conv1d_silu_tiled_kernel",
-                    (grid.0, ceil_div(*rows as usize, 16), 1), block, &mut params);
-            }
-            (
-                RawModule::Gdp,
-                "gdp_delta_h3_gate_norm_kernel",
-                [inputs @ .., RawArg::Ptr(norm), RawArg::Ptr(state), RawArg::Ptr(snapshots),
-                 RawArg::Ptr(out), RawArg::I32(rows)],
-            ) if (4..=512).contains(rows) => {
-                // GDP and DSA never overlap on this stream. Reuse the split
-                // buffer for gated FP32 rows instead of rounding to BF16 twice.
-                let gated = self.dsa_partials.ptr();
-                let mut split = KernelArgs::from_raw(inputs);
-                split.push_ptr(*state);
-                split.push_ptr(*snapshots);
-                split.push_ptr(gated);
-                split.push_i32(*rows);
-                if *rows >= 16 && *snapshots == 0 {
-                    self.run(m, "gdp_delta_h3_wy_kernel", (48, 1, 1), (512, 1, 1), &mut split)?;
-                } else {
-                    self.run(m, "gdp_delta_h3_split_kernel", (48, 1, 1), (256, 1, 1), &mut split)?;
-                }
-                let mut merge = KernelArgs::new();
-                merge.push_ptr(gated);
-                merge.push_ptr(*norm);
-                merge.push_ptr(*out);
-                return self.run(m, "gdp_gate_norm_kernel", (6 * *rows as u32, 1, 1), (128, 1, 1), &mut merge);
-            }
-            (
-                RawModule::Sample,
-                "gpu_argmax_f32_kernel",
-                [RawArg::Ptr(logits), RawArg::I32(n), RawArg::Ptr(id), RawArg::Ptr(mx)],
-            ) if grid == (1, 1, 1) && *n > 2048 => {
-                return self.sample_max(*logits, *n, 1, *id, *mx);
-            }
-            (
-                RawModule::Norm,
-                "wide_residual_write_f32_kernel" | "wide_residual_write_kernel",
-                _,
-            ) => ((grid.0, 6, 1), (64, 1, 1)),
-            (
-                RawModule::Norm,
-                "wide_residual_read_norm_f32_kernel" | "wide_residual_read_norm_kernel"
-                | "wide_residual_dual_read_norm_kernel",
-                _,
-            ) => (grid, (384, 1, 1)),
-            (RawModule::Dsa, "dsa_indexer_scores_fp8_kernel", [_, _, _, RawArg::I32(n), ..]) => {
-                ((ceil_div(*n as usize, 32), grid.1, 1), (256, 1, 1))
-            }
-            // Keep the short-batch bitwise path independent of the large
-            // tile's register footprint.
-            (RawModule::Dsa, "dsa_indexer_scores_fp8_batched_kernel",
-             [_, _, _, _, _, RawArg::I32(1..=32), _, _]) => {
-                let mut params = KernelArgs::from_raw(args);
-                return self.run(m, "dsa_indexer_scores_fp8_exact_kernel", grid, block, &mut params);
-            }
-            (RawModule::Dsa, "dsa_indexer_topk2048_kernel",
-             [_, RawArg::I32(16384..=1_048_576), RawArg::I32(2048), _]) if grid.1 <= 8 => {
-                let mut params = KernelArgs::from_raw(args);
-                self.run(m, "dsa_topk_hist_kernel", (16, grid.1, 1), (256, 1, 1), &mut params)?;
-                return self.run(m, "dsa_topk_finish_kernel", (1, grid.1, 1), (1024, 1, 1), &mut params);
-            }
-            (RawModule::Dsa, "dsa_indexer_topk2048_kernel", [_, RawArg::I32(n), ..]) => {
-                (grid, (if *n >= 8192 { 1024 } else { 256 }, 1, 1))
-            }
-            (
-                RawModule::Dsa,
-                "dsa_mqa_attn_nvfp4_kernel",
-                [inputs @ .., RawArg::I32(n), RawArg::Ptr(out)],
-            ) if *n > 128 && (1..=DSA_SPLITS / 2).contains(&grid.1) => {
-                let rows = grid.1;
-                let splits = (DSA_SPLITS / rows).min(ceil_div(*n as usize, 16));
-                let mut split = KernelArgs::from_raw(inputs);
-                split.push_i32(*n);
-                split.push_ptr(self.dsa_partials.ptr());
-                self.run(m, "dsa_mqa_split_kernel", (splits, rows, 1), (128, 1, 1), &mut split)?;
-                let mut merge = KernelArgs::new();
-                merge.push_ptr(self.dsa_partials.ptr());
-                merge.push_i32(splits as i32);
-                merge.push_ptr(*out);
-                return self.run(m, "dsa_mqa_merge_kernel", (128, rows, 1), (256, 1, 1), &mut merge);
-            }
-            _ => (grid, block),
-        };
-        let mut a = KernelArgs::from_raw(args);
-        self.run(m, name, grid, block, &mut a)
+        stream: &Stream,
+        args: &mut Args,
+    ) -> EResult<()> {
+        args.launch(&func, grid, block, stream, None, 0)
     }
 
-    pub fn alloc_device(&self, bytes: usize) -> KResult<DeviceBuf> {
-        Ok(DeviceBuf::alloc(bytes)?)
-    }
-
-    pub fn sync_stream(&self) -> KResult<()> {
-        self.stream.synchronize()?;
+    pub fn make_current(&self) -> EResult<()> {
+        self._ctx.set_current()?;
         Ok(())
     }
 
-    pub fn read_raw_u8(&self, buf: &DeviceBuf, len: usize) -> KResult<Vec<u8>> {
-        let mut v = vec![0u8; len];
-        buf.copy_to_host(&mut v)?;
-        Ok(v)
+    pub fn h2d(&self, dst: u64, src: &[u8], stream: &Stream) -> EResult<()> {
+        cuda::memcpy_h2d_async(dst, src.as_ptr(), src.len(), Some(stream))?;
+        Ok(())
     }
-
-    pub fn upload<T: Copy>(&self, data: &[T]) -> KResult<DeviceBuf> {
-        let nbytes = std::mem::size_of_val(data);
-        if nbytes == 0 {
-            return Ok(DeviceBuf::alloc(4)?);
-        }
-        let buf = DeviceBuf::alloc(nbytes)?;
-        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, nbytes) };
-        buf.copy_from_host(bytes)?;
-        Ok(buf)
+    pub fn d2h(&self, dst: &mut [u8], src: u64, stream: &Stream) -> EResult<()> {
+        cuda::memcpy_dtoh_async(dst.as_mut_ptr(), src, dst.len(), Some(stream))?;
+        Ok(())
     }
-
-    pub fn upload_u8(&self, data: &[u8]) -> KResult<DeviceBuf> {
-        self.upload(data)
-    }
-
-    pub fn read<T: Copy + Default>(&self, buf: &DeviceBuf, count: usize) -> KResult<Vec<T>> {
-        let nbytes = count * std::mem::size_of::<T>();
-        if nbytes > buf.len() {
-            return Err(format!("read {nbytes} bytes exceeds buffer {}", buf.len()).into());
-        }
-        let mut out = vec![T::default(); count];
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, nbytes)
-        };
-        buf.copy_to_host(bytes)?;
-        Ok(out)
-    }
-
-    fn run(
-        &self,
-        module: &Module,
-        name: &str,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
-        args: &mut KernelArgs,
-    ) -> KResult<()> {
-        let func = module.function(name)?;
-        args.launch(&func, grid, block, &self.stream)?;
+    pub fn d2d(&self, dst: u64, src: u64, len: usize, stream: &Stream) -> EResult<()> {
+        cuda::memcpy_d2d_async(dst, src, len, Some(stream))?;
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // norm_resid.cu
-    // -----------------------------------------------------------------------
-
+    // ------------------------------------------------------------------
+    // norm_resid
+    // ------------------------------------------------------------------
     pub fn rms_norm_bf16(
         &self,
-        x: &[u16],
-        w: &[u16],
+        x: u64,
+        w: u64,
+        out: u64,
         rows: usize,
         dim: usize,
         eps: f32,
-    ) -> KResult<Vec<u16>> {
-        if x.len() != rows * dim || w.len() != dim {
-            return Err("rms_norm_bf16: bad shape".into());
-        }
-        let xd = self.upload(x)?;
-        let wd = self.upload(w)?;
-        let out = DeviceBuf::alloc(rows * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(eps);
-        self.run(&self.m_norm, "rms_norm_bf16_kernel", (rows as u32, 1, 1), (32, 1, 1), &mut a)?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * dim)
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).p(w).p(out).i(rows as i32).i(dim as i32).f(eps);
+        self.go(
+            self.k.rms_norm_bf16_kernel,
+            (rows as u32, 1, 1),
+            (32, 1, 1),
+            &self.compute,
+            &mut a,
+        )
     }
 
     pub fn rms_norm_f32_to_bf16(
         &self,
-        x: &[f32],
-        w: &[u16],
+        x: u64,
+        w: u64,
+        out: u64,
         rows: usize,
         dim: usize,
         eps: f32,
-    ) -> KResult<Vec<u16>> {
-        if x.len() != rows * dim || w.len() != dim {
-            return Err("rms_norm_f32_to_bf16: bad shape".into());
-        }
-        let xd = self.upload(x)?;
-        let wd = self.upload(w)?;
-        let out = DeviceBuf::alloc(rows * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(eps);
-        self.run(
-            &self.m_norm,
-            "rms_norm_f32_to_bf16_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).p(w).p(out).i(rows as i32).i(dim as i32).f(eps);
+        self.go(
+            self.k.rms_norm_f32_to_bf16_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * dim)
-    }
-
-    pub fn wide_residual_read_norm_f32(
-        &self,
-        streams: &[f32],
-        read_logit: &[u16],
-        norm_w: &[u16],
-        rows: usize,
-        dim: usize,
-        eps: f32,
-    ) -> KResult<Vec<u16>> {
-        if streams.len() != rows * 3 * dim || read_logit.len() != 3 || norm_w.len() != dim {
-            return Err("wide_residual_read_norm_f32: bad shape".into());
-        }
-        let sd = self.upload(streams)?;
-        let rd = self.upload(read_logit)?;
-        let wd = self.upload(norm_w)?;
-        let out = DeviceBuf::alloc(rows * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(sd.ptr());
-        a.push_ptr(rd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(eps);
-        self.run(
-            &self.m_norm,
-            "wide_residual_read_norm_f32_kernel",
-            (rows as u32, 1, 1),
-            (384, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * dim)
-    }
-
-    pub fn wide_residual_write_f32(
-        &self,
-        streams_in: &[f32],
-        write_logit: &[u16],
-        retention_logit: &[u16],
-        delta: &[u16],
-        extra: Option<&[u16]>,
-        rows: usize,
-        dim: usize,
-        max_forget: f32,
-    ) -> KResult<Vec<f32>> {
-        if streams_in.len() != rows * 3 * dim
-            || write_logit.len() != 3
-            || retention_logit.len() != 3
-            || delta.len() != rows * dim
-        {
-            return Err("wide_residual_write_f32: bad shape".into());
-        }
-        if let Some(e) = extra {
-            if e.len() != rows * dim {
-                return Err("wide_residual_write_f32: extra shape".into());
-            }
-        }
-        let sin = self.upload(streams_in)?;
-        let wl = self.upload(write_logit)?;
-        let rl = self.upload(retention_logit)?;
-        let dd = self.upload(delta)?;
-        let ed = match extra {
-            Some(e) => Some(self.upload(e)?),
-            None => None,
-        };
-        let out = DeviceBuf::alloc(rows * 3 * dim * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(sin.ptr());
-        a.push_ptr(wl.ptr());
-        a.push_ptr(rl.ptr());
-        a.push_ptr(dd.ptr());
-        a.push_ptr(ed.as_ref().map_or(0, |b| b.ptr()));
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(max_forget);
-        self.run(
-            &self.m_norm,
-            "wide_residual_write_f32_kernel",
-            (rows as u32, 6, 1),
-            (64, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * 3 * dim)
+        )
     }
 
     pub fn layer_norm_bf16(
         &self,
-        x: &[u16],
-        w: &[u16],
-        b: &[u16],
+        x: u64,
+        w: u64,
+        b: u64,
+        out: u64,
         rows: usize,
         dim: usize,
         eps: f32,
-    ) -> KResult<Vec<u16>> {
-        if x.len() != rows * dim || w.len() != dim || b.len() != dim {
-            return Err("layer_norm_bf16: bad shape".into());
-        }
-        let xd = self.upload(x)?;
-        let wd = self.upload(w)?;
-        let bd = self.upload(b)?;
-        let out = DeviceBuf::alloc(rows * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(bd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(eps);
-        self.run(&self.m_norm, "layer_norm_bf16_kernel", (rows as u32, 1, 1), (32, 1, 1), &mut a)?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * dim)
-    }
-
-    pub fn wide_residual_read_norm(
-        &self,
-        streams: &[u16],
-        read_logit: &[u16],
-        norm_w: &[u16],
-        rows: usize,
-        dim: usize,
-        eps: f32,
-    ) -> KResult<Vec<u16>> {
-        if streams.len() != rows * 3 * dim || read_logit.len() != 3 || norm_w.len() != dim {
-            return Err("wide_residual_read_norm: bad shape".into());
-        }
-        let sd = self.upload(streams)?;
-        let rd = self.upload(read_logit)?;
-        let wd = self.upload(norm_w)?;
-        let out = DeviceBuf::alloc(rows * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(sd.ptr());
-        a.push_ptr(rd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(eps);
-        self.run(
-            &self.m_norm,
-            "wide_residual_read_norm_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).p(w).p(b).p(out).i(rows as i32).i(dim as i32).f(eps);
+        self.go(
+            self.k.layer_norm_bf16_kernel,
             (rows as u32, 1, 1),
-            (384, 1, 1),
+            (32, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * dim)
+        )
     }
 
-    /// Mix the three BF16 streams once and normalize attention and
-    /// shortcut outputs independently. Each result is [rows,dim].
-    pub fn wide_residual_dual_read_norm(
+    /// Fixed model dimension. Each CTA writes all three streams before
+    /// emitting the next normalized input(s), possibly over the old deltas.
+    pub fn wide_update_raw(
+        &self, streams: u64, conn: WideConnPtrs, delta: u64, extra: u64,
+        rows: usize, read: WideNormPtrs, out: u64, dual: Option<(u64, u64, u64)>,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(streams).p(conn.write).p(conn.retention).p(delta).p(extra)
+            .p(read.conn.read).p(read.norm_w).p(out);
+        let kernel = if let Some((logit, norm, dst)) = dual {
+            a.p(logit).p(norm).p(dst);
+            self.k.wide_residual_write_dual_read_norm_f32_kernel
+        } else {
+            self.k.wide_residual_write_read_norm_f32_kernel
+        };
+        self.go(kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute, &mut a)
+    }
+
+    pub fn host_pack_from_raw(
+        &self, streams: u64, conn: WideConnPtrs, delta: u64,
+        ffn: WideNormPtrs, x_ffn: u64, dst: u64, rows: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.host_pack_residual_kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute,
+            Args::new().p(streams).p(conn.write).p(conn.retention).p(delta)
+                .p(ffn.conn.read).p(ffn.norm_w).p(x_ffn).p(dst),
+        )
+    }
+
+    pub fn host_unpack_residual_raw(
+        &self, src: u64, streams: u64, conn: WideConnPtrs, routed: u64,
+        shared: u64, rows: usize, dual: Option<(WideNormPtrs, u64, u64, u64, u64)>,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(src).p(conn.write).p(conn.retention).p(routed).p(shared).p(streams);
+        if let Some((read, out, sc, norm, x_sc)) = dual {
+            self.go(
+                self.k.host_unpack_dual_kernel, (rows as u32, 1, 1), (384, 1, 1), &self.compute,
+                a.p(read.conn.read).p(read.norm_w).p(out).p(sc).p(norm).p(x_sc),
+            )
+        } else {
+            self.go(self.k.host_unpack_kernel, (rows as u32, 6, 1), (64, 1, 1), &self.compute, &mut a)
+        }
+    }
+
+    pub fn wide_read_f32(
         &self,
-        streams: &[u16],
-        attn_logit: &[u16],
-        attn_norm: &[u16],
-        sc_logit: &[u16],
-        sc_norm: &[u16],
+        streams: u64,
+        read_logit: u64,
+        norm_w: u64,
+        out: u64,
         rows: usize,
         dim: usize,
         eps: f32,
-    ) -> KResult<(Vec<u16>, Vec<u16>)> {
-        if rows == 0
-            || dim == 0
-            || rows > i32::MAX as usize
-            || dim > i32::MAX as usize / 3
-            || streams.len() != rows * 3 * dim
-            || attn_logit.len() != 3
-            || sc_logit.len() != 3
-            || attn_norm.len() != dim
-            || sc_norm.len() != dim
-        {
-            return Err("wide_residual_dual_read_norm: bad shape".into());
-        }
-        let src = self.upload(streams)?;
-        let al = self.upload(attn_logit)?;
-        let an = self.upload(attn_norm)?;
-        let sl = self.upload(sc_logit)?;
-        let sn = self.upload(sc_norm)?;
-        let attn = DeviceBuf::alloc(rows * dim * 2)?;
-        let sc = DeviceBuf::alloc(rows * dim * 2)?;
-        let mut args = KernelArgs::new();
-        for buf in [&src, &al, &an, &sl, &sn, &attn, &sc] {
-            args.push_ptr(buf.ptr());
-        }
-        args.push_i32(rows as i32);
-        args.push_i32(dim as i32);
-        args.push_f32(eps);
-        self.run(
-            &self.m_norm,
-            "wide_residual_dual_read_norm_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(streams)
+            .p(read_logit)
+            .p(norm_w)
+            .p(out)
+            .i(rows as i32)
+            .i(dim as i32)
+            .f(eps);
+        self.go(
+            self.k.wide_residual_read_norm_f32_kernel,
             (rows as u32, 1, 1),
             (384, 1, 1),
-            &mut args,
-        )?;
-        self.sync_stream()?;
-        Ok((self.read(&attn, rows * dim)?, self.read(&sc, rows * dim)?))
+            &self.compute,
+            &mut a,
+        )
     }
 
-    pub fn wide_residual_write(
+    pub fn wide_write_f32(
         &self,
-        streams_in: &[u16],
-        write_logit: &[u16],
-        retention_logit: &[u16],
-        delta: &[u16],
-        extra: Option<&[u16]>,
+        streams_in: u64,
+        write_logit: u64,
+        retention_logit: u64,
+        delta: u64,
+        extra: u64,
+        streams_out: u64,
         rows: usize,
         dim: usize,
         max_forget: f32,
-    ) -> KResult<Vec<u16>> {
-        if streams_in.len() != rows * 3 * dim
-            || write_logit.len() != 3
-            || retention_logit.len() != 3
-            || delta.len() != rows * dim
-        {
-            return Err("wide_residual_write: bad shape".into());
-        }
-        if let Some(e) = extra {
-            if e.len() != rows * dim {
-                return Err("wide_residual_write: extra shape".into());
-            }
-        }
-        let sin = self.upload(streams_in)?;
-        let wl = self.upload(write_logit)?;
-        let rl = self.upload(retention_logit)?;
-        let dd = self.upload(delta)?;
-        let ed = match extra {
-            Some(e) => Some(self.upload(e)?),
-            None => None,
-        };
-        let out = DeviceBuf::alloc(rows * 3 * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(sin.ptr());
-        a.push_ptr(wl.ptr());
-        a.push_ptr(rl.ptr());
-        a.push_ptr(dd.ptr());
-        a.push_ptr(ed.as_ref().map_or(0, |b| b.ptr()));
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(max_forget);
-        self.run(
-            &self.m_norm,
-            "wide_residual_write_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(streams_in)
+            .p(write_logit)
+            .p(retention_logit)
+            .p(delta)
+            .p(extra)
+            .p(streams_out)
+            .i(rows as i32)
+            .i(dim as i32)
+            .f(max_forget);
+        self.go(
+            self.k.wide_residual_write_f32_kernel,
             (rows as u32, 6, 1),
             (64, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * 3 * dim)
+        )
     }
 
-    pub fn clamped_relu2_inplace(&self, x: &mut [u16]) -> KResult<()> {
-        if x.is_empty() {
-            return Ok(());
-        }
-        let xd = self.upload(x)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_i32(x.len() as i32);
-        self.run(
-            &self.m_norm,
-            "clamped_relu2_inplace_kernel",
-            (ceil_div(x.len(), 2048), 1, 1),
-            (256, 1, 1),
+    #[allow(clippy::too_many_arguments)]
+    pub fn wide_dual_read_f32(
+        &self,
+        streams: u64,
+        attn_logit: u64,
+        attn_norm: u64,
+        sc_logit: u64,
+        sc_norm: u64,
+        attn_out: u64,
+        sc_out: u64,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(streams)
+            .p(attn_logit)
+            .p(attn_norm)
+            .p(sc_logit)
+            .p(sc_norm)
+            .p(attn_out)
+            .p(sc_out)
+            .i(rows as i32)
+            .i(dim as i32)
+            .f(eps);
+        self.go(
+            self.k.wide_residual_dual_read_norm_f32_kernel,
+            (rows as u32, 1, 1),
+            (384, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        let out: Vec<u16> = self.read(&xd, x.len())?;
-        x.copy_from_slice(&out);
-        Ok(())
+        )
+    }
+
+    pub fn clamped_relu2_inplace(&self, x: u64, n: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).i(n as i32);
+        self.go(
+            self.k.clamped_relu2_inplace_kernel,
+            (ceil_div(n, 2048), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
     }
 
     pub fn mtp_embed_concat_norm(
         &self,
-        embed: &[u16],
-        target: &[u16],
-        w_e: &[u16],
-        w_h: &[u16],
+        embed: u64,
+        target: u64,
+        w_e: u64,
+        w_h: u64,
+        out: u64,
         rows: usize,
         dim: usize,
         eps: f32,
-    ) -> KResult<Vec<u16>> {
-        if embed.len() != rows * dim
-            || target.len() != rows * dim
-            || w_e.len() != dim
-            || w_h.len() != dim
-        {
-            return Err("mtp_embed_concat_norm: bad shape".into());
-        }
-        let ed = self.upload(embed)?;
-        let td = self.upload(target)?;
-        let we = self.upload(w_e)?;
-        let wh = self.upload(w_h)?;
-        let out = DeviceBuf::alloc(rows * 2 * dim * 2)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(ed.ptr());
-        a.push_ptr(td.ptr());
-        a.push_ptr(we.ptr());
-        a.push_ptr(wh.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        a.push_f32(eps);
-        self.run(
-            &self.m_norm,
-            "mtp_embed_concat_norm_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(embed)
+            .p(target)
+            .p(w_e)
+            .p(w_h)
+            .p(out)
+            .i(rows as i32)
+            .i(dim as i32)
+            .f(eps);
+        self.go(
+            self.k.mtp_embed_concat_norm_kernel,
             (rows as u32, 2, 1),
             (32, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * 2 * dim)
+        )
     }
 
-    // -----------------------------------------------------------------------
-    // dense_int8.cu
-    // -----------------------------------------------------------------------
-
-    fn int8_gemv(&self, name: &str, w: &[i8], scales: &[f32], x: &[u16],
-                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
-        if m == 0 || m > 8 {
-            return Err(format!("int8_gemv: M={m} outside supported 1..=8 (use GEMM)").into());
+    // ------------------------------------------------------------------
+    // dense_int8
+    // ------------------------------------------------------------------
+    pub fn attention_decode_raw(
+        &self, x: u64, rows: usize, use_mma: bool, projections: &[(Int8Mat, u64)],
+    ) -> EResult<()> {
+        assert!((2..=4).contains(&projections.len()));
+        debug_assert!(use_mma || x & 31 == 0);
+        let mut a = Args::new();
+        a.p(x).i(rows as i32).i(use_mma as i32);
+        let mut channels = 0;
+        for &(w, out) in projections {
+            a.p(w.w).p(w.scale).p(out).i(w.n as i32);
+            channels += w.n;
         }
-        if w.len() != n * k || scales.len() != n || x.len() != m * k {
-            return Err("int8_gemv: bad shape".into());
+        for _ in projections.len()..4 {
+            a.p(0).p(0).p(0).i(0);
         }
-        let wd = self.upload(w)?;
-        let sd = self.upload(scales)?;
-        let xd = self.upload(x)?;
-        let out = DeviceBuf::alloc(m * n * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(wd.ptr());
-        a.push_ptr(sd.ptr());
-        a.push_ptr(xd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(n as i32);
-        a.push_i32(k as i32);
-        self.run(&self.m_dense, name, (ceil_div(n, 8), 1, 1), (256, 1, 1), &mut a)?;
-        self.stream.synchronize()?;
-        Ok(out)
+        let blocks = channels / if use_mma { 16 } else { 8 };
+        self.go(
+            self.k.int8_attention_bf16_kernel, (blocks as u32, 1, 1),
+            (256, 1, 1), &self.compute, &mut a,
+        )
     }
 
-    pub fn int8_gemv_bf16(&self, w: &[i8], scales: &[f32], x: &[u16],
-                          m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
-        let out = self.int8_gemv("int8_gemv_bf16_kernel", w, scales, x, m, n, k)?;
-        self.read(&out, m * n)
+    pub fn verify_linear(
+        &self, w: u64, scale: u64, x: u64, out: u64, rows: usize, n: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.int8_verify_bf16_kernel, (ceil_div(n, 16), 1, 1),
+            (256, 1, 1), &self.compute,
+            Args::new().p(w).p(scale).p(x).p(out).i(rows as i32).i(n as i32),
+        )
     }
 
-    pub fn int8_gemv_f32(&self, w: &[i8], scales: &[f32], x: &[u16],
-                         m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
-        let out = self.int8_gemv("int8_gemv_f32_kernel", w, scales, x, m, n, k)?;
-        self.read(&out, m * n)
+    /// Engine W1 inputs have a fixed 3072-column, 32-byte aligned stride.
+    pub fn ffn_decode_raw(
+        &self, w: Int8Mat, x: u64, out: u64, rows: usize, split_k: bool,
+    ) -> EResult<()> {
+        debug_assert_eq!(w.k, DIM);
+        debug_assert_eq!((w.w & 15) | (x & 31), 0);
+        debug_assert!((1..=8).contains(&rows));
+        let (func, width) = if split_k || rows >= 4 {
+            (self.k.int8_verify_ffn_bf16_kernel, 16)
+        } else {
+            (self.k.int8_ffn_bf16_kernel, 8)
+        };
+        self.go(
+            func, (ceil_div(w.n, width), 1, 1), (256, 1, 1), &self.compute,
+            Args::new().p(w.w).p(w.scale).p(x).p(out).i(rows as i32).i(w.n as i32),
+        )
     }
 
-    fn int8_gemm(&self, name: &str, w: &[i8], scales: &[f32], x: &[u16],
-                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
-        if w.len() != n * k || scales.len() != n || x.len() != m * k {
-            return Err("int8_gemm: bad shape".into());
+    pub fn ffn_imma_raw(
+        &self, w: Int8Mat, x_q: u64, scales: u64, out: u64, rows: usize,
+    ) -> EResult<()> {
+        debug_assert!(Self::wide_imma(rows, w.n, w.k) && out & 15 == 0);
+        self.go(
+            self.k.int8_ffn_imma_bf16_kernel,
+            ((rows / 64) as u32, (w.n / 128) as u32, 1), (128, 1, 1), &self.compute,
+            Args::new().p(w.w).p(w.scale).p(x_q).p(scales).p(out)
+                .i(rows as i32).i(w.n as i32).i(w.k as i32),
+        )
+    }
+
+    pub fn indexed_head(
+        &self, w: u64, scale: u64, x: u64, out: u64, n: usize, ids: u64,
+    ) -> EResult<()> {
+        self.go(
+            self.k.int8_gemv_f32_indexed_kernel, (ceil_div(n, 8), 1, 1),
+            (256, 1, 1), &self.compute,
+            Args::new().p(w).p(scale).p(x).p(out).i(n as i32)
+                .i(DIM as i32).p(ids),
+        )
+    }
+
+    pub fn int8_linear(
+        &self,
+        w: u64,
+        scale: u64,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> EResult<()> {
+        self.int8_linear_batch(w, scale, x, out, m, n, k, out_f32, m)
+    }
+
+    pub fn int8_linear_batch(
+        &self,
+        w: u64,
+        scale: u64,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+        batch: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(w).p(scale).p(x).p(out).i(m as i32).i(n as i32).i(k as i32);
+        if batch <= 8 {
+            let func = if out_f32 {
+                self.k.int8_gemv_f32_kernel
+            } else {
+                self.k.int8_gemv_bf16_kernel
+            };
+            self.go(
+                func,
+                (ceil_div(n, 8), 1, 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut a,
+            )
+        } else {
+            let func = if out_f32 {
+                self.k.int8_gemm_f32_kernel
+            } else {
+                self.k.int8_gemm_bf16_kernel
+            };
+            self.go(
+                func,
+                (ceil_div(n, 32), ceil_div(m, 32), 1),
+                (128, 1, 1),
+                &self.compute,
+                &mut a,
+            )
         }
-        let wd = self.upload(w)?;
-        let sd = self.upload(scales)?;
-        let xd = self.upload(x)?;
-        let out = DeviceBuf::alloc(m * n * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(wd.ptr());
-        a.push_ptr(sd.ptr());
-        a.push_ptr(xd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(n as i32);
-        a.push_i32(k as i32);
-        self.run(
-            &self.m_dense,
-            name,
-            (ceil_div(n, 32), ceil_div(m, 32), 1),
-            (128, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        Ok(out)
     }
 
-    pub fn int8_gemm_bf16(&self, w: &[i8], scales: &[f32], x: &[u16],
-                          m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
-        let out = self.int8_gemm("int8_gemm_bf16_kernel", w, scales, x, m, n, k)?;
-        self.read(&out, m * n)
-    }
-
-    pub fn int8_gemm_f32(&self, w: &[i8], scales: &[f32], x: &[u16],
-                         m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
-        let out = self.int8_gemm("int8_gemm_f32_kernel", w, scales, x, m, n, k)?;
-        self.read(&out, m * n)
-    }
-
-    /// Return row-major signed activations [M,K] and FP32 scales [M,K/128].
+    /// Quantize once into caller-owned [M,K] bytes and [M,K/128] FP32 scales.
     pub fn quantize_bf16_to_int8_g128(
-        &self, x: &[u16], m: usize, k: usize,
-    ) -> KResult<(Vec<i8>, Vec<f32>)> {
-        if m == 0 || k == 0 || k % 128 != 0 || m.checked_mul(k) != Some(x.len()) {
-            return Err("quantize_bf16_to_int8_g128: expected [M,K] with K divisible by 128".into());
+        &self, x: u64, x_q: u64, x_scale: u64, m: usize, k: usize,
+    ) -> EResult<()> {
+        if m == 0 || k == 0 || k % 128 != 0 || x % 16 != 0 || x_q % 16 != 0 {
+            return Err("quantize_bf16_to_int8_g128: invalid shape or unaligned buffer".into());
         }
-        let groups = x.len() / 128;
-        let xd = self.upload(x)?;
-        let q = DeviceBuf::alloc(x.len())?;
-        let scales = DeviceBuf::alloc(groups * size_of::<f32>())?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_ptr(q.ptr());
-        a.push_ptr(scales.ptr());
-        a.push_i32(m.try_into()?);
-        a.push_i32(k.try_into()?);
-        self.run(
-            &self.m_dense, "quantize_bf16_to_int8_g128_kernel",
-            (ceil_div(groups, 8), 1, 1), (128, 1, 1), &mut a,
-        )?;
-        self.stream.synchronize()?;
-        Ok((self.read(&q, x.len())?, self.read(&scales, groups)?))
+        let mut a = Args::new();
+        a.p(x).p(x_q).p(x_scale).i(m.try_into()?).i(k.try_into()?);
+        self.go(
+            self.k.quantize_bf16_to_int8_g128_kernel,
+            (ceil_div(m * (k / 128), 8), 1, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )
     }
 
-    fn int8_gemm_imma_g128<T: Copy + Default>(
-        &self, name: &str, w: &[i8], w_scale: &[f32], x: &[i8], x_scale: &[f32],
-        m: usize, n: usize, k: usize,
-    ) -> KResult<Vec<T>> {
-        if m == 0 || n == 0 || k == 0 || k % 128 != 0
-            || n.checked_mul(k) != Some(w.len()) || w_scale.len() != n
-            || m.checked_mul(k) != Some(x.len()) || x_scale.len() != x.len() / 128
-        {
-            return Err("int8_gemm_imma_g128: bad shape or scale count".into());
+    pub fn quantize_row(&self, x: u64, q: u64, s: u64, m: usize, k: usize) -> EResult<()> {
+        self.go(
+            self.k.quantize_bf16_to_int8_row_kernel, (m as u32, 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(x).p(q).p(s).i(k as i32),
+        )
+    }
+
+    pub fn row_gemm_raw(
+        &self, w: Int8Mat, q: u64, s: u64, out: u64, m: usize, relu: bool,
+    ) -> EResult<()> {
+        debug_assert!(m % 128 == 0 && w.n % 128 == 0 && w.k % 384 == 0);
+        if (w.w | q) % 16 == 0 {
+            let mut tw = cuda::encode_tensor_map_2d_u8(
+                w.w, w.n, w.k, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut tx = cuda::encode_tensor_map_2d_u8(
+                q, m, w.k, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut sw = w.scale;
+            let mut sx = s;
+            let mut dst = out;
+            let mut n = w.n as i32;
+            let mut k = w.k as i32;
+            let f = if relu {
+                self.k.int8_ffn_imma_row_bf16_tma_kernel
+            } else {
+                self.k.int8_gemm_imma_row_bf16_tma_kernel
+            };
+            let mut params: [*mut c_void; 7] = [
+                (&mut tw as *mut cuda::CUtensorMap).cast(),
+                (&mut sw as *mut u64).cast(),
+                (&mut tx as *mut cuda::CUtensorMap).cast(),
+                (&mut sx as *mut u64).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut n as *mut i32).cast(),
+                (&mut k as *mut i32).cast(),
+            ];
+            f.launch(
+                ((m / 128) as u32, (w.n / 128) as u32, 1),
+                (256, 1, 1),
+                ROW_TMA_SMEM,
+                Some(&self.compute),
+                &mut params,
+            )?;
+            return Ok(());
         }
-        let wd = self.upload(w)?;
-        let sw = self.upload(w_scale)?;
-        let xd = self.upload(x)?;
-        let sx = self.upload(x_scale)?;
-        let out = DeviceBuf::alloc(m * n * size_of::<T>())?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(wd.ptr());
-        a.push_ptr(sw.ptr());
-        a.push_ptr(xd.ptr());
-        a.push_ptr(sx.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m.try_into()?);
-        a.push_i32(n.try_into()?);
-        a.push_i32(k.try_into()?);
-        // Full 64x128 tiles, two groups per rotation. Subdivide a single
-        // wave and respect CUDA's grid.y limit when advancing M first.
-        let wide = m % 64 == 0 && n % 128 == 0 && k % 256 == 0
-            && (m / 64) * (n / 128) > 48 && n / 128 <= 65535;
-        let name = match (wide, size_of::<T>()) {
-            (true, 4) => "int8_gemm_imma_g128_f32_wide_kernel",
-            (true, _) => "int8_gemm_imma_g128_bf16_wide_kernel",
-            _ => name,
+        let f = if relu { self.k.int8_ffn_imma_row_bf16_kernel } else { self.k.int8_gemm_imma_row_bf16_kernel };
+        Args::new().p(w.w).p(w.scale).p(q).p(s).p(out).i(w.n as i32).i(w.k as i32)
+            .launch(&f, ((m / 128) as u32, (w.n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
+    }
+
+    pub fn qkv_imma_raw(
+        &self, p: &[(Int8Mat, u64)], q: u64, s: u64, m: usize, row: bool,
+    ) -> EResult<()> {
+        let [(wq, oq), (wk, ok), (wv, ov)] = p else { return Err("QKV requires three outputs".into()) };
+        debug_assert!(p.iter().all(|(w, _)| w.k == 3072 && w.n % 128 == 0));
+        let n = wq.n + wk.n + wv.n;
+        if row && (wq.w | q) % 16 == 0 {
+            let mut tw = cuda::encode_tensor_map_2d_u8(
+                wq.w, n, 3072, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut tx = cuda::encode_tensor_map_2d_u8(
+                q, m, 3072, 128, 64, cuda::CU_TENSOR_MAP_SWIZZLE_64B,
+            )?;
+            let mut sw = wq.scale;
+            let mut sx = s;
+            let mut dst_q = *oq;
+            let mut dst_k = *ok;
+            let mut dst_v = *ov;
+            let mut nq = wq.n as i32;
+            let mut nk = wk.n as i32;
+            let mut nv = wv.n as i32;
+            let mut params: [*mut c_void; 10] = [
+                (&mut tw as *mut cuda::CUtensorMap).cast(),
+                (&mut sw as *mut u64).cast(),
+                (&mut tx as *mut cuda::CUtensorMap).cast(),
+                (&mut sx as *mut u64).cast(),
+                (&mut dst_q as *mut u64).cast(),
+                (&mut dst_k as *mut u64).cast(),
+                (&mut dst_v as *mut u64).cast(),
+                (&mut nq as *mut i32).cast(),
+                (&mut nk as *mut i32).cast(),
+                (&mut nv as *mut i32).cast(),
+            ];
+            self.k.int8_gemm_imma_row_qkv_tma_kernel.launch(
+                ((m / 128) as u32, (n / 128) as u32, 1),
+                (256, 1, 1),
+                ROW_TMA_SMEM,
+                Some(&self.compute),
+                &mut params,
+            )?;
+            return Ok(());
+        }
+        let (f, bm, threads, smem) = if row {
+            (self.k.int8_gemm_imma_row_qkv_kernel, 128, 256, ROW_SMEM)
+        } else {
+            (self.k.int8_gemm_imma_g128_qkv_kernel, 64, 128, 0)
+        };
+        Args::new().p(wq.w).p(wq.scale).p(q).p(s).p(*oq).p(*ok).p(*ov)
+            .i(wq.n as i32).i(wk.n as i32).i(wv.n as i32)
+            .launch(&f, ((m / bm) as u32, (n / 128) as u32, 1), (threads, 1, 1), &self.compute, None, smem)
+    }
+
+    // Same complete-rotation and single-wave rules as nemochonk-kernels.
+    pub fn wide_imma(m: usize, n: usize, k: usize) -> bool {
+        m % 64 == 0 && n % 128 == 0 && k % 256 == 0
+            && (m / 64) * (n / 128) > 48 && n / 128 <= 65535
+    }
+
+    /// Optional prefill path. The activation buffers may be shared across projections.
+    pub fn int8_gemm_imma_g128(
+        &self, w: u64, w_scale: u64, x_q: u64, x_scale: u64, out: u64,
+        m: usize, n: usize, k: usize, out_f32: bool,
+    ) -> EResult<()> {
+        if m == 0 || n == 0 || k == 0 || k % 128 != 0 || (w | x_q) % 16 != 0
+            || out % (if out_f32 { 8 } else { 4 }) != 0
+        {
+            return Err("int8_gemm_imma_g128: invalid shape or unaligned buffer".into());
+        }
+        let mut a = Args::new();
+        a.p(w).p(w_scale).p(x_q).p(x_scale).p(out)
+            .i(m.try_into()?).i(n.try_into()?).i(k.try_into()?);
+        let wide = Self::wide_imma(m, n, k) && (out_f32 || x_scale % 8 == 0);
+        let func = match (wide, out_f32) {
+            (true, true) => self.k.int8_gemm_imma_g128_f32_wide_kernel,
+            (true, false) => self.k.int8_gemm_imma_g128_bf16_wide_kernel,
+            (false, true) => self.k.int8_gemm_imma_g128_f32_kernel,
+            (false, false) => self.k.int8_gemm_imma_g128_bf16_kernel,
         };
         let grid = if wide {
             (ceil_div(m, 64), ceil_div(n, 128), 1)
         } else {
             (ceil_div(n, 64), ceil_div(m, 64), 1)
         };
-        self.run(&self.m_dense, name, grid, (128, 1, 1), &mut a)?;
-        self.stream.synchronize()?;
-        self.read(&out, m * n)
+        self.go(func, grid, (128, 1, 1), &self.compute, &mut a)
     }
 
-    pub fn int8_gemm_imma_g128_bf16(
-        &self, w: &[i8], w_scale: &[f32], x: &[i8], x_scale: &[f32],
-        m: usize, n: usize, k: usize,
-    ) -> KResult<Vec<u16>> {
-        self.int8_gemm_imma_g128("int8_gemm_imma_g128_bf16_kernel", w, w_scale, x, x_scale, m, n, k)
-    }
-
-    pub fn int8_gemm_imma_g128_f32(
-        &self, w: &[i8], w_scale: &[f32], x: &[i8], x_scale: &[f32],
-        m: usize, n: usize, k: usize,
-    ) -> KResult<Vec<f32>> {
-        self.int8_gemm_imma_g128("int8_gemm_imma_g128_f32_kernel", w, w_scale, x, x_scale, m, n, k)
-    }
-
-    fn bf16_gemv(&self, name: &str, w: &[u16], x: &[u16],
-                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
-        if m == 0 || m > 8 {
-            return Err(format!("bf16_gemv: M={m} outside supported 1..=8 (use GEMM)").into());
-        }
-        if w.len() != n * k || x.len() != m * k {
-            return Err("bf16_gemv: bad shape".into());
-        }
-        let wd = self.upload(w)?;
-        let xd = self.upload(x)?;
-        let out = DeviceBuf::alloc(m * n * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(wd.ptr());
-        a.push_ptr(xd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(n as i32);
-        a.push_i32(k as i32);
-        self.run(&self.m_dense, name, (ceil_div(n, 8), 1, 1), (256, 1, 1), &mut a)?;
-        self.stream.synchronize()?;
-        Ok(out)
-    }
-
-    pub fn bf16_gemv_bf16(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
-        let out = self.bf16_gemv("bf16_gemv_bf16_kernel", w, x, m, n, k)?;
-        self.read(&out, m * n)
-    }
-
-    pub fn bf16_gemv_f32(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
-        let out = self.bf16_gemv("bf16_gemv_f32_kernel", w, x, m, n, k)?;
-        self.read(&out, m * n)
-    }
-
-    fn bf16_gemm(&self, name: &str, w: &[u16], x: &[u16],
-                 m: usize, n: usize, k: usize) -> KResult<DeviceBuf> {
-        if w.len() != n * k || x.len() != m * k {
-            return Err("bf16_gemm: bad shape".into());
-        }
-        let wd = self.upload(w)?;
-        let xd = self.upload(x)?;
-        let out = DeviceBuf::alloc(m * n * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(wd.ptr());
-        a.push_ptr(xd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(n as i32);
-        a.push_i32(k as i32);
-        let (name, grid, threads) = if name == "bf16_gemm_f32_kernel" && k == 3072 && n <= 96 {
-            ("bf16_gemm_narrow_f32_kernel", (ceil_div(n, 8), ceil_div(m, 16), 1), 256)
-        } else {
-            (name, (ceil_div(n, 32), ceil_div(m, 32), 1), 128)
-        };
-        self.run(&self.m_dense, name, grid, (threads, 1, 1), &mut a)?;
-        self.stream.synchronize()?;
-        Ok(out)
-    }
-
-    pub fn bf16_gemm_bf16(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<u16>> {
-        let out = self.bf16_gemm("bf16_gemm_bf16_kernel", w, x, m, n, k)?;
-        self.read(&out, m * n)
-    }
-
-    pub fn bf16_gemm_f32(&self, w: &[u16], x: &[u16], m: usize, n: usize, k: usize) -> KResult<Vec<f32>> {
-        let out = self.bf16_gemm("bf16_gemm_f32_kernel", w, x, m, n, k)?;
-        self.read(&out, m * n)
-    }
-
-    // -----------------------------------------------------------------------
-    // moe_absvq.cu
-    // -----------------------------------------------------------------------
-
-    pub fn moe_router_top10(
+    pub fn bf16_linear(
         &self,
-        gate_w: &[u16],
-        router_biases: &[f32],
-        x_sc: &[u16],
+        w: u64,
+        x: u64,
+        out: u64,
         m: usize,
-        layer: usize,
-        routed_scale: f32,
-    ) -> KResult<(Vec<i32>, Vec<f32>, Vec<u32>)> {
-        if gate_w.len() != 512 * 3072 || router_biases.len() != 512 || x_sc.len() != m * 3072 {
-            return Err("moe_router_top10: bad shape".into());
-        }
-        let gd = self.upload(gate_w)?;
-        let bd = self.upload(router_biases)?;
-        let xd = self.upload(x_sc)?;
-        let ids = DeviceBuf::alloc(m * 10 * 4)?;
-        let weights = DeviceBuf::alloc(m * 10 * 4)?;
-        let counters = DeviceBuf::alloc(28 * 512 * 4)?;
-        let zeros = vec![0u8; 28 * 512 * 4];
-        counters.copy_from_host(&zeros)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(gd.ptr());
-        a.push_ptr(bd.ptr());
-        a.push_ptr(xd.ptr());
-        a.push_ptr(ids.ptr());
-        a.push_ptr(weights.ptr());
-        a.push_ptr(counters.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(layer as i32);
-        a.push_f32(routed_scale);
-        self.run(
-            &self.m_moe,
-            "moe_router_top10_kernel",
-            (m as u32, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        Ok((
-            self.read(&ids, m * 10)?,
-            self.read(&weights, m * 10)?,
-            self.read(&counters, 28 * 512)?,
-        ))
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> EResult<()> {
+        self.bf16_linear_batch(w, x, out, m, n, k, out_f32, m)
     }
 
-    pub fn fwht_256_vec(&self, x_bf16: &[u16], rows: usize, dim: usize) -> KResult<Vec<f32>> {
-        if dim % 256 != 0 || x_bf16.len() != rows * dim {
-            return Err("fwht_256_vec: bad shape".into());
-        }
-        let xd = self.upload(x_bf16)?;
-        let out = DeviceBuf::alloc(rows * dim * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        self.run(
-            &self.m_moe,
-            "fwht_256_vec_kernel",
-            ((rows * (dim / 256)) as u32, 1, 1),
-            (32, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, rows * dim)
-    }
-
-    /// Enqueue W1 on pre-rotated BF16 tokens, without a host round trip.
-    pub fn moe_w1_absvq4d256_batched(
+    pub fn bf16_linear_batch(
         &self,
-        z_rot: &DeviceBuf,
-        tok_ids: &DeviceBuf,
-        batch: &MoeBatch,
-        scale_off: u64,
-        h_slots: &DeviceBuf,
-    ) -> KResult<()> {
-        self.batched_w1(
-            "moe_w1_absvq4d256_batched_kernel",
-            z_rot,
-            tok_ids,
-            batch,
-            scale_off,
-            h_slots,
+        w: u64,
+        x: u64,
+        out: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+        batch: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(w).p(x).p(out).i(m as i32).i(n as i32).i(k as i32);
+        if batch <= 8 {
+            let func = if out_f32 {
+                self.k.bf16_gemv_f32_kernel
+            } else {
+                self.k.bf16_gemv_bf16_kernel
+            };
+            self.go(
+                func,
+                (ceil_div(n, 8), 1, 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut a,
+            )
+        } else if out_f32 && k == 3072 && n <= 96 && (w | x) & 15 == 0 {
+            self.go(
+                self.k.bf16_gemm_narrow_f32_kernel,
+                (ceil_div(n, 8), ceil_div(m, 16), 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut a,
+            )
+        } else {
+            let func = if out_f32 {
+                self.k.bf16_gemm_f32_kernel
+            } else {
+                self.k.bf16_gemm_bf16_kernel
+            };
+            self.go(
+                func,
+                (ceil_div(n, 32), ceil_div(m, 32), 1),
+                (128, 1, 1),
+                &self.compute,
+                &mut a,
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // moe_absvq
+    // ------------------------------------------------------------------
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_select_from_logits(
+        &self,
+        logits: u64,
+        biases: u64,
+        expert_masks: u64,
+        ids_dev: u64,
+        weights_dev: u64,
+        counters: u64,
+        m: usize,
+        layer: i32,
+        routed_scale: f32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(logits)
+            .p(biases)
+            .p(expert_masks)
+            .p(ids_dev)
+            .p(weights_dev)
+            .p(counters)
+            .i(m as i32)
+            .i(layer)
+            .f(routed_scale);
+        let (kernel, warps) = if m >= 32 {
+            (self.k.router_select_bulk_kernel, 8)
+        } else {
+            (self.k.router_select_from_logits_kernel, 1)
+        };
+        self.go(kernel, (ceil_div(m, warps), 1, 1), (32 * warps as u32, 1, 1), &self.compute, &mut a)
+    }
+
+    pub fn zero_f32(&self, x: u64, n: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).i(n as i32);
+        self.go(
+            self.k.zero_f32_kernel,
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
         )
     }
 
-    /// Use the F32 output of fwht_256_vec directly.
-    pub fn moe_w1_absvq4d256_batched_f32(
+    pub fn add_f32(&self, a_ptr: u64, b_ptr: u64, out: u64, n: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(a_ptr).p(b_ptr).p(out).i(n as i32);
+        self.go(
+            self.k.add_f32_kernel,
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn fwht_256_vec(&self, x_bf16: u64, out_f32: u64, rows: usize, dim: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x_bf16).p(out_f32).i(rows as i32).i(dim as i32);
+        self.go(
+            self.k.fwht_256_vec_kernel,
+            ((rows * (dim / 256)) as u32, 1, 1),
+            (32, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn routed_w1(
         &self,
-        z_rot: &DeviceBuf,
-        tok_ids: &DeviceBuf,
-        batch: &MoeBatch,
-        scale_off: u64,
-        h_slots: &DeviceBuf,
-    ) -> KResult<()> {
-        self.batched_w1(
-            "moe_w1_absvq4d256_batched_f32_kernel",
-            z_rot,
-            tok_ids,
-            batch,
-            scale_off,
-            h_slots,
+        routes: &DecodeRoutes,
+        mxfp4: bool,
+        z: u64,
+        h: u64,
+        range: std::ops::Range<usize>,
+    ) -> EResult<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(z);
+        let func = if mxfp4 {
+            &self.k.moe_w1_mxfp4_routed_kernel
+        } else {
+            a.p(self.cb4d.ptr());
+            &self.k.moe_w1_absvq4d256_routed_kernel
+        };
+        a.p(h).i(range.start as i32);
+        a.launch(func, (16, range.len() as u32, 1), (256, 1, 1), &self.compute, Some(routes), 0)
+    }
+
+    pub fn routed_w2(
+        &self,
+        routes: &DecodeRoutes,
+        h: u64,
+        weight_off: usize,
+        scale_off: usize,
+        out: u64,
+        rows: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(h).i(weight_off as i32).i(scale_off as i32).p(self.cb8d16.ptr()).p(out);
+        a.launch(
+            &self.k.moe_w2_absvq8d16_routed_kernel, (96, rows as u32, 1),
+            (256, 1, 1), &self.compute, Some(routes), 0,
+        )
+    }
+
+    /// MTP's expert table is entirely resident. W1 resolves the router IDs
+    /// against this table and publishes one address per slot for W2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_experts_raw(
+        &self,
+        z: u64,
+        ids: u64,
+        weights: u64,
+        base: u64,
+        records: u64,
+        h: u64,
+        out: u64,
+        rows: usize,
+        layout: MtpExpertLayout,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(z).p(ids).p(base).i(layout.record_size as i32).p(self.cb8d256.ptr()).p(h).p(records);
+        self.go(
+            self.k.moe_w1_absvq8d256_mtp_kernel, (16, TOPK as u32, rows as u32),
+            (256, 1, 1), &self.compute, &mut a,
+        )?;
+        let mut a = Args::new();
+        a.p(h).p(records).p(weights).i(layout.w2_weight_off as i32).i(layout.w2_scale_off as i32)
+            .p(self.cb8d16.ptr()).p(out);
+        self.go(
+            self.k.moe_w2_absvq8d16_mtp_kernel, (96, rows as u32, 1),
+            (256, 1, 1), &self.compute, &mut a,
+        )
+    }
+
+    pub fn w1_absvq4d_multi(
+        &self,
+        z_rot: u64,
+        record_addrs: u64,
+        out: u64,
+        m: usize,
+        e: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(z_rot)
+            .p(record_addrs)
+            .p(self.cb4d.ptr())
+            .p(out)
+            .i(m as i32)
+            .i(e as i32);
+        self.go(
+            self.k.moe_w1_absvq4d256_multi_kernel,
+            (16, e as u32, m as u32),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn w1_mxfp4_multi(
+        &self,
+        z_bf16: u64,
+        record_addrs: u64,
+        out: u64,
+        m: usize,
+        e: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(z_bf16).p(record_addrs).p(out).i(m as i32).i(e as i32);
+        self.go(
+            self.k.moe_w1_mxfp4_multi_kernel,
+            (16, e as u32, m as u32),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn w1_absvq8d256_multi(
+        &self,
+        z_rot: u64,
+        record_addrs: u64,
+        out: u64,
+        m: usize,
+        e: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(z_rot)
+            .p(record_addrs)
+            .p(self.cb8d256.ptr())
+            .p(out)
+            .i(m as i32)
+            .i(e as i32);
+        self.go(
+            self.k.moe_w1_absvq8d256_multi_kernel,
+            (16, e as u32, m as u32),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn w2_absvq8d16_multi(
+        &self,
+        h_addrs: u64,
+        record_addrs: u64,
+        weights: u64,
+        e: usize,
+        w2_weight_off: usize,
+        w2_scale_off: usize,
+        z_out: u64,
+        add_existing: bool,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(h_addrs)
+            .p(record_addrs)
+            .p(weights)
+            .i(e as i32)
+            .i(w2_weight_off as i32)
+            .i(w2_scale_off as i32)
+            .p(self.cb8d16.ptr())
+            .p(z_out)
+            .i(if add_existing { 1 } else { 0 });
+        self.go(
+            self.k.moe_w2_absvq8d16_accum_multi_kernel,
+            (96, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
         )
     }
 
     /// AbsVQ-4D-256 batched W1: F32 rotated input, BF16 h_slots output.
-    pub fn moe_w1_absvq4d256_batched_bf16(
+    pub fn w1_batched_absvq4d_bf16(
         &self,
-        z_rot: &DeviceBuf,
-        tok_ids: &DeviceBuf,
+        z_rot: u64,
+        tok_ids: u64,
         batch: &MoeBatch,
         scale_off: u64,
-        h_slots_bf16: &DeviceBuf,
-    ) -> KResult<()> {
+        h_slots_bf16: u64,
+    ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_absvq4d256_batched_bf16_kernel",
+            self.k.moe_w1_absvq4d256_batched_bf16_kernel,
             z_rot,
             tok_ids,
             batch,
@@ -1123,37 +1307,39 @@ impl Kernels {
         )
     }
 
-    /// Enqueue MXFP4 W1 on unrotated BF16 tokens.
-    pub fn moe_w1_mxfp4_batched(
-        &self,
-        z: &DeviceBuf,
-        tok_ids: &DeviceBuf,
-        batch: &MoeBatch,
-        scale_off: u64,
-        h_slots: &DeviceBuf,
-    ) -> KResult<()> {
-        self.batched_w1(
-            "moe_w1_mxfp4_batched_kernel",
-            z,
-            tok_ids,
-            batch,
-            scale_off,
-            h_slots,
+    pub fn rotate_pack_w1(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
+        self.go(
+            self.k.moe_rotate_pack_w1_kernel, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(x).p(packed).i(rows as i32),
         )
     }
 
-    /// MXFP4 batched W1: BF16 unrotated input and BF16 h_slots output.
-    pub fn moe_w1_mxfp4_batched_bf16(
+    #[cfg(test)]
+    pub fn pack_w1(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(x).p(packed).i(rows as i32);
+        let reference = self.k._moe.function("moe_pack_w1_kernel")?;
+        self.go(reference, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1), &self.compute, &mut a)
+    }
+
+    pub fn w1_packed(
+        &self, packed: u64, tok_ids: u64, batch: &MoeBatch, scale_off: u64, h: u64,
+    ) -> EResult<()> {
+        self.batched_w1(self.k.moe_w1_packed_kernel, packed, tok_ids, batch, scale_off, h)
+    }
+
+    /// MXFP4 batched W1: BF16 input and BF16 h_slots output.
+    pub fn w1_batched_mxfp4_bf16(
         &self,
-        z: &DeviceBuf,
-        tok_ids: &DeviceBuf,
+        z_bf16: u64,
+        tok_ids: u64,
         batch: &MoeBatch,
         scale_off: u64,
-        h_slots_bf16: &DeviceBuf,
-    ) -> KResult<()> {
+        h_slots_bf16: u64,
+    ) -> EResult<()> {
         self.batched_w1(
-            "moe_w1_mxfp4_batched_bf16_kernel",
-            z,
+            self.k.moe_w1_mxfp4_batched_bf16_kernel,
+            z_bf16,
             tok_ids,
             batch,
             scale_off,
@@ -1161,1636 +1347,1234 @@ impl Kernels {
         )
     }
 
-    fn batched_w1(
-        &self,
-        name: &str,
-        z: &DeviceBuf,
-        tok_ids: &DeviceBuf,
-        batch: &MoeBatch,
-        scale_off: u64,
-        h_slots: &DeviceBuf,
-    ) -> KResult<()> {
-        if batch.num_groups == 0 {
-            return Ok(());
-        }
-        let mut a = KernelArgs::new();
-        for buf in [
-            z,
-            tok_ids,
-            batch.slot_ids,
-            batch.rec_ptrs,
-            batch.group_offs,
-            batch.group_lens,
-        ] {
-            a.push_ptr(buf.ptr());
-        }
-        a.push_u64(scale_off);
-        a.push_i32(batch.num_groups as i32);
-        a.push_ptr(h_slots.ptr());
-        self.run(
-            &self.m_moe,
-            name,
-            (16, batch.num_groups as u32, if batch.num_groups <= 16 { 2 } else { 1 }),
-            (512, 1, 1),
-            &mut a,
+    /// Three 256-byte planes of rotated signed bytes, each with an F32 scale.
+    pub fn rotate_pack_w1_a8(&self, x: u64, packed: u64, rows: usize) -> EResult<()> {
+        self.go(
+            self.k.moe_rotate_pack_w1_a8_kernel, (ceil_div(rows * 3, 8), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(x).p(packed).i(rows as i32),
         )
     }
 
-    /// Enqueue W2. Only slots in the batch are overwritten; all others survive.
-    pub fn moe_w2_absvq8d16_batched_slots(
+    pub fn w1_s8(
+        &self, mx: bool, x: u64, ids: u64, batch: &MoeBatch, scale: u64, h: u64,
+    ) -> EResult<()> {
+        let f = if mx {
+            self.k.moe_w1_mx_s8_kernel
+        } else {
+            self.k.moe_w1_a8_s8_wide_kernel
+        };
+        self.batched_w1(f, x, ids, batch, scale, h)
+    }
+
+    pub fn row_gemm_legacy_raw(
+        &self, w: Int8Mat, q: u64, s: u64, out: u64, m: usize, relu: bool,
+    ) -> EResult<()> {
+        let f = if relu {
+            self.k.int8_ffn_imma_row_bf16_kernel
+        } else {
+            self.k.int8_gemm_imma_row_bf16_kernel
+        };
+        Args::new().p(w.w).p(w.scale).p(q).p(s).p(out).i(w.n as i32).i(w.k as i32)
+            .launch(&f, ((m / 128) as u32, (w.n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
+    }
+
+    pub fn qkv_imma_row_legacy_raw(
+        &self, p: &[(Int8Mat, u64)], q: u64, s: u64, m: usize,
+    ) -> EResult<()> {
+        let [(wq, oq), (wk, ok), (wv, ov)] = p else { return Err("QKV requires three outputs".into()) };
+        let n = wq.n + wk.n + wv.n;
+        Args::new().p(wq.w).p(wq.scale).p(q).p(s).p(*oq).p(*ok).p(*ov)
+            .i(wq.n as i32).i(wk.n as i32).i(wv.n as i32)
+            .launch(&self.k.int8_gemm_imma_row_qkv_kernel, ((m / 128) as u32, (n / 128) as u32, 1), (256, 1, 1), &self.compute, None, ROW_SMEM)
+    }
+
+    pub fn w2_s8(
+        &self, h: u64, weights: u64, batch: &MoeBatch, wo: u64, so: u64, ids: u64, z: u64,
+    ) -> EResult<()> {
+        self.batched_w2_q39(self.k.moe_w2_s8_kernel, h, weights, batch, wo, so, ids, z)
+    }
+
+    fn batched_w1(
         &self,
-        h_slots: &DeviceBuf,
-        weights: &DeviceBuf,
+        func: cuda::Function,
+        z: u64,
+        tok_ids: u64,
         batch: &MoeBatch,
-        weight_off: u64,
         scale_off: u64,
-        z_slots: &DeviceBuf,
-    ) -> KResult<()> {
+        h_slots: u64,
+    ) -> EResult<()> {
         if batch.num_groups == 0 {
             return Ok(());
         }
-        let mut a = KernelArgs::new();
-        for buf in [
-            h_slots,
-            batch.slot_ids,
-            weights,
-            batch.rec_ptrs,
-            batch.group_offs,
-            batch.group_lens,
-        ] {
-            a.push_ptr(buf.ptr());
-        }
-        a.push_u64(weight_off);
-        a.push_u64(scale_off);
-        a.push_i32(batch.num_groups as i32);
-        a.push_ptr(z_slots.ptr());
-        self.run(
-            &self.m_moe,
-            "moe_w2_absvq8d16_batched_slots_kernel",
-            (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
-            (256, 1, 1),
+        let mut a = Args::new();
+        a.p(z)
+            .p(tok_ids)
+            .p(batch.slot_ids)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(h_slots);
+        self.go(
+            func,
+            (16, batch.num_groups as u32, if batch.num_groups <= 16 { 2 } else { 1 }),
+            (512, 1, 1),
+            &self.compute,
             &mut a,
         )
     }
 
     /// AbsVQ-8D-16 batched W2 reading BF16 h_slots; writes F32 z_slots.
-    pub fn moe_w2_absvq8d16_batched_slots_bf16(
+    pub fn w2_batched_absvq8d16_slots_bf16(
         &self,
-        h_slots_bf16: &DeviceBuf,
-        weights: &DeviceBuf,
+        h_slots_bf16: u64,
+        weights: u64,
         batch: &MoeBatch,
         weight_off: u64,
         scale_off: u64,
-        z_slots: &DeviceBuf,
-    ) -> KResult<()> {
+        z_slots: u64,
+    ) -> EResult<()> {
         if batch.num_groups == 0 {
             return Ok(());
         }
-        let mut a = KernelArgs::new();
-        for buf in [
-            h_slots_bf16,
-            batch.slot_ids,
-            weights,
-            batch.rec_ptrs,
-            batch.group_offs,
-            batch.group_lens,
-        ] {
-            a.push_ptr(buf.ptr());
-        }
-        a.push_u64(weight_off);
-        a.push_u64(scale_off);
-        a.push_i32(batch.num_groups as i32);
-        a.push_ptr(z_slots.ptr());
-        self.run(
-            &self.m_moe,
-            "moe_w2_absvq8d16_batched_slots_bf16_kernel",
+        let mut a = Args::new();
+        a.p(h_slots_bf16)
+            .p(batch.slot_ids)
+            .p(weights)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(weight_off)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(z_slots);
+        self.go(
+            self.k.moe_w2_absvq8d16_batched_slots_bf16_kernel,
             (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
+            &self.compute,
             &mut a,
         )
     }
 
-    // Grouped W1 gathers the input by token ID. Its output is compact
-    // [T,4096] in routing order, ready for grouped W2.
-    fn check_group(ids: &[i32], token_count: usize) -> KResult<()> {
-        if ids.is_empty()
-            || ids.len() > i32::MAX as usize - 31
-            || ids.iter().any(|&id| id < 0 || id as usize >= token_count)
-        {
-            return Err("invalid expert group or token ID".into());
-        }
-        Ok(())
-    }
-
-    /// Apply one AbsVQ expert to selected rows of rotated FP32 input [tokens,768].
-    /// Scales are FP16 bit patterns, three per output channel.
-    pub fn moe_w1_absvq4d256_grouped(
+    /// Fused grouped-prefill W2: reduce to the token selected by each slot.
+    pub fn w2_batched_absvq8d16_q39_bf16(
         &self,
-        z_rot_all: &[f32],
-        tok_ids: &[i32],
-        w1_bytes: &[u8],
-        w1_scales: &[u16],
-    ) -> KResult<Vec<f32>> {
-        if z_rot_all.len() % 768 != 0 || w1_bytes.len() != 4096 * 288 || w1_scales.len() != 4096 * 3
-        {
-            return Err("moe_w1_absvq4d256_grouped: bad shape".into());
-        }
-        Self::check_group(tok_ids, z_rot_all.len() / 768)?;
-        self.grouped_w1(
-            "moe_w1_absvq4d256_grouped_kernel",
-            &self.upload(z_rot_all)?,
-            tok_ids,
-            w1_bytes,
-            &self.upload(w1_scales)?,
-            Some(&self.cb4d),
+        h_slots: u64,
+        weights: u64,
+        batch: &MoeBatch,
+        weight_off: u64,
+        scale_off: u64,
+        tok_ids: u64,
+        acc: u64,
+    ) -> EResult<()> {
+        self.batched_w2_q39(
+            self.k.moe_w2_absvq8d16_batched_q39_bf16_kernel, h_slots, weights, batch,
+            weight_off, scale_off, tok_ids, acc,
         )
     }
 
-    /// Apply one MXFP4 expert to unrotated BF16 rows. Scales are UE8M0.
-    pub fn moe_w1_mxfp4_grouped(
-        &self,
-        z_bf16_all: &[u16],
-        tok_ids: &[i32],
-        w1_bytes: &[u8],
-        w1_scales: &[u8],
-    ) -> KResult<Vec<f32>> {
-        if z_bf16_all.len() % 768 != 0
-            || w1_bytes.len() != 4096 * 384
-            || w1_scales.len() != 4096 * 24
-        {
-            return Err("moe_w1_mxfp4_grouped: bad shape".into());
+    fn batched_w2_q39(
+        &self, func: cuda::Function, h_slots: u64, weights: u64, batch: &MoeBatch,
+        weight_off: u64, scale_off: u64, tok_ids: u64, acc: u64,
+    ) -> EResult<()> {
+        if batch.num_groups == 0 {
+            return Ok(());
         }
-        Self::check_group(tok_ids, z_bf16_all.len() / 768)?;
-        self.grouped_w1(
-            "moe_w1_mxfp4_grouped_kernel",
-            &self.upload(z_bf16_all)?,
-            tok_ids,
-            w1_bytes,
-            &self.upload(w1_scales)?,
-            None,
-        )
-    }
-
-    fn grouped_w1(
-        &self,
-        name: &str,
-        z: &DeviceBuf,
-        tok_ids: &[i32],
-        bytes: &[u8],
-        scales: &DeviceBuf,
-        codebook: Option<&DeviceBuf>,
-    ) -> KResult<Vec<f32>> {
-        let ids = self.upload(tok_ids)?;
-        let w = self.upload(bytes)?;
-        let out = DeviceBuf::alloc(tok_ids.len() * 4096 * 4)?;
-        let mut args = KernelArgs::new();
-        args.push_ptr(z.ptr());
-        args.push_ptr(ids.ptr());
-        args.push_ptr(w.ptr());
-        args.push_ptr(scales.ptr());
-        if let Some(cb) = codebook {
-            args.push_ptr(cb.ptr());
-        }
-        args.push_ptr(out.ptr());
-        args.push_i32(tok_ids.len() as i32);
-        self.run(&self.m_moe, name, (16, 1, 1), (512, 1, 1), &mut args)?;
-        self.sync_stream()?;
-        self.read(&out, tok_ids.len() * 4096)
-    }
-
-    /// Scatter-add weighted outputs of one expert into [tokens,768].
-    /// Both h_rot_all [T,4096] and weights [T] follow tok_ids order.
-    pub fn moe_w2_absvq8d16_grouped_accum(
-        &self,
-        h_rot_all: &[f32],
-        tok_ids: &[i32],
-        weights: &[f32],
-        w2_bytes: &[u8],
-        w2_scales: &[u16],
-        z_out_all: &mut [f32],
-    ) -> KResult<()> {
-        Self::check_group(tok_ids, z_out_all.len() / 768)?;
-        if h_rot_all.len() != tok_ids.len() * 4096
-            || weights.len() != tok_ids.len()
-            || w2_bytes.len() != 768 * 768
-            || w2_scales.len() != 768 * 16
-            || z_out_all.len() % 768 != 0
-        {
-            return Err("moe_w2_absvq8d16_grouped_accum: bad shape".into());
-        }
-        let h = self.upload(h_rot_all)?;
-        let ids = self.upload(tok_ids)?;
-        let weights = self.upload(weights)?;
-        let w = self.upload(w2_bytes)?;
-        let scales = self.upload(w2_scales)?;
-        let z = self.upload(z_out_all)?;
-        let mut args = KernelArgs::new();
-        for buf in [&h, &ids, &weights, &w, &scales, &self.cb8d16, &z] {
-            args.push_ptr(buf.ptr());
-        }
-        args.push_i32(tok_ids.len() as i32);
-        self.run(
-            &self.m_moe,
-            "moe_w2_absvq8d16_grouped_accum_kernel",
-            (96, 1, 1),
+        let mut a = Args::new();
+        a.p(h_slots)
+            .p(batch.slot_ids)
+            .p(weights)
+            .p(batch.rec_ptrs)
+            .p(batch.group_offs)
+            .p(batch.group_lens)
+            .p(weight_off)
+            .p(scale_off)
+            .i(batch.num_groups as i32)
+            .p(tok_ids)
+            .p(acc);
+        self.go(
+            func,
+            (6, batch.num_groups as u32, if batch.num_groups <= 32 { 4 } else { 1 }),
             (256, 1, 1),
-            &mut args,
-        )?;
-        self.sync_stream()?;
-        z_out_all.copy_from_slice(&self.read::<f32>(&z, z_out_all.len())?);
-        Ok(())
-    }
-
-    /// Non-atomic slot-indexed grouped W2: each routed (token, rank) slot is
-    /// written exactly once, making prefill accumulation cache-invariant.
-    pub fn moe_w2_absvq8d16_grouped_slots(
-        &self,
-        h_rot_all: &[f32],
-        slot_ids: &[i32],
-        weights: &[f32],
-        w2_bytes: &[u8],
-        w2_scales: &[u16],
-        num_slots: usize,
-    ) -> KResult<Vec<f32>> {
-        let t = slot_ids.len();
-        if t == 0
-            || num_slots == 0
-            || h_rot_all.len() != t * 4096
-            || weights.len() != t
-            || w2_bytes.len() != 768 * 768
-            || w2_scales.len() != 768 * 16
-        {
-            return Err("moe_w2_absvq8d16_grouped_slots: bad shape".into());
-        }
-        for &slot in slot_ids {
-            if slot < 0 || slot as usize >= num_slots {
-                return Err("moe_w2_absvq8d16_grouped_slots: slot out of range".into());
-            }
-        }
-        let h = self.upload(h_rot_all)?;
-        let ids = self.upload(slot_ids)?;
-        let weights = self.upload(weights)?;
-        let w = self.upload(w2_bytes)?;
-        let scales = self.upload(w2_scales)?;
-        let zeros = vec![0.0f32; num_slots * 768];
-        let z = self.upload(&zeros)?;
-        let mut args = KernelArgs::new();
-        for buf in [&h, &ids, &weights, &w, &scales, &self.cb8d16, &z] {
-            args.push_ptr(buf.ptr());
-        }
-        args.push_i32(t as i32);
-        self.run(
-            &self.m_moe,
-            "moe_w2_absvq8d16_grouped_slots_kernel",
-            (96, 1, 1),
-            (256, 1, 1),
-            &mut args,
-        )?;
-        self.sync_stream()?;
-        self.read(&z, num_slots * 768)
-    }
-
-    pub fn moe_w1_absvq4d256(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
-        self.moe_w1_absvq4d256_single(z_rot, record)
-    }
-
-    pub fn moe_w1_mxfp4(&self, z_bf16: &[u16], record: &[u8]) -> KResult<Vec<f32>> {
-        self.moe_w1_mxfp4_single(z_bf16, record)
-    }
-
-    pub fn moe_w1_absvq8d256(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
-        self.moe_w1_absvq8d256_single(z_rot, record)
-    }
-
-    pub fn moe_w1_absvq4d256_single(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
-        if z_rot.len() != 768 || record.len() < 4096 * 288 + 4096 * 6 {
-            return Err("moe_w1_absvq4d256_single: bad shape".into());
-        }
-        let zd = self.upload(z_rot)?;
-        let rd = self.upload(record)?;
-        let out = DeviceBuf::alloc(4096 * 4)?;
-        self.moe_w1_absvq4d256_single_dev(&zd, &rd, &out)?;
-        self.stream.synchronize()?;
-        self.read(&out, 4096)
-    }
-
-    pub fn moe_w1_absvq4d256_single_dev(
-        &self,
-        z_rot: &DeviceBuf,
-        record: &DeviceBuf,
-        out: &DeviceBuf,
-    ) -> KResult<()> {
-        let mut a = KernelArgs::new();
-        a.push_ptr(z_rot.ptr());
-        a.push_ptr(record.ptr());
-        a.push_ptr(self.cb4d.ptr());
-        a.push_ptr(out.ptr());
-        self.run(
-            &self.m_moe,
-            "moe_w1_absvq4d256_single_kernel",
-            (16, 1, 1),
-            (256, 1, 1),
+            &self.compute,
             &mut a,
         )
     }
 
-    pub fn moe_w1_absvq4d256_multi(
-        &self,
-        z_rot: &[f32],
-        records: &[&DeviceBuf],
-        m: usize,
-        e: usize,
-    ) -> KResult<Vec<f32>> {
-        if z_rot.len() != m * 768 || records.len() != m * e {
-            return Err("moe_w1_absvq4d256_multi: bad shape".into());
-        }
-        let zd = self.upload(z_rot)?;
-        let addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
-        let ad = self.upload(&addrs)?;
-        let out = DeviceBuf::alloc(m * e * 4096 * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(zd.ptr());
-        a.push_ptr(ad.ptr());
-        a.push_ptr(self.cb4d.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(e as i32);
-        self.run(
-            &self.m_moe,
-            "moe_w1_absvq4d256_multi_kernel",
-            (16, e as u32, m as u32),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, m * e * 4096)
-    }
-
-    pub fn moe_w1_mxfp4_single(&self, z_bf16: &[u16], record: &[u8]) -> KResult<Vec<f32>> {
-        if z_bf16.len() != 768 || record.len() < 4096 * 384 + 4096 * 24 {
-            return Err("moe_w1_mxfp4_single: bad shape".into());
-        }
-        let zd = self.upload(z_bf16)?;
-        let rd = self.upload(record)?;
-        let out = DeviceBuf::alloc(4096 * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(zd.ptr());
-        a.push_ptr(rd.ptr());
-        a.push_ptr(out.ptr());
-        self.run(
-            &self.m_moe,
-            "moe_w1_mxfp4_single_kernel",
-            (16, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, 4096)
-    }
-
-    pub fn moe_w1_mxfp4_multi(
-        &self,
-        z_bf16: &[u16],
-        records: &[&DeviceBuf],
-        m: usize,
-        e: usize,
-    ) -> KResult<Vec<f32>> {
-        if z_bf16.len() != m * 768 || records.len() != m * e {
-            return Err("moe_w1_mxfp4_multi: bad shape".into());
-        }
-        let zd = self.upload(z_bf16)?;
-        let addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
-        let ad = self.upload(&addrs)?;
-        let out = DeviceBuf::alloc(m * e * 4096 * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(zd.ptr());
-        a.push_ptr(ad.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(e as i32);
-        self.run(
-            &self.m_moe,
-            "moe_w1_mxfp4_multi_kernel",
-            (16, e as u32, m as u32),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, m * e * 4096)
-    }
-
-    pub fn moe_w1_absvq8d256_single(&self, z_rot: &[f32], record: &[u8]) -> KResult<Vec<f32>> {
-        if z_rot.len() != 768 || record.len() < 4096 * 192 + 4096 * 6 {
-            return Err("moe_w1_absvq8d256_single: bad shape".into());
-        }
-        let zd = self.upload(z_rot)?;
-        let rd = self.upload(record)?;
-        let out = DeviceBuf::alloc(4096 * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(zd.ptr());
-        a.push_ptr(rd.ptr());
-        a.push_ptr(self.cb8d256.ptr());
-        a.push_ptr(out.ptr());
-        self.run(
-            &self.m_moe,
-            "moe_w1_absvq8d256_single_kernel",
-            (16, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, 4096)
-    }
-
-    pub fn moe_w1_absvq8d256_multi(
-        &self,
-        z_rot: &[f32],
-        records: &[&DeviceBuf],
-        m: usize,
-        e: usize,
-    ) -> KResult<Vec<f32>> {
-        if z_rot.len() != m * 768 || records.len() != m * e {
-            return Err("moe_w1_absvq8d256_multi: bad shape".into());
-        }
-        let zd = self.upload(z_rot)?;
-        let addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
-        let ad = self.upload(&addrs)?;
-        let out = DeviceBuf::alloc(m * e * 4096 * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(zd.ptr());
-        a.push_ptr(ad.ptr());
-        a.push_ptr(self.cb8d256.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        a.push_i32(e as i32);
-        self.run(
-            &self.m_moe,
-            "moe_w1_absvq8d256_multi_kernel",
-            (16, e as u32, m as u32),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, m * e * 4096)
-    }
-
-    pub fn moe_w2_absvq8d16_accum(
-        &self,
-        h_rot: &[f32],
-        record: &DeviceBuf,
-        w2_weight_off: usize,
-        w2_scale_off: usize,
-        weight: f32,
-        z_out: &mut [f32],
-    ) -> KResult<()> {
-        if h_rot.len() != 4096 || z_out.len() != 768 {
-            return Err("moe_w2_absvq8d16_accum: bad shape".into());
-        }
-        let hd = self.upload(h_rot)?;
-        let zd = self.upload(z_out)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(hd.ptr());
-        a.push_ptr(record.ptr());
-        a.push_i32(w2_weight_off as i32);
-        a.push_i32(w2_scale_off as i32);
-        a.push_f32(weight);
-        a.push_ptr(self.cb8d16.ptr());
-        a.push_ptr(zd.ptr());
-        self.run(
-            &self.m_moe,
-            "moe_w2_absvq8d16_accum_kernel",
-            (96, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        let out: Vec<f32> = self.read(&zd, 768)?;
-        z_out.copy_from_slice(&out);
-        Ok(())
-    }
-
-    pub fn moe_w2_absvq8d16_accum_multi(
-        &self,
-        h_rots: &[&[f32]],
-        records: &[&DeviceBuf],
-        weights: &[f32],
-        w2_weight_off: usize,
-        w2_scale_off: usize,
-        z_out: &mut [f32],
-        add_existing: bool,
-    ) -> KResult<()> {
-        let e = h_rots.len();
-        if e == 0 || records.len() != e || weights.len() != e || z_out.len() != 768 {
-            return Err("moe_w2_absvq8d16_accum_multi: bad shape".into());
-        }
-        let mut h_bufs = Vec::with_capacity(e);
-        for h in h_rots {
-            if h.len() != 4096 {
-                return Err("moe_w2_absvq8d16_accum_multi: h len".into());
-            }
-            h_bufs.push(self.upload(*h)?);
-        }
-        let h_addrs: Vec<u64> = h_bufs.iter().map(|b| b.ptr()).collect();
-        let r_addrs: Vec<u64> = records.iter().map(|r| r.ptr()).collect();
-        let ha = self.upload(&h_addrs)?;
-        let ra = self.upload(&r_addrs)?;
-        let wd = self.upload(weights)?;
-        let zd = self.upload(z_out)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(ha.ptr());
-        a.push_ptr(ra.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_i32(e as i32);
-        a.push_i32(w2_weight_off as i32);
-        a.push_i32(w2_scale_off as i32);
-        a.push_ptr(self.cb8d16.ptr());
-        a.push_ptr(zd.ptr());
-        a.push_i32(if add_existing { 1 } else { 0 });
-        self.run(
-            &self.m_moe,
-            "moe_w2_absvq8d16_accum_multi_kernel",
-            (96, 1, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        let out: Vec<f32> = self.read(&zd, 768)?;
-        z_out.copy_from_slice(&out);
-        Ok(())
-    }
-
-    pub fn mxfp4_quantize_vec(
-        &self,
-        z_bf16: &[u16],
-        rows: usize,
-        dim: usize,
-    ) -> KResult<(Vec<u8>, Vec<u8>)> {
-        if dim % 32 != 0 || z_bf16.len() != rows * dim {
-            return Err("mxfp4_quantize_vec: bad shape".into());
-        }
-        let zd = self.upload(z_bf16)?;
-        let bq = DeviceBuf::alloc(rows * (dim / 2))?;
-        let bs = DeviceBuf::alloc(rows * (dim / 32))?;
-        self.mxfp4_quantize_vec_dev(&zd, &bq, &bs, rows, dim)?;
-        self.stream.synchronize()?;
-        Ok((
-            self.read(&bq, rows * (dim / 2))?,
-            self.read(&bs, rows * (dim / 32))?,
-        ))
-    }
-
-    pub fn mxfp4_quantize_vec_dev(
-        &self,
-        z: &DeviceBuf,
-        bq: &DeviceBuf,
-        bs: &DeviceBuf,
-        rows: usize,
-        dim: usize,
-    ) -> KResult<()> {
-        let mut a = KernelArgs::new();
-        a.push_ptr(z.ptr());
-        a.push_ptr(bq.ptr());
-        a.push_ptr(bs.ptr());
-        a.push_i32(rows as i32);
-        a.push_i32(dim as i32);
-        self.run(
-            &self.m_moe,
-            "mxfp4_quantize_vec_kernel",
-            ((rows * (dim / 32)) as u32, 1, 1),
-            (32, 1, 1),
-            &mut a,
-        )
-    }
-
-    pub fn moe_w1_mxfp4_omma_dev(
-        &self,
-        record: &DeviceBuf,
-        z_bq: &DeviceBuf,
-        z_bs: &DeviceBuf,
-        out: &DeviceBuf,
-        m: usize,
-    ) -> KResult<()> {
-        let mut a = KernelArgs::new();
-        a.push_ptr(record.ptr());
-        a.push_ptr(z_bq.ptr());
-        a.push_ptr(z_bs.ptr());
-        a.push_ptr(out.ptr());
-        a.push_i32(m as i32);
-        self.run(
-            &self.m_moe,
-            "moe_w1_mxfp4_omma_kernel",
-            (16, ceil_div(m, 8).max(1), 1),
-            (256, 1, 1),
-            &mut a,
-        )
-    }
-
-    pub fn moe_w1_mxfp4_omma(&self, z_bf16: &[u16], record: &[u8]) -> KResult<Vec<f32>> {
-        if z_bf16.len() % 768 != 0 || record.len() < 4096 * 384 + 4096 * 24 {
-            return Err("moe_w1_mxfp4_omma: bad shape".into());
-        }
-        let m = z_bf16.len() / 768;
-        let rd = self.upload(record)?;
-        let zd = self.upload(z_bf16)?;
-        let bq = DeviceBuf::alloc(m * 384)?;
-        let bs = DeviceBuf::alloc(m * 24)?;
-        self.mxfp4_quantize_vec_dev(&zd, &bq, &bs, m, 768)?;
-        let out = DeviceBuf::alloc(m * 4096 * 4)?;
-        self.moe_w1_mxfp4_omma_dev(&rd, &bq, &bs, &out, m)?;
-        self.stream.synchronize()?;
-        self.read(&out, m * 4096)
-    }
-
-    // -----------------------------------------------------------------------
-    // gdp.cu
-    // -----------------------------------------------------------------------
-
-    pub fn gdp_conv1d_silu(
-        &self,
-        mixed_qkv: &[u16],
-        conv_w: &[u16],
-        state: &mut [f32],
-        mut snapshots: Option<&mut [f32]>,
-        rows: usize,
-        channels: usize,
-    ) -> KResult<Vec<u16>> {
-        if mixed_qkv.len() != rows * channels
-            || conv_w.len() != channels * 4
-            || state.len() != channels * 3
-        {
-            return Err("gdp_conv1d_silu: bad shape".into());
-        }
-        if let Some(s) = snapshots.as_ref() {
-            if s.len() != rows * channels * 3 {
-                return Err("gdp_conv1d_silu: snapshot shape".into());
-            }
-        }
-        let xd = self.upload(mixed_qkv)?;
-        let wd = self.upload(conv_w)?;
-        let out = DeviceBuf::alloc(rows * channels * 2)?;
-        let stated = self.upload(state)?;
-        let snap = match snapshots.as_deref_mut() {
-            Some(s) => Some((self.upload(&*s)?, s.len())),
-            None => None,
-        };
-        let mut a = KernelArgs::new();
-        a.push_ptr(xd.ptr());
-        a.push_ptr(wd.ptr());
-        a.push_ptr(out.ptr());
-        a.push_ptr(stated.ptr());
-        a.push_ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr()));
-        a.push_i32(rows as i32);
-        a.push_i32(channels as i32);
-        let (kernel, tiles) = if snap.is_none() && rows > 16 {
-            ("gdp_conv1d_silu_tiled_kernel", ceil_div(rows, 16))
+    // ------------------------------------------------------------------
+    // gdp
+    // ------------------------------------------------------------------
+    pub fn gdp_decay_beta_raw(
+        &self, x: u64, w_decay: u64, w_beta: u64, decay: u64, beta: u64, rows: usize,
+        stable: bool,
+    ) -> EResult<()> {
+        // The small kernel switches to GEMV at M<=8. The tiled version
+        // retains the same eight K slices down to a singleton continuation.
+        let (kernel, grid) = if stable || rows > 15 * 32 {
+            (self.k.gdp_decay_beta_tiled_kernel, (3, ceil_div(rows, 32), 1))
         } else {
-            ("gdp_conv1d_silu_kernel", 1)
+            (self.k.gdp_decay_beta_kernel, (12, ceil_div(rows, 16), 1))
         };
-        self.run(
-            &self.m_gdp,
-            kernel,
-            (ceil_div(channels, 256), tiles, 1),
-            (256, 1, 1),
-            &mut a,
-        )?;
-        self.stream.synchronize()?;
-        let new_state: Vec<f32> = self.read(&stated, channels * 3)?;
-        state.copy_from_slice(&new_state);
-        if let (Some((buf, len)), Some(dst)) = (snap, snapshots) {
-            let data: Vec<f32> = self.read(&buf, len)?;
-            dst.copy_from_slice(&data);
+        self.go(
+            kernel, grid, (256, 1, 1), &self.compute,
+            Args::new().p(x).p(w_decay).p(w_beta).p(decay).p(beta).i(rows as i32),
+        )
+    }
+
+    pub fn gdp_conv_qkv_raw(&self, qkv: [GdpConvArg; 3], rows: usize) -> EResult<()> {
+        let mut a = Args::new();
+        for c in qkv {
+            a.p(c.input).p(c.weight).p(c.output).p(c.state).p(c.snap);
         }
-        self.read(&out, rows * channels)
+        a.i(rows as i32);
+        let tiles = if qkv[0].snap == 0 { ceil_div(rows, 16) } else { 1 };
+        self.go(self.k.gdp_conv1d_silu_qkv_kernel, (66, tiles, 1), (256, 1, 1),
+                &self.compute, &mut a)
     }
 
-    pub fn gdp_state_snapshot(&self, state: &[f32]) -> KResult<Vec<f32>> {
-        self.gdp_state_copy(state)
+    pub fn gdp_conv_qkv_tree_raw(
+        &self, qkv: [GdpConvArg; 3], rows: usize, parent_packed: u32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        for c in qkv {
+            a.p(c.input).p(c.weight).p(c.output).p(c.state).p(c.snap);
+        }
+        a.i(rows as i32).i(parent_packed as i32);
+        self.go(self.k.gdp_conv1d_silu_qkv_tree_kernel, (66, 1, 1), (256, 1, 1),
+                &self.compute, &mut a)
     }
 
-    pub fn gdp_state_restore(&self, snapshot: &[f32]) -> KResult<Vec<f32>> {
-        self.gdp_state_copy(snapshot)
+    pub fn gdp_snapshot_restore_raw(
+        &self, bases: [u64; 3], split1: usize, split2: usize, dst: u64, row: usize,
+        layout: GdpSnapLayout,
+    ) -> EResult<()> {
+        // Counts and strides are in uint4 units, not bytes.
+        let mut a = Args::new();
+        a.p(bases[0]).p(bases[1]).p(bases[2])
+            .i(split1 as i32).i(split2 as i32)
+            .p(dst).i(row as i32).i(layout.max_snaps as i32)
+            .i((layout.snapshot_layer_bytes / 16) as i32)
+            .i((layout.state_layer_bytes / 16) as i32);
+        for n in [layout.s_elems, layout.conv_q_elems, layout.conv_k_elems, layout.conv_v_elems] {
+            assert_eq!(n % 4, 0);
+            a.i((n / 4) as i32);
+        }
+        self.go(self.k.gdp_snapshot_restore_kernel, (2, layout.gdp_layers as u32, 1),
+                (256, 1, 1), &self.compute, &mut a)
     }
 
-    fn gdp_state_copy(&self, src: &[f32]) -> KResult<Vec<f32>> {
-        let sd = self.upload(src)?;
-        let dd = DeviceBuf::alloc(src.len() * 4)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(sd.ptr());
-        a.push_ptr(dd.ptr());
-        a.push_i32(src.len() as i32);
-        self.run(
-            &self.m_gdp,
-            "gdp_state_copy_kernel",
-            (ceil_div(src.len(), 256).max(1), 1, 1),
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_delta_tree(
+        &self, q: u64, k: u64, v: u64, gate_raw: u64, decay: u64, beta: u64,
+        a_log: u64, dt_bias: u64, o_norm: u64, state: u64, snapshots: u64,
+        out: u64, rows: usize, parent_packed: u32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q).p(k).p(v).p(gate_raw).p(decay).p(beta)
+            .p(a_log).p(dt_bias).p(o_norm).p(state).p(snapshots).p(out)
+            .i(rows as i32).i(parent_packed as i32);
+        self.go(
+            self.k.gdp_delta_h3_gate_norm_tree_kernel,
+            (24, 1, 1),
             (256, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        self.read(&dd, src.len())
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn gdp_delta_h3_gate_norm(
         &self,
-        q: &[u16],
-        k: &[u16],
-        v: &[u16],
-        gate_raw: &[u16],
-        decay: &[f32],
-        beta: &[f32],
-        a_log: &[u16],
-        dt_bias: &[u16],
-        o_norm: &[u16],
-        state: &mut [f32],
-        mut snapshots: Option<&mut [f32]>,
+        q: u64,
+        k: u64,
+        v: u64,
+        gate_raw: u64,
+        decay: u64,
+        beta: u64,
+        a_log: u64,
+        dt_bias: u64,
+        o_norm: u64,
+        state: u64,
+        snapshots: u64,
+        out: u64,
         rows: usize,
-    ) -> KResult<Vec<u16>> {
-        if q.len() != rows * 24 * 128
-            || k.len() != rows * 24 * 3 * 128
-            || v.len() != rows * 24 * 3 * 64
-            || gate_raw.len() != rows * 24 * 64
-            || decay.len() != rows * 24
-            || beta.len() != rows * 24 * 3
-            || a_log.len() != 24
-            || dt_bias.len() != 24
-            || o_norm.len() != 24 * 64
-            || state.len() != 24 * 64 * 128
-        {
-            return Err("gdp_delta_h3_gate_norm: bad shape".into());
-        }
-        if let Some(s) = snapshots.as_ref() {
-            if s.len() != rows * 24 * 64 * 128 {
-                return Err("gdp_delta_h3_gate_norm: snapshot shape".into());
-            }
-        }
-        let qd = self.upload(q)?;
-        let kd = self.upload(k)?;
-        let vd = self.upload(v)?;
-        let gd = self.upload(gate_raw)?;
-        let decd = self.upload(decay)?;
-        let betad = self.upload(beta)?;
-        let ad = self.upload(a_log)?;
-        let dtd = self.upload(dt_bias)?;
-        let ond = self.upload(o_norm)?;
-        let stated = self.upload(state)?;
-        let out = DeviceBuf::alloc(rows * 24 * 64 * 2)?;
-        let snap = match snapshots.as_deref_mut() {
-            Some(s) => Some((self.upload(&*s)?, s.len())),
-            None => None,
-        };
-        use RawArg::*;
-        self.raw_launch(
-            RawModule::Gdp, "gdp_delta_h3_gate_norm_kernel",
-            &[
-                Ptr(qd.ptr()), Ptr(kd.ptr()), Ptr(vd.ptr()), Ptr(gd.ptr()),
-                Ptr(decd.ptr()), Ptr(betad.ptr()), Ptr(ad.ptr()), Ptr(dtd.ptr()),
-                Ptr(ond.ptr()), Ptr(stated.ptr()), Ptr(snap.as_ref().map_or(0, |(b, _)| b.ptr())),
-                Ptr(out.ptr()), I32(rows as i32),
-            ],
-            (24, 1, 1), (256, 1, 1),
-        )?;
-        self.stream.synchronize()?;
-        let new_state: Vec<f32> = self.read(&stated, state.len())?;
-        state.copy_from_slice(&new_state);
-        if let (Some((buf, len)), Some(dst)) = (snap, snapshots) {
-            let data: Vec<f32> = self.read(&buf, len)?;
-            dst.copy_from_slice(&data);
-        }
-        self.read(&out, rows * 24 * 64)
+    ) -> EResult<()> {
+        self.gdp_recurrent(q, k, v, gate_raw, decay, beta, a_log, dt_bias, o_norm,
+                            state, snapshots, out, rows, false, false)
     }
 
-    // -----------------------------------------------------------------------
-    // dsa.cu
-    // -----------------------------------------------------------------------
+    /// The serial recurrence uses the same F32 reduction tree at every cut,
+    /// including singleton bridge/continuation rows. WY is batch dependent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_recurrent(
+        &self, q: u64, k: u64, v: u64, gate_raw: u64, decay: u64, beta: u64,
+        a_log: u64, dt_bias: u64, o_norm: u64, state: u64, snapshots: u64,
+        out: u64, rows: usize, stable: bool, fast: bool,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q)
+            .p(k)
+            .p(v)
+            .p(gate_raw)
+            .p(decay)
+            .p(beta)
+            .p(a_log)
+            .p(dt_bias);
+        if stable || (4..=512).contains(&rows) {
+            // Stream-ordered with sampling. Its target-probability arena
+            // also holds all 512 * 24 * 64 unrounded gated activations.
+            let gated = self.sample_scratch.ptr() + SAMPLE_SCRATCH_BYTES as u64;
+            a.p(state).p(snapshots).p(gated).i(rows as i32);
+            if !stable && fast && rows >= 64 && snapshots == 0 {
+                self.go(self.k.gdp_delta_h3_wy_fast_kernel, (96, 1, 1), (256, 1, 1),
+                        &self.compute, &mut a)?;
+            } else if !stable && rows >= 16 && snapshots == 0 {
+                self.go(self.k.gdp_delta_h3_wy_kernel, (48, 1, 1), (512, 1, 1),
+                        &self.compute, &mut a)?;
+            } else {
+                self.go(self.k.gdp_delta_h3_split_kernel, (48, 1, 1), (256, 1, 1),
+                        &self.compute, &mut a)?;
+            }
+            return self.go(self.k.gdp_gate_norm_kernel, (6 * rows as u32, 1, 1),
+                           (128, 1, 1), &self.compute, Args::new().p(gated).p(o_norm).p(out));
+        }
+        a.p(o_norm)
+            .p(state)
+            .p(snapshots)
+            .p(out)
+            .i(rows as i32);
+        self.go(
+            self.k.gdp_delta_h3_gate_norm_kernel,
+            (24, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
 
-    pub fn dsa_kv_append_nvfp4(
+    // ------------------------------------------------------------------
+    // dsa
+    // ------------------------------------------------------------------
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_kv_append(
         &self,
-        k: &[u16],
-        v: &[u16],
-        k_q: &mut [u8],
-        k_s: &mut [u16],
-        v_q: &mut [u8],
-        v_s: &mut [u16],
+        k: u64,
+        v: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_s: u64,
         pos0: usize,
         rows: usize,
-    ) -> KResult<()> {
-        let cap = k_q.len() / 128;
-        if k.len() != rows * 256
-            || v.len() != rows * 256
-            || k_q.len() != cap * 128
-            || k_s.len() != cap * 16
-            || v_q.len() != cap * 128
-            || v_s.len() != cap * 16
-            || pos0 + rows > cap
-        {
-            return Err("dsa_kv_append_nvfp4: bad shape".into());
-        }
-        let kd = self.upload(k)?;
-        let vd = self.upload(v)?;
-        let kqd = self.upload(k_q)?;
-        let ksd = self.upload(k_s)?;
-        let vqd = self.upload(v_q)?;
-        let vsd = self.upload(v_s)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(kd.ptr());
-        a.push_ptr(vd.ptr());
-        a.push_ptr(kqd.ptr());
-        a.push_ptr(ksd.ptr());
-        a.push_ptr(vqd.ptr());
-        a.push_ptr(vsd.ptr());
-        a.push_i32(pos0 as i32);
-        a.push_i32(rows as i32);
-        self.run(
-            &self.m_dsa,
-            "dsa_kv_append_nvfp4_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(k)
+            .p(v)
+            .p(k_q)
+            .p(k_s)
+            .p(v_q)
+            .p(v_s)
+            .i(pos0 as i32)
+            .i(rows as i32);
+        self.go(
+            self.k.dsa_kv_append_nvfp4_kernel,
             (rows as u32, 1, 1),
             (64, 1, 1),
+            &self.compute,
             &mut a,
+        )
+    }
+
+    pub fn dsa_cache_prepare(
+        &self, tags: u64, slots: usize, start: usize, end: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_cache_prepare_kernel, (ceil_div(slots, 256), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(tags).i(slots as i32).i(start as i32).i(end as i32),
+        )
+    }
+
+    fn stage_args(src: KvPtrs, dst: KvPtrs) -> Args {
+        let mut a = Args::new();
+        a.p(src.k_q).p(src.k_s).p(src.v_q).p(src.v_s)
+            .p(dst.k_q).p(dst.k_s).p(dst.v_q).p(dst.v_s);
+        a
+    }
+
+    pub fn dsa_stage_visible_raw(
+        &self, src: KvPtrs, dst: KvPtrs, rows: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_stage_visible_kernel, (ceil_div(rows, 16), 1, 1), (128, 1, 1),
+            &self.compute, Self::stage_args(src, dst).i(rows as i32),
+        )
+    }
+
+    pub fn dsa_stage_selected_raw(
+        &self, src: KvPtrs, dst: KvPtrs, indices: u64,
+        rows: usize, tags: u64, slots: usize, overflow: usize,
+    ) -> EResult<()> {
+        self.go(
+            self.k.dsa_stage_selected_kernel, ((rows * 512) as u32, 1, 1), (128, 1, 1),
+            &self.compute, Self::stage_args(src, dst).p(indices).p(tags)
+                .i(slots as i32).i(overflow as i32),
+        )
+    }
+
+    pub fn dsa_stage_selected_async_raw(
+        &self, src: KvPtrs, dst: KvPtrs, indices: u64,
+        rows: usize, map: u64, keys: usize, buf_idx: usize,
+    ) -> EResult<()> {
+        let mut za = Args::new();
+        za.p(map).i(keys as i32);
+        self.go(
+            self.k.zero_f32_kernel,
+            (ceil_div(keys, 256), 1, 1),
+            (256, 1, 1),
+            &self.stage_stream,
+            &mut za,
         )?;
-        self.stream.synchronize()?;
-        let nkq: Vec<u8> = self.read(&kqd, k_q.len())?;
-        let nks: Vec<u16> = self.read(&ksd, k_s.len())?;
-        let nvq: Vec<u8> = self.read(&vqd, v_q.len())?;
-        let nvs: Vec<u16> = self.read(&vsd, v_s.len())?;
-        k_q.copy_from_slice(&nkq);
-        k_s.copy_from_slice(&nks);
-        v_q.copy_from_slice(&nvq);
-        v_s.copy_from_slice(&nvs);
+        self.go(
+            self.k.dsa_stage_selected_persistent_kernel,
+            (128, 1, 1),
+            (128, 1, 1),
+            &self.stage_stream,
+            Self::stage_args(src, dst)
+                .p(indices)
+                .p(map)
+                .i((rows * 2048) as i32),
+        )?;
+        self.stage_done[buf_idx].record(&self.stage_stream)?;
         Ok(())
     }
 
-    /// FP8 indexer K cache: packed 132-byte rows (128 FP8 bytes + 4-byte F32 scale).
-    pub fn dsa_indexer_k_append_fp8(
+    pub fn dsa_indexer_k_append_128(
         &self,
-        kw: &[u16],
-        k_norm_w: &[u16],
-        k_norm_b: &[u16],
-        k_cache: &mut [u8],
+        kw: u64,
+        k_norm_w: u64,
+        k_norm_b: u64,
+        k_cache: u64,
         pos0: usize,
         rows: usize,
-    ) -> KResult<()> {
-        let cap = k_cache.len() / 132;
-        if kw.len() != rows * 132
-            || k_norm_w.len() != 128
-            || k_norm_b.len() != 128
-            || k_cache.len() != cap * 132
-            || pos0 + rows > cap
-        {
-            return Err("dsa_indexer_k_append_fp8: bad shape".into());
-        }
-        let kwd = self.upload(kw)?;
-        let nwd = self.upload(k_norm_w)?;
-        let nbd = self.upload(k_norm_b)?;
-        let kcd = self.upload(k_cache)?;
-        let mut a = KernelArgs::new();
-        a.push_ptr(kwd.ptr());
-        a.push_ptr(nwd.ptr());
-        a.push_ptr(nbd.ptr());
-        a.push_ptr(kcd.ptr());
-        a.push_i32(pos0 as i32);
-        a.push_i32(rows as i32);
-        self.run(
-            &self.m_dsa,
-            "dsa_indexer_k_append_fp8_kernel",
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(kw)
+            .p(k_norm_w)
+            .p(k_norm_b)
+            .p(k_cache)
+            .i(pos0 as i32)
+            .i(rows as i32);
+        self.go(
+            self.k.dsa_indexer_k_append_128_fp8_kernel,
             (rows as u32, 1, 1),
             (32, 1, 1),
+            &self.compute,
             &mut a,
-        )?;
-        self.stream.synchronize()?;
-        let nf: Vec<u8> = self.read(&kcd, k_cache.len())?;
-        k_cache.copy_from_slice(&nf);
-        Ok(())
+        )
     }
 
-    /// k_cache is packed [n_keys, 132] bytes (128 FP8 + F32 scale).
-    pub fn dsa_indexer_scores_fp8(
+    pub fn dsa_indexer_scores(
         &self,
-        q_idx: &[u16],
-        w_h: &[u16],
-        k_cache: &[u8],
+        q_idx: u64,
+        w_h: u64,
+        k_cache: u64,
         n_keys: usize,
         q_pos: usize,
-    ) -> KResult<Vec<f32>> {
-        if q_idx.len() != 4 * 128 || w_h.len() != 4 || k_cache.len() != n_keys * 132 {
-            return Err("dsa_indexer_scores_fp8: bad shape".into());
-        }
-        let qd = self.upload(q_idx)?;
-        let wd = self.upload(w_h)?;
-        let kd = self.upload(k_cache)?;
-        let out = DeviceBuf::alloc(n_keys * 4)?;
-        self.raw_launch(
-            RawModule::Dsa,
-            "dsa_indexer_scores_fp8_kernel",
-            &[
-                RawArg::Ptr(qd.ptr()), RawArg::Ptr(wd.ptr()), RawArg::Ptr(kd.ptr()),
-                RawArg::I32(n_keys as i32), RawArg::I32(q_pos as i32), RawArg::Ptr(out.ptr()),
-            ],
+        scores: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q_idx)
+            .p(w_h)
+            .p(k_cache)
+            .i(n_keys as i32)
+            .i(q_pos as i32)
+            .p(scores);
+        self.go(
+            self.k.dsa_indexer_scores_fp8_kernel,
             (ceil_div(n_keys, 32), 1, 1),
             (256, 1, 1),
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, n_keys)
+            &self.compute,
+            &mut a,
+        )
     }
 
-    /// Score 1..=32 consecutive queries starting at pos0. Each row has
-    /// four 128-wide BF16 heads and four BF16 head weights. The result
-    /// includes the self score (+MAX) and masks future keys and padding (-MAX).
-    pub fn dsa_indexer_scores_fp8_batched(
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_scores_batched(
+        &self, q_idx: u64, w_h: u64, k_cache: u64, n_keys: usize,
+        pos0: usize, queries: usize, stride: usize, scores: u64,
+    ) -> EResult<()> {
+        self.dsa_indexer_score_tile(
+            q_idx, w_h, k_cache, n_keys, pos0, queries, stride, scores, queries,
+        )
+    }
+
+    pub fn indexer_qmma(
+        &self, q: u64, w: u64, cache: u64, keys: usize, base: usize, rows: usize,
+        stride: usize, scores: u64, tmp: u64,
+    ) -> EResult<()> {
+        let sw = tmp + (512 * rows) as u64;
+        self.go(
+            self.k.dsa_pack_queries_fp8_kernel, ((rows * 4) as u32, 1, 1), (32, 1, 1),
+            &self.compute, Args::new().p(q).p(w).p(tmp).p(sw),
+        )?;
+        self.go(
+            self.k.dsa_indexer_qmma_kernel, (ceil_div(stride, 32), 1, 1), (256, 1, 1),
+            &self.compute, Args::new().p(tmp).p(sw).p(cache).i(keys as i32).i(base as i32)
+                .i(rows as i32).i(stride as i32).p(scores),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_qmma_stream_topk(
+        &self, q: u64, w: u64, cache: u64, keys: usize, base: usize, rows: usize,
+        n_splits: usize, cap: usize, split_buf: u64, split_cnt: u64, tmp: u64, out_indices: u64,
+    ) -> EResult<()> {
+        let sw = tmp + (512 * rows) as u64;
+        self.go(
+            self.k.dsa_pack_queries_fp8_kernel, ((rows * 4) as u32, 1, 1), (32, 1, 1),
+            &self.compute, Args::new().p(q).p(w).p(tmp).p(sw),
+        )?;
+        self.go(
+            self.k.dsa_indexer_qmma_stream_topk_kernel,
+            (ceil_div(rows, 16), n_splits as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(tmp)
+                .p(sw)
+                .p(cache)
+                .i(keys as i32)
+                .i(base as i32)
+                .i(rows as i32)
+                .i(n_splits as i32)
+                .i(cap as i32)
+                .p(split_buf)
+                .p(split_cnt),
+        )?;
+        self.go(
+            self.k.dsa_topk_merge_splits_kernel,
+            (rows as u32, 1, 1),
+            (512, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(split_buf)
+                .p(split_cnt)
+                .i(n_splits as i32)
+                .i(cap as i32)
+                .i(base as i32)
+                .i(rows as i32)
+                .p(out_indices),
+        )
+    }
+
+    pub fn dsa_indexer_score_tile(
         &self,
-        q_idx: &[u16],
-        w_h: &[u16],
-        k_cache: &[u8],
+        q_idx: u64,
+        w_h: u64,
+        k_cache: u64,
+        n_keys: usize,
         pos0: usize,
+        queries: usize,
         stride: usize,
-    ) -> KResult<Vec<f32>> {
-        let rows = q_idx.len() / 512;
-        let n_keys = k_cache.len() / 132;
-        if !(1..=32).contains(&rows)
-            || q_idx.len() != rows * 512
-            || w_h.len() != rows * 4
-            || k_cache.len() != n_keys * 132
-            || stride < n_keys
-            || stride > i32::MAX as usize
-            || pos0.checked_add(rows).is_none_or(|end| end > n_keys)
-        {
-            return Err("dsa_indexer_scores_fp8_batched: bad shape or position".into());
-        }
-        let q = self.upload(q_idx)?;
-        let w = self.upload(w_h)?;
-        let keys = self.upload(k_cache)?;
-        let out = DeviceBuf::alloc(rows * stride * 4)?;
-        self.raw_launch(
-            RawModule::Dsa,
-            "dsa_indexer_scores_fp8_batched_kernel",
-            &[
-                RawArg::Ptr(q.ptr()),
-                RawArg::Ptr(w.ptr()),
-                RawArg::Ptr(keys.ptr()),
-                RawArg::I32(n_keys as i32),
-                RawArg::I32(pos0 as i32),
-                RawArg::I32(rows as i32),
-                RawArg::I32(stride as i32),
-                RawArg::Ptr(out.ptr()),
-            ],
+        scores: u64,
+        batch_queries: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q_idx)
+            .p(w_h)
+            .p(k_cache)
+            .i(n_keys as i32)
+            .i(pos0 as i32)
+            .i(queries as i32)
+            .i(stride as i32)
+            .p(scores);
+        self.go(
+            if batch_queries <= 32 {
+                self.k.dsa_indexer_scores_fp8_exact_kernel
+            } else {
+                self.k.dsa_indexer_scores_fp8_batched_kernel
+            },
             (ceil_div(stride, 32), 1, 1),
             (256, 1, 1),
-        )?;
-        self.sync_stream()?;
-        self.read(&out, rows * stride)
+            &self.compute,
+            &mut a,
+        )
     }
 
-    pub fn dsa_indexer_topk2048(&self, scores: &[f32], topk: usize) -> KResult<Vec<i32>> {
-        if scores.len() <= topk {
-            return Ok(Vec::new());
+    pub fn dsa_indexer_topk(
+        &self,
+        scores: u64,
+        n_keys: usize,
+        topk: usize,
+        out_indices: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(scores)
+            .i(n_keys as i32)
+            .i(topk as i32)
+            .p(out_indices);
+        if topk == 2048 && (16384..=MAX_CONTEXT).contains(&n_keys) {
+            self.go(self.k.dsa_topk_hist_kernel, (16, 1, 1), (256, 1, 1),
+                    &self.compute, &mut a)?;
+            return self.go(self.k.dsa_topk_finish_kernel, (1, 1, 1), (1024, 1, 1),
+                           &self.compute, &mut a);
         }
-        let sd = self.upload(scores)?;
-        let out = DeviceBuf::alloc(topk * 4)?;
-        self.raw_launch(
-            RawModule::Dsa,
-            "dsa_indexer_topk2048_kernel",
-            &[
-                RawArg::Ptr(sd.ptr()), RawArg::I32(scores.len() as i32),
-                RawArg::I32(topk as i32), RawArg::Ptr(out.ptr()),
-            ],
+        self.go(
+            self.k.dsa_indexer_topk2048_kernel,
             (1, 1, 1),
-            (256, 1, 1),
-        )?;
-        self.stream.synchronize()?;
-        self.read(&out, topk)
+            (if n_keys >= 8192 { 1024 } else { 256 }, 1, 1),
+            &self.compute,
+            &mut a,
+        )
     }
 
-    /// Select from consecutive causal prefixes of [queries, stride].
-    /// Dense rows have no index list and are represented by -1 in the result.
     pub fn dsa_indexer_topk2048_batched(
         &self,
-        scores: &[f32],
+        scores: u64,
         stride: usize,
         pos0: usize,
         queries: usize,
         topk: usize,
-    ) -> KResult<Vec<i32>> {
-        if !(1..=16).contains(&queries)
-            || !(1..=2048).contains(&topk)
-            || stride > i32::MAX as usize
-            || pos0.checked_add(queries).is_none_or(|end| end > stride)
-            || scores.len() != queries * stride
+        out_indices: u64,
+    ) -> EResult<()> {
+        if !(1..=512).contains(&queries) || !(1..=2048).contains(&topk)
+            || stride > i32::MAX as usize || pos0.checked_add(queries).is_none_or(|n| n > stride)
         {
-            return Err("dsa_indexer_topk2048_batched: bad shape or position".into());
+            return Err("invalid DSA top-k batch".into());
         }
-        let sd = self.upload(scores)?;
-        let out = self.upload(&vec![-1i32; queries * topk])?;
-        self.raw_launch(
-            RawModule::Dsa,
-            "dsa_indexer_topk2048_batched_kernel",
-            &[
-                RawArg::Ptr(sd.ptr()), RawArg::I32(stride as i32), RawArg::I32(pos0 as i32),
-                RawArg::I32(queries as i32), RawArg::I32(topk as i32), RawArg::Ptr(out.ptr()),
-            ],
-            (queries as u32, 1, 1),
-            (1024, 1, 1),
-        )?;
-        self.sync_stream()?;
-        self.read(&out, queries * topk)
+        let mut a = Args::new();
+        a.p(scores).i(stride as i32).i(pos0 as i32).i(queries as i32)
+            .i(topk as i32).p(out_indices);
+        let (kernel, threads) = if queries >= 128 && stride <= 65536 {
+            (self.k.dsa_indexer_topk2048_medium_kernel, 512)
+        } else {
+            (self.k.dsa_indexer_topk2048_batched_kernel, 1024)
+        };
+        self.go(kernel, (queries as u32, 1, 1), (threads, 1, 1), &self.compute, &mut a)
     }
 
-    /// [queries, 4096] causal attention. Only rows past the dense boundary
-    /// consume indices. Use min(48, 192 / queries) splits on the 5070.
+    /// Complete causal top-k rows from the engine selector, never padded.
+    /// Fast prefill uses 4-split FP8 QMMA (up to 240-row waves); exact mode
+    /// keeps the original 12-way BF16 HMMA softmax tree.
+    pub fn dsa_mqa_top2048(
+        &self, q: u64, k_q: u64, k_s: u64, v_q: u64, v_s: u64, topk: u64,
+        queries: usize, out: u64, partials: u64, fast: bool,
+    ) -> EResult<()> {
+        let (split_k, merge_k, splits) = if fast && queries >= DSA_BATCH {
+            (self.k.dsa_mqa_top2048_qmma_kernel, self.k.dsa_mqa_merge4_kernel, 4u32)
+        } else {
+            (self.k.dsa_mqa_top2048_split_kernel, self.k.dsa_mqa_merge12_kernel, 12u32)
+        };
+        self.go(
+            split_k, (splits, queries as u32, 1), (128, 1, 1),
+            &self.compute, Args::new().p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(topk).p(partials),
+        )?;
+        self.go(
+            merge_k, (16, queries as u32, 1), (128, 1, 1),
+            &self.compute, Args::new().p(partials).p(out),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_scores_tree(
+        &self,
+        q_idx: u64,
+        w_h: u64,
+        k_cache: u64,
+        n_keys: usize,
+        pos0: usize,
+        queries: usize,
+        stride: usize,
+        mask_packed: u64,
+        scores: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q_idx).p(w_h).p(k_cache)
+            .i(n_keys as i32).i(pos0 as i32).i(queries as i32).i(stride as i32)
+            .p(mask_packed).p(scores);
+        self.go(
+            self.k.dsa_indexer_scores_fp8_tree_kernel,
+            (ceil_div(stride, 32), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_tree_batched(
+        &self,
+        q: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_s: u64,
+        pos0: usize,
+        queries: usize,
+        mask_packed: u64,
+        splits: usize,
+        out: u64,
+        partials: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q).p(k_q).p(k_s).p(v_q).p(v_s)
+            .i(pos0 as i32).i(queries as i32).p(mask_packed).p(partials);
+        self.go(
+            self.k.dsa_mqa_attn_nvfp4_tree_split_kernel,
+            (splits as u32, queries as u32, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )?;
+        let mut m = Args::new();
+        m.p(partials).i(splits as i32).p(out);
+        self.go(
+            self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
+            (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_kv_compact_tree_raw(
+        &self,
+        cp: KvPtrs,
+        pos0: usize,
+        len: usize,
+        nodes_packed: u32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(cp.k_q).p(cp.k_s).p(cp.v_q).p(cp.v_s).p(cp.idx)
+            .i(pos0 as i32).i(len as i32).i(nodes_packed as i32);
+        self.go(
+            self.k.dsa_kv_compact_tree_kernel,
+            (1, 1, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Caller supplies [queries, 16, splits * 260] F32 scratch. Prefer
+    /// min(48, 192 / queries) splits; indices are unused for dense rows.
     #[allow(clippy::too_many_arguments)]
     pub fn dsa_mqa_attn_nvfp4_batched(
         &self,
-        q: &[u16],
-        k_q: &[u8],
-        k_s: &[u16],
-        v_q: &[u8],
-        v_s: &[u16],
-        indices: Option<&[i32]>,
+        q: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_s: u64,
+        indices: u64,
         pos0: usize,
+        queries: usize,
         splits: usize,
-    ) -> KResult<Vec<u16>> {
-        let rows = q.len() / 4096;
-        let cap = k_q.len() / 128;
-        if !(1..=16).contains(&rows) || q.len() != rows * 4096
-            || !(1..=48).contains(&splits) || rows * splits > DSA_MAX_PARTIALS
-            || cap > i32::MAX as usize / 32
-            || pos0.checked_add(rows).is_none_or(|end| end > cap)
-            || k_q.len() != cap * 128 || v_q.len() != cap * 128
-            || k_s.len() != cap * 16 || v_s.len() != cap * 16
+        out: u64,
+        partials: u64,
+    ) -> EResult<()> {
+        let bulk = queries <= MQA_BATCH && splits == 12;
+        if queries == 0 || !(1..=48).contains(&splits)
+            || (!bulk && (queries > DSA_BATCH || queries * splits > 192))
+            || pos0 >= i32::MAX as usize / 32
+            || (pos0 + queries > 2048 && indices == 0)
         {
-            return Err("dsa_mqa_attn_nvfp4_batched: bad shape, splits or position".into());
+            return Err("invalid DSA MQA batch".into());
         }
-        let idx = if pos0 + rows > 2048 {
-            let list = indices.ok_or("missing sparse indices")?;
-            if list.len() != rows * 2048 || list.chunks_exact(2048).enumerate().any(|(t, row)| {
-                pos0 + t >= 2048 && row.iter().any(|&i| i > (pos0 + t) as i32)
-            }) {
-                return Err("dsa_mqa_attn_nvfp4_batched: invalid causal indices".into());
-            }
-            Some(self.upload(list)?)
-        } else {
-            None
-        };
-        let qd = self.upload(q)?;
-        let kqd = self.upload(k_q)?;
-        let ksd = self.upload(k_s)?;
-        let vqd = self.upload(v_q)?;
-        let vsd = self.upload(v_s)?;
-        let out = DeviceBuf::alloc(q.len() * 2)?;
-        let partials = RawArg::Ptr(self.dsa_partials.ptr());
-        self.raw_launch(
-            RawModule::Dsa,
-            "dsa_mqa_attn_nvfp4_batched_split_kernel",
-            &[
-                RawArg::Ptr(qd.ptr()), RawArg::Ptr(kqd.ptr()), RawArg::Ptr(ksd.ptr()),
-                RawArg::Ptr(vqd.ptr()), RawArg::Ptr(vsd.ptr()),
-                RawArg::Ptr(idx.as_ref().map_or(0, DeviceBuf::ptr)),
-                RawArg::I32(pos0 as i32), partials,
-            ],
-            (splits as u32, rows as u32, 1),
+        let mut a = Args::new();
+        a.p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(indices).i(pos0 as i32).p(partials);
+        self.go(
+            self.k.dsa_mqa_attn_nvfp4_batched_split_kernel,
+            (splits as u32, queries as u32, 1),
             (128, 1, 1),
+            &self.compute,
+            &mut a,
         )?;
-        self.raw_launch(
-            RawModule::Dsa,
-            "dsa_mqa_attn_nvfp4_batched_merge_kernel",
-            &[partials, RawArg::I32(splits as i32), RawArg::Ptr(out.ptr())],
-            (if splits > 16 { 128 } else { 16 }, rows as u32, 1),
+        let mut m = Args::new();
+        m.p(partials).i(splits as i32).p(out);
+        self.go(
+            self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
+            (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
             (256, 1, 1),
-        )?;
-        self.sync_stream()?;
-        self.read(&out, q.len())
+            &self.compute,
+            &mut m,
+        )
     }
 
-    /// Q and output are [rows, 16, 256]. Each row uses the first n_attend
-    /// keys or its own [n_attend] index list. Negative indices are masked.
-    pub fn dsa_mqa_attn_nvfp4(
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_attn(
         &self,
-        q: &[u16],
-        k_q: &[u8],
-        k_s: &[u16],
-        v_q: &[u8],
-        v_s: &[u16],
-        indices: Option<&[i32]>,
+        q: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_s: u64,
+        indices: u64,
         n_attend: usize,
-    ) -> KResult<Vec<u16>> {
-        let rows = q.len() / (16 * 256);
-        if rows == 0 || q.len() != rows * 16 * 256 {
-            return Err("dsa_mqa_attn_nvfp4: bad q shape".into());
-        }
-        let cap = k_q.len() / 128;
-        if k_q.len() != cap * 128 || k_s.len() != cap * 16 || v_q.len() != cap * 128 || v_s.len() != cap * 16 {
-            return Err("dsa_mqa_attn_nvfp4: bad kv cache shape".into());
-        }
-        if let Some(idx) = indices {
-            if idx.len() != rows * n_attend {
-                return Err("dsa_mqa_attn_nvfp4: indices len".into());
-            }
-        }
-        let qd = self.upload(q)?;
-        let kqd = self.upload(k_q)?;
-        let ksd = self.upload(k_s)?;
-        let vqd = self.upload(v_q)?;
-        let vsd = self.upload(v_s)?;
-        let idxd = match indices {
-            Some(idx) => Some(self.upload(idx)?),
-            None => None,
-        };
-        let out = DeviceBuf::alloc(q.len() * 2)?;
-        // grid.y is limited to 65,535 even for a longer prefill.
-        const MAX_ROWS: usize = u16::MAX as usize;
-        for first in (0..rows).step_by(MAX_ROWS) {
-            let offset = (first * 16 * 256 * 2) as u64;
-            let indices = idxd.as_ref().map_or(0, |b| b.ptr() + (first * n_attend * 4) as u64);
-            self.raw_launch(
-                RawModule::Dsa,
-                "dsa_mqa_attn_nvfp4_kernel",
-                &[
-                    RawArg::Ptr(qd.ptr() + offset),
-                    RawArg::Ptr(kqd.ptr()),
-                    RawArg::Ptr(ksd.ptr()),
-                    RawArg::Ptr(vqd.ptr()),
-                    RawArg::Ptr(vsd.ptr()),
-                    RawArg::Ptr(indices),
-                    RawArg::I32(n_attend as i32),
-                    RawArg::Ptr(out.ptr() + offset),
-                ],
-                (16, (rows - first).min(MAX_ROWS) as u32, 1),
+        out: u64,
+        partials: u64,
+    ) -> EResult<()> {
+        if n_attend > 128 {
+            let splits = (48u32).min(ceil_div(n_attend, 16));
+            let mut a = Args::new();
+            a.p(q)
+                .p(k_q)
+                .p(k_s)
+                .p(v_q)
+                .p(v_s)
+                .p(indices)
+                .i(n_attend as i32)
+                .p(partials);
+            self.go(
+                self.k.dsa_mqa_split_kernel,
+                (splits, 1, 1),
+                (128, 1, 1),
+                &self.compute,
+                &mut a,
+            )?;
+            let mut m = Args::new();
+            m.p(partials).i(splits as i32).p(out);
+            self.go(
+                self.k.dsa_mqa_merge_kernel,
+                (128, 1, 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut m,
+            )
+        } else {
+            let mut a = Args::new();
+            a.p(q)
+                .p(k_q)
+                .p(k_s)
+                .p(v_q)
+                .p(v_s)
+                .p(indices)
+                .i(n_attend as i32)
+                .p(out);
+            self.go(
+                self.k.dsa_mqa_attn_nvfp4_kernel,
+                (16, 1, 1),
                 (32, 1, 1),
-            )?;
+                &self.compute,
+                &mut a,
+            )
         }
-        self.stream.synchronize()?;
-        self.read(&out, q.len())
     }
 
-    // -----------------------------------------------------------------------
-    // sample.cu
-    // -----------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // sample
+    // ------------------------------------------------------------------
+    fn sample_go(&self, func: cuda::Function, blocks: u32, rows: u32, threads: u32, args: &mut Args) -> EResult<()> {
+        self.go(func, (blocks, rows, 1), (threads, 1, 1), &self.compute, args)
+    }
 
-    fn sample_max(&self, logits: u64, n: i32, rows: u32, id: u64, mx: u64) -> KResult<()> {
-        use RawArg::*;
+    fn sample_max(&self, logits: u64, n: usize, rows: u32) -> EResult<()> {
         let s = self.sample_scratch.ptr();
-        self.raw_launch(
-            RawModule::Sample, "gpu_argmax_f32_kernel",
-            &[Ptr(logits), I32(n), Ptr(s), Ptr(s + 32 * u64::from(ARGMAX_BLOCKS))],
-            (ARGMAX_BLOCKS, rows, 1), (256, 1, 1),
-        )?;
-        if id != 0 {
-            self.raw_launch(
-                RawModule::Sample, "gpu_argmax_merge_kernel", &[Ptr(s), Ptr(id), Ptr(mx)],
-                (1, 1, 1), (32, 1, 1),
-            )?;
-        }
-        Ok(())
+        let blocks = ARGMAX_BLOCKS;
+        self.sample_go(self.k.gpu_argmax_f32_kernel, blocks, rows, 256,
+                       Args::new().p(logits).i(n as i32).p(s).p(s + 32 * u64::from(blocks)))
     }
 
-    // A null token requests just the denominator, not a random draw.
+    pub fn greedy_verify(&self, logits: u64, n: usize, drafts: &[u32], out: u64) -> EResult<()> {
+        let mut ids = [0u32; 3];
+        ids[..drafts.len()].copy_from_slice(drafts);
+        self.sample_max(logits, n, drafts.len() as u32 + 1)?;
+        self.sample_go(self.k.gpu_greedy_verify_kernel, 1, 1, 32,
+            Args::new().p(self.sample_scratch.ptr()).i(drafts.len() as i32)
+                .i(ids[0] as i32).i(ids[1] as i32).i(ids[2] as i32).p(out))
+    }
+
+    pub fn argmax_rows(&self, logits: u64, n: usize, rows: usize, out_ids: u64) -> EResult<()> {
+        self.sample_max(logits, n, rows as u32)?;
+        self.sample_go(self.k.gpu_argmax_rows_merge_kernel, rows as u32, 1, 32,
+                       Args::new().p(self.sample_scratch.ptr()).i(rows as i32).p(out_ids))
+    }
+
+    pub fn argmax_margin(&self, logits: u64, n: usize, out: u64) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        self.sample_go(self.k.gpu_argmax_margin_f32_kernel, ARGMAX_BLOCKS, 1, 256,
+                       Args::new().p(logits).i(n as i32).p(s))?;
+        self.sample_go(self.k.gpu_argmax_margin_merge_kernel, 1, 1, 32,
+                       Args::new().p(s).p(out))
+    }
+
+    /// Writes `{ u32 id, f32 margin, u32 second_id }` (12 bytes) into `out`.
+    pub fn argmax_top2(&self, logits: u64, n: usize, out: u64) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        self.sample_go(self.k.gpu_argmax_margin_f32_kernel, ARGMAX_BLOCKS, 1, 256,
+                       Args::new().p(logits).i(n as i32).p(s))?;
+        self.sample_go(self.k.gpu_argmax_top2_merge_kernel, 1, 1, 32,
+                       Args::new().p(s).p(out))
+    }
+
+    pub fn argmax_f32(&self, logits: u64, n: usize, out_id: u64, out_max: u64) -> EResult<()> {
+        self.sample_max(logits, n, 1)?;
+        self.sample_go(self.k.gpu_argmax_merge_kernel, 1, 1, 32,
+                       Args::new().p(self.sample_scratch.ptr()).p(out_id).p(out_max))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sample_cdf(
         &self, probs: u64, n: usize, rows: u32, top_p: f32,
-        seed: u64, counter: u64, token: u64, k: usize,
-    ) -> KResult<()> {
-        use RawArg::*;
+        seed: u64, counter: u64, token: u64, k: i32,
+    ) -> EResult<()> {
         let s = self.sample_scratch.ptr();
         let width = n.div_ceil(2048).next_multiple_of(32).max(64);
         let chunks = ceil_div(n, width);
-        self.raw_launch(
-            RawModule::Sample, "gpu_sample_top_p_kernel",
-            &[Ptr(probs), I32(n as i32), F32(top_p), Ptr(s)],
-            (chunks, rows, 1), (256, 1, 1),
-        )?;
-        self.raw_launch(
-            RawModule::Sample, "gpu_sample_from_probs_kernel",
-            &[Ptr(probs), I32(n as i32), Ptr(s)],
-            (chunks.div_ceil(32), rows, 1), (32, 1, 1),
-        )?;
-        let mut a = KernelArgs::from_raw(&[Ptr(probs), I32(n as i32), Ptr(s)]);
-        a.push_u64(seed);
-        a.push_u64(counter);
-        a.push_ptr(token);
-        a.push_i32(k as i32);
-        self.run(&self.m_sample, "gpu_cdf_finish_kernel", (1, rows, 1), (256, 1, 1), &mut a)
+        self.sample_go(self.k.gpu_sample_top_p_kernel, chunks, rows, 256,
+                       Args::new().p(probs).i(n as i32).f(top_p).p(s))?;
+        self.sample_go(self.k.gpu_sample_from_probs_kernel, chunks.div_ceil(32), rows, 32,
+                       Args::new().p(probs).i(n as i32).p(s))?;
+        self.sample_go(self.k.gpu_cdf_finish_kernel, 1, rows, 256,
+                       Args::new().p(probs).i(n as i32).p(s).p(seed).p(counter).p(token).i(k))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn sample_distribution(
         &self, logits: u64, probs: u64, n: usize, rows: u32, temp: f32, top_p: f32,
         draw: Option<(u64, u64, u64)>,
-    ) -> KResult<()> {
-        use RawArg::*;
+    ) -> EResult<()> {
         let s = self.sample_scratch.ptr();
-        self.sample_max(logits, n as i32, rows, 0, 0)?;
-        self.raw_launch(
-            RawModule::Sample, "gpu_logits_to_probs_kernel",
-            &[Ptr(logits), Ptr(probs), I32(n as i32), F32(temp), F32(top_p), Ptr(s)],
-            (128, rows, 1), (256, 1, 1),
-        )?;
+        self.sample_max(logits, n, rows)?;
+        self.sample_go(self.k.gpu_logits_to_probs_kernel, 128, rows, 256,
+                       Args::new().p(logits).p(probs).i(n as i32).f(temp).f(top_p).p(s))?;
         let cutoff = if temp <= 0.0 || top_p <= 0.0 { 1.0 } else { top_p };
         if cutoff < 1.0 {
             for digit in 0..6 {
-                self.raw_launch(
-                    RawModule::Sample, "gpu_top_p_digit_kernel",
-                    &[Ptr(probs), I32(n as i32), F32(cutoff), Ptr(s), I32(digit)],
-                    (64, rows, 1), (128, 1, 1),
-                )?;
+                self.sample_go(self.k.gpu_top_p_digit_kernel, 64, rows, 128,
+                               Args::new().p(probs).i(n as i32).f(cutoff).p(s).i(digit))?;
             }
         }
         let (seed, counter, token) = draw.unwrap_or_default();
         self.sample_cdf(probs, n, rows, cutoff, seed, counter, token, 0)?;
         if draw.is_none() {
-            self.raw_launch(
-                RawModule::Sample, "gpu_normalize_kernel",
-                &[Ptr(probs), I32(n as i32), Ptr(s)], (128, rows, 1), (256, 1, 1),
-            )?;
+            self.sample_go(self.k.gpu_normalize_kernel, 128, rows, 256,
+                           Args::new().p(probs).i(n as i32).p(s))?;
         }
         Ok(())
     }
 
-    pub fn gpu_argmax_f32(&self, logits: &[f32]) -> KResult<(u32, f32)> {
-        if logits.is_empty() {
-            return Err("gpu_argmax_f32: empty".into());
-        }
-        let ld = self.upload(logits)?;
-        let id = DeviceBuf::alloc(4)?;
-        let mx = DeviceBuf::alloc(4)?;
-        self.raw_launch(
-            RawModule::Sample, "gpu_argmax_f32_kernel",
-            &[RawArg::Ptr(ld.ptr()), RawArg::I32(logits.len() as i32),
-              RawArg::Ptr(id.ptr()), RawArg::Ptr(mx.ptr())],
-            (1, 1, 1), (256, 1, 1),
-        )?;
-        self.stream.synchronize()?;
-        let ids: Vec<u32> = self.read(&id, 1)?;
-        let maxv: Vec<f32> = self.read(&mx, 1)?;
-        Ok((ids[0], maxv[0]))
-    }
-
-    pub fn gpu_sample_top_p(
-        &self,
-        logits: &[f32],
-        temperature: f32,
-        top_p: f32,
-        seed: u64,
-        counter: u64,
-    ) -> KResult<u32> {
-        if logits.is_empty() {
-            return Err("gpu_sample_top_p: empty".into());
-        }
-        let ld = self.upload(logits)?;
-        let tok = DeviceBuf::alloc(4)?;
-        if temperature <= 0.0 || top_p <= 0.0 {
-            self.sample_max(ld.ptr(), logits.len() as i32, 1, tok.ptr(), 0)?;
-        } else {
-            let probs = DeviceBuf::alloc(logits.len() * 4)?;
-            self.sample_distribution(ld.ptr(), probs.ptr(), logits.len(), 1, temperature, top_p,
-                                     Some((seed, counter, tok.ptr())))?;
-        }
-        self.stream.synchronize()?;
-        let ids: Vec<u32> = self.read(&tok, 1)?;
-        Ok(ids[0])
-    }
-
-    /// Normalized distribution (temperature + exact top-p semantics) matching
-    /// gpu_sample_top_p_kernel's logits -> probs computation.
-    pub fn gpu_logits_to_probs(
-        &self,
-        logits: &[f32],
-        temperature: f32,
-        top_p: f32,
-    ) -> KResult<Vec<f32>> {
-        if logits.is_empty() {
-            return Err("gpu_logits_to_probs: empty".into());
-        }
-        let ld = self.upload(logits)?;
-        let probs = DeviceBuf::alloc(logits.len() * 4)?;
-        self.sample_distribution(ld.ptr(), probs.ptr(), logits.len(), 1, temperature, top_p, None)?;
-        self.sync_stream()?;
-        self.read(&probs, logits.len())
-    }
-
-    /// Sample one token from a normalized probability distribution.
-    pub fn gpu_sample_from_probs(
-        &self,
-        probs: &[f32],
-        seed: u64,
-        counter: u64,
-    ) -> KResult<u32> {
-        if probs.is_empty() {
-            return Err("gpu_sample_from_probs: empty".into());
-        }
-        let pd = self.upload(probs)?;
-        let tok = DeviceBuf::alloc(4)?;
-        self.sample_cdf(pd.ptr(), probs.len(), 1, 1.0, seed, counter, tok.ptr(), 0)?;
-        self.sync_stream()?;
-        let ids: Vec<u32> = self.read(&tok, 1)?;
-        Ok(ids[0])
-    }
-
-    /// Run GPU speculative verify + residual correction + bonus sampling.
-    /// `logits_rows` is [(k+1), n] and `draft_probs` is [k, n] normalized.
     #[allow(clippy::too_many_arguments)]
-    pub fn gpu_spec_verify(
+    pub fn sample_top_p(
+        &self, logits: u64, probs: u64, n: usize, temperature: f32, top_p: f32,
+        seed: u64, counter: u64, out_tok: u64,
+    ) -> EResult<()> {
+        if temperature <= 0.0 || top_p <= 0.0 {
+            return self.argmax_f32(logits, n, out_tok, 0);
+        }
+        self.sample_distribution(logits, probs, n, 1, temperature, top_p, Some((seed, counter, out_tok)))
+    }
+
+    pub fn normalize_logits(
+        &self, logits: u64, probs: u64, n: usize, temperature: f32, top_p: f32,
+    ) -> EResult<()> {
+        self.sample_distribution(logits, probs, n, 1, temperature, top_p, None)
+    }
+
+    /// Keep the normalized proposal for verification. The second CDF pass
+    /// uses the first pass's total to return max(q) alongside the token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_draft_with_peak(
+        &self, logits: u64, probs: u64, n: usize, temperature: f32, top_p: f32,
+        seed: u64, counter: u64, out_pair: u64,
+    ) -> EResult<()> {
+        self.normalize_logits(logits, probs, n, temperature, top_p)?;
+        self.sample_cdf(probs, n, 1, 1.0, seed, counter, out_pair, -1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec_verify(
         &self,
-        logits_rows: &[f32],
+        logits_rows: u64,
+        draft_probs: u64,
+        draft0: u32,
+        draft1: u32,
+        draft2: u32,
         k: usize,
-        draft_probs: &[f32],
-        drafts: &[u32],
+        n: usize,
+        draft_vocab: usize,
+        reverse: u64,
         temperature: f32,
         top_p: f32,
         seed: u64,
         round_counter: u64,
-    ) -> KResult<(u32, u32)> {
-        if k == 0 || k > 3 || drafts.len() != k || draft_probs.len() % k != 0 {
-            return Err("gpu_spec_verify: bad shape".into());
+        probs_ws: u64,
+        out_result: u64,
+    ) -> EResult<()> {
+        if !(1..=3).contains(&k) || !(1..=VOCAB).contains(&n)
+            || !(1..=n).contains(&draft_vocab)
+            || (reverse == 0 && draft_vocab != n)
+            || [draft0, draft1, draft2][..k].iter().any(|&d| d as usize >= n)
+        {
+            return Err("invalid speculative sampling batch".into());
         }
-        let n = draft_probs.len() / k;
-        if n == 0 || logits_rows.len() != (k + 1) * n {
-            return Err("gpu_spec_verify: logits/draft probs shape mismatch".into());
-        }
-        if drafts.iter().any(|&d| d as usize >= n) {
-            return Err("gpu_spec_verify: draft out of bounds".into());
-        }
-        let ld = self.upload(logits_rows)?;
-        let qd = self.upload(draft_probs)?;
-        let probs = DeviceBuf::alloc(logits_rows.len() * 4)?;
-        let ws = DeviceBuf::alloc(n * 4)?;
-        let res = DeviceBuf::alloc(8)?;
         let s = self.sample_scratch.ptr();
-        self.sample_distribution(ld.ptr(), probs.ptr(), n, (k+1) as u32, temperature, top_p, None)?;
-        let d = [
-            drafts.first().copied().unwrap_or(0),
-            drafts.get(1).copied().unwrap_or(0),
-            drafts.get(2).copied().unwrap_or(0),
-        ];
-        let mut a = KernelArgs::new();
-        a.push_ptr(probs.ptr());
-        a.push_ptr(qd.ptr());
-        a.push_i32(d[0] as i32);
-        a.push_i32(d[1] as i32);
-        a.push_i32(d[2] as i32);
-        a.push_i32(k as i32);
-        a.push_i32(n as i32);
-        a.push_i32(n as i32); // Full proposal vocabulary.
-        a.push_ptr(0);
-        a.push_u64(seed);
-        a.push_u64(round_counter);
-        a.push_ptr(s);
-        a.push_ptr(res.ptr());
-        self.run(&self.m_sample, "gpu_spec_verify_kernel", (64, 1, 1), (32, 1, 1), &mut a)?;
-        use RawArg::*;
-        self.raw_launch(
-            RawModule::Sample, "gpu_spec_distribution_kernel",
-            &[Ptr(probs.ptr()), Ptr(qd.ptr()), I32(k as i32), I32(n as i32), I32(n as i32), Ptr(0),
-              Ptr(s), Ptr(res.ptr()), Ptr(ws.ptr())],
-            (128, 1, 1), (256, 1, 1),
-        )?;
-        self.sample_cdf(ws.ptr(), n, 1, 1.0, seed, round_counter, res.ptr(), k)?;
-        self.sync_stream()?;
-        let raw: Vec<u32> = self.read(&res, 2)?;
-        let accepted = raw[0] as i32;
-        if accepted < 0 || accepted as usize > k {
-            return Err("gpu_spec_verify: invalid accepted count".into());
+        let target = s + SAMPLE_SCRATCH_BYTES as u64;
+        self.sample_distribution(logits_rows, target, n, (k + 1) as u32, temperature, top_p, None)?;
+        self.sample_go(self.k.gpu_spec_verify_kernel, 64, 1, 32,
+            Args::new().p(target).p(draft_probs).i(draft0 as i32).i(draft1 as i32)
+                .i(draft2 as i32).i(k as i32).i(n as i32).i(draft_vocab as i32)
+                .p(reverse).p(seed).p(round_counter).p(s).p(out_result))?;
+        self.sample_go(self.k.gpu_spec_distribution_kernel, 128, 1, 256,
+            Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).i(draft_vocab as i32)
+                .p(reverse).p(s).p(out_result).p(probs_ws))?;
+        self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k as i32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec_verify_multi(
+        &self,
+        logits_rows: u64,
+        draft_probs: u64,
+        drafts: &[u32],
+        n: usize,
+        draft_vocab: usize,
+        reverse: u64,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        round_counter: u64,
+        probs_ws: u64,
+        out_result: u64,
+    ) -> EResult<()> {
+        let k = drafts.len();
+        if !(1..=7).contains(&k) || !(1..=VOCAB).contains(&n)
+            || !(1..=n).contains(&draft_vocab)
+            || (reverse == 0 && draft_vocab != n)
+            || drafts.iter().any(|&d| d as usize >= n)
+        {
+            return Err("invalid multi-draft speculative sampling batch".into());
         }
-        Ok((accepted as u32, raw[1]))
+        let mut d = [0u32; 7];
+        d[..k].copy_from_slice(drafts);
+        let s = self.sample_scratch.ptr();
+        let target = s + SAMPLE_SCRATCH_BYTES as u64;
+        self.sample_distribution(logits_rows, target, n, (k + 1) as u32, temperature, top_p, None)?;
+        let mut a = Args::new();
+        a.p(target).p(draft_probs)
+            .i(d[0] as i32).i(d[1] as i32).i(d[2] as i32).i(d[3] as i32)
+            .i(d[4] as i32).i(d[5] as i32).i(d[6] as i32)
+            .i(k as i32).i(n as i32).i(draft_vocab as i32)
+            .p(reverse).p(seed).p(round_counter).p(s).p(out_result);
+        self.sample_go(self.k.gpu_spec_verify_multi_kernel, 64, 1, 32, &mut a)?;
+        self.sample_go(self.k.gpu_spec_distribution_kernel, 128, 1, 256,
+            Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).i(draft_vocab as i32)
+                .p(reverse).p(s).p(out_result).p(probs_ws))?;
+        self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k as i32)
     }
-}
 
-// ---------------------------------------------------------------------------
-// Text smoke test kernels (unchanged from Milestone 1)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct SmokeReport {
-    pub device_name: String,
-    pub compute_capability: (i32, i32),
-    pub driver_version: i32,
-    pub vram_free_before: usize,
-    pub vram_total: usize,
-    pub vram_free_after: usize,
-    pub add_checked: usize,
-    pub add_sample: u32,
-    pub mapped_add_ok: bool,
-    pub registered_pinned_mapped: bool,
-    pub d2d_ok: bool,
-    pub graph_launch_ms: f32,
-    pub graph_ok: bool,
-    pub omma_scale_a: f32,
-    pub omma_scale_b: f32,
-}
-
-fn write_u32_slice(dst: &mut [u8], values: &[u32]) {
-    for (chunk, &v) in dst.chunks_exact_mut(4).zip(values) {
-        chunk.copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-fn read_u32_vec(src: &[u8]) -> Vec<u32> {
-    src.chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-pub fn run_smoke() -> std::result::Result<SmokeReport, Box<dyn std::error::Error>> {
-    // Global stream capture must not overlap allocations or frees in the
-    // other GPU tests. This smoke path creates its own context.
-    #[cfg(test)]
-    let _guard = tests::lock_test_gpu();
-    cuda::init()?;
-    let driver_version = cuda::driver_version()?;
-    let count = Device::count()?;
-    if count < 1 {
-        return Err("no CUDA device".into());
-    }
-    let device = Device::get(0)?;
-    let device_name = device.name()?;
-    let compute_capability = device.compute_capability()?;
-
-    let _ctx = Context::new(&device)?;
-    let (vram_free_before, vram_total) = cuda::mem_get_info()?;
-    let (_least_priority, greatest_priority) = Stream::priority_range()?;
-    let stream = Stream::with_priority(greatest_priority)?;
-
-    let module = Module::load_data(SMOKE_CUBIN)?;
-    let f_add: Function = module.function("smoke_add")?;
-    let f_omma: Function = module.function("smoke_omma_mxfp4")?;
-
-    const N: usize = 1024;
-    const BYTES: usize = N * 4;
-    let host_a: Vec<u32> = (0..N).map(|i| (i as u32) * 3 + 1).collect();
-    let host_b: Vec<u32> = (0..N).map(|i| (i as u32) * 5 + 7).collect();
-    let expected: Vec<u32> = host_a.iter().zip(&host_b).map(|(a, b)| a + b).collect();
-
-    let mut pinned_a = PinnedBuf::alloc(BYTES)?;
-    let mut pinned_b = PinnedBuf::alloc(BYTES)?;
-    let mut pinned_out = PinnedBuf::alloc(BYTES)?;
-    write_u32_slice(pinned_a.as_mut_slice(), &host_a);
-    write_u32_slice(pinned_b.as_mut_slice(), &host_b);
-
-    let dev_a = DeviceBuf::alloc(BYTES)?;
-    let dev_b = DeviceBuf::alloc(BYTES)?;
-    let dev_out = DeviceBuf::alloc(BYTES)?;
-    let dev_out2 = DeviceBuf::alloc(BYTES)?;
-    let dev_graph = DeviceBuf::alloc(BYTES)?;
-
-    dev_a.copy_from_host_async(pinned_a.as_slice(), &stream)?;
-    dev_b.copy_from_host_async(pinned_b.as_slice(), &stream)?;
-
-    let ev_start = Event::new()?;
-    let ev_end = Event::new()?;
-    ev_start.record(&stream)?;
-
-    let mut p_a = dev_a.ptr();
-    let mut p_b = dev_b.ptr();
-    let mut p_out = dev_out.ptr();
-    let mut p_n: i32 = N as i32;
-    let mut params: [*mut c_void; 4] = [
-        (&mut p_a as *mut u64).cast(),
-        (&mut p_b as *mut u64).cast(),
-        (&mut p_out as *mut u64).cast(),
-        (&mut p_n as *mut i32).cast(),
-    ];
-    f_add.launch((16, 1, 1), (64, 1, 1), 0, Some(&stream), &mut params)?;
-    ev_end.record(&stream)?;
-    dev_out.copy_to_host_async(pinned_out.as_mut_slice(), &stream)?;
-    ev_end.synchronize()?;
-    stream.synchronize()?;
-    let add_ms = Event::elapsed_ms(&ev_start, &ev_end)?;
-    let _ = add_ms;
-
-    let got = read_u32_vec(pinned_out.as_slice());
-    if got != expected {
-        let idx = got
-            .iter()
-            .zip(&expected)
-            .position(|(g, e)| g != e)
-            .unwrap_or(0);
-        return Err(format!(
-            "smoke_add mismatch at index {idx}: got {}, expected {}",
-            got[idx], expected[idx]
+    // ------------------------------------------------------------------
+    // engine_ops
+    // ------------------------------------------------------------------
+    pub fn embed_to_streams_f32(
+        &self,
+        embed: u64,
+        streams: u64,
+        rows: usize,
+        dim: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(embed).p(streams).i(rows as i32).i(dim as i32);
+        let total = rows * dim;
+        self.go(
+            self.k.embed_to_streams_f32_kernel,
+            (ceil_div(total, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
         )
-        .into());
-    }
-    if !stream.query()? {
-        return Err("stream not idle after synchronize".into());
     }
 
-    dev_out2.copy_from_device(&dev_out)?;
-    let mut d2d_bytes = vec![0u8; BYTES];
-    dev_out2.copy_to_host(&mut d2d_bytes)?;
-    let d2d_ok = read_u32_vec(&d2d_bytes) == expected;
-
-    let mapped_a = pinned_a
-        .device_mapped_ptr()
-        .ok_or("PinnedBuf::alloc did not produce a device-mapped pointer")?;
-    let reg_data = pinned_b.as_slice().to_vec();
-    let mut reg_pinned = PinnedBuf::from_vec(reg_data)?;
-    let reg_mapped = reg_pinned.device_mapped_ptr();
-    let registered_pinned_mapped = reg_mapped.is_some();
-    if let Some(m) = reg_mapped {
-        let src = pinned_b.as_slice().to_vec();
-        reg_pinned.as_mut_slice().copy_from_slice(&src);
-        let mut p_ma = mapped_a.ptr;
-        let mut p_mb = m.ptr;
-        let mut p_o: u64 = dev_out2.ptr();
-        let mut p_len: i32 = N as i32;
-        let mut params2: [*mut c_void; 4] = [
-            (&mut p_ma as *mut u64).cast(),
-            (&mut p_mb as *mut u64).cast(),
-            (&mut p_o as *mut u64).cast(),
-            (&mut p_len as *mut i32).cast(),
-        ];
-        f_add.launch((16, 1, 1), (64, 1, 1), 0, Some(&stream), &mut params2)?;
-        stream.synchronize()?;
-    }
-    let mut mapped_bytes = vec![0u8; BYTES];
-    dev_out2.copy_to_host(&mut mapped_bytes)?;
-    let mapped_add_ok = read_u32_vec(&mapped_bytes) == expected;
-
-    let zeros = vec![0u8; BYTES];
-    dev_graph.copy_from_host(&zeros)?;
-    stream.begin_capture(CaptureMode::Global)?;
-    let mut p_a = dev_a.ptr();
-    let mut p_b = dev_b.ptr();
-    let mut p_g = dev_graph.ptr();
-    let mut p_n: i32 = N as i32;
-    let mut gparams: [*mut c_void; 4] = [
-        (&mut p_a as *mut u64).cast(),
-        (&mut p_b as *mut u64).cast(),
-        (&mut p_g as *mut u64).cast(),
-        (&mut p_n as *mut i32).cast(),
-    ];
-    f_add.launch((16, 1, 1), (64, 1, 1), 0, Some(&stream), &mut gparams)?;
-    let graph = stream.end_capture()?;
-    let graph_exec = graph.instantiate()?;
-    graph_exec.upload(&stream)?;
-
-    let g_start = Event::new()?;
-    let g_end = Event::new()?;
-    g_start.record(&stream)?;
-    graph_exec.launch(&stream)?;
-    g_end.record(&stream)?;
-    g_end.synchronize()?;
-    stream.synchronize()?;
-    let graph_launch_ms = Event::elapsed_ms(&g_start, &g_end)?;
-    let mut graph_bytes = vec![0u8; BYTES];
-    dev_graph.copy_to_host(&mut graph_bytes)?;
-    let graph_ok = read_u32_vec(&graph_bytes) == expected;
-
-    let omma_out = DeviceBuf::alloc(32 * 4 * 4)?;
-    let run_omma = |aword: u32, bword: u32, sa: u32, sb: u32| -> Result<f32, cuda::CudaError> {
-        let mut p_o = omma_out.ptr();
-        let mut p_aw = aword;
-        let mut p_bw = bword;
-        let mut p_sa = sa;
-        let mut p_sb = sb;
-        let mut p: [*mut c_void; 5] = [
-            (&mut p_o as *mut u64).cast(),
-            (&mut p_aw as *mut u32).cast(),
-            (&mut p_bw as *mut u32).cast(),
-            (&mut p_sa as *mut u32).cast(),
-            (&mut p_sb as *mut u32).cast(),
-        ];
-        f_omma.launch((1, 1, 1), (32, 1, 1), 0, Some(&stream), &mut p)?;
-        stream.synchronize()?;
-        let mut out_bytes = [0u8; 128 * 4];
-        omma_out.copy_to_host(&mut out_bytes)?;
-        let mut v = f32::from_le_bytes(out_bytes[0..4].try_into().unwrap());
-        for i in 0..128 {
-            let x = f32::from_le_bytes(out_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-            if i == 0 {
-                v = x;
-            } else if x != v {
-                return Err(cuda::CudaError::Invalid(format!(
-                    "OMMA lane {i} value {x} != {v}"
-                )));
-            }
+    #[allow(clippy::too_many_arguments)]
+    pub fn reap_saliency_accum(
+        &self,
+        z_slots: u64,
+        slot_expert_ids: u64,
+        num_slots: usize,
+        layer: i32,
+        saliency: u64,
+        dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
         }
-        Ok(v)
-    };
-    let omma_scale_a = run_omma(0x2222_2222, 0x2222_2222, 0x0000_807f, 0x0000_7f7f)?;
-    let omma_scale_b = run_omma(0x2222_2222, 0x2222_2222, 0x0000_7f7f, 0x0000_807f)?;
-    if omma_scale_a != 96.0 || omma_scale_b != 96.0 {
-        return Err(format!(
-            "OMMA.SF MXFP4 expected 96.0, got a={omma_scale_a} b={omma_scale_b}"
+        if dim == 0 || dim > 4096 {
+            return Err("reap_saliency_accum: invalid dim".into());
+        }
+        let mut a = Args::new();
+        a.p(z_slots)
+            .p(slot_expert_ids)
+            .i(num_slots as i32)
+            .i(layer)
+            .p(saliency)
+            .i(dim as i32);
+        self.go(
+            self.k.reap_saliency_accum_kernel,
+            (num_slots as u32, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
         )
-        .into());
     }
 
-    let (vram_free_after, _) = cuda::mem_get_info()?;
+    pub fn combine_slots(
+        &self,
+        slots: u64,
+        out: u64,
+        rows: usize,
+        dim: usize,
+        topk: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(slots).p(out).i(rows as i32).i(dim as i32).i(topk as i32);
+        self.go(
+            self.k.moe_combine_slots_kernel,
+            (ceil_div(rows * dim, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
 
-    Ok(SmokeReport {
-        device_name,
-        compute_capability,
-        driver_version,
-        vram_free_before,
-        vram_total,
-        vram_free_after,
-        add_checked: N,
-        add_sample: got[0],
-        mapped_add_ok,
-        registered_pinned_mapped,
-        d2d_ok,
-        graph_launch_ms,
-        graph_ok,
-        omma_scale_a,
-        omma_scale_b,
-    })
+    /// Q39.24 fixed-point combine used by multi-chunk chunk-major prefill so
+    /// its output matches the grouped prefill i64 accumulator bit-for-bit.
+    pub fn combine_slots_q39(
+        &self,
+        slots: u64,
+        out: u64,
+        rows: usize,
+        dim: usize,
+        topk: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(slots).p(out).i(rows as i32).i(dim as i32).i(topk as i32);
+        self.go(
+            self.k.moe_combine_slots_q39_kernel,
+            (ceil_div(rows * dim, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Layer-major grouped prefill scatter-add of compact per-wave MoE slots
+    /// into the per-token F32 accumulator. Race-free via F32 atomicAdd.
+    pub fn scatter_add_slots(
+        &self,
+        z_slots: u64,
+        tok_ids: u64,
+        num_slots: usize,
+        z_acc: u64,
+        dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        if dim == 0 || dim > 4096 {
+            return Err("scatter_add_slots: invalid dim".into());
+        }
+        let mut a = Args::new();
+        a.p(z_slots).p(tok_ids).i(num_slots as i32).p(z_acc).i(dim as i32);
+        self.go(
+            self.k.moe_scatter_add_slots_kernel,
+            (1, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// Zero `n` 64-bit values on the compute stream (via zero_f32_kernel,
+    /// whose 0.0f bit pattern is all-zero bytes).
+    pub fn zero_i64(&self, x: u64, n: usize) -> EResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.zero_f32(x, n * 2)
+    }
+
+    /// Deterministic Q39.24 fixed-point scatter-add of per-wave MoE slots
+    /// into a per-token int64 accumulator. 64-bit two's-complement atomicAdd
+    /// mod 2^64 is associative/commutative, so the sum is bit-identical for
+    /// any slot/wave order.
+    pub fn scatter_add_slots_i64(
+        &self,
+        z_slots: u64,
+        tok_ids: u64,
+        num_slots: usize,
+        z_acc_i64: u64,
+        dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        if dim == 0 || dim > 4096 {
+            return Err("scatter_add_slots_i64: invalid dim".into());
+        }
+        let mut a = Args::new();
+        a.p(z_slots)
+            .p(tok_ids)
+            .i(num_slots as i32)
+            .p(z_acc_i64)
+            .i(dim as i32);
+        self.go(
+            self.k.moe_scatter_add_slots_i64_kernel,
+            (num_slots as u32, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn i64_to_f32_scale(&self, src_i64: u64, dst_f32: u64, n: usize) -> EResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut a = Args::new();
+        a.p(src_i64).p(dst_f32).i(n as i32);
+        self.go(
+            self.k.i64_to_f32_scale_kernel,
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn vec_add_bf16(&self, a_ptr: u64, b_ptr: u64, out: u64, n: usize) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(a_ptr).p(b_ptr).p(out).i(n as i32);
+        self.go(
+            self.k.vec_add_bf16_kernel,
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    pub fn vec_add3_bf16(
+        &self,
+        a_ptr: u64,
+        b_ptr: u64,
+        c_ptr: u64,
+        out: u64,
+        n: usize,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(a_ptr).p(b_ptr).p(c_ptr).p(out).i(n as i32);
+        self.go(
+            self.k.vec_add3_bf16_kernel,
+            (ceil_div(n, 256), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
 }
 
 #[cfg(test)]

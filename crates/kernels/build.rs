@@ -3,6 +3,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const KERNEL_SOURCES: &[&str] = &[
+    "norm_resid",
+    "dense_int8",
+    "moe_absvq",
+    "gdp",
+    "dsa",
+    "sample",
+    "engine_ops",
+];
+
 fn find_nvcc() -> String {
     if let Ok(v) = env::var("NVCC") {
         if !v.is_empty() {
@@ -26,7 +36,7 @@ fn main() {
     let workspace_root = manifest_dir
         .parent()
         .and_then(Path::parent)
-        .expect("workspace root (crates/kernels -> ../..)")
+        .expect("workspace root")
         .to_path_buf();
     let target_dir = env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -37,29 +47,49 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let nvcc = find_nvcc();
     let csrc_dir = manifest_dir.join("csrc");
-    let mut sources: Vec<PathBuf> = fs::read_dir(&csrc_dir)
-        .expect("read csrc")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cu"))
-        .collect();
-    sources.sort();
-    assert!(!sources.is_empty(), "no .cu sources in {}", csrc_dir.display());
 
-    for src in sources {
-        println!("cargo:rerun-if-changed={}", src.display());
-        let stem = src.file_stem().unwrap().to_str().unwrap();
-        let out = out_dir.join(format!("{stem}.cubin"));
-        let status = Command::new(&nvcc)
-            .env("TMPDIR", &tmp_dir)
-            .args(["-O3", "-arch=sm_120a", "-cubin", "-o"])
-            .arg(&out)
-            .arg(&src)
-            .status()
-            .unwrap_or_else(|e| panic!("failed to spawn nvcc ({nvcc}): {e}"));
-        assert!(
-            status.success(),
-            "nvcc failed for {} with {status}",
-            src.display()
+    println!(
+        "cargo:rerun-if-changed={}",
+        csrc_dir.join("common.cuh").display()
+    );
+    for name in KERNEL_SOURCES {
+        println!(
+            "cargo:rerun-if-changed={}",
+            csrc_dir.join(format!("{name}.cu")).display()
         );
     }
+
+    // Compile all seven Blackwell sm_120a cubins once, in parallel.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = KERNEL_SOURCES
+            .iter()
+            .map(|&name| {
+                let nvcc = &nvcc;
+                let tmp_dir = &tmp_dir;
+                let csrc_dir = &csrc_dir;
+                let out_dir = &out_dir;
+                s.spawn(move || {
+                    let src = csrc_dir.join(format!("{name}.cu"));
+                    let out = out_dir.join(format!("{name}.cubin"));
+                    let status = Command::new(nvcc)
+                        .env("TMPDIR", tmp_dir)
+                        .args(["-O3", "-arch=sm_120a", "-cubin", "-I"])
+                        .arg(csrc_dir)
+                        .arg("-o")
+                        .arg(&out)
+                        .arg(&src)
+                        .status()
+                        .unwrap_or_else(|e| panic!("failed to spawn nvcc ({nvcc}): {e}"));
+                    assert!(
+                        status.success(),
+                        "nvcc failed for {} with {status}",
+                        src.display()
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("nvcc worker thread panicked");
+        }
+    });
 }

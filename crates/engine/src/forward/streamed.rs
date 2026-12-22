@@ -4,7 +4,7 @@
 //! delta. GDP and DSA see exactly the original chunk boundaries and order.
 
 use super::{mapped_dev, projection_spans, ForwardCtx, GroupChunkSpec, UnionBuffers};
-use crate::ops::EResult;
+use crate::ops::{EngineOps, EResult};
 use crate::profiler::Phase;
 use crate::scratch::{DIM, HIDDEN, INLINE_CHUNKS, LATENT, TOPK};
 use crate::staging::{GroupEntry, HostGroup};

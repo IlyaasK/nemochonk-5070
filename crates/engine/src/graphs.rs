@@ -12,7 +12,7 @@
 //! Resident MTP routing stays on device. Only the position-dependent DSA
 //! operation separates the draft front from the full/shortlisted tails.
 
-use crate::ops::{EResult, Gpu};
+use crate::ops::{EngineOps, EResult, Gpu};
 use crate::scratch::Scratch;
 use crate::state::{GdpSnapPtrs, StateManager};
 use crate::weights::{

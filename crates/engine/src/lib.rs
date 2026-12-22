@@ -18,7 +18,7 @@ use crate::cache::{CacheStats, HotCache, RamPins};
 use crate::forward::{ForwardCtx, GroupChunkSpec, LogitsMode, PrefillMath, TreeSpec};
 use crate::graphs::EngineGraphs;
 use crate::hot_profile::{HotProfile, PROFILE_BYTES};
-use crate::ops::{EResult, Gpu};
+use crate::ops::{EngineOps, EResult, Gpu};
 use crate::pld::SuffixDrafter;
 use crate::profiler::{GpuTimers, Phase, Profiler, Stage};
 use crate::scratch::{Scratch, DIM, LOGIT_ROWS, TOPK, VOCAB};
@@ -3417,30 +3417,6 @@ mod tests {
         assert!(max_err < 2e-5, "scatter-add max abs error {max_err}");
     }
 
-    #[test]
-    fn l2_discard_preserves_partial_lines_and_allows_reuse() {
-        let gpu = Gpu::new().unwrap();
-        let module = cuda::Module::load_data(include_bytes!(concat!(env!("OUT_DIR"), "/engine_ops.cubin"))).unwrap();
-        let discard = module.function("l2_discard_kernel").unwrap();
-        let mut data = vec![0x5au8; 131 * 128];
-        let buf = cuda::DeviceBuf::alloc(data.len()).unwrap();
-        buf.copy_from_host(&data).unwrap();
-
-        // The last launch spans more full lines than threads, with a partial
-        // line at either end. Do not read any discarded bytes before reuse.
-        for (offset, bytes) in [(0, 0), (0, 127), (1, 127), (128, 128), (1, data.len() - 2)] {
-            let mut args = [buf.ptr() + offset, bytes as u64];
-            let mut params = args.each_mut().map(|x| std::ptr::from_mut(x).cast());
-            discard.launch((2, 1, 1), (32, 1, 1), 0, Some(&gpu.compute), &mut params).unwrap();
-        }
-        gpu.zero_f32(buf.ptr() + 128, (data.len() - 256) / 4).unwrap();
-        gpu.compute.synchronize().unwrap();
-        let mut got = vec![0; data.len()];
-        buf.copy_to_host(&mut got).unwrap();
-        data[128..130 * 128].fill(0);
-        assert_eq!(got, data);
-    }
-
     fn upload<T: Copy>(data: &[T]) -> EResult<cuda::DeviceBuf> {
         let bytes = std::mem::size_of_val(data);
         let d = cuda::DeviceBuf::alloc(bytes)?;
@@ -3529,32 +3505,6 @@ mod tests {
             gpu.zero_f32(out, reference.len() / 4)?;
             assert!(run(true)? == reference, "position={pos}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn rotate_pack_w1_matches_fp32_rotation_and_quantization() -> EResult<()> {
-        use nemochonk_model::codebooks::f32_to_bf16_bits;
-        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let gpu = Gpu::new()?;
-        let rows = 131;
-        let x = upload(&(0..rows * 768).map(|i| {
-            if i < 256 { 0 } else { f32_to_bf16_bits(((i * 371 % 503) as f32 - 251.) / 256.) }
-        }).collect::<Vec<_>>())?;
-        let rot = cuda::DeviceBuf::alloc(rows * 768 * 4)?;
-        // Initialize the 8 padding bytes at the end of each PackedW1.
-        let a = upload(&vec![0u8; rows * 1568])?;
-        let b = upload(&vec![0u8; rows * 1568])?;
-        gpu.fwht_256_vec(x.ptr(), rot.ptr(), rows, 768)?;
-        gpu.pack_w1(rot.ptr(), a.ptr(), rows)?;
-        gpu.rotate_pack_w1(x.ptr(), b.ptr(), rows)?;
-        gpu.compute.synchronize()?;
-        let mut reference = vec![0; a.len()];
-        let mut got = vec![0; b.len()];
-        a.copy_to_host(&mut reference)?;
-        b.copy_to_host(&mut got)?;
-        assert!(reference.iter().any(|&v| v != 0));
-        assert!(got == reference);
         Ok(())
     }
 
@@ -3725,10 +3675,19 @@ mod tests {
         let slots = upload(&(0..n).rev().collect::<Vec<_>>())?;
         let rows = 67;
         let ids = upload(&(0..n).map(|i| (i * 17) % rows).collect::<Vec<_>>())?;
-        let x: Vec<f32> = (0..rows as usize * LATENT).map(|i| {
-            if i < 256 { 0.0 } else { (i.wrapping_mul(371) % 503) as f32 / 256.0 - 1.0 }
-        }).collect();
-        let x = upload(&x)?;
+        let x_bf16: Vec<u16> = (0..rows as usize * LATENT)
+            .map(|i| {
+                if i < 256 {
+                    0
+                } else {
+                    nemochonk_model::codebooks::f32_to_bf16_bits(
+                        (i.wrapping_mul(371) % 503) as f32 / 256.0 - 1.0,
+                    )
+                }
+            })
+            .collect();
+        let x_bf16 = upload(&x_bf16)?;
+        let x_rot = cuda::DeviceBuf::alloc(rows as usize * LATENT * 4)?;
         let scale_off = HIDDEN * 3 * 96;
         let mut record = vec![0u8; scale_off + HIDDEN * 3 * 2];
         for (i, b) in record[..scale_off].iter_mut().enumerate() {
@@ -3745,11 +3704,12 @@ mod tests {
             rec_ptrs: records.ptr(), group_offs: offsets.ptr(), group_lens: lens.ptr(),
             slot_ids: slots.ptr(), num_groups: lengths.len(),
         };
-        let packed = cuda::DeviceBuf::alloc(x.len())?;
+        let packed = cuda::DeviceBuf::alloc(rows as usize * 1568)?;
         let reference = cuda::DeviceBuf::alloc(n as usize * HIDDEN * 2)?;
         let actual = cuda::DeviceBuf::alloc(reference.len())?;
-        gpu.w1_batched_absvq4d_bf16(x.ptr(), ids.ptr(), &batch, scale_off as u64, reference.ptr())?;
-        gpu.pack_w1(x.ptr(), packed.ptr(), rows as usize)?;
+        gpu.fwht_256_vec(x_bf16.ptr(), x_rot.ptr(), rows as usize, LATENT)?;
+        gpu.w1_batched_absvq4d_bf16(x_rot.ptr(), ids.ptr(), &batch, scale_off as u64, reference.ptr())?;
+        gpu.rotate_pack_w1(x_bf16.ptr(), packed.ptr(), rows as usize)?;
         gpu.w1_packed(packed.ptr(), ids.ptr(), &batch, scale_off as u64, actual.ptr())?;
         gpu.compute.synchronize()?;
         let mut a = vec![0; reference.len()];

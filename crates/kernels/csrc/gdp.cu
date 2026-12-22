@@ -67,56 +67,6 @@ __device__ __forceinline__ void conv_channel(
     }
 }
 
-// Keep the short and snapshot ABI on its original serial implementation.
-extern "C" __global__ void gdp_conv1d_silu_kernel(
-    const uint16_t* __restrict__ mixed_qkv,
-    const uint16_t* __restrict__ conv_w,
-    uint16_t* __restrict__ out,
-    float* __restrict__ state,
-    float* __restrict__ snapshots,
-    int M, int C) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const uint16_t* w = conv_w + (size_t)c * 4;
-    float w0 = bf16_to_f32_dev(w[0]);
-    float w1 = bf16_to_f32_dev(w[1]);
-    float w2 = bf16_to_f32_dev(w[2]);
-    float w3 = bf16_to_f32_dev(w[3]);
-    float s0 = state[(size_t)c * 3 + 0];
-    float s1 = state[(size_t)c * 3 + 1];
-    float s2 = state[(size_t)c * 3 + 2];
-
-    for (int t = 0; t < M; ++t) {
-        float x = bf16_to_f32_dev(mixed_qkv[(size_t)t * C + c]);
-        float y = s0 * w0;
-        y = fmaf(s1, w1, y);
-        y = fmaf(s2, w2, y);
-        y = fmaf(x, w3, y);
-        float z = y * fast_sigmoid(y);
-        out[(size_t)t * C + c] = f32_to_bf16_bits_dev(z);
-
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
-        if (snapshots && t < 7) {
-            float* snap = snapshots + ((size_t)t * C + c) * 3;
-            snap[0] = s0;
-            snap[1] = s1;
-            snap[2] = s2;
-        }
-    }
-    state[(size_t)c * 3 + 0] = s0;
-    state[(size_t)c * 3 + 1] = s1;
-    state[(size_t)c * 3 + 2] = s2;
-}
-
-extern "C" __global__ void gdp_conv1d_silu_tiled_kernel(
-    const uint16_t* x, const uint16_t* w, uint16_t* out, float* state, float* snapshots,
-    int M, int C) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < C) conv_channel(x, w, out, state, snapshots, M, C, c);
-}
-
 extern "C" __global__ void gdp_conv1d_silu_qkv_kernel(
     const uint16_t* q, const uint16_t* qw, uint16_t* qo, float* qs, float* q_snap,
     const uint16_t* k, const uint16_t* kw, uint16_t* ko, float* ks, float* k_snap,
@@ -183,15 +133,6 @@ extern "C" __global__ void gdp_conv1d_silu_qkv_tree_kernel(
                       is_q ? q_snap : is_v ? v_snap : k_snap, M,
                       is_q ? 3072 : is_v ? 4608 : 9216,
                       c - (is_q ? 0 : is_v ? 12288 : 3072), parent_packed);
-}
-
-// Generic copy for MTP state snapshot/restore (F32 arrays).
-extern "C" __global__ void gdp_state_copy_kernel(const float* __restrict__ src,
-                                                 float* __restrict__ dst,
-                                                 int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int stride = blockDim.x * gridDim.x;
-    for (; i < n; i += stride) dst[i] = src[i];
 }
 
 // ---------------------------------------------------------------------------

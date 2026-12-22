@@ -270,12 +270,6 @@ __device__ __forceinline__ void append_index_key(
     if (lane == 0) *reinterpret_cast<float*>(rowptr + 128) = sc;
 }
 
-// Keep the original ABI for the public kernel and its reference tests.
-extern "C" __global__ void dsa_indexer_k_append_fp8_kernel(
-    const uint16_t* kw, const uint16_t* w, const uint16_t* b, uint8_t* cache, int pos, int rows) {
-    append_index_key<132>(kw, w, b, cache, pos, rows);
-}
-
 extern "C" __global__ void dsa_indexer_k_append_128_fp8_kernel(
     const uint16_t* wk, const uint16_t* w, const uint16_t* b, uint8_t* cache, int pos, int rows) {
     append_index_key<128>(wk, w, b, cache, pos, rows);

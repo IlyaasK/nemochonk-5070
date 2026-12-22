@@ -237,23 +237,10 @@ __device__ __forceinline__ void wide_read(
     }
 }
 
-extern "C" __global__ void wide_residual_read_norm_kernel(
-    const uint16_t* streams, const uint16_t* logits, const uint16_t* norm, uint16_t* out,
-    int rows, int dim, float eps) {
-    wide_read<1>(streams, logits, norm, out, nullptr, nullptr, nullptr, rows, dim, eps);
-}
-
 extern "C" __global__ void wide_residual_read_norm_f32_kernel(
     const float* streams, const uint16_t* logits, const uint16_t* norm, uint16_t* out,
     int rows, int dim, float eps) {
     wide_read<1>(streams, logits, norm, out, nullptr, nullptr, nullptr, rows, dim, eps);
-}
-
-extern "C" __global__ void wide_residual_dual_read_norm_kernel(
-    const uint16_t* streams, const uint16_t* attn_logit, const uint16_t* attn_norm,
-    const uint16_t* sc_logit, const uint16_t* sc_norm, uint16_t* attn, uint16_t* sc,
-    int rows, int dim, float eps) {
-    wide_read<2>(streams, attn_logit, attn_norm, attn, sc_logit, sc_norm, sc, rows, dim, eps);
 }
 
 // F32 streams variant used by the engine's 3-stream wide residual.
@@ -417,13 +404,6 @@ extern "C" __global__ void host_unpack_kernel(
 extern "C" __global__ void wide_residual_write_f32_kernel(
     const float* src, const uint16_t* write_logit, const uint16_t* retention_logit,
     const uint16_t* delta, const uint16_t* extra, float* dst,
-    int rows, int dim, float max_forget) {
-    wide_write(src, write_logit, retention_logit, delta, extra, dst, rows, dim, max_forget);
-}
-
-extern "C" __global__ void wide_residual_write_kernel(
-    const uint16_t* src, const uint16_t* write_logit, const uint16_t* retention_logit,
-    const uint16_t* delta, const uint16_t* extra, uint16_t* dst,
     int rows, int dim, float max_forget) {
     wide_write(src, write_logit, retention_logit, delta, extra, dst, rows, dim, max_forget);
 }

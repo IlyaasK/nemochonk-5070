@@ -241,17 +241,6 @@ extern "C" __global__ void moe_scatter_add_slots_i64_kernel(
     }
 }
 
-// Discard only complete, aligned cache lines wholly inside a dead allocation.
-// The caller must overwrite discarded bytes before any subsequent read.
-extern "C" __global__ void l2_discard_kernel(const unsigned char* base, size_t bytes) {
-    size_t skip = (-(uintptr_t)base) & 127;
-    if (bytes <= skip) return;
-    size_t lines = (bytes - skip) / 128;
-    size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < lines; i += stride)
-        asm volatile("discard.global.L2 [%0], 128;" :: "l"(base + skip + i * 128) : "memory");
-}
-
 // Convert the Q39.24 int64 accumulator back to F32 scaled by 2^-24.
 extern "C" __global__ void i64_to_f32_scale_kernel(
     const unsigned long long* __restrict__ src_i64,
