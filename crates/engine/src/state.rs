@@ -15,6 +15,8 @@ pub const MAX_VERIFY: usize = 8;
 /// row `M - 1` (last node) already resides in live GDP state when accepted!
 pub const MAX_SNAPS: usize = MAX_VERIFY - 1;
 pub const MAX_CONTEXT: usize = 1 << 20;
+pub const COARSE_THRESHOLD: usize = 131_072;
+pub const COARSE_BLOCK: usize = 32;
 pub(crate) const STAGE_ROWS: usize = 48;
 pub(crate) const STAGE_HALF_ROWS: usize = STAGE_ROWS / 2;
 const STAGE_TOKENS: usize = STAGE_ROWS * 2048;
@@ -37,14 +39,15 @@ pub struct CachePtrs {
     pub v_q: u64,
     pub v_s: u64,
     pub idx: u64,
+    pub idx_coarse: u64,
 }
 
 impl CachePtrs {
-    fn planes(base: u64, capacity: usize, idx: u64) -> Self {
+    fn planes(base: u64, capacity: usize, idx: u64, idx_coarse: u64) -> Self {
         let k_s = base + (capacity * 128) as u64;
         let v_q = k_s + (capacity * 32) as u64;
         let v_s = v_q + (capacity * 128) as u64;
-        Self { k_q: base, k_s, v_q, v_s, idx }
+        Self { k_q: base, k_s, v_q, v_s, idx, idx_coarse }
     }
 
     fn offset(self, n: usize) -> Self {
@@ -52,7 +55,8 @@ impl CachePtrs {
         let s = (n * 32) as u64;
         Self {
             k_q: self.k_q + q, k_s: self.k_s + s,
-            v_q: self.v_q + q, v_s: self.v_s + s, idx: self.idx,
+            v_q: self.v_q + q, v_s: self.v_s + s,
+            idx: self.idx, idx_coarse: self.idx_coarse,
         }
     }
 }
@@ -64,6 +68,7 @@ pub(crate) struct KvPlan {
     pub host: usize,
     pub device: usize,
     stride: usize,
+    coarse_stride: usize,
     capacity: usize,
     slots: usize,
 }
@@ -72,13 +77,21 @@ impl KvPlan {
     pub fn new(ctx: usize, mtp: bool, active: bool) -> Self {
         let layers = DSA_MAIN_LAYERS + usize::from(mtp);
         let stride = align256(ctx * if active { 132 } else { KV_BYTES_PER_TOKEN });
+        let coarse_stride = if active && ctx > COARSE_THRESHOLD {
+            align256(ctx.div_ceil(COARSE_BLOCK) * 132)
+        } else {
+            0
+        };
         let capacity = if active { ctx.min(STAGE_TOKENS) } else { 0 };
         let slots = (capacity.saturating_sub(MAX_VERIFY * 2048) / layers) & !3;
         let map = if active && ctx > capacity { ctx * 4 } else { 0 };
         Self {
             host: if active { layers * ctx * KV_PAYLOAD } else { 0 },
-            device: layers * (stride + slots * 4) + capacity * KV_PAYLOAD + map,
-            stride, capacity, slots,
+            device: layers * (stride + slots * 4)
+                + DSA_MAIN_LAYERS * coarse_stride
+                + capacity * KV_PAYLOAD
+                + map,
+            stride, coarse_stride, capacity, slots,
         }
     }
 }
@@ -245,10 +258,11 @@ impl StateManager {
         let mapped = kv_host.as_ref().map(|buf|
             buf.device_mapped_ptr().ok_or("active KV allocation is not mapped")
         ).transpose()?;
+        let coarse_base = kv_buf.ptr() + (layers * plan.stride) as u64;
         let stage = active.then(|| {
-            let base = kv_buf.ptr() + (layers * plan.stride) as u64;
+            let base = coarse_base + (DSA_MAIN_LAYERS * plan.coarse_stride) as u64;
             KvStage {
-                planes: CachePtrs::planes(base, plan.capacity, 0),
+                planes: CachePtrs::planes(base, plan.capacity, 0, 0),
                 tags: base + (plan.capacity * KV_PAYLOAD) as u64,
                 slots: plan.slots,
                 lines: layers * plan.slots,
@@ -265,7 +279,12 @@ impl StateManager {
                 Some(m) => (m.ptr + (l * ctx * KV_PAYLOAD) as u64, b),
                 None => (b, b + (ctx * KV_PAYLOAD) as u64),
             };
-            cache_offs.push(CachePtrs::planes(payload, ctx, idx));
+            let idx_coarse = if plan.coarse_stride != 0 && l < DSA_MAIN_LAYERS {
+                coarse_base + (l * plan.coarse_stride) as u64
+            } else {
+                0
+            };
+            cache_offs.push(CachePtrs::planes(payload, ctx, idx, idx_coarse));
         }
 
         let st_total = state_bytes();
@@ -336,6 +355,18 @@ impl StateManager {
 
     pub fn kv_ptr(&self, cache_idx: usize) -> CachePtrs {
         self.cache_offs[cache_idx]
+    }
+    pub fn rebuild_coarse_indexers(&self, gpu: &Gpu, n_keys: usize) -> EResult<()> {
+        if n_keys == 0 {
+            return Ok(());
+        }
+        for l in 0..DSA_MAIN_LAYERS {
+            let cp = self.cache_offs[l];
+            if cp.idx_coarse != 0 {
+                gpu.dsa_indexer_coarse_pool32(cp.idx, cp.idx_coarse, 0, n_keys, n_keys)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn kv_host_bytes(&self) -> usize {

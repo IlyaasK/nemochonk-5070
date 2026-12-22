@@ -1151,6 +1151,9 @@ impl<'a> ForwardCtx<'a> {
         self.gpu.dsa_indexer_k_append_128(
             self.p(lay.dsa_idx_wk), dsa.k_norm_w, dsa.k_norm_b, cp.idx, pos0, batch_rows,
         )?;
+        if cp.idx_coarse != 0 {
+            self.gpu.dsa_indexer_coarse_pool32(cp.idx, cp.idx_coarse, pos0, batch_rows, total_keys)?;
+        }
         if rows == 0 {
             return Ok(());
         }
@@ -1235,7 +1238,7 @@ impl<'a> ForwardCtx<'a> {
                 self.p(lay.dsa_attn), self.p(lay.dsa_partials),
             )?;
         } else if self.math == PrefillMath::Fast && rows > 32 && pos0 >= 2048
-            && total_keys > 196_608
+            && total_keys > crate::state::COARSE_THRESHOLD
             && lay.indexer_bytes >= rows.min(256) * 6 * 3584 * 8 + 8192
         {
             // Round A30: Exact fused streaming-threshold FP8 QMMA indexer (>131K)
@@ -1245,15 +1248,27 @@ impl<'a> ForwardCtx<'a> {
             let topk_base = self.p(lay.gdp_k);
             let split_buf = self.p(lay.dense_h);
             let run_stream_idx = |off: usize, qn: usize| -> EResult<()> {
+                let q_idx_ptr = self.p(lay.dsa_qidx) + (off * 512 * 2) as u64;
+                let w_h_ptr = self.p(lay.dsa_idx_wp) + (off * 4 * 2) as u64;
+                let out_ptr = topk_base + (off * 2048 * 4) as u64;
+                // 2-Level 32:1 Coarse-to-Fine Block Indexer for >196K Fast prefill:
+                // cuts O(N^2) indexer by ~9x at 1M while keeping 32 sink + 128 local +
+                // 1,376 peak-normalized coarse blocks (= 49,152 exact keys/tile).
+                const COARSE_MAX_SEL: usize = 1536;
+                if cp.idx_coarse != 0
+                    && lay.indexer_bytes >= qn * total_keys.div_ceil(32) * 4 + 4 * 1024 * 1024
+                {
+                    return self.gpu.indexer_qmma_coarse_fine_topk(
+                        q_idx_ptr, w_h_ptr, cp.idx, cp.idx_coarse, total_keys, pos0 + off, qn,
+                        COARSE_MAX_SEL, split_buf, lay.indexer_bytes, self.p(lay.x_aux), out_ptr,
+                    );
+                }
                 let cnt_bytes = (qn * STREAM_SPLITS * 4 + 255) & !255;
                 let cap = ((lay.indexer_bytes - cnt_bytes) / (qn * STREAM_SPLITS * 8)) & !63;
                 let split_cnt = split_buf + (qn * STREAM_SPLITS * cap * 8) as u64;
-                let q_idx_ptr = self.p(lay.dsa_qidx) + (off * 512 * 2) as u64;
-                let w_h_ptr = self.p(lay.dsa_idx_wp) + (off * 4 * 2) as u64;
                 self.gpu.indexer_qmma_stream_topk(
                     q_idx_ptr, w_h_ptr, cp.idx, total_keys, pos0 + off, qn,
-                    STREAM_SPLITS, cap, split_buf, split_cnt, self.p(lay.x_aux),
-                    topk_base + (off * 2048 * 4) as u64,
+                    STREAM_SPLITS, cap, split_buf, split_cnt, self.p(lay.x_aux), out_ptr,
                 )
             };
 

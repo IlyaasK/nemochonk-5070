@@ -2595,3 +2595,135 @@ fn dynamic_topk_routing_renormalizes_protects_top_and_piggybacks() {
     assert_eq!(dropped_u, 3);
     assert_eq!(keep_u.iter().filter(|&&k| k).count(), 7);
 }
+
+#[test]
+fn coarse_fine_indexer_exact_below_cutoff_and_finds_planted_needle_at_1m() -> EResult<()> {
+    use std::time::Instant;
+
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let qn = 256usize;
+    let n_keys = 1_048_576usize;
+    let pos0 = n_keys - qn;
+    let max_sel = 1536usize;
+
+    // 1. Exact identity check when total_blks <= max_sel (e.g. n_keys = 32_768 = 1024 blocks <= 1536).
+    {
+        let nk = 32_768usize;
+        let p0 = nk - qn;
+        let q_idx = fixture_bf16(qn * 512)?;
+        let w_h = fixture_bf16(qn * 4)?;
+        let mut init_k = vec![0u8; nk * 132];
+        let mut s = 9876543u32;
+        for row in 0..nk {
+            for b in 0..128 {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                init_k[row * 132 + b] = ((s >> 24) as u8) & 0x3f;
+            }
+            init_k[row * 132 + 128..row * 132 + 132].copy_from_slice(&0.01f32.to_le_bytes());
+        }
+        let k_cache = upload(&init_k)?;
+        let k_coarse = cuda::DeviceBuf::alloc(nk.div_ceil(32) * 132)?;
+        gpu.dsa_indexer_coarse_pool32(k_cache.ptr(), k_coarse.ptr(), 0, nk, nk)?;
+        let ws = cuda::DeviceBuf::alloc(74_448_896)?;
+        let aux = cuda::DeviceBuf::alloc(qn * 512 * 4)?;
+        let out_exact = cuda::DeviceBuf::alloc(qn * 2048 * 4)?;
+        let out_cf = cuda::DeviceBuf::alloc(qn * 2048 * 4)?;
+        let cap = 6016usize;
+        let split_cnt = ws.ptr() + (qn * 6 * cap * 8) as u64;
+        gpu.indexer_qmma_stream_topk(
+            q_idx.ptr(), w_h.ptr(), k_cache.ptr(), nk, p0, qn, 6, cap,
+            ws.ptr(), split_cnt, aux.ptr(), out_exact.ptr(),
+        )?;
+        gpu.indexer_qmma_coarse_fine_topk(
+            q_idx.ptr(), w_h.ptr(), k_cache.ptr(), k_coarse.ptr(), nk, p0, qn,
+            max_sel, ws.ptr(), ws.len(), aux.ptr(), out_cf.ptr(),
+        )?;
+        let a = download(&gpu, &out_exact)?;
+        let b = download(&gpu, &out_cf)?;
+        assert_eq!(a, b, "coarse-fine must be bitwise identical to stream_topk when total_blks <= max_sel");
+    }
+
+    // 2. Full 1M (1,048,576 keys) planted-needle + speed check vs exact stream_topk!
+    let q_idx_h: Vec<u16> = (0..qn * 512)
+        .map(|i| nemochonk_model::codebooks::f32_to_bf16_bits(if i % 128 < 64 { 0.5 } else { -0.5 }))
+        .collect();
+    let w_h_h: Vec<u16> = vec![nemochonk_model::codebooks::f32_to_bf16_bits(1.0); qn * 4];
+    let q_idx = upload(&q_idx_h)?;
+    let w_h = upload(&w_h_h)?;
+    let k_cache = cuda::DeviceBuf::alloc(n_keys * 132)?;
+    let k_coarse = cuda::DeviceBuf::alloc(n_keys.div_ceil(32) * 132)?;
+    let mut tile = vec![0u8; 4096 * 132];
+    let mut s = 1234567u32;
+    for row in 0..4096 {
+        for b in 0..128 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            tile[row * 132 + b] = (((s >> 24) as u8) & 0x1f) | (((s >> 16) as u8) & 0x80);
+        }
+        tile[row * 132 + 128..row * 132 + 132].copy_from_slice(&0.005f32.to_le_bytes());
+    }
+    for c in 0..256 {
+        gpu.h2d(k_cache.ptr() + (c * 4096 * 132) as u64, &tile, &gpu.compute)?;
+    }
+    // Plant a strong needle cluster (16 tokens) deep in the middle at pos 524_288 (block 16384)!
+    let needle_pos = 524_288usize;
+    let mut needle = vec![0u8; 16 * 132];
+    for row in 0..16 {
+        for b in 0..128 {
+            // FP8 E4M3 0x38 = +1.0, 0xb8 = -1.0 -> strongly aligned with q_idx!
+            needle[row * 132 + b] = if b < 64 { 0x38 } else { 0xb8 };
+        }
+        needle[row * 132 + 128..row * 132 + 132].copy_from_slice(&0.2f32.to_le_bytes());
+    }
+    gpu.h2d(k_cache.ptr() + (needle_pos * 132) as u64, &needle, &gpu.compute)?;
+    gpu.dsa_indexer_coarse_pool32(k_cache.ptr(), k_coarse.ptr(), 0, n_keys, n_keys)?;
+
+    let ws = cuda::DeviceBuf::alloc(74_448_896)?;
+    let aux = cuda::DeviceBuf::alloc(qn * 512 * 4)?;
+    let out_cf = cuda::DeviceBuf::alloc(qn * 2048 * 4)?;
+    gpu.indexer_qmma_coarse_fine_topk(
+        q_idx.ptr(), w_h.ptr(), k_cache.ptr(), k_coarse.ptr(), n_keys, pos0, qn,
+        max_sel, ws.ptr(), ws.len(), aux.ptr(), out_cf.ptr(),
+    )?;
+    let got: Vec<i32> = download(&gpu, &out_cf)?
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // Every query must retrieve all 16 planted needle tokens inside top-2048!
+    for q in [0usize, 15, 127, 255] {
+        let row = &got[q * 2048..(q + 1) * 2048];
+        let hits = (needle_pos..needle_pos + 16)
+            .filter(|&p| row.contains(&(p as i32)))
+            .count();
+        assert_eq!(hits, 16, "query {q} missed planted 1M needle tokens (hits={hits}/16)");
+    }
+
+    // Timing comparison at 1M!
+    let iters = 8;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        gpu.indexer_qmma_coarse_fine_topk(
+            q_idx.ptr(), w_h.ptr(), k_cache.ptr(), k_coarse.ptr(), n_keys, pos0, qn,
+            max_sel, ws.ptr(), ws.len(), aux.ptr(), out_cf.ptr(),
+        )?;
+    }
+    gpu.compute.synchronize()?;
+    let cf_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    let t1 = Instant::now();
+    let cap = 6016usize;
+    let split_cnt = ws.ptr() + (qn * 6 * cap * 8) as u64;
+    for _ in 0..iters {
+        gpu.indexer_qmma_stream_topk(
+            q_idx.ptr(), w_h.ptr(), k_cache.ptr(), n_keys, pos0, qn, 6, cap,
+            ws.ptr(), split_cnt, aux.ptr(), out_cf.ptr(),
+        )?;
+    }
+    gpu.compute.synchronize()?;
+    let ex_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    println!(
+        "[1M-IDX] coarse_fine={cf_ms:.3} ms vs exact_stream={ex_ms:.3} ms ({:.2}x speedup!)",
+        ex_ms / cf_ms
+    );
+    assert!(cf_ms < ex_ms * 0.35, "expected >= 3x speedup at 1M (got cf={cf_ms:.3} vs ex={ex_ms:.3})");
+    Ok(())
+}

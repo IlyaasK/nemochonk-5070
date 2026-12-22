@@ -52,7 +52,8 @@ fn active_memory_plan_and_short_chunk_scores() -> EResult<()> {
     for ctx in [131072, 262144, 524288, 1048576] {
         let plan = KvPlan::new(ctx, true, true);
         assert_eq!(plan.host, ctx * 9 * 320);
-        assert!(plan.device - ctx * 9 * 132 < 35 << 20);
+        let coarse_expect = if ctx > COARSE_THRESHOLD { 8 * align256(ctx.div_ceil(COARSE_BLOCK) * 132) } else { 0 };
+        assert!(plan.device - ctx * 9 * 132 - coarse_expect < 35 << 20);
         // Saved 100 KiB vs A33 (472_646_656) by removing dead lookahead/cpu-lane scratch.
         assert_eq!(ScratchLayout::new(512, ctx, 64).total, 472_544_256);
         for m in [8, 16, 32, 128, 256, 512] {
@@ -98,7 +99,7 @@ fn active_deep_append_scores_union_and_attention() -> EResult<()> {
         // Reference encoder at position zero versus the last legal row of
         // the very last mapped layer. All four planes have different starts.
         let reference = DeviceBuf::alloc(2048 * KV_PAYLOAD)?;
-        let dev = CachePtrs::planes(reference.ptr(), 2048, 0);
+        let dev = CachePtrs::planes(reference.ptr(), 2048, 0, 0);
         for (p, start) in [(dev, 0), (cp, tail)] {
             gpu.dsa_kv_append(x.ptr(), y.ptr(), p.k_q, p.k_s, p.v_q, p.v_s, start, 2048)?;
         }

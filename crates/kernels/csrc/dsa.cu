@@ -276,6 +276,52 @@ extern "C" __global__ void dsa_indexer_k_append_128_fp8_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// 2-Level 32:1 Coarse-to-Fine Block Indexer (Step 5, ctx > 131,072, Fast prefill)
+// Maintains one 132-byte FP8 mean key per 32 tokens (4.125 B/tok = 33 MiB @ 1M).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void dsa_indexer_coarse_pool32_kernel(
+    const uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ k_coarse,
+    int blk0, int n_blocks, int n_keys) {
+    int bi = blockIdx.x;
+    if (bi >= n_blocks) return;
+    int b = blk0 + bi;
+    int t_lo = b * 32;
+    int t_hi = min(n_keys, t_lo + 32);
+    int cnt = t_hi - t_lo;
+    if (cnt <= 0) return;
+    int lane = threadIdx.x & 31;
+    float acc[4] = {};
+    for (int t = t_lo; t < t_hi; ++t) {
+        const uint8_t* row = k_cache + (size_t)t * 132;
+        uint32_t packed = reinterpret_cast<const uint32_t*>(row)[lane];
+        float sc = *reinterpret_cast<const float*>(row + 128);
+        uint32_t lo_bf, hi_bf;
+        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(lo_bf) : "h"((uint16_t)(packed & 0xffffu)));
+        asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(hi_bf) : "h"((uint16_t)(packed >> 16)));
+        acc[0] = fmaf(__uint_as_float(lo_bf << 16), sc, acc[0]);
+        acc[1] = fmaf(__uint_as_float(lo_bf & 0xffff0000u), sc, acc[1]);
+        acc[2] = fmaf(__uint_as_float(hi_bf << 16), sc, acc[2]);
+        acc[3] = fmaf(__uint_as_float(hi_bf & 0xffff0000u), sc, acc[3]);
+    }
+    float inv_cnt = 1.0f / float(cnt);
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        acc[j] *= inv_cnt;
+        amax = fmaxf(amax, fabsf(acc[j]));
+    }
+    amax = warp_max_all(amax);
+    float sc_out = fmaxf(amax * 0.002232143f, 1e-12f);
+    float inv_sc = 1.0f / sc_out;
+    uint8_t* dst = k_coarse + (size_t)b * 132;
+    uint16_t p0 = fp8_pair(acc[0] * inv_sc, acc[1] * inv_sc);
+    uint16_t p1 = fp8_pair(acc[2] * inv_sc, acc[3] * inv_sc);
+    reinterpret_cast<uint32_t*>(dst)[lane] = p0 | ((uint32_t)p1 << 16);
+    if (lane == 0) *reinterpret_cast<float*>(dst + 128) = sc_out;
+}
+
+// ---------------------------------------------------------------------------
 // Each cache row is 33 aligned words. A warp reads the 32 data words
 // coalesced, converting E4M3 pairs exactly before reusing them across heads.
 // ---------------------------------------------------------------------------
@@ -1274,6 +1320,390 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsa_indexer_qmma_stream_top
         }
     }
 
+    if (tid < q_rows) {
+        split_cnt[(size_t)(q_base + tid) * n_splits + split] = cnt[tid];
+    }
+}
+
+// Stage 1 (Coarse): 4 warps (64 queries/CTA) share one 32-block FP8 tile in SMEM
+// (4x less coarse DRAM traffic, 144 TF FP8 QMMA).
+extern "C" __global__ __launch_bounds__(128, 4) void dsa_indexer_coarse_score_q64_kernel(
+    const uint32_t* __restrict__ q_idx, const float* __restrict__ w_h,
+    const uint8_t* __restrict__ k_coarse, int n_blocks, int queries,
+    float* __restrict__ scores) {
+    __shared__ uint32_t keys[32][36];
+    __shared__ float scales[32];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int base = blockIdx.x * 32;
+    if (base >= n_blocks) return;
+    if (warp == 0) {
+        scales[lane] = base + lane < n_blocks
+            ? *reinterpret_cast<const float*>(k_coarse + (size_t)(base + lane) * 132 + 128)
+            : 0.f;
+    }
+    for (int i = warp; i < 32; i += 4) {
+        keys[i][lane] = base + i < n_blocks
+            ? reinterpret_cast<const uint32_t*>(k_coarse + (size_t)(base + i) * 132)[lane]
+            : 0u;
+    }
+    __syncthreads();
+
+    int t = blockIdx.y * 64 + warp * 16;
+    if (t >= queries) return;
+    int r = lane >> 2, p = lane & 3;
+    uint2 b[4][4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* src = &keys[8 * j + r][8 * k + p];
+            b[k][j] = make_uint2(src[0], src[4]);
+        }
+    }
+    int lo = min(t + r, queries - 1), hi = min(t + r + 8, queries - 1);
+    float4 result[4] = {};
+    #pragma unroll 1
+    for (int h = 0; h < 4; ++h) {
+        float4 dot[4] = {};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t* ql = q_idx + (size_t)lo * 128 + h * 32 + k * 8 + p;
+            const uint32_t* qh = q_idx + (size_t)hi * 128 + h * 32 + k * 8 + p;
+            uint4 a = make_uint4(ql[0], qh[0], ql[4], qh[4]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) index_qmma32(dot[j], a, b[k][j]);
+        }
+        float u = w_h[(size_t)lo * 4 + h], v = w_h[(size_t)hi * 4 + h];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            result[j].x += u * fmaxf(dot[j].x, 0.f);
+            result[j].y += u * fmaxf(dot[j].y, 0.f);
+            result[j].z += v * fmaxf(dot[j].z, 0.f);
+            result[j].w += v * fmaxf(dot[j].w, 0.f);
+        }
+    }
+    constexpr float inv_sqrt_512 = 0.044194173824159216f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float vals[4] = {result[j].x, result[j].y, result[j].z, result[j].w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int col = base + j * 8 + p * 2 + (i & 1);
+            int row = t + r + (i >> 1) * 8;
+            if (row < queries && col < n_blocks) {
+                scores[(size_t)row * n_blocks + col] = vals[i] * inv_sqrt_512 * scales[col - base];
+            }
+        }
+    }
+}
+
+// Stage 2 (Coarse tile selection): one 512-thread CTA per 16-query tile.
+// Peak-normalizes each query so all 16 queries have equal voting power (preventing
+// high-scale queries from drowning out a needle query), takes tile-max per block,
+// and selects disjoint [32 sink] + [top (max_sel-160) mid] + [128 local] blocks.
+extern "C" __global__ __launch_bounds__(512, 2) void dsa_indexer_coarse_select_tile_kernel(
+    const float* __restrict__ coarse_scores, int n_blocks, int pos0, int n_keys,
+    int queries, int max_sel, float* __restrict__ tile_scores_all,
+    int* __restrict__ sel_blocks, int* __restrict__ sel_counts) {
+    int tile = blockIdx.x;
+    int q_base = tile * 16;
+    if (q_base >= queries) return;
+    int q_rows = min(16, queries - q_base);
+    int max_end = min(n_keys, pos0 + q_base + q_rows);
+    int total_blks = max_end > 0 ? ((max_end - 1) / 32 + 1) : 0;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int* dst_blks = sel_blocks + (size_t)tile * max_sel;
+
+    if (total_blks <= max_sel) {
+        for (int b = tid; b < total_blks; b += 512) dst_blks[b] = b;
+        if (tid == 0) sel_counts[tile] = total_blks;
+        return;
+    }
+
+    constexpr int SINK_BLKS = 32;
+    constexpr int LOCAL_BLKS = 128;
+    int mid_lo = SINK_BLKS;
+    int mid_hi = total_blks - LOCAL_BLKS;
+    int n_mid = mid_hi - mid_lo;
+    int k_mid = max_sel - SINK_BLKS - LOCAL_BLKS;
+
+    __shared__ float q_mean[16], q_inv[16];
+    __shared__ int hist[2048];
+    __shared__ int totals[16];
+    __shared__ uint32_t s_chosen;
+    __shared__ int s_residual;
+    __shared__ int s_gt_cnt, s_eq_cnt;
+
+    // Pass 1: 16 warps = 1 warp per query in this tile -> mean & max across mid blocks.
+    if (warp < q_rows) {
+        const float* row = coarse_scores + (size_t)(q_base + warp) * n_blocks;
+        float sum = 0.0f, mx = -FLT_MAX;
+        for (int b = mid_lo + lane; b < mid_hi; b += 32) {
+            float v = row[b];
+            sum += v;
+            mx = fmaxf(mx, v);
+        }
+        sum = warp_sum_all(sum);
+        mx = warp_max_all(mx);
+        if (lane == 0) {
+            float mu = sum / float(n_mid);
+            q_mean[warp] = mu;
+            q_inv[warp] = 1.0f / fmaxf(mx - mu, 1e-4f);
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: peak-normalized tile-max across the 16 queries.
+    float* ts = tile_scores_all + (size_t)tile * n_blocks;
+    for (int i = tid; i < n_mid; i += 512) {
+        int b = mid_lo + i;
+        float best = -FLT_MAX;
+        #pragma unroll 4
+        for (int q = 0; q < q_rows; ++q) {
+            float s = (coarse_scores[(size_t)(q_base + q) * n_blocks + b] - q_mean[q]) * q_inv[q];
+            best = fmaxf(best, s);
+        }
+        ts[i] = best;
+    }
+    __syncthreads();
+
+    // Pass 3: exact 3-pass radix select for top k_mid blocks over ts[0..n_mid].
+    uint32_t prefix = 0u, mask = 0u;
+    int rank = k_mid;
+    for (int shift = 21; ; shift = max(0, shift - 11)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) hist[tid + i * 512] = 0;
+        __syncthreads();
+        for (int j = tid; j < n_mid; j += 512) {
+            uint32_t key = float_to_ordered_u32(ts[j]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 2047], 1);
+        }
+        __syncthreads();
+        int count = 0;
+        int digits[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            digits[i] = hist[2047 - (tid * 4 + i)];
+            count += digits[i];
+        }
+        int end = inclusive_scan<32>(count);
+        if (lane == 31) totals[warp] = end;
+        __syncthreads();
+        int starts = inclusive_scan<16>(totals[lane & 15]);
+        int before = __shfl_sync(0xffffffffu, starts, (warp - 1) & 31);
+        if (warp) end += before;
+        if (end >= rank && end - count < rank) {
+            int r = rank - (end - count);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (r > 0 && r <= digits[i]) {
+                    s_chosen = prefix | ((2047u - (tid * 4 + i)) << shift);
+                    s_residual = r;
+                }
+                r -= digits[i];
+            }
+        }
+        __syncthreads();
+        prefix = s_chosen;
+        rank = s_residual;
+        if (shift == 0) break;
+        mask |= 2047u << shift;
+    }
+    uint32_t cut_ord = prefix;
+    int eq_need = rank;
+    int n_gt = k_mid - eq_need;
+
+    if (tid < SINK_BLKS) dst_blks[tid] = tid;
+    if (tid < LOCAL_BLKS) dst_blks[SINK_BLKS + k_mid + tid] = mid_hi + tid;
+    if (tid == 0) { s_gt_cnt = 0; s_eq_cnt = 0; }
+    __syncthreads();
+
+    for (int base = 0; base < n_mid; base += 512) {
+        int j = base + tid;
+        uint32_t o = j < n_mid ? float_to_ordered_u32(ts[j]) : 0u;
+        bool is_gt = (j < n_mid) && (o > cut_ord);
+        bool is_eq = (j < n_mid) && (o == cut_ord);
+        unsigned b_gt = __ballot_sync(0xffffffffu, is_gt);
+        if (b_gt) {
+            int dst_base = 0;
+            if (lane == 0) dst_base = atomicAdd(&s_gt_cnt, __popc(b_gt));
+            dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+            if (is_gt) dst_blks[SINK_BLKS + dst_base + __popc(b_gt & ((1u << lane) - 1u))] = mid_lo + j;
+        }
+        unsigned b_eq = __ballot_sync(0xffffffffu, is_eq);
+        if (b_eq) {
+            int dst_base = 0;
+            if (lane == 0) dst_base = atomicAdd(&s_eq_cnt, __popc(b_eq));
+            dst_base = __shfl_sync(0xffffffffu, dst_base, 0);
+            if (is_eq) {
+                int slot = dst_base + __popc(b_eq & ((1u << lane) - 1u));
+                if (slot < eq_need) dst_blks[SINK_BLKS + n_gt + slot] = mid_lo + j;
+            }
+        }
+    }
+    if (tid == 0) sel_counts[tile] = max_sel;
+}
+
+// Stage 3 (Fine exact FP8 QMMA over selected 32-key blocks -> exact top-2048).
+extern "C" __global__ __launch_bounds__(256, 2) void dsa_indexer_fine_blocks_topk_kernel(
+    const uint32_t* __restrict__ q_idx, const float* __restrict__ w_h,
+    const uint8_t* __restrict__ k_cache, const int* __restrict__ sel_blocks,
+    const int* __restrict__ sel_counts, int max_sel, int n_keys, int pos0, int queries,
+    int n_splits, int cap, int2* __restrict__ split_buf, int* __restrict__ split_cnt) {
+    constexpr int QPerCta = 16;
+    constexpr int KTiles = 8;
+    const int prune_at = cap - 512;
+    const int max_keep = min(FAST_KEEP_MAX, prune_at - 1);
+
+    __shared__ union {
+        uint32_t keys[KTiles][32][36];
+        uint32_t scratch[FAST_KEEP_MAX * 2];
+    } u;
+    __shared__ float scales[KTiles][32];
+    __shared__ uint32_t thresh[QPerCta];
+    __shared__ int cnt[QPerCta];
+
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int tile = blockIdx.x;
+    int q_base = tile * QPerCta;
+    if (q_base >= queries) return;
+    int q_rows = min(QPerCta, queries - q_base);
+    int split = blockIdx.y;
+
+    int max_end = min(n_keys, pos0 + q_base + q_rows);
+    int n_sel = sel_counts[tile];
+    int slice_blks = ((n_sel + n_splits - 1) / n_splits + 15) & ~15;
+    int blk_lo = split * slice_blks;
+    int blk_hi = min(n_sel, blk_lo + slice_blks);
+    const int* tile_blks = sel_blocks + (size_t)tile * max_sel;
+
+    if (tid < QPerCta) {
+        thresh[tid] = 0u;
+        cnt[tid] = 0;
+    }
+    __syncthreads();
+
+    int r = lane >> 2, p = lane & 3;
+    int lr = r, hr = r + 8;
+    int lo_row = q_base + lr, hi_row = q_base + hr;
+    int lo_lim = pos0 + lo_row, hi_lim = pos0 + hi_row;
+    bool lo_valid = lr < q_rows, hi_valid = hr < q_rows;
+    int lo_clamped = min(lo_row, queries - 1), hi_clamped = min(hi_row, queries - 1);
+
+    int2* buf_lo = lo_valid ? split_buf + ((size_t)lo_row * n_splits + split) * cap : nullptr;
+    int2* buf_hi = hi_valid ? split_buf + ((size_t)hi_row * n_splits + split) * cap : nullptr;
+    constexpr float inv_sqrt_512 = 0.044194173824159216f;
+
+    for (int blk = blk_lo; blk < blk_hi; blk += 16) {
+        #pragma unroll 1
+        for (int step = 0; step < 2; ++step) {
+            int bi = blk + step * KTiles + warp;
+            int k_blk = bi < blk_hi ? tile_blks[bi] : -1;
+            int k_base = k_blk >= 0 ? k_blk * 32 : max_end;
+            int k_rem = k_blk >= 0 ? max(0, min(32, max_end - k_base)) : 0;
+
+            scales[warp][lane] = lane < k_rem
+                ? *reinterpret_cast<const float*>(k_cache + (size_t)(k_base + lane) * 132 + 128)
+                : 0.f;
+            #pragma unroll 4
+            for (int i = 0; i < 32; ++i) {
+                u.keys[warp][i][lane] = i < k_rem
+                    ? reinterpret_cast<const uint32_t*>(k_cache + (size_t)(k_base + i) * 132)[lane]
+                    : 0u;
+            }
+            __syncthreads();
+
+            if (k_rem > 0) {
+                uint2 b[4][4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t* src = &u.keys[warp][8 * j + r][8 * k + p];
+                        b[k][j] = make_uint2(src[0], src[4]);
+                    }
+                }
+                float4 result[4] = {};
+                #pragma unroll 1
+                for (int h = 0; h < 4; ++h) {
+                    float4 dot[4] = {};
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t* ql = q_idx + (size_t)lo_clamped * 128 + h * 32 + k * 8 + p;
+                        const uint32_t* qh = q_idx + (size_t)hi_clamped * 128 + h * 32 + k * 8 + p;
+                        uint4 a = make_uint4(ql[0], qh[0], ql[4], qh[4]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) index_qmma32(dot[j], a, b[k][j]);
+                    }
+                    float uw = w_h[(size_t)lo_clamped * 4 + h];
+                    float vw = w_h[(size_t)hi_clamped * 4 + h];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        result[j].x += uw * fmaxf(dot[j].x, 0.f);
+                        result[j].y += uw * fmaxf(dot[j].y, 0.f);
+                        result[j].z += vw * fmaxf(dot[j].z, 0.f);
+                        result[j].w += vw * fmaxf(dot[j].w, 0.f);
+                    }
+                }
+                uint32_t t_lo = thresh[lr], t_hi = thresh[hr];
+                unsigned hit_mask = 0u;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int c0 = k_base + j * 8 + p * 2;
+                    int c1 = c0 + 1;
+                    float s0 = scales[warp][j * 8 + p * 2];
+                    float s1 = scales[warp][j * 8 + p * 2 + 1];
+                    result[j].x = c0 < lo_lim ? (result[j].x * inv_sqrt_512) * s0 : (c0 == lo_lim ? FLT_MAX : -FLT_MAX);
+                    result[j].y = c1 < lo_lim ? (result[j].y * inv_sqrt_512) * s1 : (c1 == lo_lim ? FLT_MAX : -FLT_MAX);
+                    result[j].z = c0 < hi_lim ? (result[j].z * inv_sqrt_512) * s0 : (c0 == hi_lim ? FLT_MAX : -FLT_MAX);
+                    result[j].w = c1 < hi_lim ? (result[j].w * inv_sqrt_512) * s1 : (c1 == hi_lim ? FLT_MAX : -FLT_MAX);
+                    if (lo_valid && c0 < max_end && c0 <= lo_lim && float_to_ordered_u32(result[j].x) >= t_lo) hit_mask |= 1u << (2 * j);
+                    if (lo_valid && c1 < max_end && c1 <= lo_lim && float_to_ordered_u32(result[j].y) >= t_lo) hit_mask |= 1u << (2 * j + 1);
+                    if (hi_valid && c0 < max_end && c0 <= hi_lim && float_to_ordered_u32(result[j].z) >= t_hi) hit_mask |= 1u << (8 + 2 * j);
+                    if (hi_valid && c1 < max_end && c1 <= hi_lim && float_to_ordered_u32(result[j].w) >= t_hi) hit_mask |= 1u << (8 + 2 * j + 1);
+                }
+                if (__any_sync(0xffffffffu, hit_mask != 0u)) {
+                    unsigned lo_hits = hit_mask & 255u;
+                    if (lo_hits) {
+                        int dst = atomicAdd(&cnt[lr], __popc(lo_hits));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            int c0 = k_base + j * 8 + p * 2;
+                            if (lo_hits & (1u << (2 * j)))     buf_lo[dst++] = make_int2(c0,     (int)float_to_ordered_u32(result[j].x));
+                            if (lo_hits & (1u << (2 * j + 1))) buf_lo[dst++] = make_int2(c0 + 1, (int)float_to_ordered_u32(result[j].y));
+                        }
+                    }
+                    unsigned hi_hits = hit_mask >> 8;
+                    if (hi_hits) {
+                        int dst = atomicAdd(&cnt[hr], __popc(hi_hits));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            int c0 = k_base + j * 8 + p * 2;
+                            if (hi_hits & (1u << (2 * j)))     buf_hi[dst++] = make_int2(c0,     (int)float_to_ordered_u32(result[j].z));
+                            if (hi_hits & (1u << (2 * j + 1))) buf_hi[dst++] = make_int2(c0 + 1, (int)float_to_ordered_u32(result[j].w));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        bool need = (tid < q_rows) && ((thresh[tid] == 0u && cnt[tid] >= 2560) || cnt[tid] >= prune_at);
+        if (__syncthreads_or(need)) {
+            for (int qr = 0; qr < q_rows; ++qr) {
+                int c = cnt[qr];
+                if ((thresh[qr] == 0u && c >= 2560) || c >= prune_at) {
+                    int2* bptr = split_buf + ((size_t)(q_base + qr) * n_splits + split) * cap;
+                    uint32_t new_t = 0u;
+                    int new_c = stream_prune_fast_256(bptr, c, max_keep, u.scratch, new_t);
+                    if (tid == 0) {
+                        cnt[qr] = new_c;
+                        thresh[qr] = new_t;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
     if (tid < q_rows) {
         split_cnt[(size_t)(q_base + tid) * n_splits + split] = cnt[tid];
     }

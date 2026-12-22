@@ -336,6 +336,10 @@ kernels! {
         dsa_stage_selected_persistent_kernel,
         dsa_cache_prepare_kernel,
         dsa_indexer_k_append_128_fp8_kernel,
+        dsa_indexer_coarse_pool32_kernel,
+        dsa_indexer_coarse_score_q64_kernel,
+        dsa_indexer_coarse_select_tile_kernel,
+        dsa_indexer_fine_blocks_topk_kernel,
         dsa_indexer_scores_fp8_kernel,
         dsa_indexer_scores_fp8_exact_kernel,
         dsa_indexer_scores_fp8_tree_kernel,
@@ -1813,6 +1817,149 @@ impl Gpu {
             self.k.dsa_indexer_qmma_kernel, (ceil_div(stride, 32), 1, 1), (256, 1, 1),
             &self.compute, Args::new().p(tmp).p(sw).p(cache).i(keys as i32).i(base as i32)
                 .i(rows as i32).i(stride as i32).p(scores),
+        )
+    }
+
+    pub fn dsa_indexer_coarse_pool32(
+        &self,
+        k_cache: u64,
+        k_coarse: u64,
+        pos0: usize,
+        rows: usize,
+        total_keys: usize,
+    ) -> EResult<()> {
+        if rows == 0 || k_coarse == 0 {
+            return Ok(());
+        }
+        let blk0 = pos0 / 32;
+        let blk1 = (pos0 + rows - 1) / 32;
+        let n_blocks = blk1 - blk0 + 1;
+        let mut a = Args::new();
+        a.p(k_cache)
+            .p(k_coarse)
+            .i(blk0 as i32)
+            .i(n_blocks as i32)
+            .i(total_keys as i32);
+        self.go(
+            self.k.dsa_indexer_coarse_pool32_kernel,
+            (n_blocks as u32, 1, 1),
+            (32, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    /// 2-Level Coarse-to-Fine 32:1 FP8 QMMA Indexer (ctx > 131,072, Fast prefill).
+    /// Reuses caller's `workspace` (`>= 36 MiB`, zero extra VRAM) for coarse scores,
+    /// per-tile selected block lists (`max_sel <= 1536`), and 3-split fine buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_qmma_coarse_fine_topk(
+        &self,
+        q: u64,
+        w: u64,
+        k_cache: u64,
+        k_coarse: u64,
+        keys: usize,
+        base: usize,
+        rows: usize,
+        max_sel: usize,
+        workspace: u64,
+        workspace_bytes: usize,
+        tmp: u64,
+        out_indices: u64,
+    ) -> EResult<()> {
+        let n_blocks = keys.div_ceil(32);
+        let n_tiles = rows.div_ceil(16);
+        let sw = tmp + (512 * rows) as u64;
+        self.go(
+            self.k.dsa_pack_queries_fp8_kernel,
+            ((rows * 4) as u32, 1, 1),
+            (32, 1, 1),
+            &self.compute,
+            Args::new().p(q).p(w).p(tmp).p(sw),
+        )?;
+
+        // Reserve the last 128 KiB of workspace for sel_blocks & sel_counts so
+        // Stage 3/4 split_buf can safely alias the front of workspace.
+        const TAIL_RESERVE: usize = 128 * 1024;
+        let sel_blocks = workspace + (workspace_bytes - TAIL_RESERVE) as u64;
+        let sel_counts = sel_blocks + ((n_tiles * max_sel * 4 + 255) & !255) as u64;
+        let coarse_bytes = (rows * n_blocks * 4 + 255) & !255;
+        let tile_scores = workspace + coarse_bytes as u64;
+        debug_assert!(coarse_bytes + n_tiles * n_blocks * 4 + TAIL_RESERVE <= workspace_bytes);
+
+        // Stage 1: Coarse 32:1 FP8 QMMA (QPerCta=64).
+        self.go(
+            self.k.dsa_indexer_coarse_score_q64_kernel,
+            (ceil_div(n_blocks, 32), ceil_div(rows, 64), 1),
+            (128, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(tmp)
+                .p(sw)
+                .p(k_coarse)
+                .i(n_blocks as i32)
+                .i(rows as i32)
+                .p(workspace),
+        )?;
+
+        // Stage 2: Per-tile peak-normalized max + top-max_sel disjoint blocks.
+        self.go(
+            self.k.dsa_indexer_coarse_select_tile_kernel,
+            (n_tiles as u32, 1, 1),
+            (512, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(workspace)
+                .i(n_blocks as i32)
+                .i(base as i32)
+                .i(keys as i32)
+                .i(rows as i32)
+                .i(max_sel as i32)
+                .p(tile_scores)
+                .p(sel_blocks)
+                .p(sel_counts),
+        )?;
+
+        // Stage 3 & 4: Exact fine FP8 QMMA over selected blocks + 6-split merge (96 CTAs = 2/SM).
+        const FINE_SPLITS: usize = 6;
+        let avail = workspace_bytes - TAIL_RESERVE;
+        let cnt_bytes = (rows * FINE_SPLITS * 4 + 255) & !255;
+        let cap = (((avail - cnt_bytes) / (rows * FINE_SPLITS * 8)) & !63).min(4096);
+        let split_cnt = workspace + (rows * FINE_SPLITS * cap * 8) as u64;
+        self.go(
+            self.k.dsa_indexer_fine_blocks_topk_kernel,
+            (n_tiles as u32, FINE_SPLITS as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(tmp)
+                .p(sw)
+                .p(k_cache)
+                .p(sel_blocks)
+                .p(sel_counts)
+                .i(max_sel as i32)
+                .i(keys as i32)
+                .i(base as i32)
+                .i(rows as i32)
+                .i(FINE_SPLITS as i32)
+                .i(cap as i32)
+                .p(workspace)
+                .p(split_cnt),
+        )?;
+        self.go(
+            self.k.dsa_topk_merge_splits_kernel,
+            (rows as u32, 1, 1),
+            (512, 1, 1),
+            &self.compute,
+            Args::new()
+                .p(workspace)
+                .p(split_cnt)
+                .i(FINE_SPLITS as i32)
+                .i(cap as i32)
+                .i(base as i32)
+                .i(rows as i32)
+                .p(out_indices),
         )
     }
 

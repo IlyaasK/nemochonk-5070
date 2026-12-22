@@ -579,7 +579,17 @@ impl PrefixCache {
                 best,
                 self.window.as_mut().unwrap().kv_stage(),
             )?;
+            states.rebuild_coarse_indexers(gpu, best)?;
             self.live = entry.history;
+        } else if best > 0 && best < self.live.tokens.len() {
+            // Re-pool the potentially truncated boundary 32-token block cleanly.
+            let boundary = (best - 1) & !31;
+            for l in 0..crate::state::DSA_MAIN_LAYERS {
+                let cp = states.kv_ptr(l);
+                if cp.idx_coarse != 0 {
+                    gpu.dsa_indexer_coarse_pool32(cp.idx, cp.idx_coarse, boundary, best - boundary, best)?;
+                }
+            }
         }
         self.live.truncate(best);
         self.live.key = key;

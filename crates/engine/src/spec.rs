@@ -254,12 +254,22 @@ impl Engine {
         }
         let nodes_packed = SpecTree::nodes_packed(path);
         for layer in 0..state::DSA_MAIN_LAYERS {
+            let cp = self.states.kv_ptr(layer);
             self.gpu.dsa_kv_compact_tree(
-                self.states.kv_ptr(layer),
+                cp,
                 base_pos,
                 path.len(),
                 nodes_packed,
             )?;
+            if cp.idx_coarse != 0 {
+                self.gpu.dsa_indexer_coarse_pool32(
+                    cp.idx,
+                    cp.idx_coarse,
+                    base_pos,
+                    path.len(),
+                    base_pos + path.len(),
+                )?;
+            }
         }
         if let Some(stage) = &self.states.stage {
             stage.invalidate(&self.gpu)?;
