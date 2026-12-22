@@ -38,6 +38,7 @@ USAGE:
                      [--mtp] [--prefetch-ahead] [--prefetch-cap 3]
                      [--cuda-graphs] [--chunk-size 256] [--profile]
                      [--ram-only] [--kv-ram-active] [--imma-prefill | --no-imma-prefill]
+                     [--dynamic-topk] [--nvme-tail-threshold 0.25]
                      [--prefill-group-chunks 8] [--pld|--no-pld]
                      [--max-tokens 128] [--prompt TEXT] [--prompt-file PATH]
                      [--temp 0] [--top-p 1.0] [--seed N]
@@ -109,6 +110,8 @@ struct Common {
     prefix_cache_dir: Option<PathBuf>,
     prefix_cache_disk_gb: f64,
     ram_only: bool,
+    dynamic_topk: bool,
+    nvme_tail_threshold: f32,
     prompt_file: Option<PathBuf>,
     prefill_group_chunks: usize,
     pld: bool,
@@ -147,6 +150,8 @@ impl Default for Common {
             prefix_cache_dir: None,
             prefix_cache_disk_gb: 16.0,
             ram_only: false,
+            dynamic_topk: false,
+            nvme_tail_threshold: 0.25,
             prompt_file: None,
             prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
             pld: true,
@@ -210,6 +215,17 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
                 }
             }
             "--ram-only" => c.ram_only = true,
+            "--dynamic-topk" => c.dynamic_topk = true,
+            "--no-dynamic-topk" => c.dynamic_topk = false,
+            "--nvme-tail-threshold" => {
+                c.nvme_tail_threshold = take(a)?.parse()?;
+                if !c.nvme_tail_threshold.is_finite()
+                    || c.nvme_tail_threshold <= 0.0
+                    || c.nvme_tail_threshold > 1.0
+                {
+                    return Err("--nvme-tail-threshold must be in (0.0, 1.0]".into());
+                }
+            }
             "--prefill-group-chunks" => {
                 c.prefill_group_chunks = take(a)?.parse::<usize>()?;
             }
@@ -250,6 +266,8 @@ fn engine_config(c: &Common) -> EngineConfig {
         prefix_cache_dir: c.prefix_cache_dir.clone(),
         prefix_cache_disk_gb: c.prefix_cache_disk_gb,
         ram_only: c.ram_only,
+        dynamic_topk: c.dynamic_topk,
+        nvme_tail_threshold: c.nvme_tail_threshold,
         profile_path: c.profile_path.clone(),
         prefill_group_chunks: c.prefill_group_chunks.clamp(1, nemochonk_engine::scratch::PREFILL_GROUP_MAX),
         pld: c.pld,
@@ -311,6 +329,12 @@ fn print_engine_banner(engine: &Engine, init_secs: f64) {
         stats.cpu_lane, stats.ram_only, stats.prefetch_depth, stats.prefetch_cap, stats.ram_gb_auto,
         stats.cuda_graphs, stats.graph_count, stats.prefill_group_chunks, stats.profile_path, stats.profile_nonzero
     );
+    if cfg.dynamic_topk {
+        println!(
+            "dynamic_topk: enabled (nvme_tail_threshold={:.3})",
+            cfg.nvme_tail_threshold
+        );
+    }
     if cfg.kv_ram_active {
         println!(
             "KV: RAM active {:.2} MiB host + {:.2} MiB VRAM indexer/stage",
@@ -351,6 +375,20 @@ fn print_run_stats(stats: &EngineStats) {
         c.nvme_bytes as f64 / 1e9,
         c.nvme_resubmits
     );
+    if c.dynamic_dropped > 0 {
+        let mean_drop_mass = if c.dynamic_pruned_tokens > 0 {
+            100.0 * c.dynamic_dropped_mass_sum / c.dynamic_pruned_tokens as f64
+        } else {
+            0.0
+        };
+        println!(
+            "dynamic_topk: dropped={} ({:.1}% of requests) pruned_tokens={} mean_dropped_mass={:.2}%",
+            c.dynamic_dropped,
+            pct(c.dynamic_dropped, c.requests),
+            c.dynamic_pruned_tokens,
+            mean_drop_mass,
+        );
+    }
     if p.enabled {
         println!("expert_io_bytes: NVMe={} DMA={}", c.nvme_bytes, c.dma_bytes);
     }
@@ -1265,6 +1303,25 @@ mod tests {
         let flags = ["--imma-prefill", "--no-imma-prefill", "--imma-prefill"].map(String::from);
         assert!(!engine_config(&parse_common(&flags[..2]).unwrap()).imma_prefill);
         assert!(engine_config(&parse_common(&flags).unwrap()).imma_prefill);
+    }
+
+    #[test]
+    fn dynamic_topk_cli_flags_and_validation() {
+        let def = engine_config(&parse_common(&[]).unwrap());
+        assert!(!def.dynamic_topk);
+        assert!((def.nvme_tail_threshold - 0.25).abs() < 1e-6);
+        let on = engine_config(
+            &parse_common(&["--dynamic-topk".into(), "--nvme-tail-threshold".into(), "0.18".into()]).unwrap(),
+        );
+        assert!(on.dynamic_topk);
+        assert!((on.nvme_tail_threshold - 0.18).abs() < 1e-6);
+        let off = engine_config(
+            &parse_common(&["--dynamic-topk".into(), "--no-dynamic-topk".into()]).unwrap(),
+        );
+        assert!(!off.dynamic_topk);
+        for bad in ["0", "-0.1", "1.01", "NaN", "inf"] {
+            assert!(parse_common(&["--nvme-tail-threshold".into(), bad.into()]).is_err());
+        }
     }
 
     #[test]

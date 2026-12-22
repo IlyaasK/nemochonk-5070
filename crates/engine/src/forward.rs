@@ -78,6 +78,156 @@ fn hybrid_cpu_min_cov() -> usize {
     *COV
 }
 
+fn dynamic_k_min() -> usize {
+    static V: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("NEMOCHONK_DYNAMIC_KMIN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(1, TOPK))
+            .unwrap_or(4)
+    });
+    *V
+}
+
+fn dynamic_min_rank() -> usize {
+    static V: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("NEMOCHONK_DYNAMIC_MIN_RANK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.min(TOPK))
+            .unwrap_or(1)
+    });
+    *V
+}
+
+fn dynamic_max_drop_mass() -> f32 {
+    static V: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("NEMOCHONK_DYNAMIC_MAX_DROP_MASS")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+            .unwrap_or(0.65)
+    });
+    *V
+}
+
+/// Opt-in calibrated cache-aware dynamic Top-K routing for decode (`--dynamic-topk`).
+///
+/// 1. For each token, considers `NvmeOnly` experts at rank `>= min_rank` in ascending
+///    weight order, dropping a slot when `kept > k_min`, its normalized probability share
+///    `w / orig_sum < threshold`, and cumulative dropped mass stays `<= max_drop_mass`.
+/// 2. Free-piggyback pass: if another token in the same decode batch still requires an
+///    `NvmeOnly` expert, restore it for all tokens in the batch (zero extra NVMe I/O!).
+/// 3. Exact mass-preserving renormalization: rescales kept weights of each pruned token
+///    so `sum(eff_weights[m]) == sum(weights_h[m])`.
+pub(crate) fn apply_dynamic_topk_routing<F>(
+    rows: usize,
+    ids_h: &[i32],
+    weights_h: &[f32],
+    threshold: f32,
+    k_min: usize,
+    min_rank: usize,
+    max_drop_mass: f32,
+    is_resident: F,
+) -> (Routes<bool>, Routes<f32>, u64, f64, u64)
+where
+    F: Fn(usize) -> bool,
+{
+    let n = rows * TOPK;
+    let mut keep: Routes<bool> = smallvec::smallvec![true; n];
+    let mut eff_weights: Routes<f32> = weights_h.iter().copied().collect();
+    if threshold <= 0.0 || k_min >= TOPK || min_rank >= TOPK || max_drop_mass <= 0.0 {
+        return (keep, eff_weights, 0, 0.0, 0);
+    }
+
+    // Pass 1: candidate drop of low-weight NVMe-miss tail slots per token.
+    let mut resident_flags = [false; DECODE_ROWS * TOPK];
+    for (idx, &e_i) in ids_h.iter().enumerate() {
+        resident_flags[idx] = is_resident(e_i as usize);
+    }
+    for m in 0..rows {
+        let base = m * TOPK;
+        let orig_sum: f32 = weights_h[base..base + TOPK].iter().sum();
+        if orig_sum <= 0.0 {
+            continue;
+        }
+        let mut cands = SmallVec::<[(usize, f32); TOPK]>::new();
+        for r in min_rank..TOPK {
+            let idx = base + r;
+            if !resident_flags[idx] {
+                cands.push((idx, weights_h[idx]));
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mut kept = TOPK;
+        let mut dropped_mass = 0.0f32;
+        for (idx, w) in cands {
+            if kept <= k_min {
+                break;
+            }
+            let share = w / orig_sum;
+            if share < threshold && dropped_mass + share <= max_drop_mass {
+                keep[idx] = false;
+                kept -= 1;
+                dropped_mass += share;
+            }
+        }
+    }
+
+    // Pass 2: free piggyback — un-drop any NVMe expert already fetched by another token.
+    let mut fetched_nvme = [0u64; 8];
+    for idx in 0..n {
+        if keep[idx] && !resident_flags[idx] {
+            let e = ids_h[idx] as usize;
+            fetched_nvme[e >> 6] |= 1u64 << (e & 63);
+        }
+    }
+    for idx in 0..n {
+        if !keep[idx] {
+            let e = ids_h[idx] as usize;
+            if (fetched_nvme[e >> 6] >> (e & 63)) & 1 != 0 {
+                keep[idx] = true;
+            }
+        }
+    }
+
+    // Pass 3: exact mass-preserving renormalization per token.
+    let mut dropped_count = 0u64;
+    let mut dropped_mass_sum = 0.0f64;
+    let mut pruned_tokens = 0u64;
+    for m in 0..rows {
+        let base = m * TOPK;
+        let orig_sum: f32 = weights_h[base..base + TOPK].iter().sum();
+        let mut kept_sum = 0.0f32;
+        let mut tok_dropped = 0u64;
+        for r in 0..TOPK {
+            let idx = base + r;
+            if keep[idx] {
+                kept_sum += weights_h[idx];
+            } else {
+                tok_dropped += 1;
+                eff_weights[idx] = 0.0;
+            }
+        }
+        if tok_dropped > 0 && kept_sum > 0.0 {
+            let scale = orig_sum / kept_sum;
+            for r in 0..TOPK {
+                let idx = base + r;
+                if keep[idx] {
+                    eff_weights[idx] = weights_h[idx] * scale;
+                }
+            }
+            dropped_count += tok_dropped;
+            dropped_mass_sum += ((orig_sum - kept_sum) / orig_sum).max(0.0) as f64;
+            pruned_tokens += 1;
+        }
+    }
+    (keep, eff_weights, dropped_count, dropped_mass_sum, pruned_tokens)
+}
+
 mod streamed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +498,8 @@ pub struct ForwardCtx<'a> {
     pub prefetch_cap: usize,
     pub cpu_lane: bool,
     pub ram_only: bool,
+    pub dynamic_topk: bool,
+    pub nvme_tail_threshold: f32,
     pub expert_masks: u64,
     pub router_host_ids: &'a PinnedBuf,
     pub router_host_weights: &'a PinnedBuf,
@@ -612,7 +764,31 @@ impl<'a> ForwardCtx<'a> {
         let transient_capacity = pf_stage_slots + h_rot_extra_slots;
         let allow_total_hot = !self.ram_only;
         let mut transient_next = 0usize;
-        let mut routes = DecodeRoutes::new(weights_h);
+        let (keep_slots, eff_weights) = if self.dynamic_topk
+            && !self.ram_only
+            && self.prof.stage() == crate::profiler::Stage::Decode
+            && rows <= DECODE_ROWS
+        {
+            let hot = &self.hot;
+            let store = &self.store;
+            let (keep, ew, dropped, mass_sum, pruned_toks) = apply_dynamic_topk_routing(
+                rows,
+                ids_h,
+                weights_h,
+                self.nvme_tail_threshold,
+                dynamic_k_min(),
+                dynamic_min_rank(),
+                dynamic_max_drop_mass(),
+                |e| hot.get(moe_idx, e).is_some() || matches!(store.state(moe_idx, e), ExpertState::Ram(_)),
+            );
+            self.stats.dynamic_dropped += dropped;
+            self.stats.dynamic_dropped_mass_sum += mass_sum;
+            self.stats.dynamic_pruned_tokens += pruned_toks;
+            (Some(keep), ew)
+        } else {
+            (None, weights_h.iter().copied().collect())
+        };
+        let mut routes = DecodeRoutes::new(&eff_weights);
         let mut hot_end = 0;
         let mut ram_end = rows * TOPK;
         let mut ram_order = Routes::new();
@@ -628,6 +804,11 @@ impl<'a> ForwardCtx<'a> {
         for (idx, &e_i) in ids_h.iter().enumerate() {
             let e = e_i as usize;
             self.stats.requests += 1;
+            if keep_slots.as_ref().is_some_and(|k| !k[idx]) {
+                routes.records[idx] = 0;
+                routes.weights[idx] = 0.0;
+                continue;
+            }
             if let Some(tr) = transient_ram.iter_mut().find(|tr| tr.expert == e) {
                 self.stats.ram_hits += 1;
                 tr.slots.push(idx as u8);
@@ -746,7 +927,7 @@ impl<'a> ForwardCtx<'a> {
         let pct = hybrid_cpu_pct();
         let shadow = hybrid_cpu_shadow();
         let min_cov = hybrid_cpu_min_cov();
-        let residency_ok = if self.ram_only || min_cov == 0 {
+        let residency_ok = if self.ram_only || self.dynamic_topk || min_cov == 0 {
             true
         } else {
             let kept_total: usize = self
@@ -769,15 +950,16 @@ impl<'a> ForwardCtx<'a> {
         } else {
             true
         };
-        let allow_hybrid = cold.is_empty()
-            && residency_ok
-            && hybrid_not_backed_off
-            && self.prof.stage() == crate::profiler::Stage::Decode
-            && self.math != PrefillMath::Stable
-            && rows <= DECODE_ROWS
-            && pct > 0
-            && total_ram > shadow
-            && u > 0;
+                let allow_hybrid_math = self.math != PrefillMath::Stable || self.dynamic_topk;
+                let allow_hybrid = cold.is_empty()
+                    && residency_ok
+                    && hybrid_not_backed_off
+                    && self.prof.stage() == crate::profiler::Stage::Decode
+                    && allow_hybrid_math
+                    && rows <= DECODE_ROWS
+                    && pct > 0
+                    && total_ram > shadow
+                    && u > 0;
         let n_cpu = if allow_hybrid {
             // Give 1-token (lowest PCIe amortization) experts to CPU first,
             // keeping multi-token experts on GPU where PCIe cost amortizes.
@@ -805,7 +987,7 @@ impl<'a> ForwardCtx<'a> {
                     let idx = slot_u8 as usize;
                     routes.records[idx] = 0;
                     routes.weights[idx] = 0.0;
-                    tokens[count] = ((idx / TOPK) as u8, weights_h[idx]);
+                    tokens[count] = ((idx / TOPK) as u8, eff_weights[idx]);
                     count += 1;
                 }
                 self.stats.cpu_lane_experts += count as u64;
@@ -3232,7 +3414,7 @@ impl<'a> ForwardCtx<'a> {
                 }
                 let ids_h = read_host_i32(&self.router_host_ids, rows * TOPK)?;
                 let weights_h = read_host_f32(&self.router_host_weights, rows * TOPK)?;
-                if (stable || rows > DECODE_ROWS) && !self.cpu_lane {
+                if ((stable && !self.dynamic_topk) || rows > DECODE_ROWS) && !self.cpu_lane {
                     if let FfnWeights::Moe(moe) = &block.ffn {
                         self.prefill_moe_grouped(moe, moe_idx, &ids_h, &weights_h, rows)?;
                         prefill_done = true;

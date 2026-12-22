@@ -34,6 +34,12 @@ pub struct CacheStats {
     pub max_group_chunks: usize,
     pub nvme_bytes: u64,
     pub cpu_lane_experts: u64,
+    /// Low-weight NVMe-miss tail experts pruned by opt-in `--dynamic-topk`.
+    pub dynamic_dropped: u64,
+    /// Sum of per-token normalized probability mass dropped by `--dynamic-topk`.
+    pub dynamic_dropped_mass_sum: f64,
+    /// Number of token-layer evaluations where `--dynamic-topk` pruned >= 1 slot.
+    pub dynamic_pruned_tokens: u64,
     /// Silent NVMe re-fetches caused by a resident expert being evicted before
     /// its queued prefill wave reached DMA (should remain 0).
     pub nvme_resubmits: u64,

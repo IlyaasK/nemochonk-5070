@@ -120,6 +120,14 @@ pub struct EngineConfig {
     /// and FP8 indexer queries). Never changes the decode sampling rule.
     pub imma_prefill: bool,
     pub ram_only: bool,
+    /// Opt-in cache-aware / dynamic Top-K routing during decode: prunes
+    /// low-weight NVMe-miss tail experts and renormalizes kept weights.
+    /// Default false keeps routing 100% bit-exact.
+    pub dynamic_topk: bool,
+    /// Normalized router weight share below which an NVMe-miss tail expert
+    /// may be pruned when `dynamic_topk` is enabled (calibrated default 0.25;
+    /// rank-0 is always protected).
+    pub nvme_tail_threshold: f32,
     pub profile_path: Option<PathBuf>,
     pub prefill_group_chunks: usize,
     pub pld: bool,
@@ -152,6 +160,8 @@ impl Default for EngineConfig {
             cuda_graphs: false,
             imma_prefill: false,
             ram_only: false,
+            dynamic_topk: false,
+            nvme_tail_threshold: 0.25,
             profile_path: None,
             prefill_group_chunks: scratch::PREFILL_GROUP_MAX,
             pld: true,
@@ -1225,6 +1235,7 @@ impl Engine {
             + engine.store.ledger().ram_slots(1);
         if engine.config.cpu_lane
             || engine.config.ram_only
+            || engine.config.dynamic_topk
             || resident_total * 100 >= kept_total * 62
         {
             nemochonk_store::warm_cpu_pool();
@@ -1483,6 +1494,8 @@ impl Engine {
                 prefetch_cap: self.config.prefetch_cap,
                 cpu_lane: self.config.cpu_lane,
                 ram_only: self.config.ram_only,
+                dynamic_topk: self.config.dynamic_topk,
+                nvme_tail_threshold: self.config.nvme_tail_threshold,
                 expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
@@ -1544,6 +1557,8 @@ impl Engine {
                 prefetch_cap: self.config.prefetch_cap,
                 cpu_lane: self.config.cpu_lane,
                 ram_only: self.config.ram_only,
+                dynamic_topk: self.config.dynamic_topk,
+                nvme_tail_threshold: self.config.nvme_tail_threshold,
                 expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
@@ -1611,6 +1626,8 @@ impl Engine {
                 prefetch_cap: self.config.prefetch_cap,
                 cpu_lane: self.config.cpu_lane,
                 ram_only: self.config.ram_only,
+                dynamic_topk: self.config.dynamic_topk,
+                nvme_tail_threshold: self.config.nvme_tail_threshold,
                 expert_masks: self.expert_masks_dev.ptr() as u64,
                 router_host_ids: &self.router_host_ids,
                 router_host_weights: &self.router_host_weights,
@@ -1734,6 +1751,8 @@ impl Engine {
             prefetch_cap: self.config.prefetch_cap,
             cpu_lane: self.config.cpu_lane,
             ram_only: self.config.ram_only,
+            dynamic_topk: self.config.dynamic_topk,
+            nvme_tail_threshold: self.config.nvme_tail_threshold,
             expert_masks: self.expert_masks_dev.ptr() as u64,
             router_host_ids: &self.router_host_ids,
             router_host_weights: &self.router_host_weights,
@@ -5157,5 +5176,66 @@ mod tests {
 
         let _ = std::fs::remove_file(&profile);
         Ok(())
+    }
+
+    #[test]
+    fn dynamic_topk_routing_renormalizes_protects_top_and_piggybacks() {
+        use crate::forward::apply_dynamic_topk_routing;
+        // Two tokens in one batch (rows=2, TOPK=10).
+        // Resident set: experts 0..100 are in VRAM/RAM; experts >= 100 are NvmeOnly.
+        let mut ids = [0i32; 2 * TOPK];
+        let mut w = [0.0f32; 2 * TOPK];
+        // Token 0:
+        //   rank 0: e=101 (NVMe, share=0.25 -> protected by min_rank AND >= threshold)
+        //   rank 1: e=1   (res,  share=0.20)
+        //   rank 2: e=2   (res,  share=0.15)
+        //   rank 3: e=102 (NVMe, share=0.12 -> kept because >= 0.10)
+        //   rank 4: e=3   (res,  share=0.08)
+        //   rank 5: e=103 (NVMe, share=0.06 -> DROPPED!)
+        //   rank 6: e=4   (res,  share=0.05)
+        //   rank 7: e=104 (NVMe, share=0.04 -> DROPPED!)
+        //   rank 8: e=105 (NVMe, share=0.03 -> DROPPED, then PIGGYBACKED by token 1? No, test 102!)
+        //   rank 9: e=106 (NVMe, share=0.02 -> DROPPED!)
+        let t0_ids = [101, 1, 2, 102, 3, 103, 4, 104, 105, 106];
+        let t0_shares = [0.25, 0.20, 0.15, 0.12, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02];
+        // Token 1:
+        //   rank 0: e=105 (NVMe, share=0.30 -> KEPT -> forces e=105 to be fetched, so token 0 MUST piggyback e=105!)
+        //   rank 1..8: resident
+        //   rank 9: e=200 (NVMe, share=0.03 -> DROPPED!)
+        let t1_ids = [105, 10, 11, 12, 13, 14, 15, 16, 17, 200];
+        let t1_shares = [0.30, 0.15, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03];
+        for r in 0..TOPK {
+            ids[r] = t0_ids[r];
+            w[r] = t0_shares[r] * 3.16;
+            ids[TOPK + r] = t1_ids[r];
+            w[TOPK + r] = t1_shares[r] * 3.16;
+        }
+        let (keep, eff, dropped, mass_sum, pruned_toks) =
+            apply_dynamic_topk_routing(2, &ids, &w, 0.10, 6, 2, 0.40, |e| e < 100);
+
+        // Token 0: 101 kept (rank 0), 102 kept (>=0.10), 105 PIGGYBACKED via token 1!
+        // Dropped on token 0: 103 (r=5), 104 (r=7), 106 (r=9) => 3 dropped, 7 kept.
+        assert!(keep[0] && keep[3] && keep[8], "t0 must keep 101, 102, and piggybacked 105");
+        assert!(!keep[5] && !keep[7] && !keep[9], "t0 must drop 103, 104, 106");
+        // Token 1: 105 kept (rank 0), 200 dropped (r=9).
+        assert!(keep[TOPK] && !keep[TOPK + 9]);
+        assert_eq!(dropped, 4);
+        assert_eq!(pruned_toks, 2);
+        assert!((mass_sum - (0.06 + 0.04 + 0.02 + 0.03)).abs() < 1e-5);
+        // Exact weight-sum preservation (3.16) on BOTH tokens!
+        let s0: f32 = eff[..TOPK].iter().sum();
+        let s1: f32 = eff[TOPK..2 * TOPK].iter().sum();
+        assert!((s0 - 3.16).abs() < 1e-5, "t0 sum={s0}");
+        assert!((s1 - 3.16).abs() < 1e-5, "t1 sum={s1}");
+        assert_eq!(eff[5], 0.0);
+        assert_eq!(eff[TOPK + 9], 0.0);
+
+        // Verify k_min floor prevents dropping below k_min even if all tail slots are NVMe.
+        let all_nvme = [200, 201, 202, 203, 204, 205, 206, 207, 208, 209];
+        let uniform = [0.316f32; TOPK];
+        let (keep_u, _, dropped_u, _, _) =
+            apply_dynamic_topk_routing(1, &all_nvme, &uniform, 0.50, 7, 2, 1.0, |_| false);
+        assert_eq!(dropped_u, 3);
+        assert_eq!(keep_u.iter().filter(|&&k| k).count(), 7);
     }
 }
