@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Single-Workgroup GPU MoE Expert Grouper (ZERO CPU-GPU sync for T=2..512 prefill & DSpark verify!).
+// Packs up to `tile_cap` (8 for scalar verify, 64 for BM=64 CoopMat prefill) routes per expert into `MoeTile`.
+// At T=512 (avg 32 routes/expert), ~99.5% of active experts fit in ONE single BM=64 CoopMat tile!
+// Grid: (1, 1, 1), Block: (128, 1, 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+struct MoeTile {
+    int expert_id;  // -1 => empty sentinel
+    int count;      // 1..64
+    int _pad0;
+    int _pad1;
+    int routes[64]; // route indices in 0..routes-1
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer TileBuf { MoeTile v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t expert_ids_addr; // [routes] i32
+    uint64_t tiles_addr;      // [max_tiles] MoeTile (272 B each)
+    uint routes;              // T * 8 (<= 4096)
+    uint max_tiles;           // <= 192
+    uint tile_cap;            // 8 (scalar) or 64 (BM=64 CoopMat)
+    uint _pad;
+} p;
+
+shared int sh_ids[4096];
+shared uint sh_tile_cnt;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) sh_tile_cnt = 0u;
+    I32Buf IDS = I32Buf(p.expert_ids_addr);
+    for (uint i = tid; i < p.routes; i += 128u) {
+        sh_ids[i] = IDS.v[i];
+    }
+    barrier();
+
+    TileBuf TILES = TileBuf(p.tiles_addr);
+    int my_e = int(tid);
+    int cap = int(p.tile_cap);
+    int cnt = 0;
+    uint cur_idx = 0u;
+
+    for (uint r = 0u; r < p.routes; ++r) {
+        if (sh_ids[r] == my_e) {
+            if (cnt == 0) {
+                cur_idx = atomicAdd(sh_tile_cnt, 1u);
+                if (cur_idx < p.max_tiles) {
+                    TILES.v[cur_idx].expert_id = my_e;
+                }
+            }
+            if (cur_idx < p.max_tiles) {
+                TILES.v[cur_idx].routes[cnt] = int(r);
+            }
+            cnt++;
+            if (cnt == cap) {
+                if (cur_idx < p.max_tiles) {
+                    TILES.v[cur_idx].count = cap;
+                }
+                cnt = 0;
+            }
+        }
+    }
+    if (cnt > 0 && cur_idx < p.max_tiles) {
+        TILES.v[cur_idx].count = cnt;
+    }
+    barrier();
+
+    uint total = sh_tile_cnt;
+    for (uint idx = total + tid; idx < p.max_tiles; idx += 128u) {
+        TILES.v[idx].expert_id = -1;
+        TILES.v[idx].count = 0;
+    }
+}

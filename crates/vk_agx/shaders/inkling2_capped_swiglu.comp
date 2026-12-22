@@ -1,0 +1,41 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Split-halves Capped SwiGLU * gamma for Inkling-2 LAMQ `gu` ([gate(0..F), up(F..2*F)]):
+//   out = (gate_cap * tanh(g / gate_cap)) * sigmoid(g) * (up_cap * tanh(u / up_cap)) * gamma
+// Grid: (ceil_div(routes * F, 256), 1, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t w13_addr;    // [routes, 2*F] FP32
+    uint64_t gammas_addr; // [routes] FP32
+    uint64_t out_addr;    // [routes, F] FP32
+    uint routes;
+    uint F;
+    float gate_cap;
+    float up_cap;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.routes * p.F;
+    if (idx >= total) return;
+
+    uint r = idx / p.F;
+    uint col = idx - r * p.F;
+    F32Buf W13 = F32Buf(p.w13_addr);
+    uint base = r * (2u * p.F);
+    float g = W13.v[base + col];
+    float u = W13.v[base + p.F + col];
+    float gamma = F32Buf(p.gammas_addr).v[r];
+
+    float sig = 1.0 / (1.0 + exp(-g));
+    float gc = (p.gate_cap > 0.0) ? (p.gate_cap * tanh(g / p.gate_cap)) : g;
+    float uc = (p.up_cap > 0.0) ? (p.up_cap * tanh(u / p.up_cap)) : u;
+    F32Out(p.out_addr).v[idx] = (gc * sig) * uc * gamma;
+}

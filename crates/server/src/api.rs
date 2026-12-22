@@ -5,24 +5,17 @@ use crate::http::{
     write_anthropic_error, write_error, write_json_response, HttpRequest, SseWriter,
 };
 use crate::{
-    FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, AppState, TekkenTokenizer,
-    Timings, TokenEvent, ToolChoice,
+    AppState, FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, OutputParser,
+    SpecialAction, Timings, TokenEvent, Tokenizer, ToolChoice,
 };
 use nemochonk_tokenizer::{
-    AssistantEvent, AssistantParser, ChatMessage, Ending, ReasoningEffort, RenderRequest, Role,
-    ToolCall,
+    AssistantEvent, ChatMessage, Ending, ReasoningEffort, RenderRequest, Role, ToolCall,
 };
 use serde_json::{json, Map, Value};
 use std::io;
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-const EOS_TOKEN: u32 = 2;
-const THINK_TOKEN: u32 = 34;
-const END_THINK_TOKEN: u32 = 35;
-const TOOL_CALLS_TOKEN: u32 = 9;
-const ARGS_TOKEN: u32 = 32;
 
 #[derive(Debug)]
 struct ApiError {
@@ -599,7 +592,7 @@ struct GenerationPlan {
 
 fn build_generation_plan(
     backend: &dyn InferenceBackend,
-    tok: &TekkenTokenizer,
+    tok: &dyn Tokenizer,
     parsed: ParsedChatRequest,
 ) -> Result<GenerationPlan, ApiError> {
     let model_id = backend.model_id().to_string();
@@ -621,7 +614,7 @@ fn build_generation_plan(
         ending: Ending::Generate,
     };
     let rendered = tok
-        .render_mistral5(&render_req)
+        .render_chat(&render_req)
         .map_err(|e| ApiError::bad(format!("failed to render chat prompt: {e}")))?;
     let prompt_len = rendered.token_ids.len();
     let max_ctx = backend.max_context();
@@ -844,7 +837,7 @@ trait EventSink {
 }
 
 struct Pipeline {
-    parser: Option<AssistantParser>,
+    parser: Option<Box<dyn OutputParser>>,
     utf8: Utf8Pending,
     stop_filter: StopFilter,
     acc: Accumulated,
@@ -854,8 +847,6 @@ struct Pipeline {
     hit_length: bool,
     saw_eos: bool,
     stop_matched: bool,
-    think_open: bool,
-    in_tool_name: bool,
     client_gone: bool,
     stopped: bool,
     parser_error: Option<String>,
@@ -863,9 +854,14 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(allow_tool_calls: bool, max_tokens: usize, stops: Vec<String>) -> Self {
+    fn new(
+        parser: Box<dyn OutputParser>,
+        allow_tool_calls: bool,
+        max_tokens: usize,
+        stops: Vec<String>,
+    ) -> Self {
         Pipeline {
-            parser: Some(AssistantParser::new()),
+            parser: Some(parser),
             utf8: Utf8Pending::default(),
             stop_filter: StopFilter::new(stops),
             acc: Accumulated::default(),
@@ -875,8 +871,6 @@ impl Pipeline {
             hit_length: false,
             saw_eos: false,
             stop_matched: false,
-            think_open: false,
-            in_tool_name: false,
             client_gone: false,
             stopped: false,
             parser_error: None,
@@ -995,9 +989,30 @@ impl Pipeline {
         self.feed_parser_text(&pending, sink)
     }
 
+    fn feed_parser_marker(
+        &mut self,
+        marker: &str,
+        sink: &mut Option<&mut dyn EventSink>,
+    ) -> bool {
+        if marker.is_empty() {
+            return true;
+        }
+        let res = match self.parser.as_mut() {
+            Some(p) => p.push_marker(marker),
+            None => return false,
+        };
+        match res {
+            Ok(events) => self.emit_events(events, sink),
+            Err(e) => {
+                self.parser_error = Some(e.to_string());
+                false
+            }
+        }
+    }
+
     fn on_token(
         &mut self,
-        tokenizer: &TekkenTokenizer,
+        tokenizer: &dyn Tokenizer,
         id: u32,
         sink: &mut Option<&mut dyn EventSink>,
     ) -> bool {
@@ -1005,62 +1020,25 @@ impl Pipeline {
             return false;
         }
         self.tokens_seen += 1;
-        if id == EOS_TOKEN {
-            self.saw_eos = true;
-            if !self.flush_utf8_into(sink) {
+        match tokenizer.special_action(id) {
+            SpecialAction::Eos => {
+                self.saw_eos = true;
+                if !self.flush_utf8_into(sink) {
+                    self.stopped = true;
+                    return false;
+                }
+                if !self.stop_matched && !self.flush_stop_pending(sink) {
+                    self.stopped = true;
+                    return false;
+                }
                 self.stopped = true;
                 return false;
             }
-            if !self.stop_matched && !self.flush_stop_pending(sink) {
-                self.stopped = true;
-                return false;
-            }
-            self.stopped = true;
-            return false;
-        }
-        if id < 1000 {
-            let marker = match id {
-                THINK_TOKEN => Some("[THINK]"),
-                END_THINK_TOKEN => Some("[/THINK]"),
-                TOOL_CALLS_TOKEN => Some("[TOOL_CALLS]"),
-                ARGS_TOKEN => Some("[ARGS]"),
-                _ => None,
-            };
-            if let Some(marker) = marker {
-                // Suppress malformed/redundant marker tokens so tags never leak
-                // into content or reasoning text.
-                let should_feed = match id {
-                    THINK_TOKEN => {
-                        if self.think_open {
-                            false
-                        } else {
-                            self.think_open = true;
-                            true
-                        }
-                    }
-                    END_THINK_TOKEN => {
-                        if self.think_open {
-                            self.think_open = false;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    TOOL_CALLS_TOKEN => {
-                        self.think_open = false;
-                        self.in_tool_name = true;
-                        true
-                    }
-                    ARGS_TOKEN => {
-                        if self.in_tool_name {
-                            self.in_tool_name = false;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    _ => true,
-                };
+            SpecialAction::Marker(marker) => {
+                let should_feed = self
+                    .parser
+                    .as_ref()
+                    .is_some_and(|p| p.accepts_marker(marker));
                 if should_feed {
                     if !self.flush_utf8_into(sink) {
                         self.stopped = true;
@@ -1070,26 +1048,28 @@ impl Pipeline {
                         self.stopped = true;
                         return false;
                     }
-                    if !self.flush_stop_pending(sink) || !self.feed_parser_text(marker, sink) {
+                    if !self.flush_stop_pending(sink) || !self.feed_parser_marker(marker, sink) {
                         self.stopped = true;
                         return false;
                     }
                 }
             }
-        } else {
-            let bytes = match tokenizer.token_bytes(id) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.token_error = Some(format!("unknown token id {id}: {e}"));
+            SpecialAction::SkipControl => {}
+            SpecialAction::Text => {
+                let bytes = match tokenizer.token_bytes(id) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.token_error = Some(format!("unknown token id {id}: {e}"));
+                        self.stopped = true;
+                        return false;
+                    }
+                };
+                let mut chunk = String::new();
+                self.utf8.push_bytes(bytes, &mut chunk);
+                if !chunk.is_empty() && !self.feed_text(&chunk, sink) {
                     self.stopped = true;
                     return false;
                 }
-            };
-            let mut chunk = String::new();
-            self.utf8.push_bytes(bytes, &mut chunk);
-            if !chunk.is_empty() && !self.feed_text(&chunk, sink) {
-                self.stopped = true;
-                return false;
             }
         }
         if self.tokens_seen >= self.max_tokens {
@@ -1133,7 +1113,7 @@ struct GenOutcome {
 
 fn execute_generation(
     backend: &dyn InferenceBackend,
-    tokenizer: &TekkenTokenizer,
+    tokenizer: &dyn Tokenizer,
     gen_req: GenerateRequest,
     allow_tool_calls: bool,
     stops: Vec<String>,
@@ -1141,7 +1121,12 @@ fn execute_generation(
 ) -> GenOutcome {
     let prompt_len = gen_req.prompt_tokens.len();
     let max_tokens = gen_req.max_tokens;
-    let mut pipeline = Pipeline::new(allow_tool_calls, max_tokens, stops);
+    let mut pipeline = Pipeline::new(
+        tokenizer.new_output_parser(),
+        allow_tool_calls,
+        max_tokens,
+        stops,
+    );
     let started = Instant::now();
     let result = {
         let mut on_token = |ev: TokenEvent| -> bool {

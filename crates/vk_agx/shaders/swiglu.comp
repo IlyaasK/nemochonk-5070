@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Fused SwiGLU: out[t, i] = silu(gate[t, i]) * up[t, i]
+// Supports stacked [gate (F), up (F)] layout (stride_in = 2*F) or separate gate/up buffers.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t gate_addr; // [T, stride_in]
+    uint64_t up_addr;   // [T, stride_in] (may equal gate_addr + F*elem_size)
+    uint64_t out_addr;  // [T, F]
+    uint F;
+    uint stride_in;     // in elements (2*F if stacked, F if separate)
+    uint T;
+    uint flags;         // bit 0: io_bf16
+} p;
+
+float bf16_to_f32(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16u) | 0x0040u);
+    return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.T * p.F;
+    if (idx >= total) return;
+
+    uint t = idx / p.F;
+    uint f = idx % p.F;
+    uint in_idx = t * p.stride_in + f;
+    bool io_bf16 = (p.flags & 1u) != 0u;
+
+    float g = io_bf16 ? bf16_to_f32(U16Buf(p.gate_addr).v[in_idx]) : F32Buf(p.gate_addr).v[in_idx];
+    float u = io_bf16 ? bf16_to_f32(U16Buf(p.up_addr).v[in_idx])   : F32Buf(p.up_addr).v[in_idx];
+    float silu_g = g / (1.0 + exp(-g));
+    float res = silu_g * u;
+
+    if (io_bf16) {
+        U16Buf(p.out_addr).v[idx] = f32_to_bf16(res);
+    } else {
+        F32Buf(p.out_addr).v[idx] = res;
+    }
+}

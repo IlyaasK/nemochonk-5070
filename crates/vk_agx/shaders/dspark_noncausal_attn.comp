@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// DSpark Non-Causal Block Attention (block_size = 8, window_anchor_at_start = true, head_dim = 128).
+// All 8 block tokens attend symmetrically to [k_start, frontier + block_size).
+// Grid: (n_q, block_size, 1), Block: (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t q_addr;       // [block_size, n_q, 128] FP32
+    uint64_t k_cache_addr; // [cap, n_kv, 128] FP16
+    uint64_t v_cache_addr; // [cap, n_kv, 128] FP16
+    uint64_t out_addr;     // [block_size, n_q, 128] FP32
+    uint block_size;
+    uint frontier;
+    uint n_q;
+    uint n_kv;
+    uint window_size;      // 1024 for local [0, 2], 0 for global [1]
+    uint ring_cap;         // 1032 for local, 0 for global
+} p;
+
+const float ATTN_SCALE = 0.08838834764831845;
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint col = gl_WorkGroupID.y;
+    if (qh >= p.n_q || col >= p.block_size) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint d = lane * 4u;
+    uint kh = qh / (p.n_q / p.n_kv);
+
+    F32Buf Q = F32Buf(p.q_addr);
+    uint qbase = (col * p.n_q + qh) * 128u + d;
+    float q0 = Q.v[qbase + 0u];
+    float q1 = Q.v[qbase + 1u];
+    float q2 = Q.v[qbase + 2u];
+    float q3 = Q.v[qbase + 3u];
+
+    uint k_start = (p.window_size > 0u && p.frontier > p.window_size) ? (p.frontier - p.window_size) : 0u;
+    uint k_end = p.frontier + p.block_size;
+
+    F16Buf KC = F16Buf(p.k_cache_addr);
+    F16Buf VC = F16Buf(p.v_cache_addr);
+    float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+    float mv = -3.402823466e38;
+    float lv = 0.0;
+
+    for (uint kpos = k_start; kpos < k_end; ++kpos) {
+        uint slot = (p.ring_cap > 0u) ? (kpos % p.ring_cap) : kpos;
+        uint off = (slot * p.n_kv + kh) * 128u + d;
+        float dot = q0 * float(KC.v[off + 0u])
+                  + q1 * float(KC.v[off + 1u])
+                  + q2 * float(KC.v[off + 2u])
+                  + q3 * float(KC.v[off + 3u]);
+        float s = subgroupAdd(dot) * ATTN_SCALE;
+        float nm = max(mv, s);
+        float corr = (lv > 0.0) ? exp(mv - nm) : 0.0;
+        float w = exp(s - nm);
+        o0 = fma(w, float(VC.v[off + 0u]), o0 * corr);
+        o1 = fma(w, float(VC.v[off + 1u]), o1 * corr);
+        o2 = fma(w, float(VC.v[off + 2u]), o2 * corr);
+        o3 = fma(w, float(VC.v[off + 3u]), o3 * corr);
+        lv = lv * corr + w;
+        mv = nm;
+    }
+
+    float inv_l = (lv > 0.0) ? (1.0 / lv) : 0.0;
+    F32Out OUT = F32Out(p.out_addr);
+    OUT.v[qbase + 0u] = o0 * inv_l;
+    OUT.v[qbase + 1u] = o1 * inv_l;
+    OUT.v[qbase + 2u] = o2 * inv_l;
+    OUT.v[qbase + 3u] = o3 * inv_l;
+}

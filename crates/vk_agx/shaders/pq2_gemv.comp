@@ -1,0 +1,254 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Bare-Metal Row-Tiled-16 PQ2 GEMV (v10 — 100% Uniform Broadcast X + 100% Coalesced 256B W!):
+//
+// Weight layout:
+//   - codes:  [N/16, K/64, 16] uvec4     (16 consecutive lanes = 256 contiguous bytes = 100% DRAM coalesced!)
+//   - scales: [N/16, K/128, 16] float16_t (16 consecutive lanes = 32 contiguous bytes!)
+//
+// Why this is huge on Apple G13S:
+//   - All 16 lanes in each half-subgroup process 16 DIFFERENT rows at the EXACT SAME `v4i`!
+//   - Therefore ALL 16 lanes load the EXACT SAME `X8.v[v4i * 8 + ...]` -> 100% UNIFORM SCALAR BROADCAST
+//     (1 single L1d cache line instead of 16 cache lines = 16x LESS L1d/L2 traffic on X!!).
+//   - 8 half-subgroups (`kp = 0..7`) split K cleanly -> EXACT SAME K-reduction order (kp = 0..7)
+//     for T_BATCH = 1 and T_BATCH = 2..4 -> 100% BIT-EXACT greedy parity!
+//
+// Dispatch:
+//   - T_BATCH == 1: gx = ceil_div(N, 32), gy = T, gz = 1  (2 row-tiles = 32 rows/WG!)
+//   - T_BATCH >  1: gx = ceil_div(N, 16), gy = 1, gz = 1  (1 row-tile  = 16 rows/WG, reads W ONCE across T tokens!)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint T_BATCH = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer F16Buf   { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf           { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint N;
+    uint K;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+shared f16vec4 sh_lut[256];     // 2 KiB
+shared float   sh_red[8 * 64];  // 2 KiB (8 K-partials x up to 64 floats = 4 tokens x 16 rows or 32 rows)
+
+void init_lut(uint tid) {
+    for (uint b = tid; b < 256u; b += 128u) {
+        sh_lut[b] = f16vec4(
+            float16_t(int(b & 3u) - 1),
+            float16_t(int((b >> 2u) & 3u) - 1),
+            float16_t(int((b >> 4u) & 3u) - 1),
+            float16_t(int((b >> 6u) & 3u) - 1)
+        );
+    }
+    barrier();
+}
+
+f16vec4 dot_u32_16w(uint P, f16vec4 x0, f16vec4 x1, f16vec4 x2, f16vec4 x3, f16vec4 acc) {
+    acc = fma(sh_lut[P & 0xFFu],          x0, acc);
+    acc = fma(sh_lut[(P >> 8u) & 0xFFu],  x1, acc);
+    acc = fma(sh_lut[(P >> 16u) & 0xFFu], x2, acc);
+    acc = fma(sh_lut[P >> 24u],           x3, acc);
+    return acc;
+}
+
+f16vec4 mul_4w(f16vec4 w0, f16vec4 w1, f16vec4 w2, f16vec4 w3, uvec4 q0, uvec4 q1, f16vec4 acc) {
+    acc = fma(w0, f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y)), acc);
+    acc = fma(w1, f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w)), acc);
+    acc = fma(w2, f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y)), acc);
+    acc = fma(w3, f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w)), acc);
+    return acc;
+}
+
+void main() {
+    const uint lane   = gl_LocalInvocationID.x; // 0..31
+    const uint sg     = gl_LocalInvocationID.y; // 0..3
+    const uint tid    = sg * 32u + lane;        // 0..127
+    const uint half_s = lane >> 4u;             // 0 or 1
+    const uint lane16 = lane & 15u;             // 0..15 (row within 16-row tile!)
+    const uint kp     = sg * 2u + half_s;       // 0..7  (K-split across 8 half-subgroups!)
+
+    init_lut(tid);
+
+    const uint v4_per_row  = p.K >> 6u; // K / 64
+    const uint nb          = p.K >> 7u; // K / 128
+    const uint x_stride_v8 = p.K >> 3u;
+    const uint n_tiles     = p.N >> 4u;
+
+    Uvec4Buf W  = Uvec4Buf(p.codes_addr);
+    F16Buf   S  = F16Buf(p.scales_addr);
+    Uvec4Buf X8 = Uvec4Buf(p.x_addr);
+    F32Buf   Y  = F32Buf(p.y_addr);
+
+    if (T_BATCH == 1u) {
+        const uint tile0 = gl_WorkGroupID.x * 2u;
+        const uint tile1 = min(tile0 + 1u, n_tiles - 1u);
+        const uint t     = gl_WorkGroupID.y;
+        const uint x_row_v8 = t * x_stride_v8;
+        const uint t0_v4_base = tile0 * v4_per_row;
+        const uint t1_v4_base = tile1 * v4_per_row;
+        const uint t0_nb_base = tile0 * nb;
+        const uint t1_nb_base = tile1 * nb;
+
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+
+        [[dont_unroll]] for (uint v4i = kp; v4i < v4_per_row; v4i += 8u) {
+            uint ib = v4i >> 1u;
+            uvec4 c0 = W.v[(t0_v4_base + v4i) * 16u + lane16];
+            uvec4 c1 = W.v[(t1_v4_base + v4i) * 16u + lane16];
+            float d0 = float(S.v[(t0_nb_base + ib) * 16u + lane16]);
+            float d1 = float(S.v[(t1_nb_base + ib) * 16u + lane16]);
+
+            f16vec4 s0 = f16vec4(0.0hf);
+            f16vec4 s1 = f16vec4(0.0hf);
+            uint xb = x_row_v8 + v4i * 8u;
+
+            // 100% UNIFORM SCALAR BROADCAST across all 16 lanes!
+            {
+                uvec4 q0 = X8.v[xb + 0u]; uvec4 q1 = X8.v[xb + 1u];
+                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
+                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
+                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
+                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
+                s0 = dot_u32_16w(c0.x, x0, x1, x2, x3, s0);
+                s1 = dot_u32_16w(c1.x, x0, x1, x2, x3, s1);
+            }
+            {
+                uvec4 q0 = X8.v[xb + 2u]; uvec4 q1 = X8.v[xb + 3u];
+                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
+                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
+                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
+                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
+                s0 = dot_u32_16w(c0.y, x0, x1, x2, x3, s0);
+                s1 = dot_u32_16w(c1.y, x0, x1, x2, x3, s1);
+            }
+            {
+                uvec4 q0 = X8.v[xb + 4u]; uvec4 q1 = X8.v[xb + 5u];
+                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
+                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
+                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
+                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
+                s0 = dot_u32_16w(c0.z, x0, x1, x2, x3, s0);
+                s1 = dot_u32_16w(c1.z, x0, x1, x2, x3, s1);
+            }
+            {
+                uvec4 q0 = X8.v[xb + 6u]; uvec4 q1 = X8.v[xb + 7u];
+                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
+                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
+                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
+                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
+                s0 = dot_u32_16w(c0.w, x0, x1, x2, x3, s0);
+                s1 = dot_u32_16w(c1.w, x0, x1, x2, x3, s1);
+            }
+
+            acc0 = fma(float((s0.x + s0.y) + (s0.z + s0.w)), d0, acc0);
+            acc1 = fma(float((s1.x + s1.y) + (s1.z + s1.w)), d1, acc1);
+        }
+
+        sh_red[kp * 32u + lane16]        = acc0;
+        sh_red[kp * 32u + 16u + lane16]  = acc1;
+        barrier();
+
+        if (tid < 32u) {
+            float sum = 0.0;
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) sum += sh_red[k * 32u + tid];
+            uint row = tile0 * 16u + tid;
+            if (row < p.N) Y.v[t * p.N + row] = sum;
+        }
+    } else {
+        // Multi-token single-weight-pass GEMV (T_BATCH in 2..4):
+        // Reads W ONCE (256B coalesced), decodes sh_lut ONCE per u32, uniform-broadcasts X[0..T-1]!
+        const uint tile = gl_WorkGroupID.x;
+        const uint t_v4_base = tile * v4_per_row;
+        const uint t_nb_base = tile * nb;
+
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+        [[dont_unroll]] for (uint v4i = kp; v4i < v4_per_row; v4i += 8u) {
+            uvec4 c = W.v[(t_v4_base + v4i) * 16u + lane16];
+            float d = float(S.v[(t_nb_base + (v4i >> 1u)) * 16u + lane16]);
+
+            f16vec4 s0 = f16vec4(0.0hf);
+            f16vec4 s1 = f16vec4(0.0hf);
+            f16vec4 s2 = f16vec4(0.0hf);
+            f16vec4 s3 = f16vec4(0.0hf);
+            uint xb = v4i * 8u;
+
+            if (T_BATCH == 2u) {
+                #define DO_WORD2(WORD, OFF) { \
+                    f16vec4 w0 = sh_lut[(WORD) & 0xFFu]; \
+                    f16vec4 w1 = sh_lut[((WORD) >> 8u) & 0xFFu]; \
+                    f16vec4 w2 = sh_lut[((WORD) >> 16u) & 0xFFu]; \
+                    f16vec4 w3 = sh_lut[(WORD) >> 24u]; \
+                    s0 = mul_4w(w0, w1, w2, w3, X8.v[xb + (OFF)], X8.v[xb + (OFF) + 1u], s0); \
+                    s1 = mul_4w(w0, w1, w2, w3, X8.v[x_stride_v8 + xb + (OFF)], X8.v[x_stride_v8 + xb + (OFF) + 1u], s1); \
+                }
+                DO_WORD2(c.x, 0u);
+                DO_WORD2(c.y, 2u);
+                DO_WORD2(c.z, 4u);
+                DO_WORD2(c.w, 6u);
+                #undef DO_WORD2
+            } else {
+                [[dont_unroll]] for (uint half2 = 0u; half2 < 2u; ++half2) {
+                    uint wa = (half2 == 0u) ? c.x : c.z;
+                    uint wb = (half2 == 0u) ? c.y : c.w;
+                    uint xh = xb + half2 * 4u;
+
+                    {
+                        f16vec4 w0 = sh_lut[wa & 0xFFu];
+                        f16vec4 w1 = sh_lut[(wa >> 8u) & 0xFFu];
+                        f16vec4 w2 = sh_lut[(wa >> 16u) & 0xFFu];
+                        f16vec4 w3 = sh_lut[wa >> 24u];
+                        s0 = mul_4w(w0, w1, w2, w3, X8.v[xh], X8.v[xh + 1u], s0);
+                        s1 = mul_4w(w0, w1, w2, w3, X8.v[x_stride_v8 + xh], X8.v[x_stride_v8 + xh + 1u], s1);
+                        if (T_BATCH >= 3u) s2 = mul_4w(w0, w1, w2, w3, X8.v[2u * x_stride_v8 + xh], X8.v[2u * x_stride_v8 + xh + 1u], s2);
+                        if (T_BATCH >= 4u) s3 = mul_4w(w0, w1, w2, w3, X8.v[3u * x_stride_v8 + xh], X8.v[3u * x_stride_v8 + xh + 1u], s3);
+                    }
+                    {
+                        f16vec4 w0 = sh_lut[wb & 0xFFu];
+                        f16vec4 w1 = sh_lut[(wb >> 8u) & 0xFFu];
+                        f16vec4 w2 = sh_lut[(wb >> 16u) & 0xFFu];
+                        f16vec4 w3 = sh_lut[wb >> 24u];
+                        s0 = mul_4w(w0, w1, w2, w3, X8.v[xh + 2u], X8.v[xh + 3u], s0);
+                        s1 = mul_4w(w0, w1, w2, w3, X8.v[x_stride_v8 + xh + 2u], X8.v[x_stride_v8 + xh + 3u], s1);
+                        if (T_BATCH >= 3u) s2 = mul_4w(w0, w1, w2, w3, X8.v[2u * x_stride_v8 + xh + 2u], X8.v[2u * x_stride_v8 + xh + 3u], s2);
+                        if (T_BATCH >= 4u) s3 = mul_4w(w0, w1, w2, w3, X8.v[3u * x_stride_v8 + xh + 2u], X8.v[3u * x_stride_v8 + xh + 3u], s3);
+                    }
+                }
+            }
+
+            acc0 = fma(float((s0.x + s0.y) + (s0.z + s0.w)), d, acc0);
+            if (T_BATCH >= 2u) acc1 = fma(float((s1.x + s1.y) + (s1.z + s1.w)), d, acc1);
+            if (T_BATCH >= 3u) acc2 = fma(float((s2.x + s2.y) + (s2.z + s2.w)), d, acc2);
+            if (T_BATCH >= 4u) acc3 = fma(float((s3.x + s3.y) + (s3.z + s3.w)), d, acc3);
+        }
+
+        sh_red[kp * 64u + 0u  + lane16] = acc0;
+        if (T_BATCH >= 2u) sh_red[kp * 64u + 16u + lane16] = acc1;
+        if (T_BATCH >= 3u) sh_red[kp * 64u + 32u + lane16] = acc2;
+        if (T_BATCH >= 4u) sh_red[kp * 64u + 48u + lane16] = acc3;
+        barrier();
+
+        if (tid < T_BATCH * 16u) {
+            uint b   = tid >> 4u;
+            uint l16 = tid & 15u;
+            float sum = 0.0;
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) sum += sh_red[k * 64u + b * 16u + l16];
+            uint row = tile * 16u + l16;
+            if (row < p.N) Y.v[b * p.N + row] = sum;
+        }
+    }
+}

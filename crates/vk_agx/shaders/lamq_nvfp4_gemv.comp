@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// LookAtMyQuant `fid = 7` NVFP4 Passthrough GEMV (reads UNROTATED input X, E4M3FN NaN -> 0.0).
+// Grid: (ceil_div(M, 4), T, 1), Block: (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf { uint8_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;      // [T, N] FP32 UNROTATED
+    uint64_t codes_addr;  // [M, N/2] u8 E2M1 nibbles (low nibble first)
+    uint64_t scales_addr; // [M, N/16] u8 E4M3FN
+    uint64_t y_addr;      // [T, M] FP32
+    uint T;
+    uint M;
+    uint N;
+    float outer_scale;
+} p;
+
+const float E2M1_LUT[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
+float e4m3fn_lamq_to_f32(uint s) {
+    if ((s & 0x7Fu) == 0x7Fu) return 0.0;
+    float sign = ((s & 0x80u) != 0u) ? -1.0 : 1.0;
+    uint e = (s >> 3u) & 0xFu;
+    uint m = s & 0x7u;
+    if (e == 0u) return sign * float(m) * (1.0 / 512.0);
+    return sign * ldexp(1.0 + float(m) * 0.125, int(e) - 7);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg = gl_LocalInvocationID.y;
+    uint m = gl_WorkGroupID.x * 4u + sg;
+    uint t = gl_WorkGroupID.y;
+    if (m >= p.M || t >= p.T) return;
+
+    F32Buf X = F32Buf(p.x_addr);
+    U8Buf CODES = U8Buf(p.codes_addr);
+    U8Buf SCALES = U8Buf(p.scales_addr);
+    F32Out Y = F32Out(p.y_addr);
+
+    uint n_groups = p.N >> 4u;
+    uint x_base = t * p.N;
+    uint c_base = m * (p.N >> 1u);
+    uint s_base = m * n_groups;
+
+    float acc = 0.0;
+    for (uint grp = lane; grp < n_groups; grp += 32u) {
+        float sc = e4m3fn_lamq_to_f32(uint(SCALES.v[s_base + grp]));
+        uint cb = c_base + grp * 8u;
+        uint xb = x_base + grp * 16u;
+        float sub = 0.0;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint b = uint(CODES.v[cb + j]);
+            sub = fma(X.v[xb + 2u * j], E2M1_LUT[b & 0xFu], sub);
+            sub = fma(X.v[xb + 2u * j + 1u], E2M1_LUT[b >> 4u], sub);
+        }
+        acc = fma(sub, sc, acc);
+    }
+
+    acc = subgroupAdd(acc) * p.outer_scale;
+    if (lane == 0u) {
+        Y.v[t * p.M + m] = acc;
+    }
+}

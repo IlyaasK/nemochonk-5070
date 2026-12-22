@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Per-head Gated RMSNorm for Qwen3.8 / Ternary-Bonsai GDN:
+//   out[t, vh, d] = RMSNorm(o[t, vh], ssm_norm [128], eps=1e-6) * SiLU(z[t, vh, d])
+// 1 SIMD-group (32 lanes x 4 elems = 128) per (t, vh).
+// Dispatch: gx = Hv (48), gy = T, gz = 1.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t o_addr;    // [T, Hv, 128] FP32
+    uint64_t z_addr;    // [T, Hv, 128] FP32
+    uint64_t norm_addr; // [128] FP32
+    uint64_t out_addr;  // [T, Hv, 128] FP32 (may alias o_addr)
+    uint Hv;
+    float eps;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+void main() {
+    uint vh = gl_WorkGroupID.x;
+    uint t  = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x; // 0..31
+
+    Vec4Buf O = Vec4Buf(p.o_addr);
+    Vec4Buf Z = Vec4Buf(p.z_addr);
+    Vec4Buf W = Vec4Buf(p.norm_addr);
+    Vec4Buf Out = Vec4Buf(p.out_addr);
+
+    uint idx = (t * p.Hv + vh) * 32u + lane;
+    vec4 ov = O.v[idx];
+    vec4 zv = Z.v[idx];
+    vec4 wv = W.v[lane];
+
+    float ss = subgroupAdd(dot(ov, ov));
+    float inv_rms = inversesqrt(ss * (1.0 / 128.0) + p.eps);
+    vec4 silu_z = zv / (vec4(1.0) + exp(-zv));
+    Out.v[idx] = (ov * inv_rms * wv) * silu_z;
+}

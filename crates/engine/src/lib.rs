@@ -5,10 +5,12 @@ pub mod forward;
 mod generate;
 pub mod hot_profile;
 pub mod ops;
-pub mod pld;
 mod prefix_cache;
+pub use nemochonk_runtime::{
+    pld, profiler, DecodeGraphs, GenFinish, GenOptions, GeneratedToken, GenerationSummary,
+    InferenceAffinity, ModelRunner,
+};
 pub use prefix_cache::PrefixTier;
-pub mod profiler;
 pub mod scratch;
 mod spec;
 pub mod staging;
@@ -36,7 +38,7 @@ use nemochonk_model::pack::{
 };
 use nemochonk_model::safetensors::Checkpoint;
 use nemochonk_store::{ExpertState, ExpertStore, StoreConfig};
-use nemochonk_tokenizer::{ReasoningEffort, Tekken};
+use nemochonk_tokenizer::Tekken;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -44,71 +46,6 @@ pub use nemochonk_tokenizer as tokenizer;
 pub use nemochonk_tokenizer::{
     ChatMessage as TokenizerChatMessage, ReasoningEffort as TokenizerReasoningEffort,
 };
-
-// Affinity is per calling thread. Restore the caller's mask after inference
-// (in particular, do not constrain threads subsequently spawned by a server).
-pub(crate) struct InferenceAffinity(libc::cpu_set_t);
-
-impl InferenceAffinity {
-    pub(crate) fn enter() -> Option<Self> {
-        static FAST: std::sync::LazyLock<Vec<usize>> = std::sync::LazyLock::new(|| {
-            let mut freqs = Vec::new();
-            if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Some(id) = name
-                        .to_str()
-                        .and_then(|s| s.strip_prefix("cpu"))
-                        .and_then(|s| s.parse::<usize>().ok())
-                    else {
-                        continue;
-                    };
-                    let path = entry.path().join("cpufreq/cpuinfo_max_freq");
-                    if let Some(khz) = std::fs::read_to_string(path)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                    {
-                        freqs.push((id, khz));
-                    }
-                }
-            }
-            let peak = freqs.iter().map(|&(_, f)| f).max().unwrap_or(0);
-            freqs
-                .into_iter()
-                .filter(|&(_, f)| f * 100 >= peak * 95)
-                .map(|(id, _)| id)
-                .collect()
-        });
-        if FAST.is_empty() {
-            return None;
-        }
-        unsafe {
-            let mut old: libc::cpu_set_t = std::mem::zeroed();
-            let mut mask: libc::cpu_set_t = std::mem::zeroed();
-            let size = std::mem::size_of_val(&old);
-            if libc::sched_getaffinity(0, size, &mut old) != 0 {
-                return None;
-            }
-            for &id in FAST.iter() {
-                if id < libc::CPU_SETSIZE as usize && libc::CPU_ISSET(id, &old) {
-                    libc::CPU_SET(id, &mut mask);
-                }
-            }
-            if libc::CPU_COUNT(&mask) == 0 || libc::sched_setaffinity(0, size, &mask) != 0 {
-                return None;
-            }
-            Some(Self(old))
-        }
-    }
-}
-
-impl Drop for InferenceAffinity {
-    fn drop(&mut self) {
-        unsafe {
-            libc::sched_setaffinity(0, std::mem::size_of_val(&self.0), &self.0);
-        }
-    }
-}
 
 pub(crate) const GIB: u64 = 1 << 30;
 pub(crate) const MIB: u64 = 1 << 20;
@@ -179,45 +116,6 @@ impl Default for EngineConfig {
             prefix_cache_disk_gb: 16.0,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GenFinish {
-    Stop,
-    Length,
-    Cancelled,
-}
-
-#[derive(Debug, Clone)]
-pub struct GenOptions {
-    pub max_tokens: usize,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub seed: u64,
-    pub use_mtp: Option<bool>,
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Token offsets immediately following reusable chat-template sections.
-    pub prefix_breakpoints: Vec<usize>,
-}
-
-impl Default for GenOptions {
-    fn default() -> Self {
-        GenOptions {
-            max_tokens: 128,
-            temperature: 0.0,
-            top_p: 1.0,
-            seed: 0,
-            use_mtp: None,
-            reasoning_effort: Some(ReasoningEffort::High),
-            prefix_breakpoints: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct GeneratedToken {
-    pub id: u32,
-    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +240,56 @@ pub struct Engine {
 // The engine is moved into a Mutex in the HTTP wrapper; CUDA context binding is
 // restored on every API entry via Gpu::make_current().
 unsafe impl Send for Engine {}
+
+impl ModelRunner for Engine {
+    fn model_id(&self) -> &str {
+        Engine::model_id(self)
+    }
+
+    fn max_context(&self) -> usize {
+        Engine::max_context(self)
+    }
+
+    fn tokenizer(&self) -> Arc<dyn nemochonk_tokenizer::Tokenizer> {
+        self.tokenizer.clone()
+    }
+
+    fn generate_stream_summary(
+        &mut self,
+        prompt_ids: &[u32],
+        opts: &GenOptions,
+        on_token: &mut dyn FnMut(&GeneratedToken) -> bool,
+    ) -> EResult<GenerationSummary> {
+        let g = self.generate_stream(prompt_ids, opts, on_token)?;
+        Ok(GenerationSummary {
+            tokens: g.tokens,
+            text: g.text,
+            prompt_tokens: g.prompt_tokens,
+            cached_tokens: g.cached_tokens,
+            decode_tokens: g.decode_tokens,
+            prefill_secs: g.prefill_secs,
+            decode_secs: g.decode_secs,
+            used_spec: g.used_mtp,
+            finish: g.finish,
+        })
+    }
+
+    fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> EResult<usize> {
+        Engine::prefill_tokens(self, prompt_ids)
+    }
+
+    fn prefill_logits(&mut self, prompt_ids: &[u32]) -> EResult<Vec<f32>> {
+        Engine::prefill_logits(self, prompt_ids)
+    }
+
+    fn save_profile(&mut self) -> EResult<()> {
+        Engine::save_profile(self)
+    }
+
+    fn suppress_profile_save(&mut self) {
+        Engine::suppress_profile_save(self)
+    }
+}
 
 /// Kept experts per slab class from the `.nchk` header (REAP subset aware).
 fn kept_class_counts(store: &ExpertStore) -> [usize; 2] {

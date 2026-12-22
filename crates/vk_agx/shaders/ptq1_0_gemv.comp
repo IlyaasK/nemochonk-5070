@@ -1,0 +1,191 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Bare-Metal PTQ1_0 Ternary GEMV v4:
+//   - 100% 128-bit coalesced `uvec4` (`load i32, xyzw`) weight loads! Zero scalar global loads!
+//   - NR0 = 2 rows per 32-lane SIMD-group (8 rows per 128-thread WG):
+//     * 2 rows x 8 blocks x 28 B = 448 B = 28 x uvec4 -> loaded in ONE single `load i32, xyzw`!
+//     * Half the live registers -> <= 72 GPRs -> 1024 threads FULL OCCUPANCY!
+//   - Exact FP16 base-3 trit extraction (v *= 3hf; d = floor(v); v -= d;) at 2.35x FP16 rate!
+//
+// Dispatch: gx = ceil_div(N, 8), gy = T, gz = 1.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf  { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Vec2Buf  { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf           { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint N;
+    uint K;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+// 4 subgroups x 2 rows x 56 uints (8 blocks x 7 uints) = 1792 bytes total!
+shared uint sh_w[4][2][56];
+
+float eval_row_f16(
+    uint p4, uint p2, uint w6, uint qh_shift,
+    f16vec4 x0, f16vec4 x1, f16vec4 x2, f16vec4 x3, f16vec4 x4,
+    f16vec2 z0, f16vec2 z1, f16vec2 z2, f16vec2 z3, f16vec2 z4,
+    f16vec4 hv, float16_t sum_x
+) {
+    f16vec4 v4 = f16vec4(
+        float16_t(p4 & 0xFFu),
+        float16_t((p4 >> 8u) & 0xFFu),
+        float16_t((p4 >> 16u) & 0xFFu),
+        float16_t(p4 >> 24u)
+    ) * float16_t(0.00390625);
+
+    f16vec4 d;
+    v4 *= float16_t(3.0); d = floor(v4); v4 -= d;
+    f16vec4 s4 = d * x0;
+    v4 *= float16_t(3.0); d = floor(v4); v4 -= d;
+    s4 = fma(d, x1, s4);
+    v4 *= float16_t(3.0); d = floor(v4); v4 -= d;
+    s4 = fma(d, x2, s4);
+    v4 *= float16_t(3.0); d = floor(v4); v4 -= d;
+    s4 = fma(d, x3, s4);
+    d = floor(v4 * float16_t(3.0));
+    s4 = fma(d, x4, s4);
+
+    f16vec2 v2 = f16vec2(
+        float16_t(p2 & 0xFFu),
+        float16_t((p2 >> 8u) & 0xFFu)
+    ) * float16_t(0.00390625);
+
+    f16vec2 d2;
+    v2 *= float16_t(3.0); d2 = floor(v2); v2 -= d2;
+    f16vec2 s2 = d2 * z0;
+    v2 *= float16_t(3.0); d2 = floor(v2); v2 -= d2;
+    s2 = fma(d2, z1, s2);
+    v2 *= float16_t(3.0); d2 = floor(v2); v2 -= d2;
+    s2 = fma(d2, z2, s2);
+    v2 *= float16_t(3.0); d2 = floor(v2); v2 -= d2;
+    s2 = fma(d2, z3, s2);
+    d2 = floor(v2 * float16_t(3.0));
+    s2 = fma(d2, z4, s2);
+
+    float16_t vh = float16_t((w6 >> qh_shift) & 0xFFu) * float16_t(0.00390625);
+    float16_t sh = float16_t(0.0);
+    vh *= float16_t(3.0); float16_t dh = floor(vh); vh -= dh; sh = fma(dh, hv.x, sh);
+    vh *= float16_t(3.0); dh = floor(vh); vh -= dh; sh = fma(dh, hv.y, sh);
+    vh *= float16_t(3.0); dh = floor(vh); vh -= dh; sh = fma(dh, hv.z, sh);
+    dh = floor(vh * float16_t(3.0)); sh = fma(dh, hv.w, sh);
+
+    float16_t tot = ((s4.x + s4.y) + (s4.z + s4.w)) + (s2.x + s2.y) + sh - sum_x;
+    float scale_d = unpackHalf2x16(w6).y;
+    return float(tot) * scale_d;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint sg   = gl_LocalInvocationID.y; // 0..3
+    const uint row0 = (gl_WorkGroupID.x * 4u + sg) * 2u;
+    const uint t    = gl_WorkGroupID.y;
+
+    if (row0 >= p.N) return;
+
+    const uint nb = p.K >> 7u;            // K / 128 (40, 48, 136)
+    const uint row_v4_stride = (nb * 7u) >> 2u; // uvec4s per row (70, 84, 238)
+    const uint blk_lane = lane >> 2u;     // 0..7
+    const uint sub      = lane & 3u;      // 0..3
+
+    const uint r0 = row0;
+    const uint r1 = min(row0 + 1u, p.N - 1u);
+
+    Uvec4Buf W4  = Uvec4Buf(p.w_addr);
+    Vec4Buf  Xv4 = Vec4Buf(p.x_addr);
+    Vec2Buf  Xv2 = Vec2Buf(p.x_addr);
+    F32Buf   Xf  = F32Buf(p.x_addr);
+    F32Buf   Y   = F32Buf(p.y_addr);
+
+    const uint x_row_f  = t * p.K;
+    const uint x_row_v2 = x_row_f >> 1u;
+    const uint x_row_v4 = x_row_f >> 2u;
+
+    const uint qs2_word_off = 4u + (sub >> 1u);
+    const uint qs2_shift    = (sub & 1u) * 16u;
+    const uint qh_shift     = (sub & 1u) * 8u;
+    const uint blk_sh_base  = blk_lane * 7u;
+
+    // For cooperative 128-bit uvec4 load: lanes 0..13 -> row 0, lanes 14..27 -> row 1
+    const uint ld_row_sel = (lane >= 14u) ? 1u : 0u;
+    const uint ld_v4_idx  = (lane >= 14u) ? (lane - 14u) : lane;
+    const uint ld_row_v4_base = ((ld_row_sel == 0u) ? r0 : r1) * row_v4_stride;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    [[dont_unroll]] for (uint ib0 = 0u; ib0 < nb; ib0 += 8u) {
+        // ONE single 128-bit coalesced load loads ALL 8 blocks x 2 rows = 448 bytes!
+        if (lane < 28u) {
+            uint v4_off = ld_row_v4_base + (ib0 >> 3u) * 14u + ld_v4_idx;
+            uvec4 q = W4.v[v4_off];
+            uint dst = ld_v4_idx * 4u;
+            sh_w[sg][ld_row_sel][dst + 0u] = q.x;
+            sh_w[sg][ld_row_sel][dst + 1u] = q.y;
+            sh_w[sg][ld_row_sel][dst + 2u] = q.z;
+            sh_w[sg][ld_row_sel][dst + 3u] = q.w;
+        }
+        subgroupBarrier();
+
+        uint ib = ib0 + blk_lane;
+        uint v4_base = x_row_v4 + ib * 32u + sub;
+        f16vec4 x0 = f16vec4(Xv4.v[v4_base +  0u]);
+        f16vec4 x1 = f16vec4(Xv4.v[v4_base +  4u]);
+        f16vec4 x2 = f16vec4(Xv4.v[v4_base +  8u]);
+        f16vec4 x3 = f16vec4(Xv4.v[v4_base + 12u]);
+        f16vec4 x4 = f16vec4(Xv4.v[v4_base + 16u]);
+
+        uint v2_base = x_row_v2 + ib * 64u + 40u + sub;
+        f16vec2 z0 = f16vec2(Xv2.v[v2_base +  0u]);
+        f16vec2 z1 = f16vec2(Xv2.v[v2_base +  4u]);
+        f16vec2 z2 = f16vec2(Xv2.v[v2_base +  8u]);
+        f16vec2 z3 = f16vec2(Xv2.v[v2_base + 12u]);
+        f16vec2 z4 = f16vec2(Xv2.v[v2_base + 16u]);
+
+        f16vec4 hv = f16vec4(0.0hf);
+        if (sub < 2u) {
+            uint f_base = x_row_f + ib * 128u + 120u + sub;
+            hv = f16vec4(Xf.v[f_base + 0u], Xf.v[f_base + 2u], Xf.v[f_base + 4u], Xf.v[f_base + 6u]);
+        }
+
+        f16vec4 sx4 = x0 + x1 + x2 + x3 + x4;
+        f16vec2 sz2 = z0 + z1 + z2 + z3 + z4;
+        float16_t sum_x = ((sx4.x + sx4.y) + (sx4.z + sx4.w)) + (sz2.x + sz2.y) + ((hv.x + hv.y) + (hv.z + hv.w));
+
+        uint p4_0 = sh_w[sg][0][blk_sh_base + sub];
+        uint p2_0 = sh_w[sg][0][blk_sh_base + qs2_word_off] >> qs2_shift;
+        uint w6_0 = sh_w[sg][0][blk_sh_base + 6u];
+
+        uint p4_1 = sh_w[sg][1][blk_sh_base + sub];
+        uint p2_1 = sh_w[sg][1][blk_sh_base + qs2_word_off] >> qs2_shift;
+        uint w6_1 = sh_w[sg][1][blk_sh_base + 6u];
+
+        subgroupBarrier();
+
+        acc0 += eval_row_f16(p4_0, p2_0, w6_0, qh_shift, x0, x1, x2, x3, x4, z0, z1, z2, z3, z4, hv, sum_x);
+        acc1 += eval_row_f16(p4_1, p2_1, w6_1, qh_shift, x0, x1, x2, x3, x4, z0, z1, z2, z3, z4, hv, sum_x);
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+
+    if (lane == 0u) {
+        uint y_base = t * p.N;
+        if (row0 + 0u < p.N) Y.v[y_base + row0 + 0u] = acc0;
+        if (row0 + 1u < p.N) Y.v[y_base + row0 + 1u] = acc1;
+    }
+}

@@ -1,0 +1,207 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Cooperative-Matrix (8x8x8 FP16->FP32) Prefill GEMM for LAMQ RTR (`rtr1..rtr5`)!
+// Pre-masked zero-padded tiles -> branchless RTR decode into bank-conflict-free `shW` (20 KiB shmem)!
+// Grid: (ceil_div(T, 64), ceil_div(M, 64), 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint STRIDE_X_V4 = 5u;
+const uint STRIDE_W_V2 = 10u;
+
+shared float16_t sh_lut[4096];
+shared uvec4     shX[BM * STRIDE_X_V4];
+shared uvec2     shW[BN * STRIDE_W_V2];
+shared float     shOut[8 * 64];
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint64_t y_addr;
+    uint64_t order_addr;
+    uint T;
+    uint M;
+    uint N;
+    uint wpr;
+    uint tail_mask;
+    uint pack4;
+    uint y_stride;
+    uint _pad;
+} p;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = gl_SubgroupID;
+    const uint bm  = gl_WorkGroupID.x * BM;
+    const uint bn  = gl_WorkGroupID.y * BN;
+    if (bm >= p.T || bn >= p.M) return;
+
+    Uvec4Buf LUT4 = Uvec4Buf(p.lut_addr);
+    for (uint i = tid; i < 512u; i += 256u) {
+        uvec4 v = LUT4.v[i];
+        uint base = i * 8u;
+        vec2 p0 = unpackHalf2x16(v.x);
+        vec2 p1 = unpackHalf2x16(v.y);
+        vec2 p2 = unpackHalf2x16(v.z);
+        vec2 p3 = unpackHalf2x16(v.w);
+        sh_lut[base + 0u] = float16_t(p0.x);
+        sh_lut[base + 1u] = float16_t(p0.y);
+        sh_lut[base + 2u] = float16_t(p1.x);
+        sh_lut[base + 3u] = float16_t(p1.y);
+        sh_lut[base + 4u] = float16_t(p2.x);
+        sh_lut[base + 5u] = float16_t(p2.y);
+        sh_lut[base + 6u] = float16_t(p3.x);
+        sh_lut[base + 7u] = float16_t(p3.y);
+    }
+    barrier();
+
+    const uint sg_m = (sg >> 1u) * 16u;
+    const uint sg_n = (sg & 1u)  * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    Vec4Buf X4     = Vec4Buf(p.x_addr);
+    U32Buf  CODES  = U32Buf(p.codes_addr);
+    F16Buf  SCALES = F16Buf(p.scales_addr);
+    F32Out  Y      = F32Out(p.y_addr);
+
+    const uint n4    = p.N >> 2u;
+    const uint o1    = p.pack4 & 0xFFu;
+    const uint o2    = (p.pack4 >> 8u) & 0xFFu;
+    const uint o3    = (p.pack4 >> 16u) & 0xFFu;
+    const uint step4 = p.pack4 >> 24u;
+    const uint tile_stride = p.wpr * 32u;
+
+    const uint xr   = tid >> 2u;
+    const uint xc8  = tid & 3u;
+    const uint grX  = bm + xr;
+    const uint dstX = xr * STRIDE_X_V4 + xc8;
+
+    const uint wc8    = tid >> 6u;
+    const uint wr     = tid & 63u;
+    const uint w_toff = wr >> 5u;
+    const uint w_lane = wr & 31u;
+    const uint w_tile = gl_WorkGroupID.y * 2u + w_toff;
+    const uint tb     = w_tile * tile_stride + w_lane;
+    const uint dstW   = wr * STRIDE_W_V2 + wc8 * 2u;
+
+    [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
+        if (grX < p.T) {
+            uint x_off4 = grX * n4 + (k0 >> 2u) + xc8 * 2u;
+            vec4 a = X4.v[x_off4 + 0u];
+            vec4 b = X4.v[x_off4 + 1u];
+            shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+        } else {
+            shX[dstX] = uvec4(0u);
+        }
+
+        if (bn + wr < p.M) {
+            uint q_hi  = (k0 >> 2u) + wc8 * 2u + 1u;
+            uint it_hi = (n4 - 1u) - q_hi;
+            uint b0    = it_hi * step4;
+            uint wi0   = b0 >> 5u;
+            uint bp    = b0 & 31u;
+
+            uint w0 = CODES.v[tb + wi0 * 32u];
+            uint w1 = CODES.v[tb + (wi0 + 1u) * 32u];
+            uint next_bp = bp + step4;
+            bool refill = (next_bp >= 32u);
+            uint w2 = refill ? CODES.v[tb + (wi0 + 2u) * 32u] : w1;
+
+            uint win_hi = (w0 >> bp) | ((w1 << 1u) << (31u - bp));
+            f16vec4 wh = f16vec4(
+                sh_lut[(win_hi >> o3) & 0xFFFu],
+                sh_lut[(win_hi >> o2) & 0xFFFu],
+                sh_lut[(win_hi >> o1) & 0xFFFu],
+                sh_lut[win_hi & 0xFFFu]
+            );
+
+            w0 = refill ? w1 : w0;
+            w1 = w2;
+            bp = refill ? (next_bp - 32u) : next_bp;
+            uint win_lo = (w0 >> bp) | ((w1 << 1u) << (31u - bp));
+            f16vec4 wl = f16vec4(
+                sh_lut[(win_lo >> o3) & 0xFFFu],
+                sh_lut[(win_lo >> o2) & 0xFFFu],
+                sh_lut[(win_lo >> o1) & 0xFFFu],
+                sh_lut[win_lo & 0xFFFu]
+            );
+
+            shW[dstW + 0u] = uvec2(packFloat2x16(wl.xy), packFloat2x16(wl.zw));
+            shW[dstW + 1u] = uvec2(packFloat2x16(wh.xy), packFloat2x16(wh.zw));
+        } else {
+            shW[dstW + 0u] = uvec2(0u);
+            shW[dstW + 1u] = uvec2(0u);
+        }
+
+        barrier();
+
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb[4];
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                coopMatLoad(ma[i], shX, (sg_m + i * 8u) * STRIDE_X_V4 + kk, STRIDE_X_V4, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                coopMatLoad(mb[j], shW, (sg_n + j * 8u) * STRIDE_W_V2 + kk * 2u, STRIDE_W_V2, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sbase = sg * 64u;
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            coopMatStore(acc[i][j], shOut, sbase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            subgroupBarrier();
+            uint r0 = bm + sg_m + i * 8u;
+            uint c0 = bn + sg_n + j * 8u;
+            for (uint idx = lane; idx < 64u; idx += 32u) {
+                uint lr = idx >> 3u;
+                uint lc = idx & 7u;
+                uint row = r0 + lr;
+                uint col = c0 + lc;
+                if (row < p.T && col < p.M) {
+                    float val = shOut[sbase + idx] * float(SCALES.v[col]);
+                    uint dst_col = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[col]) : col;
+                    Y.v[row * p.y_stride + dst_col] = val;
+                }
+            }
+            memoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

@@ -1,0 +1,231 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Software-Pipelined Branchless 4-Wide Window + Intra-WG Split-K Row-Tiled-32 LAMQ RTR GEMV/GEMM.
+// Weight tiles are pre-masked at `wpr - 1` and zero-padded to `wpr_pad = wpr + 3` at load time ->
+// ZERO `if (wi < wpr)` / `if (wi == last_wi)` branches, branchless funnel shift, and `w_next`
+// prefetched BEFORE `sh_lut` loads & `ffma`s for 100% DRAM/SLC latency hiding!
+layout(local_size_x = 32, local_size_y = 6, local_size_z = 1) in;
+layout(local_size_y_id = 1) in;
+
+layout(constant_id = 0) const uint T_TILE = 1u;
+layout(constant_id = 2) const uint SPLIT_K = 1u;
+layout(constant_id = 3) const uint FMT_FAST = 0u; // 0=generic, 1=rtr2 (step4=8), 2=rtr4 (step4=16)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint64_t y_addr;
+    uint64_t order_addr;
+    uint T;
+    uint M;
+    uint N;
+    uint wpr;       // padded words-per-row (`raw_wpr + 3`)
+    uint tail_mask; // unused (pre-applied at load time)
+    uint pack4;
+    uint y_stride;
+    uint _pad;
+} p;
+
+shared float16_t sh_lut[4096];
+shared float sh_acc[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg = gl_LocalInvocationID.y;
+    uint wg_sg = gl_WorkGroupSize.y;
+    uint tid = sg * 32u + lane;
+    uint wg_thr = wg_sg * 32u;
+    uint t0 = gl_WorkGroupID.y * T_TILE;
+    if (t0 >= p.T) return;
+
+    Uvec4Buf LUT4 = Uvec4Buf(p.lut_addr);
+    for (uint i = tid; i < 512u; i += wg_thr) {
+        uvec4 v = LUT4.v[i];
+        uint base = i * 8u;
+        vec2 p0 = unpackHalf2x16(v.x);
+        vec2 p1 = unpackHalf2x16(v.y);
+        vec2 p2 = unpackHalf2x16(v.z);
+        vec2 p3 = unpackHalf2x16(v.w);
+        sh_lut[base + 0u] = float16_t(p0.x);
+        sh_lut[base + 1u] = float16_t(p0.y);
+        sh_lut[base + 2u] = float16_t(p1.x);
+        sh_lut[base + 3u] = float16_t(p1.y);
+        sh_lut[base + 4u] = float16_t(p2.x);
+        sh_lut[base + 5u] = float16_t(p2.y);
+        sh_lut[base + 6u] = float16_t(p3.x);
+        sh_lut[base + 7u] = float16_t(p3.y);
+    }
+    barrier();
+
+    Vec4Buf X4 = Vec4Buf(p.x_addr);
+    U32Buf CODES = U32Buf(p.codes_addr);
+    F16Buf SCALES = F16Buf(p.scales_addr);
+    F32Out Y = F32Out(p.y_addr);
+
+    uint o1 = p.pack4 & 0xFFu;
+    uint o2 = (p.pack4 >> 8u) & 0xFFu;
+    uint o3 = (p.pack4 >> 16u) & 0xFFu;
+    uint step4 = p.pack4 >> 24u;
+    uint n4 = p.N >> 2u;
+    uint tile_stride = p.wpr * 32u;
+
+    if (T_TILE == 1u) {
+        uint tiles_per_wg = wg_sg / SPLIT_K;
+        uint local_tile = sg / SPLIT_K;
+        uint k_idx = sg - local_tile * SPLIT_K;
+        uint tile_idx = gl_WorkGroupID.x * tiles_per_wg + local_tile;
+        uint m = tile_idx * 32u + lane;
+
+        float acc = 0.0;
+        if (tile_idx * 32u < p.M) {
+            uint chunk = (n4 + SPLIT_K - 1u) / SPLIT_K;
+            uint it_start = k_idx * chunk;
+            uint it_end = min(it_start + chunk, n4);
+            if (it_start < it_end) {
+                uint tile_base = tile_idx * tile_stride + lane;
+                uint xb4 = t0 * n4;
+
+                if (FMT_FAST == 1u && (it_start & 3u) == 0u && (it_end & 3u) == 0u) {
+                    // Constant-shift unrolled RTR2 fast path (16 weights / 1 word load, ZERO bit_pos / refill!)
+                    uint wi = it_start >> 2u;
+                    uint w0 = CODES.v[tile_base + wi * 32u];
+                    uint w1 = CODES.v[tile_base + (wi + 1u) * 32u];
+                    for (uint it = it_start; it < it_end; it += 4u) {
+                        uint w2 = CODES.v[tile_base + (wi + 2u) * 32u];
+                        uint q0 = n4 - 1u - it;
+                        vec4 x0 = X4.v[xb4 + q0];
+                        acc = fma(x0.w, float(sh_lut[w0 & 0xFFFu]), fma(x0.z, float(sh_lut[(w0 >> 2u) & 0xFFFu]), fma(x0.y, float(sh_lut[(w0 >> 4u) & 0xFFFu]), fma(x0.x, float(sh_lut[(w0 >> 6u) & 0xFFFu]), acc))));
+                        vec4 x1 = X4.v[xb4 + q0 - 1u];
+                        uint win1 = w0 >> 8u;
+                        acc = fma(x1.w, float(sh_lut[win1 & 0xFFFu]), fma(x1.z, float(sh_lut[(win1 >> 2u) & 0xFFFu]), fma(x1.y, float(sh_lut[(win1 >> 4u) & 0xFFFu]), fma(x1.x, float(sh_lut[(win1 >> 6u) & 0xFFFu]), acc))));
+                        vec4 x2 = X4.v[xb4 + q0 - 2u];
+                        uint win2 = (w0 >> 16u) | (w1 << 16u);
+                        acc = fma(x2.w, float(sh_lut[win2 & 0xFFFu]), fma(x2.z, float(sh_lut[(win2 >> 2u) & 0xFFFu]), fma(x2.y, float(sh_lut[(win2 >> 4u) & 0xFFFu]), fma(x2.x, float(sh_lut[(win2 >> 6u) & 0xFFFu]), acc))));
+                        vec4 x3 = X4.v[xb4 + q0 - 3u];
+                        uint win3 = (w0 >> 24u) | (w1 << 8u);
+                        acc = fma(x3.w, float(sh_lut[win3 & 0xFFFu]), fma(x3.z, float(sh_lut[(win3 >> 2u) & 0xFFFu]), fma(x3.y, float(sh_lut[(win3 >> 4u) & 0xFFFu]), fma(x3.x, float(sh_lut[(win3 >> 6u) & 0xFFFu]), acc))));
+                        w0 = w1;
+                        w1 = w2;
+                        wi++;
+                    }
+                } else if (FMT_FAST == 2u && (it_start & 1u) == 0u && (it_end & 1u) == 0u) {
+                    // Constant-shift unrolled RTR4 fast path (8 weights / 1 word load, ZERO bit_pos / refill!)
+                    uint wi = it_start >> 1u;
+                    uint w0 = CODES.v[tile_base + wi * 32u];
+                    uint w1 = CODES.v[tile_base + (wi + 1u) * 32u];
+                    for (uint it = it_start; it < it_end; it += 2u) {
+                        uint w2 = CODES.v[tile_base + (wi + 2u) * 32u];
+                        uint q0 = n4 - 1u - it;
+                        vec4 x0 = X4.v[xb4 + q0];
+                        acc = fma(x0.w, float(sh_lut[w0 & 0xFFFu]), fma(x0.z, float(sh_lut[(w0 >> 4u) & 0xFFFu]), fma(x0.y, float(sh_lut[(w0 >> 8u) & 0xFFFu]), fma(x0.x, float(sh_lut[(w0 >> 12u) & 0xFFFu]), acc))));
+                        vec4 x1 = X4.v[xb4 + q0 - 1u];
+                        uint win1 = (w0 >> 16u) | (w1 << 16u);
+                        acc = fma(x1.w, float(sh_lut[win1 & 0xFFFu]), fma(x1.z, float(sh_lut[(win1 >> 4u) & 0xFFFu]), fma(x1.y, float(sh_lut[(win1 >> 8u) & 0xFFFu]), fma(x1.x, float(sh_lut[(win1 >> 12u) & 0xFFFu]), acc))));
+                        w0 = w1;
+                        w1 = w2;
+                        wi++;
+                    }
+                } else {
+                    uint b0 = it_start * step4;
+                    uint wi0 = b0 >> 5u;
+                    uint bit_pos = b0 & 31u;
+                    uint w0 = CODES.v[tile_base + wi0 * 32u];
+                    uint w1 = CODES.v[tile_base + (wi0 + 1u) * 32u];
+                    uint wi = wi0 + 2u;
+
+                    for (uint it = it_start; it < it_end; ++it) {
+                        uint next_bp = bit_pos + step4;
+                        bool refill = (next_bp >= 32u);
+                        uint w_next = refill ? CODES.v[tile_base + wi * 32u] : w1;
+                        vec4 xv = X4.v[xb4 + (n4 - 1u - it)];
+
+                        uint win = (w0 >> bit_pos) | ((w1 << 1u) << (31u - bit_pos));
+                        float w3 = float(sh_lut[win & 0xFFFu]);
+                        float w2 = float(sh_lut[(win >> o1) & 0xFFFu]);
+                        float w1v = float(sh_lut[(win >> o2) & 0xFFFu]);
+                        float w0v = float(sh_lut[(win >> o3) & 0xFFFu]);
+                        acc = fma(xv.w, w3, fma(xv.z, w2, fma(xv.y, w1v, fma(xv.x, w0v, acc))));
+
+                        w0 = refill ? w1 : w0;
+                        w1 = w_next;
+                        bit_pos = refill ? (next_bp - 32u) : next_bp;
+                        wi += uint(refill);
+                    }
+                }
+            }
+        }
+
+        if (SPLIT_K > 1u) {
+            sh_acc[sg * 32u + lane] = acc;
+            barrier();
+            if (k_idx == 0u && m < p.M) {
+                for (uint s = 1u; s < SPLIT_K; ++s) {
+                    acc += sh_acc[(sg + s) * 32u + lane];
+                }
+                float y_val = acc * float(SCALES.v[m]);
+                uint dst_col = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[m]) : m;
+                Y.v[t0 * p.y_stride + dst_col] = y_val;
+            }
+        } else if (m < p.M) {
+            float y_val = acc * float(SCALES.v[m]);
+            uint dst_col = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[m]) : m;
+            Y.v[t0 * p.y_stride + dst_col] = y_val;
+        }
+        return;
+    }
+
+    // T_TILE == 8 prefill / verify path (T = 4..31)
+    uint tile_idx = gl_WorkGroupID.x * wg_sg + sg;
+    uint m = tile_idx * 32u + lane;
+    if (tile_idx * 32u >= p.M) return;
+
+    uint tile_base = tile_idx * tile_stride + lane;
+    uint w0 = CODES.v[tile_base];
+    uint w1 = CODES.v[tile_base + 32u];
+    uint wi = 2u;
+    uint bit_pos = 0u;
+
+    uint t_cnt = min(T_TILE, p.T - t0);
+    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (int q = int(n4) - 1; q >= 0; --q) {
+        uint next_bp = bit_pos + step4;
+        bool refill = (next_bp >= 32u);
+        uint w_next = refill ? CODES.v[tile_base + wi * 32u] : w1;
+        uint win = (w0 >> bit_pos) | ((w1 << 1u) << (31u - bit_pos));
+        vec4 wt = vec4(
+            float(sh_lut[(win >> o3) & 0xFFFu]),
+            float(sh_lut[(win >> o2) & 0xFFFu]),
+            float(sh_lut[(win >> o1) & 0xFFFu]),
+            float(sh_lut[win & 0xFFFu])
+        );
+        for (uint ti = 0u; ti < t_cnt; ++ti) {
+            vec4 xv = X4.v[(t0 + ti) * n4 + uint(q)];
+            acc[ti] += dot(xv, wt);
+        }
+        w0 = refill ? w1 : w0;
+        w1 = w_next;
+        bit_pos = refill ? (next_bp - 32u) : next_bp;
+        wi += uint(refill);
+    }
+    if (m < p.M) {
+        float sc = float(SCALES.v[m]);
+        uint dst_col = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[m]) : m;
+        for (uint ti = 0u; ti < t_cnt; ++ti) {
+            Y.v[(t0 + ti) * p.y_stride + dst_col] = acc[ti] * sc;
+        }
+    }
+}

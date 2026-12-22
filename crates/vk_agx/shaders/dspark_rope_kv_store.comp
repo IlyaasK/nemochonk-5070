@@ -1,0 +1,100 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// DSpark plain RMSNorm + NeoX RoPE (theta = 1e6) + FP16 KV cache store (head_dim = 128).
+//   mode == 0 (ctx inject): in_buf is [rows, 2*n_kv*128], norms K with k_norm, RoPE, stores K/V into FP16 cache.
+//   mode == 1 (block prep): in_buf is [rows, (n_q+2*n_kv)*128], norms Q/K, RoPE, writes q_out & stores K/V.
+// Grid: (mode == 0 ? n_kv : (n_q + n_kv), rows, 1), Block: (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t in_addr;
+    uint64_t q_norm_addr;  // [128] BF16 (mode 1)
+    uint64_t k_norm_addr;  // [128] BF16
+    uint64_t q_out_addr;   // [rows, n_q, 128] FP32 (mode 1)
+    uint64_t k_cache_addr; // [cap, n_kv, 128] FP16
+    uint64_t v_cache_addr; // [cap, n_kv, 128] FP16
+    uint rows;
+    uint start_pos;
+    uint n_q;
+    uint n_kv;
+    uint ring_cap;
+    uint mode;
+    float eps;
+    float rope_theta;
+} p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint pos = p.start_pos + row;
+
+    uint d0 = 2u * lane;
+    uint d1 = 64u + 2u * lane;
+    bool is_q = (p.mode == 1u) && (h < p.n_q);
+    uint kh = (p.mode == 1u) ? (h - p.n_q) : h;
+    uint row_stride = (p.mode == 1u) ? ((p.n_q + 2u * p.n_kv) * 128u) : (2u * p.n_kv * 128u);
+    uint base = row * row_stride;
+    uint src = is_q ? (base + h * 128u) : (base + ((p.mode == 1u) ? p.n_q * 128u : 0u) + kh * 128u);
+
+    F32Buf IN = F32Buf(p.in_addr);
+    float lo0 = IN.v[src + d0 + 0u];
+    float lo1 = IN.v[src + d0 + 1u];
+    float hi0 = IN.v[src + d1 + 0u];
+    float hi1 = IN.v[src + d1 + 1u];
+
+    float sq = subgroupAdd(lo0 * lo0 + lo1 * lo1 + hi0 * hi0 + hi1 * hi1);
+    float inv = inversesqrt(sq * (1.0 / 128.0) + p.eps);
+
+    U16Buf NW = U16Buf(is_q ? p.q_norm_addr : p.k_norm_addr);
+    lo0 = (lo0 * inv) * uintBitsToFloat(uint(NW.v[d0 + 0u]) << 16u);
+    lo1 = (lo1 * inv) * uintBitsToFloat(uint(NW.v[d0 + 1u]) << 16u);
+    hi0 = (hi0 * inv) * uintBitsToFloat(uint(NW.v[d1 + 0u]) << 16u);
+    hi1 = (hi1 * inv) * uintBitsToFloat(uint(NW.v[d1 + 1u]) << 16u);
+
+    float ang0 = float(pos) * pow(p.rope_theta, -(float(2u * d0) / 128.0));
+    float ang1 = float(pos) * pow(p.rope_theta, -(float(2u * (d0 + 1u)) / 128.0));
+    float c0 = cos(ang0), s0 = sin(ang0);
+    float c1 = cos(ang1), s1 = sin(ang1);
+
+    float rlo0 = lo0 * c0 - hi0 * s0;
+    float rhi0 = hi0 * c0 + lo0 * s0;
+    float rlo1 = lo1 * c1 - hi1 * s1;
+    float rhi1 = hi1 * c1 + lo1 * s1;
+
+    if (is_q) {
+        F32Out QO = F32Out(p.q_out_addr);
+        uint dst = (row * p.n_q + h) * 128u;
+        QO.v[dst + d0 + 0u] = rlo0;
+        QO.v[dst + d0 + 1u] = rlo1;
+        QO.v[dst + d1 + 0u] = rhi0;
+        QO.v[dst + d1 + 1u] = rhi1;
+    } else {
+        uint slot = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+        uint kv_off = (slot * p.n_kv + kh) * 128u;
+        F16Out KC = F16Out(p.k_cache_addr);
+        F16Out VC = F16Out(p.v_cache_addr);
+        KC.v[kv_off + d0 + 0u] = float16_t(rlo0);
+        KC.v[kv_off + d0 + 1u] = float16_t(rlo1);
+        KC.v[kv_off + d1 + 0u] = float16_t(rhi0);
+        KC.v[kv_off + d1 + 1u] = float16_t(rhi1);
+
+        uint vsrc = base + (((p.mode == 1u) ? p.n_q : 0u) + p.n_kv + kh) * 128u;
+        VC.v[kv_off + d0 + 0u] = float16_t(IN.v[vsrc + d0 + 0u]);
+        VC.v[kv_off + d0 + 1u] = float16_t(IN.v[vsrc + d0 + 1u]);
+        VC.v[kv_off + d1 + 0u] = float16_t(IN.v[vsrc + d1 + 0u]);
+        VC.v[kv_off + d1 + 1u] = float16_t(IN.v[vsrc + d1 + 1u]);
+    }
+}

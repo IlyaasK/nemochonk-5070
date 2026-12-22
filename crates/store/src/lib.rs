@@ -10,6 +10,7 @@ pub mod cpu_lane;
 pub mod dma;
 pub mod io_uring_store;
 pub mod ledger;
+pub mod nvfp4_cpu;
 
 pub use cpu_lane::{
     execute_cpu_experts_multi, expert_batch_forward, expert_forward, start_cpu_experts_async,

@@ -10,7 +10,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use nemochonk_tokenizer::Tekken as TekkenTokenizer;
+pub use nemochonk_tokenizer::{OutputParser, SpecialAction, Tekken as TekkenTokenizer, Tokenizer};
 pub use server::{
     install_signal_handlers, serve, serve_listener, shutdown_requested_by_signal, ServerHandle,
 };
@@ -104,7 +104,7 @@ pub struct Timings {
 pub trait InferenceBackend {
     fn model_id(&self) -> &str;
     fn max_context(&self) -> usize;
-    fn tokenizer(&self) -> &TekkenTokenizer;
+    fn tokenizer(&self) -> &dyn Tokenizer;
     /// Generate from `req`, invoking `on_token` for each generated token.
     /// Returning `false` from `on_token` aborts/cancels generation cleanly
     /// (client disconnect, stop sequence, budget, or EOS).

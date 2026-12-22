@@ -1,0 +1,87 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Inkling-2 MoE Router: 128 experts, top-8 biased sigmoid selection, unbiased logsigmoid renorm * route_scale.
+// Grid: (rows, 1, 1), Block: (32, 1, 1) (1 subgroup per token, 4 experts per lane).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t logits_addr;      // [rows, 128] FP32
+    uint64_t bias_addr;        // [128] FP32
+    uint64_t out_ids_addr;     // [rows, 8] i32
+    uint64_t out_weights_addr; // [rows, 8] FP32
+    uint rows;
+    float route_scale;
+} p;
+
+uint ordered_f32_key(float score) {
+    uint b = (score == 0.0) ? 0u : floatBitsToUint(score);
+    uint mask = ((b & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return b ^ mask;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+
+    F32Buf LOGITS = F32Buf(p.logits_addr);
+    F32Buf BIAS = F32Buf(p.bias_addr);
+    uint l_base = row * 128u;
+
+    uint keys[4];
+    for (uint j = 0u; j < 4u; ++j) {
+        uint e = lane + 32u * j;
+        float z = LOGITS.v[l_base + e];
+        float sel = (1.0 / (1.0 + exp(-z))) + BIAS.v[e];
+        keys[j] = ordered_f32_key(sel);
+    }
+
+    int chosen_id = 0;
+    for (uint rank = 0u; rank < 8u; ++rank) {
+        uint best = max(max(keys[0], keys[1]), max(keys[2], keys[3]));
+        best = subgroupMax(best);
+        uint tie = 0u;
+        for (int j = 3; j >= 0; --j) {
+            if (keys[j] == best) tie = 65535u - (lane + 32u * uint(j));
+        }
+        uint winner = 65535u - subgroupMax(tie);
+        for (uint j = 0u; j < 4u; ++j) {
+            if (winner == lane + 32u * j) keys[j] = 0u;
+        }
+        if (lane == rank) chosen_id = int(winner);
+    }
+
+    float lp = 0.0;
+    if (lane < 8u) {
+        float z = LOGITS.v[l_base + uint(chosen_id)];
+        lp = min(z, 0.0) - log(1.0 + exp(-abs(z)));
+    }
+
+    float lp0 = subgroupShuffle(lp, 0u);
+    float lp1 = subgroupShuffle(lp, 1u);
+    float lp2 = subgroupShuffle(lp, 2u);
+    float lp3 = subgroupShuffle(lp, 3u);
+    float lp4 = subgroupShuffle(lp, 4u);
+    float lp5 = subgroupShuffle(lp, 5u);
+    float lp6 = subgroupShuffle(lp, 6u);
+    float lp7 = subgroupShuffle(lp, 7u);
+
+    float m = max(max(max(lp0, lp1), max(lp2, lp3)), max(max(lp4, lp5), max(lp6, lp7)));
+    float total = ((exp(lp0 - m) + exp(lp2 - m)) + (exp(lp1 - m) + exp(lp3 - m)))
+                + ((exp(lp4 - m) + exp(lp6 - m)) + (exp(lp5 - m) + exp(lp7 - m)));
+    float lse = m + log(total);
+
+    if (lane < 8u) {
+        I32Out(p.out_ids_addr).v[row * 8u + lane] = chosen_id;
+        F32Out(p.out_weights_addr).v[row * 8u + lane] = exp(lp - lse) * p.route_scale;
+    }
+}

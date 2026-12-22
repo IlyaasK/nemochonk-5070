@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Cross-Pass MessageController Step 1: RMSNorm(dest) || RMSNorm(msg) -> FP32 [num_streams, rows, 2*dim].
+// If dest_broadcast != 0, all streams read dest stream 0 (local layers in core passes 2 & 3).
+// Uses separate `sh_sum_d[8]` and `sh_sum_m[8]` in a single simultaneous reduction (ZERO WAR race, 2 barriers).
+// Grid: (rows, num_streams, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t dest_addr;
+    uint64_t msg_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint dim;
+    uint dest_broadcast;
+    uint _pad;
+} p;
+
+shared float sh_sum_d[8];
+shared float sh_sum_m[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint ds = (p.dest_broadcast != 0u) ? 0u : s;
+    uint d_base = (ds * p.rows + row) * p.dim;
+    uint m_base = (s * p.rows + row) * p.dim;
+    uint o_base = (s * p.rows + row) * (2u * p.dim);
+
+    F32Buf DEST = F32Buf(p.dest_addr);
+    F32Buf MSG = F32Buf(p.msg_addr);
+    F32Out OUT = F32Out(p.out_addr);
+
+    float sq_d = 0.0;
+    float sq_m = 0.0;
+    for (uint col = tid; col < p.dim; col += 256u) {
+        float dv = DEST.v[d_base + col];
+        float mv = MSG.v[m_base + col];
+        sq_d = fma(dv, dv, sq_d);
+        sq_m = fma(mv, mv, sq_m);
+    }
+
+    sq_d = subgroupAdd(sq_d);
+    sq_m = subgroupAdd(sq_m);
+    if (lane == 0u) {
+        sh_sum_d[sg] = sq_d;
+        sh_sum_m[sg] = sq_m;
+    }
+    barrier();
+    if (sg == 0u) {
+        float xd = (lane < 8u) ? sh_sum_d[lane] : 0.0;
+        float xm = (lane < 8u) ? sh_sum_m[lane] : 0.0;
+        xd = subgroupAdd(xd);
+        xm = subgroupAdd(xm);
+        if (lane == 0u) {
+            sh_sum_d[0] = xd;
+            sh_sum_m[0] = xm;
+        }
+    }
+    barrier();
+
+    float inv_d = inversesqrt(sh_sum_d[0] / float(p.dim) + 1e-6);
+    float inv_m = inversesqrt(sh_sum_m[0] / float(p.dim) + 1e-6);
+
+    for (uint col = tid; col < p.dim; col += 256u) {
+        OUT.v[o_base + col] = DEST.v[d_base + col] * inv_d;
+        OUT.v[o_base + p.dim + col] = MSG.v[m_base + col] * inv_m;
+    }
+}

@@ -1,0 +1,153 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused (AddResid +) RMSNorm + Signs + 5x FWHT_1024 -> FP16 h_rot (and optional FP32 h_norm)!
+// Eliminates 128 dispatches + 128 full CDM barriers + global h_norm roundtrips per token!
+//
+// Supports H = 5120 (5 x 1024 blocks) or any multiple of 1024 <= 5120.
+// Flags:
+//   bit 2 (4): fused residual add: X[i] += Resid[i], write back X[i]
+//   bit 3 (8): also write FP32 normalized activation to y_norm_addr
+//
+// Dispatch: gx = T, gy = 1, gz = 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;      // [T, H] FP32 (in-place updated when flags & 4)
+    uint64_t resid_addr;  // [T, H] FP32 (when flags & 4)
+    uint64_t w_addr;      // [H] FP32 RMSNorm weight
+    uint64_t signs_addr;  // [H] INT32 (+/-1)
+    uint64_t y_norm_addr; // [T, H] FP32 (when flags & 8)
+    uint64_t y_rot_addr;  // [T, H] FP16 output
+    uint H;
+    float eps;
+    uint flags;
+    uint _pad;
+} p;
+
+shared float sm[5120];
+shared float sh_sq[8];
+
+void main() {
+    const uint t    = gl_WorkGroupID.x;
+    const uint tid  = gl_LocalInvocationID.x; // 0..255
+    const uint sg   = gl_SubgroupID;          // 0..7
+    const uint lane = gl_SubgroupInvocationID;// 0..31
+    const uint row_off = t * p.H;
+    const bool add_resid  = (p.flags & 4u) != 0u;
+    const bool write_norm = (p.flags & 8u) != 0u;
+
+    F32Buf X    = F32Buf(p.x_addr);
+    F32Buf R    = F32Buf(p.resid_addr);
+    F32Buf W    = F32Buf(p.w_addr);
+    I32Buf S    = I32Buf(p.signs_addr);
+    F32Buf Yn   = F32Buf(p.y_norm_addr);
+    F16Buf Yrot = F16Buf(p.y_rot_addr);
+
+    // 1. Load X (+ optional residual add) into sm[0..H-1] and compute sum_sq
+    float sum_sq = 0.0;
+    for (uint i = tid; i < p.H; i += 256u) {
+        float v = X.v[row_off + i];
+        if (add_resid) {
+            v += R.v[row_off + i];
+            X.v[row_off + i] = v;
+        }
+        sm[i] = v;
+        sum_sq = fma(v, v, sum_sq);
+    }
+
+    float sg_sq = subgroupAdd(sum_sq);
+    if (lane == 0u) sh_sq[sg] = sg_sq;
+    barrier();
+
+    float total_sq = (lane < 8u) ? sh_sq[lane] : 0.0;
+    total_sq = subgroupAdd(total_sq);
+    float inv_rms = inversesqrt(total_sq / float(p.H) + p.eps);
+
+    // 2. Apply RMSNorm weight (+ optional store y_norm) + signs * 0.03125
+    for (uint i = tid; i < p.H; i += 256u) {
+        float v = sm[i] * inv_rms * W.v[i];
+        if (write_norm) {
+            Yn.v[row_off + i] = v;
+        }
+        sm[i] = v * float(S.v[i]) * 0.03125;
+    }
+    barrier();
+
+    // 3. Five 1-barrier 1024-pt FWHT blocks -> FP16 y_rot_addr
+    const uint n_blks = p.H >> 10u;
+    [[dont_unroll]] for (uint blk = 0u; blk < n_blks; ++blk) {
+        uint base_h = blk * 1024u;
+        uint s0 = base_h + tid * 4u;
+        float v0 = sm[s0 + 0u];
+        float v1 = sm[s0 + 1u];
+        float v2 = sm[s0 + 2u];
+        float v3 = sm[s0 + 3u];
+
+        // Stride 1 & 2 in registers
+        float a0 = v0 + v1; float a1 = v0 - v1;
+        float a2 = v2 + v3; float a3 = v2 - v3;
+        v0 = a0 + a2; v2 = a0 - a2;
+        v1 = a1 + a3; v3 = a1 - a3;
+
+        // Strides 4..64 via subgroupShuffleXor
+        [[unroll]] for (uint bit = 1u; bit < 32u; bit <<= 1u) {
+            float o0 = subgroupShuffleXor(v0, bit);
+            float o1 = subgroupShuffleXor(v1, bit);
+            float o2 = subgroupShuffleXor(v2, bit);
+            float o3 = subgroupShuffleXor(v3, bit);
+            bool hi = (lane & bit) != 0u;
+            v0 = hi ? (o0 - v0) : (v0 + o0);
+            v1 = hi ? (o1 - v1) : (v1 + o1);
+            v2 = hi ? (o2 - v2) : (v2 + o2);
+            v3 = hi ? (o3 - v3) : (v3 + o3);
+        }
+
+        barrier();
+        sm[s0 + 0u] = v0;
+        sm[s0 + 1u] = v1;
+        sm[s0 + 2u] = v2;
+        sm[s0 + 3u] = v3;
+        barrier();
+
+        if (tid < 128u) {
+            float c0 = sm[base_h + tid +   0u];
+            float c1 = sm[base_h + tid + 128u];
+            float c2 = sm[base_h + tid + 256u];
+            float c3 = sm[base_h + tid + 384u];
+            float c4 = sm[base_h + tid + 512u];
+            float c5 = sm[base_h + tid + 640u];
+            float c6 = sm[base_h + tid + 768u];
+            float c7 = sm[base_h + tid + 896u];
+
+            float t0 = c0 + c1; float t1 = c0 - c1;
+            float t2 = c2 + c3; float t3 = c2 - c3;
+            float t4 = c4 + c5; float t5 = c4 - c5;
+            float t6 = c6 + c7; float t7 = c6 - c7;
+
+            c0 = t0 + t2; c2 = t0 - t2;
+            c1 = t1 + t3; c3 = t1 - t3;
+            c4 = t4 + t6; c6 = t4 - t6;
+            c5 = t5 + t7; c7 = t5 - t7;
+
+            Yrot.v[row_off + base_h + tid +   0u] = float16_t(c0 + c4);
+            Yrot.v[row_off + base_h + tid + 128u] = float16_t(c1 + c5);
+            Yrot.v[row_off + base_h + tid + 256u] = float16_t(c2 + c6);
+            Yrot.v[row_off + base_h + tid + 384u] = float16_t(c3 + c7);
+            Yrot.v[row_off + base_h + tid + 512u] = float16_t(c0 - c4);
+            Yrot.v[row_off + base_h + tid + 640u] = float16_t(c1 - c5);
+            Yrot.v[row_off + base_h + tid + 768u] = float16_t(c2 - c6);
+            Yrot.v[row_off + base_h + tid + 896u] = float16_t(c3 - c7);
+        }
+    }
+}

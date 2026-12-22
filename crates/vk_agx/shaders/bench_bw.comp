@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+    uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer OutBuf {
+    uvec4 v[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint num_vec4;
+    uint iters;
+} p;
+
+void main() {
+    Uvec4Buf src = Uvec4Buf(p.src_addr);
+    OutBuf dst = OutBuf(p.dst_addr);
+
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint n = p.num_vec4;
+
+    uvec4 acc0 = uvec4(0u);
+    uvec4 acc1 = uvec4(0u);
+
+    for (uint it = 0u; it < p.iters; ++it) {
+        uint idx = gid;
+        for (; idx + stride * 3u < n; idx += stride * 4u) {
+            uvec4 a = src.v[idx];
+            uvec4 b = src.v[idx + stride];
+            uvec4 c = src.v[idx + stride * 2u];
+            uvec4 d = src.v[idx + stride * 3u];
+            acc0 += a + c;
+            acc1 += b + d;
+        }
+        for (; idx < n; idx += stride) {
+            acc0 += src.v[idx];
+        }
+    }
+
+    uvec4 tot = acc0 + acc1;
+    uint s = subgroupAdd(tot.x ^ tot.y ^ tot.z ^ tot.w);
+    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID == 0u) {
+        dst.v[gl_WorkGroupID.x] = uvec4(s, 0u, 0u, 0u);
+    }
+}

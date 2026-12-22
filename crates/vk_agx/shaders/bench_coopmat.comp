@@ -1,0 +1,144 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S cooperative-matrix FP16 x FP16 -> FP32 GEMM microbenchmark.
+// 4 SIMD-groups (128 threads), BM=64, BN=32, BK=32 (ggml-metal G13 sweet spot: 6 KiB shmem).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint CM_M = 8u;
+layout(constant_id = 1) const uint CM_N = 8u;
+layout(constant_id = 2) const uint CM_K = 8u;
+
+const uint BM = 64u;
+const uint BN = 32u;
+const uint BK = 32u;
+const uint SA_STRIDE = BK + 8u; // +16B padding to prevent 32-bank conflicts
+const uint SB_STRIDE = BN + 8u;
+
+shared float16_t shA[BM * SA_STRIDE];
+shared float16_t shB[BK * SB_STRIDE];
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+    float16_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf {
+    float v[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t a_addr; // [M, K] row-major fp16
+    uint64_t b_addr; // [K, N] row-major fp16
+    uint64_t c_addr; // [M, N] row-major fp32
+    uint M;
+    uint N;
+    uint K;
+    uint _pad;
+} p;
+
+void main() {
+    F16Buf A = F16Buf(p.a_addr);
+    F16Buf B = F16Buf(p.b_addr);
+    F32Buf C = F32Buf(p.c_addr);
+
+    const uint bm = gl_WorkGroupID.y * BM;
+    const uint bn = gl_WorkGroupID.x * BN;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID; // 0..3
+
+    // 4 subgroups tile 64x32 as 2x2 -> each subgroup owns 32x16 = (32/CM_M) x (16/CM_N) tiles
+    const uint sg_m = (sg & 1u) * 32u;
+    const uint sg_n = (sg >> 1u) * 16u;
+
+    const uint TILES_M = 32u / CM_M; // 4 for 8x8, 2 for 16x16
+    const uint TILES_N = 16u / CM_N; // 2 for 8x8, 1 for 16x16
+
+    coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator> acc[4][2];
+    [[unroll]] for (uint i = 0u; i < TILES_M; ++i) {
+        [[unroll]] for (uint j = 0u; j < TILES_N; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    // Keep outer K loop rolled ([[dont_unroll]]) to prevent Honeykrisp AGX register spills.
+    [[dont_unroll]] for (uint k0 = 0u; k0 < p.K; k0 += BK) {
+        // Load A tile [64, 32]: 2048 f16s / 128 threads = 16 f16s/thread
+        [[unroll]] for (uint e = 0u; e < 16u; e += 4u) {
+            uint linear = tid * 16u + e;
+            uint r = linear / BK;
+            uint c = linear % BK;
+            uint gr = bm + r;
+            uint gc = k0 + c;
+            uint dst_idx = r * SA_STRIDE + c;
+            if (gr < p.M && gc + 3u < p.K) {
+                uint src_idx = gr * p.K + gc;
+                shA[dst_idx + 0u] = A.v[src_idx + 0u];
+                shA[dst_idx + 1u] = A.v[src_idx + 1u];
+                shA[dst_idx + 2u] = A.v[src_idx + 2u];
+                shA[dst_idx + 3u] = A.v[src_idx + 3u];
+            } else {
+                for (uint u = 0u; u < 4u; ++u) {
+                    shA[dst_idx + u] = (gr < p.M && gc + u < p.K) ? A.v[gr * p.K + gc + u] : float16_t(0.0);
+                }
+            }
+        }
+
+        // Load B tile [32, 32]: 1024 f16s / 128 threads = 8 f16s/thread
+        [[unroll]] for (uint e = 0u; e < 8u; e += 4u) {
+            uint linear = tid * 8u + e;
+            uint r = linear / BN;
+            uint c = linear % BN;
+            uint gr = k0 + r;
+            uint gc = bn + c;
+            uint dst_idx = r * SB_STRIDE + c;
+            if (gr < p.K && gc + 3u < p.N) {
+                uint src_idx = gr * p.N + gc;
+                shB[dst_idx + 0u] = B.v[src_idx + 0u];
+                shB[dst_idx + 1u] = B.v[src_idx + 1u];
+                shB[dst_idx + 2u] = B.v[src_idx + 2u];
+                shB[dst_idx + 3u] = B.v[src_idx + 3u];
+            } else {
+                for (uint u = 0u; u < 4u; ++u) {
+                    shB[dst_idx + u] = (gr < p.K && gc + u < p.N) ? B.v[gr * p.N + gc + u] : float16_t(0.0);
+                }
+            }
+        }
+
+        barrier();
+
+        [[dont_unroll]] for (uint kk = 0u; kk < BK; kk += CM_K) {
+            coopmat<float16_t, gl_ScopeSubgroup, CM_M, CM_K, gl_MatrixUseA> ma[4];
+            coopmat<float16_t, gl_ScopeSubgroup, CM_K, CM_N, gl_MatrixUseB> mb[2];
+
+            [[unroll]] for (uint i = 0u; i < TILES_M; ++i) {
+                coopMatLoad(ma[i], shA, (sg_m + i * CM_M) * SA_STRIDE + kk, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < TILES_N; ++j) {
+                coopMatLoad(mb[j], shB, kk * SB_STRIDE + (sg_n + j * CM_N), SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < TILES_M; ++i) {
+                [[unroll]] for (uint j = 0u; j < TILES_N; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    // Direct store when in-bounds (typical large GEMM shapes)
+    if (bm + BM <= p.M && bn + BN <= p.N) {
+        [[unroll]] for (uint i = 0u; i < TILES_M; ++i) {
+            [[unroll]] for (uint j = 0u; j < TILES_N; ++j) {
+                uint out_off = (bm + sg_m + i * CM_M) * p.N + (bn + sg_n + j * CM_N);
+                coopMatStore(acc[i][j], C.v, out_off, p.N, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+    }
+}

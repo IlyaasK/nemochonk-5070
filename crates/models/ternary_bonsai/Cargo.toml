@@ -1,0 +1,20 @@
+[package]
+name = "nemochonk-ternary-bonsai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ternary-Bonsai-2.5-27B-GGUF (PTQ1_0 / PQ2_0 / Q2_0 + MTP) RTX 5070 (sm_120a) inference runner"
+
+[lints]
+workspace = true
+
+[dependencies]
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+nemochonk-cuda = { path = "../../cuda" }
+nemochonk-model = { path = "../../model" }
+nemochonk-tokenizer = { path = "../../tokenizer" }
+nemochonk-kernels = { path = "../../kernels" }
+nemochonk-runtime = { path = "../../runtime" }

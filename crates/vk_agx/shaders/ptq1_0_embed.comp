@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Dequantize token rows from PTQ1_0 `token_embd.weight` [vocab, H] -> FP32 [T, H].
+// Follow immediately with `fwht_1024` (flags=1, inverse) to obtain primal embeddings!
+//
+// Dispatch: gx = H / 128 (40 blocks for H=5120), gy = T, gz = 1.
+// Workgroup: 32 threads per 128-element PTQ1_0 block.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t embd_addr;
+    uint64_t ids_addr; // uint32 token IDs [T]
+    uint64_t out_addr; // FP32 [T, H]
+    uint H;
+    uint _pad;
+} p;
+
+void main() {
+    uint ib  = gl_WorkGroupID.x;
+    uint t   = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x; // 0..31
+
+    uint tok = U32Buf(p.ids_addr).v[t];
+    uint nb  = p.H >> 7u;
+    uint wb  = (tok * nb + ib) * 7u;
+
+    U32Buf W = U32Buf(p.embd_addr);
+    F32Buf O = F32Buf(p.out_addr);
+
+    uint w6 = W.v[wb + 6u];
+    float d = unpackHalf2x16(w6).y;
+    uint out_base = t * p.H + ib * 128u;
+
+    // Threads 0..15 unpack qs[0..15] -> 5 elements each (0..79)
+    if (tid < 16u) {
+        uint word = W.v[wb + (tid >> 2u)];
+        uint b = (word >> ((tid & 3u) * 8u)) & 0xFFu;
+        uint v = b;
+        for (uint n = 0u; n < 5u; ++n) {
+            uint w = v * 3u;
+            int trit = int(w >> 8u) - 1;
+            v = w & 0xFFu;
+            O.v[out_base + n * 16u + tid] = d * float(trit);
+        }
+    } else if (tid < 24u) {
+        // Threads 16..23 unpack qs[16..23] -> 5 elements each (80..119)
+        uint m = tid - 16u;
+        uint word = W.v[wb + 4u + (m >> 2u)];
+        uint b = (word >> ((m & 3u) * 8u)) & 0xFFu;
+        uint v = b;
+        for (uint n = 0u; n < 5u; ++n) {
+            uint w = v * 3u;
+            int trit = int(w >> 8u) - 1;
+            v = w & 0xFFu;
+            O.v[out_base + 80u + n * 8u + m] = d * float(trit);
+        }
+    } else if (tid < 26u) {
+        // Threads 24..25 unpack qh[0..1] -> 4 elements each (120..127)
+        uint h = tid - 24u;
+        uint b = (w6 >> (h * 8u)) & 0xFFu;
+        uint v = b;
+        for (uint n = 0u; n < 4u; ++n) {
+            uint w = v * 3u;
+            int trit = int(w >> 8u) - 1;
+            v = w & 0xFFu;
+            O.v[out_base + 120u + n * 2u + h] = d * float(trit);
+        }
+    }
+}

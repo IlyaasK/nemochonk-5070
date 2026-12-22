@@ -1,0 +1,217 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Cooperative-Matrix (BM=32, BN=64, BK=32) GPU-Grouped NVFP4 MoE Prefill GEMM!
+// - Aliases epilogue into dead `shW` -> ONLY 7.625 KiB shmem -> 4 WGs/core (1024 full threads/core)!
+// - 32-bit `U32Buf` 8-nibble loads (2x fewer code + scale loads), `acc[2][2]` -> <= 79 GPRs!
+// Grid: (ceil_div(M, 64), max_tiles, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint BM = 32u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint STRIDE_X_V4 = 5u;
+const uint STRIDE_W_V2 = 10u;
+
+shared uvec4 shX[BM * STRIDE_X_V4]; // 2560 B
+shared uvec2 shW[BN * STRIDE_W_V2]; // 5120 B (reused as 2048 B epilogue shOut!)
+shared int   sh_routes[32];         //  128 B -> Total = 7808 B (7.625 KiB -> 4 WGs/core!)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+struct ExpertDesc {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint wpr;
+    uint period_len; // 0 => NVFP4!
+    uint tail_mask;
+    uint pack4;
+    float outer_scale;
+    uint _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { ExpertDesc v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_raw_addr;
+    uint64_t tiles_addr;
+    uint64_t desc_addr;
+    uint64_t y_nvfp4_addr;
+    uint M;
+    uint N;
+    uint x_is_per_route;
+    uint _pad;
+} p;
+
+const float16_t E2M1[16] = float16_t[16](
+    0.0hf, 0.5hf, 1.0hf, 1.5hf, 2.0hf, 3.0hf, 4.0hf, 6.0hf,
+    -0.0hf, -0.5hf, -1.0hf, -1.5hf, -2.0hf, -3.0hf, -4.0hf, -6.0hf
+);
+
+float16_t decode_e4m3fn_f16(uint u) {
+    uint s = (u >> 7u) & 1u;
+    uint e = (u >> 3u) & 0xFu;
+    uint m = u & 7u;
+    float v;
+    if (e == 0u) {
+        v = float(m) * (1.0 / 512.0);
+    } else if (e == 15u && m == 7u) {
+        v = 0.0;
+    } else {
+        v = ldexp(1.0 + float(m) * 0.125, int(e) - 7);
+    }
+    return float16_t((s != 0u) ? -v : v);
+}
+
+uvec2 unpack_4_nibbles(uint pk16, float16_t sc) {
+    f16vec4 wv = f16vec4(
+        E2M1[pk16 & 0xFu],
+        E2M1[(pk16 >> 4u) & 0xFu],
+        E2M1[(pk16 >> 8u) & 0xFu],
+        E2M1[(pk16 >> 12u) & 0xFu]
+    ) * sc;
+    return uvec2(packFloat2x16(wv.xy), packFloat2x16(wv.zw));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = gl_SubgroupID;
+    const uint bn  = gl_WorkGroupID.x * BN;
+    const uint tile_slot = gl_WorkGroupID.y;
+    if (bn >= p.M) return;
+
+    I32Buf T_I32 = I32Buf(p.tiles_addr);
+    const uint t_i32_base = tile_slot * 68u;
+    const int eid = T_I32.v[t_i32_base + 0u];
+    const int cnt_i = T_I32.v[t_i32_base + 1u];
+    if (eid < 0 || cnt_i <= 0) return;
+
+    ExpertDesc d = DescBuf(p.desc_addr).v[eid];
+    if (d.period_len != 0u) return;
+
+    if (tid < 32u) {
+        sh_routes[tid] = T_I32.v[t_i32_base + 4u + tid];
+    }
+    barrier();
+
+    const uint sg_m = (sg >> 2u) * 16u;
+    const uint sg_n = (sg & 3u)  * 16u;
+    const uint cnt  = uint(cnt_i);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    Vec4Buf X4     = Vec4Buf(p.x_raw_addr);
+    U32Buf  C32    = U32Buf(d.codes_addr);
+    U8Buf   SCALES = U8Buf(d.scales_addr);
+    F32Out  Y      = F32Out(p.y_nvfp4_addr);
+
+    const uint n4    = p.N >> 2u;
+    const uint n8    = p.N >> 3u;
+    const uint n_grp = p.N >> 4u;
+
+    const uint xr  = tid >> 2u;
+    const uint xc8 = tid & 3u;
+    uint x_row_base = 0u;
+    if (tid < 128u && xr < cnt) {
+        uint r = uint(sh_routes[xr]);
+        uint x_row = (p.x_is_per_route != 0u) ? r : (r >> 3u);
+        x_row_base = x_row * n4;
+    }
+    const uint dstX = xr * STRIDE_X_V4 + xc8;
+
+    // 256 threads = 4 x 8-col chunks x 64 rows -> 1 u32 load (8 nibbles) + 1 scale load per thread!
+    const uint wc8  = tid >> 6u; // 0..3
+    const uint wr   = tid & 63u; // 0..63
+    const uint grW  = bn + wr;
+    const uint dstW = wr * STRIDE_W_V2 + wc8 * 2u;
+
+    [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
+        if (tid < 128u) {
+            if (xr < cnt) {
+                uint x_off4 = x_row_base + (k0 >> 2u) + xc8 * 2u;
+                vec4 a = X4.v[x_off4 + 0u];
+                vec4 b = X4.v[x_off4 + 1u];
+                shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+            } else {
+                shX[dstX] = uvec4(0u);
+            }
+        }
+
+        if (grW < p.M) {
+            uint grp = (k0 >> 4u) + (wc8 >> 1u);
+            float16_t sc = decode_e4m3fn_f16(uint(SCALES.v[grW * n_grp + grp]));
+            uint pk32 = C32.v[grW * n8 + (k0 >> 3u) + wc8];
+            shW[dstW + 0u] = unpack_4_nibbles(pk32 & 0xFFFFu, sc);
+            shW[dstW + 1u] = unpack_4_nibbles(pk32 >> 16u, sc);
+        } else {
+            shW[dstW + 0u] = uvec2(0u);
+            shW[dstW + 1u] = uvec2(0u);
+        }
+
+        barrier();
+
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+            coopMatLoad(ma0, shX, (sg_m + 0u) * STRIDE_X_V4 + kk, STRIDE_X_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma1, shX, (sg_m + 8u) * STRIDE_X_V4 + kk, STRIDE_X_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb0, shW, (sg_n + 0u) * STRIDE_W_V2 + kk * 2u, STRIDE_W_V2, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mb1, shW, (sg_n + 8u) * STRIDE_W_V2 + kk * 2u, STRIDE_W_V2, gl_CooperativeMatrixLayoutColumnMajor);
+            acc[0][0] = coopMatMulAdd(ma0, mb0, acc[0][0]);
+            acc[0][1] = coopMatMulAdd(ma0, mb1, acc[0][1]);
+            acc[1][0] = coopMatMulAdd(ma1, mb0, acc[1][0]);
+            acc[1][1] = coopMatMulAdd(ma1, mb1, acc[1][1]);
+        }
+
+        barrier();
+    }
+
+    if (sg_m >= cnt) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sbase_v2 = sg * 32u;
+    const uint lr_off = lane >> 2u;
+    const uint lc_pair = (lane & 3u) << 1u;
+    const float outer = d.outer_scale;
+
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], shW, sbase_v2, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            subgroupBarrier();
+            uint lr = sg_m + i * 8u + lr_off;
+            uint col = bn + sg_n + j * 8u + lc_pair;
+            if (lr < cnt) {
+                uint r = uint(sh_routes[lr]);
+                uvec2 bits = shW[sbase_v2 + lane];
+                if (col < p.M) {
+                    Y.v[r * p.M + col] = uintBitsToFloat(bits.x) * outer;
+                }
+                if (col + 1u < p.M) {
+                    Y.v[r * p.M + col + 1u] = uintBitsToFloat(bits.y) * outer;
+                }
+            }
+            memoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

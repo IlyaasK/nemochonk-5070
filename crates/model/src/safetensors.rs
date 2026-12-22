@@ -12,8 +12,18 @@ pub enum Dtype {
     Bf16,
     F16,
     F32,
+    F64,
+    F8E4M3,
+    F8E5M2,
     I8,
     U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    Bool,
 }
 
 impl Dtype {
@@ -22,8 +32,18 @@ impl Dtype {
             "BF16" => Ok(Dtype::Bf16),
             "F16" => Ok(Dtype::F16),
             "F32" => Ok(Dtype::F32),
+            "F64" => Ok(Dtype::F64),
+            "F8_E4M3" => Ok(Dtype::F8E4M3),
+            "F8_E5M2" => Ok(Dtype::F8E5M2),
             "I8" => Ok(Dtype::I8),
             "U8" => Ok(Dtype::U8),
+            "I16" => Ok(Dtype::I16),
+            "U16" => Ok(Dtype::U16),
+            "I32" => Ok(Dtype::I32),
+            "U32" => Ok(Dtype::U32),
+            "I64" => Ok(Dtype::I64),
+            "U64" => Ok(Dtype::U64),
+            "BOOL" => Ok(Dtype::Bool),
             other => Err(ModelError::Invalid(format!(
                 "unsupported safetensors dtype {other:?}"
             ))),
@@ -35,16 +55,27 @@ impl Dtype {
             Dtype::Bf16 => "BF16",
             Dtype::F16 => "F16",
             Dtype::F32 => "F32",
+            Dtype::F64 => "F64",
+            Dtype::F8E4M3 => "F8_E4M3",
+            Dtype::F8E5M2 => "F8_E5M2",
             Dtype::I8 => "I8",
             Dtype::U8 => "U8",
+            Dtype::I16 => "I16",
+            Dtype::U16 => "U16",
+            Dtype::I32 => "I32",
+            Dtype::U32 => "U32",
+            Dtype::I64 => "I64",
+            Dtype::U64 => "U64",
+            Dtype::Bool => "BOOL",
         }
     }
 
     pub fn size_bytes(self) -> usize {
         match self {
-            Dtype::Bf16 | Dtype::F16 => 2,
-            Dtype::F32 => 4,
-            Dtype::I8 | Dtype::U8 => 1,
+            Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+            Dtype::F64 | Dtype::I64 | Dtype::U64 => 8,
+            Dtype::F8E4M3 | Dtype::F8E5M2 | Dtype::I8 | Dtype::U8 | Dtype::Bool => 1,
         }
     }
 }
@@ -90,40 +121,104 @@ pub struct Checkpoint {
 
 #[derive(Debug, Deserialize)]
 struct IndexFile {
-    metadata: IndexMetadata,
+    #[serde(default)]
+    metadata: Option<IndexMetadata>,
     weight_map: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct IndexMetadata {
-    total_size: u64,
+    #[serde(default)]
+    total_size: Option<u64>,
 }
 
 impl Checkpoint {
-    /// Open `model.safetensors.index.json` and mmap all referenced shards.
+    /// Open a single `.safetensors` file (e.g. single-shard model or `mtp.safetensors`).
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Checkpoint> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|e| {
+            ModelError::Io(std::io::Error::new(
+                e.kind(),
+                format!("open safetensors {}: {e}", path.display()),
+            ))
+        })?;
+        let file_len = file.metadata()?.len() as usize;
+        let mmap = unsafe { Mmap::map(&file)? };
+        let (data_offset, header_tensors, mut parsed) = parse_shard_header(&mmap, file_len)?;
+        let mut tensors = HashMap::with_capacity(header_tensors);
+        let mut total_bytes: u64 = 0;
+        for (tname, (rel_start, rel_end, dtype, shape)) in parsed.drain(..) {
+            let len = rel_end - rel_start;
+            total_bytes += len as u64;
+            tensors.insert(
+                tname,
+                TensorInfo {
+                    shard: 0,
+                    offset: data_offset + rel_start,
+                    len,
+                    dtype,
+                    shape,
+                },
+            );
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.safetensors")
+            .to_string();
+        Ok(Checkpoint {
+            root: path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
+            metadata_total_size: total_bytes,
+            shards: vec![Shard {
+                file_name,
+                mmap,
+                data_offset,
+                header_tensors,
+            }],
+            tensors,
+        })
+    }
+
+    /// Open `model.safetensors.index.json` (or fallback to single-file `model.safetensors`)
+    /// and mmap all referenced shards.
     pub fn open(root: impl AsRef<Path>) -> Result<Checkpoint> {
+        Self::open_filtered(root, |_| true)
+    }
+
+    /// Open a checkpoint directory, only mapping shards that contain at least one
+    /// tensor matching `keep_tensor` (useful for skipping vision-only shards on text-only runs).
+    pub fn open_filtered<F>(root: impl AsRef<Path>, mut keep_tensor: F) -> Result<Checkpoint>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let root = root.as_ref().to_path_buf();
         let index_path = root.join("model.safetensors.index.json");
+        if !index_path.exists() {
+            let single = root.join("model.safetensors");
+            if single.exists() {
+                return Self::open_file(single);
+            }
+        }
         let index_text = std::fs::read_to_string(&index_path)?;
         let index: IndexFile = serde_json::from_str(&index_text)?;
 
-        let mut shard_names: Vec<String> = index
-            .weight_map
-            .values()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        shard_names.sort();
+        let mut kept_map: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut shard_set = std::collections::BTreeSet::new();
+        for (tname, sname) in &index.weight_map {
+            if keep_tensor(tname) {
+                kept_map.insert(tname.as_str(), sname.as_str());
+                shard_set.insert(sname.clone());
+            }
+        }
+        let filtered = kept_map.len() != index.weight_map.len();
+        let shard_names: Vec<String> = shard_set.into_iter().collect();
 
-        let mut shard_index: HashMap<String, usize> = HashMap::new();
         let mut shards = Vec::with_capacity(shard_names.len());
         let mut tensors: HashMap<String, TensorInfo> = HashMap::new();
         let mut total_bytes: u64 = 0;
 
         for name in &shard_names {
             let idx = shards.len();
-            shard_index.insert(name.clone(), idx);
             let path = root.join(name);
             let file = File::open(&path).map_err(|e| {
                 ModelError::Io(std::io::Error::new(
@@ -153,16 +248,18 @@ impl Checkpoint {
                 }
                 let len = rel_end - rel_start;
                 total_bytes += len as u64;
-                tensors.insert(
-                    tname,
-                    TensorInfo {
-                        shard: idx,
-                        offset: data_offset + rel_start,
-                        len,
-                        dtype,
-                        shape,
-                    },
-                );
+                if !filtered || kept_map.contains_key(tname.as_str()) {
+                    tensors.insert(
+                        tname,
+                        TensorInfo {
+                            shard: idx,
+                            offset: data_offset + rel_start,
+                            len,
+                            dtype,
+                            shape,
+                        },
+                    );
+                }
             }
             shards.push(Shard {
                 file_name: name.clone(),
@@ -172,34 +269,41 @@ impl Checkpoint {
             });
         }
 
-        // Every index entry must have been found in its shard header.
-        if tensors.len() != index.weight_map.len() {
-            let missing: Vec<&String> = index
-                .weight_map
+        // Every kept index entry must have been found in its shard header.
+        if tensors.len() != kept_map.len() {
+            let missing: Vec<&&str> = kept_map
                 .keys()
-                .filter(|k| !tensors.contains_key(*k))
+                .filter(|k| !tensors.contains_key(**k))
                 .take(5)
                 .collect();
             return Err(ModelError::Invalid(format!(
-                "index lists {} tensors but shards contain {} (missing e.g. {:?})",
-                index.weight_map.len(),
+                "index lists {} kept tensors but shards contain {} (missing e.g. {:?})",
+                kept_map.len(),
                 tensors.len(),
                 missing
             )));
         }
-        if total_bytes != index.metadata.total_size {
-            return Err(ModelError::Invalid(format!(
-                "sum of tensor bytes {total_bytes} != index metadata.total_size {}",
-                index.metadata.total_size
-            )));
+        let meta_total = index.metadata.and_then(|m| m.total_size);
+        if !filtered {
+            if let Some(expected) = meta_total {
+                if total_bytes != expected {
+                    return Err(ModelError::Invalid(format!(
+                        "sum of tensor bytes {total_bytes} != index metadata.total_size {expected}"
+                    )));
+                }
+            }
         }
 
         Ok(Checkpoint {
             root,
-            metadata_total_size: index.metadata.total_size,
+            metadata_total_size: meta_total.unwrap_or(total_bytes),
             shards,
             tensors,
         })
+    }
+
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
     }
 
     pub fn tensor_count(&self) -> usize {

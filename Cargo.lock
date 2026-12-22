@@ -132,9 +132,15 @@ version = "0.1.0"
 dependencies = [
  "nemochonk-cuda",
  "nemochonk-engine",
+ "nemochonk-inkling2",
  "nemochonk-kernels",
  "nemochonk-model",
+ "nemochonk-muse-glimmer",
+ "nemochonk-nemotron35",
+ "nemochonk-qwen4",
+ "nemochonk-runtime",
  "nemochonk-server",
+ "nemochonk-ternary-bonsai",
 ]
 
 [[package]]
@@ -149,11 +155,26 @@ dependencies = [
  "nemochonk-cuda",
  "nemochonk-kernels",
  "nemochonk-model",
+ "nemochonk-runtime",
  "nemochonk-store",
  "nemochonk-tokenizer",
  "serde_json",
  "sha2",
  "smallvec",
+]
+
+[[package]]
+name = "nemochonk-inkling2"
+version = "0.1.0"
+dependencies = [
+ "nemochonk-cuda",
+ "nemochonk-kernels",
+ "nemochonk-model",
+ "nemochonk-quant-lowbit",
+ "nemochonk-runtime",
+ "nemochonk-tokenizer",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -175,6 +196,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemochonk-muse-glimmer"
+version = "0.1.0"
+dependencies = [
+ "nemochonk-cuda",
+ "nemochonk-kernels",
+ "nemochonk-model",
+ "nemochonk-runtime",
+ "nemochonk-store",
+ "nemochonk-tokenizer",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nemochonk-nemotron35"
+version = "0.1.0"
+dependencies = [
+ "nemochonk-cuda",
+ "nemochonk-kernels",
+ "nemochonk-model",
+ "nemochonk-runtime",
+ "nemochonk-store",
+ "nemochonk-tokenizer",
+ "serde",
+ "serde_json",
+ "smallvec",
+]
+
+[[package]]
+name = "nemochonk-quant-lowbit"
+version = "0.1.0"
+dependencies = [
+ "nemochonk-cuda",
+ "nemochonk-kernels",
+ "nemochonk-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nemochonk-qwen4"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nemochonk-cuda",
+ "nemochonk-kernels",
+ "nemochonk-model",
+ "nemochonk-runtime",
+ "nemochonk-store",
+ "nemochonk-tokenizer",
+ "serde",
+ "serde_json",
+ "smallvec",
+]
+
+[[package]]
+name = "nemochonk-runtime"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nemochonk-cuda",
+ "nemochonk-tokenizer",
+ "smallvec",
+]
+
+[[package]]
 name = "nemochonk-server"
 version = "0.1.0"
 dependencies = [
@@ -192,6 +279,20 @@ dependencies = [
  "nemochonk-cuda",
  "nemochonk-model",
  "smallvec",
+]
+
+[[package]]
+name = "nemochonk-ternary-bonsai"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "nemochonk-cuda",
+ "nemochonk-kernels",
+ "nemochonk-model",
+ "nemochonk-runtime",
+ "nemochonk-tokenizer",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

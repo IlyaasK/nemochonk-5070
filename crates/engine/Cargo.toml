@@ -16,6 +16,7 @@ libc = "0.2"
 nemochonk-cuda = { path = "../cuda" }
 nemochonk-kernels = { path = "../kernels" }
 nemochonk-model = { path = "../model" }
+nemochonk-runtime = { path = "../runtime" }
 nemochonk-store = { path = "../store" }
 nemochonk-tokenizer = { path = "../tokenizer" }
 

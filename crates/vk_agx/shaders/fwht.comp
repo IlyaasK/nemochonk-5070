@@ -1,0 +1,94 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Blockwise Fast Walsh-Hadamard Transform (FWHT) with optional +/-1 sign flip
+// for PrismML Ternary-Bonsai-2.5-27B on Apple M1 Pro G13S.
+//
+// One workgroup (256 threads) transforms one block of size B in {128, 256, 512, 1024, 2048, 4096}.
+// Shared memory: up to 4096 * 4 = 16 KiB (fits cleanly in M1 Pro's 32 KiB threadgroup memory!).
+//
+// Dispatch: gx = (H / B), gy = T (number of token rows), gz = 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;     // input [T, H]
+    uint64_t y_addr;     // output [T, H] (may alias x_addr)
+    uint64_t signs_addr; // optional +/-1 FP32 sign vector [H] (0 if none)
+    uint H;
+    uint B;              // block size: power of two in [128..4096]
+    float scale;         // usually 1.0 / sqrt(float(B))
+    uint flags;          // bit 0: inverse (sign flip AFTER transform); bit 1: io_bf16
+} p;
+
+shared float sh[4096];
+
+float bf16_to_f32(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16u) | 0x0040u);
+    return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+    const uint blk_idx = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint B = p.B;
+    const uint base = row * p.H + blk_idx * B;
+    const uint sign_base = blk_idx * B;
+    const bool has_signs = p.signs_addr != 0ul;
+    const bool inverse = (p.flags & 1u) != 0u;
+    const bool io_bf16 = (p.flags & 2u) != 0u;
+
+    F32Buf xf = F32Buf(p.x_addr);
+    U16Buf xb = U16Buf(p.x_addr);
+    F32Buf yf = F32Buf(p.y_addr);
+    U16Buf yb = U16Buf(p.y_addr);
+    F32Buf sf = F32Buf(p.signs_addr);
+
+    // Load block into shared memory
+    for (uint i = tid; i < B; i += 256u) {
+        float v = io_bf16 ? bf16_to_f32(xb.v[base + i]) : xf.v[base + i];
+        if (has_signs && !inverse) {
+            v *= sf.v[sign_base + i];
+        }
+        sh[i] = v;
+    }
+    barrier();
+
+    // Butterfly stages: h = 1, 2, 4, ..., B/2
+    for (uint h = 1u; h < B; h <<= 1u) {
+        uint half_pairs = B >> 1u;
+        for (uint pair = tid; pair < half_pairs; pair += 256u) {
+            uint block = pair / h;
+            uint offs = pair % h;
+            uint i0 = block * (h << 1u) + offs;
+            uint i1 = i0 + h;
+            float a = sh[i0];
+            float b = sh[i1];
+            sh[i0] = a + b;
+            sh[i1] = a - b;
+        }
+        barrier();
+    }
+
+    // Store scaled (+ optional post-sign-flip for inverse)
+    for (uint i = tid; i < B; i += 256u) {
+        float v = sh[i] * p.scale;
+        if (has_signs && inverse) {
+            v *= sf.v[sign_base + i];
+        }
+        if (io_bf16) {
+            yb.v[base + i] = f32_to_bf16(v);
+        } else {
+            yf.v[base + i] = v;
+        }
+    }
+}

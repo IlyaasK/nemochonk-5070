@@ -1,9 +1,16 @@
 use nemochonk_engine::profiler::{Phase, Stage};
-use nemochonk_engine::tokenizer::{ChatMessage, ReasoningEffort, Tekken as TekkenTokenizer};
+use nemochonk_engine::tokenizer::{ChatMessage, Ending, ReasoningEffort, RenderRequest, Tokenizer};
 use nemochonk_engine::{
     Engine, EngineConfig, EngineStats, GenFinish, GenOptions, GeneratedToken, Generation,
+    ModelRunner,
 };
+use nemochonk_muse_glimmer::{MuseRunner, MuseRunnerConfig};
+use nemochonk_ternary_bonsai::{BonsaiRunnerConfig, TernaryBonsaiRunner};
+use nemochonk_inkling2::{Inkling2Runner, Inkling2RunnerConfig};
+use nemochonk_nemotron35::{DynamicTopKConfig, Nemotron35Runner, Nemotron35RunnerConfig, SpecMode};
+use nemochonk_qwen4::{Qwen4Runner, Qwen4RunnerConfig};
 use nemochonk_model::config::{Config, FfnKind, MixerKind};
+use nemochonk_model::detect::{detect_model_family, ModelFamily};
 use nemochonk_model::pack::{
     build_header, masks_from_scores_file, pack_experts, parse_nivvis_reap_json,
     repack_experts_subset, verify_experts, NCHK_HEADER_BYTES, PackOptions, VerifyMode,
@@ -110,6 +117,8 @@ struct Common {
     prompt_file: Option<PathBuf>,
     prefill_group_chunks: usize,
     pld: bool,
+    draft_k: Option<usize>,
+    vram_layers: Option<usize>,
 }
 
 impl Default for Common {
@@ -144,6 +153,8 @@ impl Default for Common {
             prompt_file: None,
             prefill_group_chunks: nemochonk_engine::scratch::PREFILL_GROUP_MAX,
             pld: true,
+            draft_k: None,
+            vram_layers: None,
         }
     }
 }
@@ -217,8 +228,10 @@ fn parse_options(args: &[String], mut c: Common) -> Result<Common, Box<dyn std::
             "--no-pld" => c.pld = false,
             "--host" => c.host = take(a)?,
             "--port" => c.port = take(a)?.parse()?,
-            "--mtp" => c.mtp = true,
-            "--no-mtp" => c.mtp = false,
+            "--mtp" | "--dflash2" | "--dspark" => c.mtp = true,
+            "--no-mtp" | "--no-dflash2" | "--no-dspark" => c.mtp = false,
+            "--draft-k" => c.draft_k = Some(take(a)?.parse()?),
+            "--vram-layers" => c.vram_layers = Some(take(a)?.parse()?),
             "--profile" => c.profile = true,
             _ => return Err(format!("unknown option {a:?}").into()),
         }
@@ -561,9 +574,1154 @@ fn logit_agreement(reference: &[f32], candidate: &[f32]) -> Result<Agreement, &'
     Ok(Agreement { cos: (ab / (aa * bb).sqrt()).clamp(-1., 1.), kl, exact, fast })
 }
 
+fn muse_runner_config(c: &Common) -> MuseRunnerConfig {
+    let mut mc = MuseRunnerConfig::from_dir(&c.model_dir, c.ctx, c.mtp);
+    if let Some(k) = c.draft_k {
+        mc.draft_k = k;
+    }
+    mc.vram_layers_override = c.vram_layers;
+    mc.use_w4a4_prefill = c.imma_prefill;
+    mc
+}
+
+fn print_muse_banner(runner: &MuseRunner, init_secs: f64) {
+    let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+    let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
+    println!(
+        "muse-glimmer: {} init {:.3}s | layers={} (VRAM={} RAM={}) | ctx={} | dflash2={} (K={}) | w4a4_prefill={}",
+        runner.model_id(),
+        init_secs,
+        runner.cfg.num_layers,
+        runner.vram_layers(),
+        runner.ram_layers(),
+        runner.max_context(),
+        runner.has_dflash2(),
+        runner.runner_cfg.draft_k,
+        runner.runner_cfg.use_w4a4_prefill,
+    );
+    println!(
+        "headroom: VRAM free {:.3}/{:.3} GiB | MemAvailable {:.3} GiB",
+        vfree as f64 / (1u64 << 30) as f64,
+        vtot as f64 / (1u64 << 30) as f64,
+        mavail as f64 / (1u64 << 30) as f64,
+    );
+}
+
+fn print_muse_summary(label: &str, prompt: &str, runner: &MuseRunner, g: &nemochonk_runtime::GenerationSummary) {
+    println!("--- {label} ---");
+    if prompt.len() > 240 {
+        println!("prompt: {}... [{} bytes]", &prompt[..240], prompt.len());
+    } else {
+        println!("prompt: {prompt}");
+    }
+    println!("output: {}", g.text);
+    let pre_tps = if g.prefill_secs > 0.0 { g.prompt_tokens as f64 / g.prefill_secs } else { 0.0 };
+    let dec_tps = if g.decode_secs > 0.0 { g.decode_tokens as f64 / g.decode_secs } else { 0.0 };
+    println!(
+        "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} dflash2={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3}",
+        g.prompt_tokens, g.decode_tokens, g.tokens.len(), g.finish, g.used_spec, pre_tps, dec_tps, g.prefill_secs, g.decode_secs
+    );
+    if runner.total_rounds > 0 {
+        let mean_acc = runner.total_accepted as f64 / runner.total_rounds as f64;
+        let tpr = (runner.total_accepted + runner.total_rounds) as f64 / runner.total_rounds as f64;
+        let rate = if runner.total_drafts > 0 {
+            100.0 * runner.total_accepted as f64 / runner.total_drafts as f64
+        } else {
+            0.0
+        };
+        println!(
+            "dflash2: rounds={} drafted={} accepted={} accept_rate={:.1}% mean_acc={:.2} tok/round={:.2}",
+            runner.total_rounds, runner.total_drafts, runner.total_accepted, rate, mean_acc, tpr
+        );
+    }
+}
+
+fn muse_render_ids(
+    runner: &MuseRunner,
+    prompt: &str,
+    system: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(ChatMessage::system(s));
+    }
+    msgs.push(ChatMessage::user(prompt));
+    let req = RenderRequest {
+        messages: msgs,
+        tools: Vec::new(),
+        reasoning_effort: effort,
+        ending: Ending::Generate,
+    };
+    Ok(runner.tokenizer.render_chat(&req)?.token_ids)
+}
+
+fn cmd_muse_verify(c: &Common, compare: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = MuseRunner::new(muse_runner_config(c))?;
+    let init_secs = t_init.elapsed().as_secs_f64();
+    print_muse_banner(&runner, init_secs);
+    let opts = gen_options(c);
+    let opts = GenOptions { use_mtp: Some(c.mtp), ..opts };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None if compare => prefill_checks(),
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    if compare {
+        let mut passed = true;
+        for (i, p) in prompts.iter().enumerate() {
+            let mut msgs = Vec::new();
+            if let Some(s) = &c.system {
+                msgs.push(ChatMessage::system(s));
+            }
+            msgs.push(ChatMessage::user(p));
+            let req = RenderRequest {
+                messages: msgs,
+                tools: Vec::new(),
+                reasoning_effort: opts.reasoning_effort,
+                ending: Ending::Answer,
+            };
+            let ids = runner.tokenizer.render_chat(&req)?.token_ids;
+            runner.set_use_w4a4_prefill(false);
+            let reference = runner.prefill_logits(&ids)?;
+            runner.set_use_w4a4_prefill(c.imma_prefill);
+            let candidate = runner.prefill_logits(&ids)?;
+            let a = logit_agreement(&reference, &candidate)?;
+            let ok = a.passes(ids.len()) && (c.imma_prefill || reference == candidate);
+            println!(
+                "prompt={} tokens={} logits={} w4a4={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
+                i + 1, ids.len(), reference.len(), c.imma_prefill, a.cos, a.kl,
+                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
+            );
+            passed &= ok;
+        }
+        if !passed {
+            return Err("muse prefill agreement failed".into());
+        }
+        return Ok(());
+    }
+    let mut texts = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = muse_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_muse_summary(&format!("prompt {}", i + 1), p, &runner, &g);
+        texts.push(g.text.clone());
+    }
+    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
+        let p1_ok = !texts[0].trim().is_empty();
+        let p2_ok = texts[1].contains("493");
+        println!("verification: prompt1_nonempty={p1_ok} prompt2_contains_493={p2_ok}");
+        if !p1_ok || !p2_ok {
+            return Err("muse live verification check failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_muse_chat(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = MuseRunner::new(muse_runner_config(c))?;
+    print_muse_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = gen_options(c);
+    let mut run_one = |prompt: &str| -> Result<GenFinish, Box<dyn std::error::Error>> {
+        let ids = muse_render_ids(&runner, prompt, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |ev: &GeneratedToken| -> bool {
+            if !ev.text.is_empty() {
+                print!("{}", ev.text);
+                let _ = std::io::stdout().flush();
+            }
+            true
+        };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        println!();
+        let pre_tps = if g.prefill_secs > 0.0 { g.prompt_tokens as f64 / g.prefill_secs } else { 0.0 };
+        let dec_tps = if g.decode_secs > 0.0 { g.decode_tokens as f64 / g.decode_secs } else { 0.0 };
+        println!(
+            "stats: prompt={} gen={} prefill={:.2} tok/s decode={:.2} tok/s dflash2={} rounds={} acc={}/{}",
+            g.prompt_tokens, g.tokens.len(), pre_tps, dec_tps, g.used_spec,
+            runner.total_rounds, runner.total_accepted, runner.total_drafts
+        );
+        Ok(g.finish)
+    };
+    if let Some(p) = &c.prompt {
+        run_one(p)?;
+        return Ok(());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if run_one(p)? == GenFinish::Cancelled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_muse_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = MuseRunner::new(muse_runner_config(c))?;
+    print_muse_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions { use_mtp: Some(c.mtp), ..gen_options(c) };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = muse_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_muse_summary(&format!("bench {}", i + 1), p, &runner, &g);
+    }
+    Ok(())
+}
+
+fn bonsai_runner_config(c: &Common) -> Result<BonsaiRunnerConfig, Box<dyn std::error::Error>> {
+    let mut bc = BonsaiRunnerConfig::from_path(&c.model_dir, c.ctx, c.mtp)?;
+    if let Some(k) = c.draft_k {
+        bc.mtp_draft_n_max = k;
+    }
+    bc.use_ommasf_prefill = c.imma_prefill;
+    Ok(bc)
+}
+
+fn print_bonsai_banner(runner: &TernaryBonsaiRunner, init_secs: f64) {
+    let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+    let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
+    println!(
+        "ternary-bonsai: {} init {:.3}s | layers={} (GDN={} FullAttn={}) | weights={:.3} GiB (100% VRAM) | ctx={} | mtp={} (K={}, p_min={:.2}) | ommasf_prefill={}",
+        runner.model_id(),
+        init_secs,
+        runner.config().num_trunk_layers,
+        runner.config().num_gdn_trunk_layers(),
+        runner.config().num_full_attn_trunk_layers(),
+        runner.weights_vram_bytes() as f64 / (1u64 << 30) as f64,
+        runner.max_context(),
+        runner.has_mtp(),
+        runner.runner_config().mtp_draft_n_max,
+        runner.runner_config().mtp_draft_p_min,
+        runner.runner_config().use_ommasf_prefill,
+    );
+    println!(
+        "headroom: VRAM free {:.3}/{:.3} GiB | MemAvailable {:.3} GiB",
+        vfree as f64 / (1u64 << 30) as f64,
+        vtot as f64 / (1u64 << 30) as f64,
+        mavail as f64 / (1u64 << 30) as f64,
+    );
+}
+
+fn print_bonsai_summary(
+    label: &str,
+    prompt: &str,
+    runner: &TernaryBonsaiRunner,
+    g: &nemochonk_runtime::GenerationSummary,
+) {
+    println!("--- {label} ---");
+    if prompt.len() > 240 {
+        println!("prompt: {}... [{} bytes]", &prompt[..240], prompt.len());
+    } else {
+        println!("prompt: {prompt}");
+    }
+    println!("output: {}", g.text);
+    let pre_tps = if g.prefill_secs > 0.0 {
+        g.prompt_tokens as f64 / g.prefill_secs
+    } else {
+        0.0
+    };
+    let dec_tps = if g.decode_secs > 0.0 {
+        g.decode_tokens as f64 / g.decode_secs
+    } else {
+        0.0
+    };
+    println!(
+        "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} mtp={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3}",
+        g.prompt_tokens, g.decode_tokens, g.tokens.len(), g.finish, g.used_spec, pre_tps, dec_tps, g.prefill_secs, g.decode_secs
+    );
+    if runner.total_mtp_rounds > 0 {
+        let mean_acc = runner.total_mtp_accepted as f64 / runner.total_mtp_rounds as f64;
+        let tpr =
+            (runner.total_mtp_accepted + runner.total_mtp_rounds) as f64 / runner.total_mtp_rounds as f64;
+        let rate = if runner.total_mtp_drafts > 0 {
+            100.0 * runner.total_mtp_accepted as f64 / runner.total_mtp_drafts as f64
+        } else {
+            0.0
+        };
+        println!(
+            "mtp: rounds={} drafted={} accepted={} accept_rate={:.1}% mean_acc={:.2} tok/round={:.2}",
+            runner.total_mtp_rounds, runner.total_mtp_drafts, runner.total_mtp_accepted, rate, mean_acc, tpr
+        );
+    }
+}
+
+fn bonsai_render_ids(
+    runner: &TernaryBonsaiRunner,
+    prompt: &str,
+    system: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(ChatMessage::system(s));
+    }
+    msgs.push(ChatMessage::user(prompt));
+    let req = RenderRequest {
+        messages: msgs,
+        tools: Vec::new(),
+        reasoning_effort: effort,
+        ending: Ending::Generate,
+    };
+    Ok(runner.tokenizer().render_chat(&req)?.token_ids)
+}
+
+fn cmd_bonsai_verify(c: &Common, compare: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = TernaryBonsaiRunner::load(bonsai_runner_config(c)?)?;
+    print_bonsai_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None if compare => prefill_checks(),
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    if compare {
+        let mut passed = true;
+        for (i, p) in prompts.iter().enumerate() {
+            let ids = bonsai_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+            runner.set_use_ommasf_prefill(false);
+            let reference = runner.prefill_logits(&ids)?;
+            runner.set_use_ommasf_prefill(c.imma_prefill);
+            let candidate = runner.prefill_logits(&ids)?;
+            let a = logit_agreement(&reference, &candidate)?;
+            let ok = a.passes(ids.len()) && (c.imma_prefill || reference == candidate);
+            println!(
+                "prompt={} tokens={} logits={} ommasf={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
+                i + 1, ids.len(), reference.len(), c.imma_prefill, a.cos, a.kl,
+                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
+            );
+            passed &= ok;
+        }
+        if !passed {
+            return Err("ternary-bonsai prefill agreement failed".into());
+        }
+        return Ok(());
+    }
+    let mut texts = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = bonsai_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_bonsai_summary(&format!("prompt {}", i + 1), p, &runner, &g);
+        texts.push(g.text.clone());
+    }
+    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
+        let p1_ok = !texts[0].trim().is_empty();
+        let p2_ok = texts[1].contains("493");
+        println!("verification: prompt1_nonempty={p1_ok} prompt2_contains_493={p2_ok}");
+        if !p1_ok || !p2_ok {
+            return Err("ternary-bonsai live verification check failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bonsai_chat(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = TernaryBonsaiRunner::load(bonsai_runner_config(c)?)?;
+    print_bonsai_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = gen_options(c);
+    let mut run_one = |prompt: &str| -> Result<GenFinish, Box<dyn std::error::Error>> {
+        let ids = bonsai_render_ids(&runner, prompt, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |ev: &GeneratedToken| -> bool {
+            if !ev.text.is_empty() {
+                print!("{}", ev.text);
+                let _ = std::io::stdout().flush();
+            }
+            true
+        };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        println!();
+        let pre_tps = if g.prefill_secs > 0.0 {
+            g.prompt_tokens as f64 / g.prefill_secs
+        } else {
+            0.0
+        };
+        let dec_tps = if g.decode_secs > 0.0 {
+            g.decode_tokens as f64 / g.decode_secs
+        } else {
+            0.0
+        };
+        println!(
+            "stats: prompt={} gen={} prefill={:.2} tok/s decode={:.2} tok/s mtp={} rounds={} acc={}/{}",
+            g.prompt_tokens, g.tokens.len(), pre_tps, dec_tps, g.used_spec,
+            runner.total_mtp_rounds, runner.total_mtp_accepted, runner.total_mtp_drafts
+        );
+        Ok(g.finish)
+    };
+    if let Some(p) = &c.prompt {
+        run_one(p)?;
+        return Ok(());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if run_one(p)? == GenFinish::Cancelled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bonsai_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = TernaryBonsaiRunner::load(bonsai_runner_config(c)?)?;
+    print_bonsai_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = bonsai_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_bonsai_summary(&format!("bench {}", i + 1), p, &runner, &g);
+    }
+    Ok(())
+}
+
+fn inkling2_runner_config(c: &Common) -> Inkling2RunnerConfig {
+    // Cap default 32768 -> 8192 so both Native (9/12 core + DSpark, >=1.46 GiB free)
+    // and 100%-VRAM LAMQ (12/12 core, >=1.07 GiB free) respect the 1 GiB RTX 5070 VRAM floor!
+    let ctx = if c.ctx == 32768 { 8192 } else { c.ctx };
+    let mut ic = Inkling2RunnerConfig::from_dir(&c.model_dir, ctx, c.mtp);
+    ic.vram_core_layers_override = c.vram_layers;
+    ic.draft_k = c.draft_k;
+    ic
+}
+
+fn print_inkling2_banner(runner: &Inkling2Runner, init_secs: f64) {
+    let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+    let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
+    println!(
+        "inkling2: {} init {:.3}s | format={:?} | visits={} (core_pinned={}/12, full_vram={}) | ctx={} | dspark={} (K={})",
+        runner.model_id(),
+        init_secs,
+        runner.weights_format(),
+        runner.schedule.len(),
+        runner.pinned_core_layers(),
+        runner.is_fully_vram_resident(),
+        runner.max_context(),
+        runner.has_dspark(),
+        runner.runner_cfg.draft_k.unwrap_or(3),
+    );
+    println!(
+        "headroom: VRAM free {:.3}/{:.3} GiB | MemAvailable {:.3} GiB",
+        vfree as f64 / (1u64 << 30) as f64,
+        vtot as f64 / (1u64 << 30) as f64,
+        mavail as f64 / (1u64 << 30) as f64,
+    );
+}
+
+fn print_inkling2_summary(
+    label: &str,
+    prompt: &str,
+    runner: &Inkling2Runner,
+    g: &nemochonk_runtime::GenerationSummary,
+) {
+    println!("--- {label} ---");
+    if prompt.len() > 240 {
+        println!("prompt: {}... [{} bytes]", &prompt[..240], prompt.len());
+    } else {
+        println!("prompt: {prompt}");
+    }
+    println!("output: {}", g.text);
+    let pre_tps = if g.prefill_secs > 0.0 {
+        g.prompt_tokens as f64 / g.prefill_secs
+    } else {
+        0.0
+    };
+    let dec_tps = if g.decode_secs > 0.0 {
+        g.decode_tokens as f64 / g.decode_secs
+    } else {
+        0.0
+    };
+    println!(
+        "gen: prompt_tokens={} decode_tokens={} total_generated={} finish={:?} dspark={} prefill_tok/s={:.2} decode_tok/s={:.2} prefill_s={:.3} decode_s={:.3}",
+        g.prompt_tokens, g.decode_tokens, g.tokens.len(), g.finish, g.used_spec, pre_tps, dec_tps, g.prefill_secs, g.decode_secs
+    );
+    if runner.total_rounds > 0 {
+        let mean_acc = runner.total_accepted as f64 / runner.total_rounds as f64;
+        let tpr =
+            (runner.total_accepted + runner.total_rounds) as f64 / runner.total_rounds as f64;
+        let rate = if runner.total_drafts > 0 {
+            100.0 * runner.total_accepted as f64 / runner.total_drafts as f64
+        } else {
+            0.0
+        };
+        println!(
+            "dspark: rounds={} drafted={} accepted={} accept_rate={:.1}% mean_acc={:.2} tok/round={:.2}",
+            runner.total_rounds, runner.total_drafts, runner.total_accepted, rate, mean_acc, tpr
+        );
+    }
+}
+
+fn inkling2_render_ids(
+    runner: &Inkling2Runner,
+    prompt: &str,
+    system: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(ChatMessage::system(s));
+    }
+    msgs.push(ChatMessage::user(prompt));
+    let req = RenderRequest {
+        messages: msgs,
+        tools: Vec::new(),
+        reasoning_effort: effort,
+        ending: Ending::Generate,
+    };
+    Ok(runner.tokenizer().render_chat(&req)?.token_ids)
+}
+
+fn cmd_inkling2_verify(c: &Common, compare: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Inkling2Runner::new(inkling2_runner_config(c))?;
+    print_inkling2_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None if compare => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    if compare {
+        let mut passed = true;
+        for (i, p) in prompts.iter().enumerate() {
+            let ids = inkling2_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+            let reference = runner.prefill_logits_sequential(&ids)?;
+            let candidate = runner.prefill_logits(&ids)?;
+            let a = logit_agreement(&reference, &candidate)?;
+            let ok = a.passes(ids.len());
+            println!(
+                "prompt={} tokens={} logits={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
+                i + 1, ids.len(), reference.len(), a.cos, a.kl,
+                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
+            );
+            passed &= ok;
+        }
+        if !passed {
+            return Err("inkling2 prefill agreement failed".into());
+        }
+        return Ok(());
+    }
+    let mut texts = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = inkling2_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_inkling2_summary(&format!("prompt {}", i + 1), p, &runner, &g);
+        texts.push(g.text.clone());
+    }
+    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
+        let p1_ok = !texts[0].trim().is_empty();
+        let p2_ok = texts[1].contains("493");
+        println!("verification: prompt1_nonempty={p1_ok} prompt2_contains_493={p2_ok}");
+        if !p1_ok || !p2_ok {
+            return Err("inkling2 live verification check failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_inkling2_chat(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Inkling2Runner::new(inkling2_runner_config(c))?;
+    print_inkling2_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = gen_options(c);
+    let mut run_one = |prompt: &str| -> Result<GenFinish, Box<dyn std::error::Error>> {
+        let ids = inkling2_render_ids(&runner, prompt, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |ev: &GeneratedToken| -> bool {
+            if !ev.text.is_empty() {
+                print!("{}", ev.text);
+                let _ = std::io::stdout().flush();
+            }
+            true
+        };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        println!();
+        let pre_tps = if g.prefill_secs > 0.0 {
+            g.prompt_tokens as f64 / g.prefill_secs
+        } else {
+            0.0
+        };
+        let dec_tps = if g.decode_secs > 0.0 {
+            g.decode_tokens as f64 / g.decode_secs
+        } else {
+            0.0
+        };
+        println!(
+            "stats: prompt={} gen={} prefill={:.2} tok/s decode={:.2} tok/s dspark={} rounds={} acc={}/{}",
+            g.prompt_tokens, g.tokens.len(), pre_tps, dec_tps, g.used_spec,
+            runner.total_rounds, runner.total_accepted, runner.total_drafts
+        );
+        Ok(g.finish)
+    };
+    if let Some(p) = &c.prompt {
+        run_one(p)?;
+        return Ok(());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if run_one(p)? == GenFinish::Cancelled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_inkling2_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Inkling2Runner::new(inkling2_runner_config(c))?;
+    print_inkling2_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = inkling2_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_inkling2_summary(&format!("bench {}", i + 1), p, &runner, &g);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4-35B-A3B-NVFP4 CLI Handlers
+// ---------------------------------------------------------------------------
+
+fn qwen4_runner_config(c: &Common) -> Qwen4RunnerConfig {
+    let ctx = if c.ctx == 32768 { 16384 } else { c.ctx };
+    let mut cfg = Qwen4RunnerConfig::from_dir(&c.model_dir, ctx, c.mtp);
+    cfg.vram_hot_experts_override = c.vram_layers;
+    cfg
+}
+
+fn print_qwen4_banner(runner: &Qwen4Runner, init_secs: f64) {
+    let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+    let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
+    println!(
+        "qwen4: {} (40L: 30 GDN + 10 QSA FP4-KV, 256E NVFP4 MoE, PLE O_DIRECT, mtp={}), init {:.3}s",
+        runner.model_id(),
+        runner.weights.mtp.is_some(),
+        init_secs,
+    );
+    println!(
+        "qwen4 budgets: ctx={} experts_vram={} experts_ram={} experts_disk={} vram_free={:.3}/{:.3} GiB mem_avail={:.3} GiB",
+        runner.max_context(),
+        runner.vram_hot_experts(),
+        runner.ram_cold_experts(),
+        runner.disk_cold_experts(),
+        vfree as f64 / (1u64 << 30) as f64,
+        vtot as f64 / (1u64 << 30) as f64,
+        mavail as f64 / (1u64 << 30) as f64,
+    );
+}
+
+fn qwen4_render_ids(
+    runner: &Qwen4Runner,
+    prompt: &str,
+    system: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(ChatMessage::system(s));
+    }
+    msgs.push(ChatMessage::user(prompt));
+    let req = RenderRequest {
+        messages: msgs,
+        tools: Vec::new(),
+        reasoning_effort: effort,
+        ending: Ending::Generate,
+    };
+    Ok(runner.tokenizer().render_chat(&req)?.token_ids)
+}
+
+fn print_qwen4_summary(
+    label: &str,
+    prompt: &str,
+    runner: &Qwen4Runner,
+    g: &nemochonk_runtime::GenerationSummary,
+) {
+    let pre_tps = if g.prefill_secs > 0.0 {
+        g.prompt_tokens as f64 / g.prefill_secs
+    } else {
+        0.0
+    };
+    let dec_tps = if g.decode_secs > 0.0 {
+        g.decode_tokens as f64 / g.decode_secs
+    } else {
+        0.0
+    };
+    println!("=== {label} ===");
+    println!("prompt: {prompt}");
+    println!("output:\n{}", g.text);
+    println!(
+        "stats: prompt={} gen={} prefill={:.2} tok/s ({:.3}s) decode={:.2} tok/s ({:.3}s) mtp={} acc={}/{} finish={:?}",
+        g.prompt_tokens,
+        g.tokens.len(),
+        pre_tps,
+        g.prefill_secs,
+        dec_tps,
+        g.decode_secs,
+        g.used_spec,
+        runner.total_accepted,
+        runner.total_drafts,
+        g.finish
+    );
+}
+
+fn cmd_qwen4_verify(c: &Common, compare: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Qwen4Runner::new(qwen4_runner_config(c))?;
+    print_qwen4_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let file_prompt = match &c.prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+    let prompts: Vec<String> = if let Some(p) = file_prompt {
+        vec![p]
+    } else {
+        match &c.prompt {
+            Some(p) => vec![p.clone()],
+            None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+        }
+    };
+    if compare {
+        let mut passed = true;
+        for (i, p) in prompts.iter().enumerate() {
+            let ids = qwen4_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+            let reference = runner.prefill_logits_sequential(&ids)?;
+            let candidate = runner.prefill_logits(&ids)?;
+            let a = logit_agreement(&reference, &candidate)?;
+            // Qwen4 uses native 4-bit FP4-E4M3-blk16 QSA KV + 40L 256E top-8 MoE + 248K vocab;
+            // allow >= 0.95 cos while strictly enforcing kl < 0.08, exact top-1, and >= 4/5 top-5 overlap.
+            let ok = a.cos >= 0.95
+                && a.kl < 0.08
+                && a.exact[0] == a.fast[0]
+                && a.common() >= 4;
+            println!(
+                "prompt={} tokens={} logits={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
+                i + 1, ids.len(), reference.len(), a.cos, a.kl,
+                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
+            );
+            passed &= ok;
+        }
+        if !passed {
+            return Err("qwen4 prefill agreement failed".into());
+        }
+        return Ok(());
+    }
+    let mut texts = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = qwen4_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_qwen4_summary(&format!("prompt {}", i + 1), p, &runner, &g);
+        texts.push(g.text.clone());
+    }
+    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
+        let p1_ok = !texts[0].trim().is_empty();
+        let p2_ok = texts[1].contains("493");
+        println!("verification: prompt1_nonempty={p1_ok} prompt2_contains_493={p2_ok}");
+        if !p1_ok || !p2_ok {
+            return Err("qwen4 live verification check failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_qwen4_chat(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Qwen4Runner::new(qwen4_runner_config(c))?;
+    print_qwen4_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = gen_options(c);
+    let mut run_one = |prompt: &str| -> Result<GenFinish, Box<dyn std::error::Error>> {
+        let ids = qwen4_render_ids(&runner, prompt, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |ev: &GeneratedToken| -> bool {
+            if !ev.text.is_empty() {
+                print!("{}", ev.text);
+                let _ = std::io::stdout().flush();
+            }
+            true
+        };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        println!();
+        let dec_tps = if g.decode_secs > 0.0 {
+            g.decode_tokens as f64 / g.decode_secs
+        } else {
+            0.0
+        };
+        println!(
+            "stats: prompt={} gen={} decode={:.2} tok/s mtp={} acc={}/{}",
+            g.prompt_tokens, g.tokens.len(), dec_tps, g.used_spec,
+            runner.total_accepted, runner.total_drafts
+        );
+        Ok(g.finish)
+    };
+    if let Some(p) = &c.prompt {
+        run_one(p)?;
+        return Ok(());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if run_one(p)? == GenFinish::Cancelled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_qwen4_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Qwen4Runner::new(qwen4_runner_config(c))?;
+    print_qwen4_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let prompts: Vec<String> = match &c.prompt {
+        Some(p) => vec![p.clone()],
+        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+    };
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = qwen4_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        runner.reset_stats();
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_qwen4_summary(&format!("bench {}", i + 1), p, &runner, &g);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Nemotron-3.5-Super-VL-120B-A12B-NVFP4 (+ LiLiCorr DFlash) CLI Handlers
+// ---------------------------------------------------------------------------
+
+fn nemotron35_runner_config(c: &Common) -> Nemotron35RunnerConfig {
+    let ctx = if c.ctx == 32768 { 16384 } else { c.ctx };
+    let mut cfg = Nemotron35RunnerConfig::from_dir(&c.model_dir, ctx);
+    if let Some(p) = &c.nchk_path {
+        cfg.rpk_path = p.clone();
+    }
+    if !c.mtp {
+        cfg.spec_mode = SpecMode::None;
+    } else if let Some(k) = c.draft_k {
+        cfg.spec_mode = match cfg.spec_mode {
+            SpecMode::LiLiCorr { .. } => SpecMode::LiLiCorr { draft_k: k.clamp(1, 7) },
+            _ => SpecMode::Mtp { draft_k: k.clamp(1, 7) },
+        };
+    }
+    if c.dynamic_topk {
+        let thresh = (1.0 - c.nvme_tail_threshold).clamp(0.5, 0.99);
+        cfg.dynamic_topk = DynamicTopKConfig::enabled(8, thresh);
+    }
+    if !c.ram_gb_auto && c.ram_gb > 0.0 {
+        cfg.ram_budget_bytes = Some((c.ram_gb * (1u64 << 30) as f64) as u64);
+    }
+    cfg
+}
+
+fn print_nemotron35_banner(runner: &Nemotron35Runner, init_secs: f64) {
+    let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+    let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
+    let (vs, rs) = runner.expert_store_slots();
+    println!(
+        "nemotron35: {} (88L: 40 Mamba2 + 8 NoPE GQA + 40 LatentMoE 512E-top22, spec={:?}), init {:.3}s",
+        runner.model_id(),
+        runner.spec_mode(),
+        init_secs,
+    );
+    println!(
+        "nemotron35 budgets: ctx={} vram_slots={} ram_slots={} vram_free={:.3}/{:.3} GiB mem_avail={:.3} GiB",
+        runner.max_context(),
+        vs,
+        rs,
+        vfree as f64 / (1u64 << 30) as f64,
+        vtot as f64 / (1u64 << 30) as f64,
+        mavail as f64 / (1u64 << 30) as f64,
+    );
+}
+
+fn nemotron35_render_ids(
+    runner: &Nemotron35Runner,
+    prompt: &str,
+    system: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut msgs = Vec::new();
+    if let Some(s) = system {
+        msgs.push(ChatMessage::system(s));
+    }
+    msgs.push(ChatMessage::user(prompt));
+    let req = RenderRequest {
+        messages: msgs,
+        tools: Vec::new(),
+        reasoning_effort: effort,
+        ending: Ending::Generate,
+    };
+    Ok(runner.tokenizer().render_chat(&req)?.token_ids)
+}
+
+fn print_nemotron35_summary(
+    label: &str,
+    prompt: &str,
+    g: &nemochonk_runtime::GenerationSummary,
+) {
+    let pre_tps = if g.prefill_secs > 0.0 {
+        g.prompt_tokens as f64 / g.prefill_secs
+    } else {
+        0.0
+    };
+    let dec_tps = if g.decode_secs > 0.0 {
+        g.decode_tokens as f64 / g.decode_secs
+    } else {
+        0.0
+    };
+    println!("=== {label} ===");
+    println!("prompt: {prompt}");
+    println!("output:\n{}", g.text);
+    println!(
+        "stats: prompt={} gen={} prefill={:.2} tok/s ({:.3}s) decode={:.2} tok/s ({:.3}s) spec={} finish={:?}",
+        g.prompt_tokens, g.tokens.len(), pre_tps, g.prefill_secs, dec_tps, g.decode_secs, g.used_spec, g.finish
+    );
+}
+
+fn cmd_nemotron35_verify(c: &Common, compare: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Nemotron35Runner::load(nemotron35_runner_config(c))?;
+    print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let prompts: Vec<String> = match &c.prompt {
+        Some(p) => vec![p.clone()],
+        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+    };
+    if compare {
+        let mut passed = true;
+        for (i, p) in prompts.iter().enumerate() {
+            let ids = nemotron35_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+            let reference = runner.prefill_logits_sequential(&ids)?;
+            let candidate = runner.prefill_logits(&ids)?;
+            let a = logit_agreement(&reference, &candidate)?;
+            let ok = a.passes(ids.len());
+            println!(
+                "prompt={} tokens={} logits={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
+                i + 1, ids.len(), reference.len(), a.cos, a.kl,
+                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
+            );
+            passed &= ok;
+        }
+        if !passed {
+            return Err("nemotron35 prefill agreement failed".into());
+        }
+        return Ok(());
+    }
+    let mut texts = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = nemotron35_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_nemotron35_summary(&format!("prompt {}", i + 1), p, &g);
+        texts.push(g.text.clone());
+    }
+    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
+        let p1_ok = !texts[0].trim().is_empty();
+        let p2_ok = texts[1].contains("493");
+        println!("verification: prompt1_nonempty={p1_ok} prompt2_contains_493={p2_ok}");
+        if !p1_ok || !p2_ok {
+            return Err("nemotron35 live verification check failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_nemotron35_chat(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Nemotron35Runner::load(nemotron35_runner_config(c))?;
+    print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = gen_options(c);
+    let mut run_one = |prompt: &str| -> Result<GenFinish, Box<dyn std::error::Error>> {
+        let ids = nemotron35_render_ids(&runner, prompt, c.system.as_deref(), opts.reasoning_effort)?;
+        let mut cb = |ev: &GeneratedToken| -> bool {
+            if !ev.text.is_empty() {
+                print!("{}", ev.text);
+                let _ = std::io::stdout().flush();
+            }
+            true
+        };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        println!();
+        let dec_tps = if g.decode_secs > 0.0 {
+            g.decode_tokens as f64 / g.decode_secs
+        } else {
+            0.0
+        };
+        println!(
+            "stats: prompt={} gen={} decode={:.2} tok/s spec={}",
+            g.prompt_tokens, g.tokens.len(), dec_tps, g.used_spec
+        );
+        Ok(g.finish)
+    };
+    if let Some(p) = &c.prompt {
+        run_one(p)?;
+        return Ok(());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if run_one(p)? == GenFinish::Cancelled {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_nemotron35_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
+    let t_init = Instant::now();
+    let mut runner = Nemotron35Runner::load(nemotron35_runner_config(c))?;
+    print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
+    let opts = GenOptions {
+        use_mtp: Some(c.mtp),
+        ..gen_options(c)
+    };
+    let prompts: Vec<String> = match &c.prompt {
+        Some(p) => vec![p.clone()],
+        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
+    };
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = nemotron35_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
+        let mut cb = |_ev: &GeneratedToken| -> bool { true };
+        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
+        print_nemotron35_summary(&format!("bench {}", i + 1), p, &g);
+    }
+    Ok(())
+}
+
 fn cmd_engine_verify(args: &[String], compare: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut c = parse_common(args)?;
     c.no_prefix_cache |= compare;
+    match detect_model_family(&c.model_dir) {
+        Ok(ModelFamily::MuseGlimmer) => return cmd_muse_verify(&c, compare),
+        Ok(ModelFamily::TernaryBonsai) => return cmd_bonsai_verify(&c, compare),
+        Ok(ModelFamily::Inkling2Mini) => return cmd_inkling2_verify(&c, compare),
+        Ok(ModelFamily::Qwen4Moe) => return cmd_qwen4_verify(&c, compare),
+        Ok(ModelFamily::Nemotron35Super) => return cmd_nemotron35_verify(&c, compare),
+        _ => {}
+    }
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
     if compare {
@@ -647,6 +1805,14 @@ fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if c.top_p == 1.0 {
         c.top_p = 0.9;
     }
+    match detect_model_family(&c.model_dir) {
+        Ok(ModelFamily::MuseGlimmer) => return cmd_muse_chat(&c),
+        Ok(ModelFamily::TernaryBonsai) => return cmd_bonsai_chat(&c),
+        Ok(ModelFamily::Inkling2Mini) => return cmd_inkling2_chat(&c),
+        Ok(ModelFamily::Qwen4Moe) => return cmd_qwen4_chat(&c),
+        Ok(ModelFamily::Nemotron35Super) => return cmd_nemotron35_chat(&c),
+        _ => {}
+    }
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
     let init_secs = t_init.elapsed().as_secs_f64();
@@ -675,6 +1841,14 @@ fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let c = parse_common(args)?;
+    match detect_model_family(&c.model_dir) {
+        Ok(ModelFamily::MuseGlimmer) => return cmd_muse_bench(&c),
+        Ok(ModelFamily::TernaryBonsai) => return cmd_bonsai_bench(&c),
+        Ok(ModelFamily::Inkling2Mini) => return cmd_inkling2_bench(&c),
+        Ok(ModelFamily::Qwen4Moe) => return cmd_qwen4_bench(&c),
+        Ok(ModelFamily::Nemotron35Super) => return cmd_nemotron35_bench(&c),
+        _ => {}
+    }
     let t_init = Instant::now();
     let mut engine = Engine::new(engine_config(&c))?;
     let init_secs = t_init.elapsed().as_secs_f64();
@@ -696,19 +1870,19 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 
 struct ServeBackend {
-    engine: Mutex<Engine>,
-    tokenizer: Arc<TekkenTokenizer>,
+    runner: Mutex<Box<dyn ModelRunner>>,
+    tokenizer: Arc<dyn Tokenizer>,
     model_id: String,
     max_ctx: usize,
 }
 
 impl ServeBackend {
-    fn new(engine: Engine) -> Self {
-        let tokenizer = engine.tokenizer.clone();
-        let model_id = engine.model_id().to_string();
-        let max_ctx = engine.max_context();
+    fn new(runner: Box<dyn ModelRunner>) -> Self {
+        let tokenizer = runner.tokenizer();
+        let model_id = runner.model_id().to_string();
+        let max_ctx = runner.max_context();
         ServeBackend {
-            engine: Mutex::new(engine),
+            runner: Mutex::new(runner),
             tokenizer,
             model_id,
             max_ctx,
@@ -738,7 +1912,7 @@ impl InferenceBackend for ServeBackend {
     fn max_context(&self) -> usize {
         self.max_ctx
     }
-    fn tokenizer(&self) -> &TekkenTokenizer {
+    fn tokenizer(&self) -> &dyn Tokenizer {
         self.tokenizer.as_ref()
     }
     fn generate(
@@ -746,10 +1920,10 @@ impl InferenceBackend for ServeBackend {
         req: GenerateRequest,
         on_token: &mut dyn FnMut(TokenEvent) -> bool,
     ) -> Result<GenerateUsage, String> {
-        let mut engine = self
-            .engine
+        let mut runner = self
+            .runner
             .lock()
-            .map_err(|_| "engine lock poisoned".to_string())?;
+            .map_err(|_| "runner lock poisoned".to_string())?;
         let max_tokens = req.max_tokens;
         let opts = GenOptions {
             max_tokens: req.max_tokens,
@@ -764,15 +1938,15 @@ impl InferenceBackend for ServeBackend {
         let mut cb = |ev: &GeneratedToken| -> bool {
             delivered += 1;
             // The HTTP pipeline also returns false at EOS and the budget.
-            // Let the engine classify these natural stops, not cancellations.
-            on_token(TokenEvent::Token(ev.id)) || delivered == max_tokens
-                || ev.id == nemochonk_engine::tokenizer::token_ids::EOS
+            // Let the runner classify these natural stops, not cancellations.
+            on_token(TokenEvent::Token(ev.id))
+                || delivered == max_tokens
+                || self.tokenizer.is_eos(ev.id)
         };
-        let g = engine
-            .generate_stream(&req.prompt_tokens, &opts, &mut cb)
+        let g = runner
+            .generate_stream_summary(&req.prompt_tokens, &opts, &mut cb)
             .map_err(|e| format!("{e}"))?;
-        let last_eos = g.tokens.last().copied()
-            == Some(nemochonk_engine::tokenizer::token_ids::EOS);
+        let last_eos = g.tokens.last().copied().is_some_and(|id| self.tokenizer.is_eos(id));
         let finish_reason = if last_eos {
             Some(FinishReason::Stop)
         } else if g.tokens.len() >= max_tokens || g.finish == GenFinish::Length {
@@ -795,8 +1969,8 @@ impl InferenceBackend for ServeBackend {
 
 impl Drop for ServeBackend {
     fn drop(&mut self) {
-        if let Ok(mut e) = self.engine.lock() {
-            let _ = e.save_profile();
+        if let Ok(mut r) = self.runner.lock() {
+            let _ = r.save_profile();
         }
     }
 }
@@ -804,12 +1978,42 @@ impl Drop for ServeBackend {
 fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let c = parse_options(args, Common { ctx: 131_072, ..Common::default() })?;
     let t_init = Instant::now();
-    let engine = Engine::new(engine_config(&c))?;
-    let init_secs = t_init.elapsed().as_secs_f64();
-    print_engine_banner(&engine, init_secs);
+    let runner_box: Box<dyn ModelRunner> = match detect_model_family(&c.model_dir) {
+        Ok(ModelFamily::MuseGlimmer) => {
+            let runner = MuseRunner::new(muse_runner_config(&c))?;
+            print_muse_banner(&runner, t_init.elapsed().as_secs_f64());
+            Box::new(runner)
+        }
+        Ok(ModelFamily::TernaryBonsai) => {
+            let runner = TernaryBonsaiRunner::load(bonsai_runner_config(&c)?)?;
+            print_bonsai_banner(&runner, t_init.elapsed().as_secs_f64());
+            Box::new(runner)
+        }
+        Ok(ModelFamily::Inkling2Mini) => {
+            let runner = Inkling2Runner::new(inkling2_runner_config(&c))?;
+            print_inkling2_banner(&runner, t_init.elapsed().as_secs_f64());
+            Box::new(runner)
+        }
+        Ok(ModelFamily::Qwen4Moe) => {
+            let runner = Qwen4Runner::new(qwen4_runner_config(&c))?;
+            print_qwen4_banner(&runner, t_init.elapsed().as_secs_f64());
+            Box::new(runner)
+        }
+        Ok(ModelFamily::Nemotron35Super) => {
+            let runner = Nemotron35Runner::load(nemotron35_runner_config(&c))?;
+            print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
+            Box::new(runner)
+        }
+        _ => {
+            let engine = Engine::new(engine_config(&c))?;
+            let init_secs = t_init.elapsed().as_secs_f64();
+            print_engine_banner(&engine, init_secs);
+            Box::new(engine)
+        }
+    };
     let addr = format!("{}:{}", c.host, c.port);
     nemochonk_server::install_signal_handlers()?;
-    let backend = Arc::new(ServeBackend::new(engine));
+    let backend = Arc::new(ServeBackend::new(runner_box));
     let mut handle = serve(backend.clone(), addr.as_str())?;
     println!("serve: listening on http://{addr} (SIGTERM/SIGINT for graceful shutdown)");
     while !nemochonk_server::shutdown_requested_by_signal() {

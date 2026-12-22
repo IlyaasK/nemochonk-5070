@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Gated Delta Net (GDN) Recurrence for Qwen3.8 / Ternary-Bonsai-2.5-27B.
+//
+// Dimensions: Hv=48, Hk=16, D=128, tiled mapping kh = hv % 16!
+// - qkv_conv: [T, 10240] = [Q (2048), K (2048), V (6144)] FP32
+// - alpha:    [T, 48] FP32 (raw projection)
+// - beta_raw: [T, 48] FP32 (raw projection -> sigmoid inside kernel)
+// - ssm_a:    [48] FP32 (already -exp(A_log) < 0 in GGUF!)
+// - dt_bias:  [48] FP32
+// - state:    [48, 128(v), 128(k)] FP32 (v-major so 32 lanes read contiguous vec4 along k!)
+// - out:      [T, 48, 128] FP32
+//
+// 1 SIMD-group (32 lanes) owns 1 (hv, v_dim), holding 4 contiguous k-elements in 1 vec4!
+// 4 SIMD-groups (128 threads) per workgroup -> 4 v_dims/workgroup -> Grid = (Hv=48, 32, 1) = 1536 WGs.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t qkv_addr;
+    uint64_t alpha_addr;
+    uint64_t beta_addr;
+    uint64_t ssm_a_addr;
+    uint64_t dt_bias_addr;
+    uint64_t state_addr;
+    uint64_t out_addr;
+    uint T;
+    uint Hv; // 48
+    uint Hk; // 16
+    uint _pad;
+} p;
+
+void main() {
+    const uint hv    = gl_WorkGroupID.x;
+    const uint v_dim = gl_WorkGroupID.y * 4u + gl_LocalInvocationID.y;
+    const uint lane  = gl_LocalInvocationID.x; // 0..31 -> k = lane*4 .. lane*4+3
+    const uint kh    = hv % p.Hk;              // TILED order in GGUF!
+
+    Vec4Buf QKV4   = Vec4Buf(p.qkv_addr);
+    F32Buf  QKV    = F32Buf(p.qkv_addr);
+    F32Buf  Alpha  = F32Buf(p.alpha_addr);
+    F32Buf  Beta   = F32Buf(p.beta_addr);
+    F32Buf  SsmA   = F32Buf(p.ssm_a_addr);
+    F32Buf  DtBias = F32Buf(p.dt_bias_addr);
+    Vec4Buf State  = Vec4Buf(p.state_addr);
+    F32Buf  Out    = F32Buf(p.out_addr);
+
+    const uint state_v4_idx = ((hv * 128u + v_dim) * 32u) + lane;
+    vec4 s = State.v[state_v4_idx];
+
+    const float ssm_a   = SsmA.v[hv];
+    const float dt_bias = DtBias.v[hv];
+    const float q_scale = 0.08838834764831845; // 1 / sqrt(128)
+    const uint  qkv_stride = (p.Hk * 2u + p.Hv) * 128u; // 10240
+    const uint  qkv_stride4 = qkv_stride >> 2u;         // 2560
+    const uint  k_off4 = (p.Hk * 128u) >> 2u;           // 512
+    const uint  v_off  = p.Hk * 256u;                   // 4096
+
+    [[dont_unroll]] for (uint t = 0u; t < p.T; ++t) {
+        vec4 q = QKV4.v[t * qkv_stride4 + kh * 32u + lane];
+        vec4 k = QKV4.v[t * qkv_stride4 + k_off4 + kh * 32u + lane];
+
+        // L2-norm (NOT RMSNorm!) with eps = 1e-6 on Q and K heads
+        float q_ss = subgroupAdd(dot(q, q));
+        float k_ss = subgroupAdd(dot(k, k));
+        q *= inversesqrt(q_ss + 1e-6) * q_scale;
+        k *= inversesqrt(k_ss + 1e-6);
+
+        float a_val = Alpha.v[t * p.Hv + hv] + dt_bias;
+        float sp = (a_val > 20.0) ? a_val : log(1.0 + exp(a_val));
+        float g_exp = exp(sp * ssm_a);
+        float beta = 1.0 / (1.0 + exp(-Beta.v[t * p.Hv + hv]));
+        float v_t = QKV.v[t * qkv_stride + v_off + hv * 128u + v_dim];
+
+        // Decay state + predict v
+        s *= g_exp;
+        float v_pred = subgroupAdd(dot(s, k));
+
+        // Delta rule rank-1 update
+        float delta = (v_t - v_pred) * beta;
+        s = fma(vec4(delta), k, s);
+
+        // Query readout
+        float o_val = subgroupAdd(dot(s, q));
+        if (lane == 0u) {
+            Out.v[(t * p.Hv + hv) * 128u + v_dim] = o_val;
+        }
+    }
+
+    State.v[state_v4_idx] = s;
+}

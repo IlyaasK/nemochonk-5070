@@ -1,0 +1,205 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Cooperative-Matrix (8x8x8 FP16->FP32) Prefill GEMM for LAMQ Lloyd-Max (`lm4/5/6/8`)!
+// Covers 43.4% of Inkling-2 Dense Linears (`lm5`/`lm6`/`lm8`) with only 12.5 KiB shmem (2 WGs/core!).
+// Grid: (ceil_div(T, 64), ceil_div(M, 64), 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint STRIDE_X_V4 = 5u;  // 40 FP16 (80 B)
+const uint STRIDE_W_V2 = 10u; // 40 FP16 (80 B)
+
+shared float16_t sh_levels[256];
+shared uvec4     shX[BM * STRIDE_X_V4];
+shared uvec2     shW[BN * STRIDE_W_V2];
+shared float     shOut[8 * 64];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t levels_addr;
+    uint64_t y_addr;
+    uint64_t order_addr;
+    uint T;
+    uint M;
+    uint N;
+    uint row_bytes;
+    uint bits;
+    uint y_stride;
+} p;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = gl_SubgroupID;
+    const uint bm  = gl_WorkGroupID.x * BM;
+    const uint bn  = gl_WorkGroupID.y * BN;
+    if (bm >= p.T || bn >= p.M) return;
+
+    uint n_lvl = 1u << p.bits;
+    F32Buf LVL = F32Buf(p.levels_addr);
+    if (tid < n_lvl) {
+        sh_levels[tid] = float16_t(LVL.v[tid]);
+    }
+    barrier();
+
+    const uint sg_m = (sg >> 1u) * 16u;
+    const uint sg_n = (sg & 1u)  * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    Vec4Buf X4     = Vec4Buf(p.x_addr);
+    U32Buf  C32    = U32Buf(p.codes_addr);
+    F16Buf  SCALES = F16Buf(p.scales_addr);
+    F32Out  Y      = F32Out(p.y_addr);
+
+    const uint n4 = p.N >> 2u;
+    const uint xr = tid >> 2u;
+    const uint xc8 = tid & 3u;
+    const uint grX = bm + xr;
+    const uint dstX = xr * STRIDE_X_V4 + xc8;
+
+    const uint wc8 = tid >> 6u; // 0..3 (8-col chunk within BK=32)
+    const uint wr  = tid & 63u; // 0..63
+    const uint grW = bn + wr;
+    const uint dstW = wr * STRIDE_W_V2 + wc8 * 2u;
+
+    [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
+        if (grX < p.T) {
+            uint x_off4 = grX * n4 + (k0 >> 2u) + xc8 * 2u;
+            vec4 a = X4.v[x_off4 + 0u];
+            vec4 b = X4.v[x_off4 + 1u];
+            shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+        } else {
+            shX[dstX] = uvec4(0u);
+        }
+
+        if (grW < p.M) {
+            f16vec4 wl = f16vec4(0.0hf);
+            f16vec4 wh = f16vec4(0.0hf);
+            if (p.bits == 8u) {
+                uint idx = grW * (p.N >> 2u) + (k0 >> 2u) + wc8 * 2u;
+                uint u0 = C32.v[idx + 0u];
+                uint u1 = C32.v[idx + 1u];
+                wl = f16vec4(sh_levels[u0 & 0xFFu], sh_levels[(u0 >> 8u) & 0xFFu], sh_levels[(u0 >> 16u) & 0xFFu], sh_levels[u0 >> 24u]);
+                wh = f16vec4(sh_levels[u1 & 0xFFu], sh_levels[(u1 >> 8u) & 0xFFu], sh_levels[(u1 >> 16u) & 0xFFu], sh_levels[u1 >> 24u]);
+            } else if (p.bits == 6u) {
+                uint g16 = (k0 >> 4u) + (wc8 >> 1u);
+                uint base = grW * ((p.N >> 4u) * 3u) + g16 * 3u;
+                if ((wc8 & 1u) == 0u) {
+                    uint u0 = C32.v[base + 0u];
+                    uint u1 = C32.v[base + 1u];
+                    wl = f16vec4(sh_levels[u0 & 0x3Fu], sh_levels[(u0 >> 6u) & 0x3Fu], sh_levels[(u0 >> 12u) & 0x3Fu], sh_levels[(u0 >> 18u) & 0x3Fu]);
+                    wh = f16vec4(sh_levels[(u0 >> 24u) & 0x3Fu], sh_levels[((u0 >> 30u) | (u1 << 2u)) & 0x3Fu], sh_levels[(u1 >> 4u) & 0x3Fu], sh_levels[(u1 >> 10u) & 0x3Fu]);
+                } else {
+                    uint u1 = C32.v[base + 1u];
+                    uint u2 = C32.v[base + 2u];
+                    wl = f16vec4(sh_levels[(u1 >> 16u) & 0x3Fu], sh_levels[(u1 >> 22u) & 0x3Fu], sh_levels[((u1 >> 28u) | (u2 << 4u)) & 0x3Fu], sh_levels[(u2 >> 2u) & 0x3Fu]);
+                    wh = f16vec4(sh_levels[(u2 >> 8u) & 0x3Fu], sh_levels[(u2 >> 14u) & 0x3Fu], sh_levels[(u2 >> 20u) & 0x3Fu], sh_levels[(u2 >> 26u) & 0x3Fu]);
+                }
+            } else if (p.bits == 5u) {
+                uint g32 = k0 >> 5u;
+                uint base = grW * ((p.N >> 5u) * 5u) + g32 * 5u;
+                if (wc8 == 0u) {
+                    uint u0 = C32.v[base + 0u];
+                    uint u1 = C32.v[base + 1u];
+                    wl = f16vec4(sh_levels[u0 & 0x1Fu], sh_levels[(u0 >> 5u) & 0x1Fu], sh_levels[(u0 >> 10u) & 0x1Fu], sh_levels[(u0 >> 15u) & 0x1Fu]);
+                    wh = f16vec4(sh_levels[(u0 >> 20u) & 0x1Fu], sh_levels[(u0 >> 25u) & 0x1Fu], sh_levels[((u0 >> 30u) | (u1 << 2u)) & 0x1Fu], sh_levels[(u1 >> 3u) & 0x1Fu]);
+                } else if (wc8 == 1u) {
+                    uint u1 = C32.v[base + 1u];
+                    uint u2 = C32.v[base + 2u];
+                    wl = f16vec4(sh_levels[(u1 >> 8u) & 0x1Fu], sh_levels[(u1 >> 13u) & 0x1Fu], sh_levels[(u1 >> 18u) & 0x1Fu], sh_levels[(u1 >> 23u) & 0x1Fu]);
+                    wh = f16vec4(sh_levels[((u1 >> 28u) | (u2 << 4u)) & 0x1Fu], sh_levels[(u2 >> 1u) & 0x1Fu], sh_levels[(u2 >> 6u) & 0x1Fu], sh_levels[(u2 >> 11u) & 0x1Fu]);
+                } else if (wc8 == 2u) {
+                    uint u2 = C32.v[base + 2u];
+                    uint u3 = C32.v[base + 3u];
+                    wl = f16vec4(sh_levels[(u2 >> 16u) & 0x1Fu], sh_levels[(u2 >> 21u) & 0x1Fu], sh_levels[(u2 >> 26u) & 0x1Fu], sh_levels[((u2 >> 31u) | (u3 << 1u)) & 0x1Fu]);
+                    wh = f16vec4(sh_levels[(u3 >> 4u) & 0x1Fu], sh_levels[(u3 >> 9u) & 0x1Fu], sh_levels[(u3 >> 14u) & 0x1Fu], sh_levels[(u3 >> 19u) & 0x1Fu]);
+                } else {
+                    uint u3 = C32.v[base + 3u];
+                    uint u4 = C32.v[base + 4u];
+                    wl = f16vec4(sh_levels[(u3 >> 24u) & 0x1Fu], sh_levels[((u3 >> 29u) | (u4 << 3u)) & 0x1Fu], sh_levels[(u4 >> 2u) & 0x1Fu], sh_levels[(u4 >> 7u) & 0x1Fu]);
+                    wh = f16vec4(sh_levels[(u4 >> 12u) & 0x1Fu], sh_levels[(u4 >> 17u) & 0x1Fu], sh_levels[(u4 >> 22u) & 0x1Fu], sh_levels[(u4 >> 27u) & 0x1Fu]);
+                }
+            } else {
+                uint idx = grW * (p.N >> 3u) + (k0 >> 3u) + wc8;
+                uint u0 = C32.v[idx];
+                wl = f16vec4(sh_levels[u0 & 0xFu], sh_levels[(u0 >> 4u) & 0xFu], sh_levels[(u0 >> 8u) & 0xFu], sh_levels[(u0 >> 12u) & 0xFu]);
+                wh = f16vec4(sh_levels[(u0 >> 16u) & 0xFu], sh_levels[(u0 >> 20u) & 0xFu], sh_levels[(u0 >> 24u) & 0xFu], sh_levels[(u0 >> 28u) & 0xFu]);
+            }
+            shW[dstW + 0u] = uvec2(packFloat2x16(wl.xy), packFloat2x16(wl.zw));
+            shW[dstW + 1u] = uvec2(packFloat2x16(wh.xy), packFloat2x16(wh.zw));
+        } else {
+            shW[dstW + 0u] = uvec2(0u);
+            shW[dstW + 1u] = uvec2(0u);
+        }
+
+        barrier();
+
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb[4];
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                coopMatLoad(ma[i], shX, (sg_m + i * 8u) * STRIDE_X_V4 + kk, STRIDE_X_V4, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                coopMatLoad(mb[j], shW, (sg_n + j * 8u) * STRIDE_W_V2 + kk * 2u, STRIDE_W_V2, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sbase = sg * 64u;
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            coopMatStore(acc[i][j], shOut, sbase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            subgroupBarrier();
+            uint r0 = bm + sg_m + i * 8u;
+            uint c0 = bn + sg_n + j * 8u;
+            for (uint idx = lane; idx < 64u; idx += 32u) {
+                uint lr = idx >> 3u;
+                uint lc = idx & 7u;
+                uint row = r0 + lr;
+                uint col = c0 + lc;
+                if (row < p.T && col < p.M) {
+                    float val = shOut[sbase + idx] * float(SCALES.v[col]);
+                    uint dst_col = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[col]) : col;
+                    Y.v[row * p.y_stride + dst_col] = val;
+                }
+            }
+            memoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

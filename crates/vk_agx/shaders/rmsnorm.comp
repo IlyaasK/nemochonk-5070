@@ -1,0 +1,122 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// RMSNorm + optional residual add for Apple G13S (32-thread subgroups, 8 subgroups = 256 threads).
+// One workgroup per token row (gl_WorkGroupID.x = row index 0..T-1).
+//
+// flags bitfield:
+//   bit 0: weight is unit-offset (1.0 + w) instead of plain w
+//   bit 1: unweighted (ignore w_addr; still applies scale_out)
+//   bit 2: fused residual add: x_out[i] = x_in[i] + resid[i], then normalize x_out -> y_out
+//   bit 3: I/O buffers (x, resid, y) are BF16 (uint16_t); otherwise FP32 (float).
+//   bit 4: weight buffer w is BF16 (uint16_t); otherwise FP32 (float).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;     // input (and updated in-place if fused residual)
+    uint64_t resid_addr; // residual to add when (flags & 4) != 0
+    uint64_t w_addr;     // norm weight [H]
+    uint64_t y_addr;     // normalized output [T, H]
+    uint H;
+    float eps;
+    float scale_out;     // usually 1.0 (or qk_scale=3.87)
+    uint flags;
+} p;
+
+shared float s_sum[8];
+
+float bf16_to_f32(uint16_t u) {
+    return uintBitsToFloat(uint(u) << 16u);
+}
+
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    // Round-to-nearest-even (handles normal/subnormal; passes NaN through)
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((u >> 16u) | 0x0040u);
+    }
+    uint lsb = (u >> 16u) & 1u;
+    uint rounded = u + 0x7fffu + lsb;
+    return uint16_t(rounded >> 16u);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = row * p.H;
+    const bool unit_offset = (p.flags & 1u) != 0u;
+    const bool unweighted  = (p.flags & 2u) != 0u;
+    const bool fused_resid = (p.flags & 4u) != 0u;
+    const bool io_bf16     = (p.flags & 8u) != 0u;
+    const bool w_bf16      = (p.flags & 16u) != 0u;
+
+    F32Buf xf = F32Buf(p.x_addr);
+    U16Buf xb = U16Buf(p.x_addr);
+    F32Buf rf = F32Buf(p.resid_addr);
+    U16Buf rb = U16Buf(p.resid_addr);
+    F32Buf wf = F32Buf(p.w_addr);
+    U16Buf wb = U16Buf(p.w_addr);
+    F32Buf yf = F32Buf(p.y_addr);
+    U16Buf yb = U16Buf(p.y_addr);
+
+    // Pass 1: optional residual add + sum of squares
+    float ss = 0.0;
+    for (uint i = tid; i < p.H; i += 256u) {
+        float val = io_bf16 ? bf16_to_f32(xb.v[base + i]) : xf.v[base + i];
+        if (fused_resid) {
+            float rv = io_bf16 ? bf16_to_f32(rb.v[base + i]) : rf.v[base + i];
+            val += rv;
+            if (io_bf16) {
+                uint16_t b = f32_to_bf16(val);
+                xb.v[base + i] = b;
+                val = bf16_to_f32(b);
+            } else {
+                xf.v[base + i] = val;
+            }
+        }
+        ss += val * val;
+    }
+
+    float sg_ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sum[gl_SubgroupID] = sg_ss;
+    }
+    barrier();
+
+    float total_ss = 0.0;
+    if (tid < 8u) {
+        total_ss = s_sum[tid];
+    }
+    if (gl_SubgroupID == 0u) {
+        total_ss = subgroupAdd(total_ss);
+        if (tid == 0u) {
+            s_sum[0] = inversesqrt(total_ss / float(p.H) + p.eps) * p.scale_out;
+        }
+    }
+    barrier();
+
+    const float inv_rms = s_sum[0];
+
+    // Pass 2: normalize and scale
+    for (uint i = tid; i < p.H; i += 256u) {
+        float val = io_bf16 ? bf16_to_f32(xb.v[base + i]) : xf.v[base + i];
+        float mult = inv_rms;
+        if (!unweighted) {
+            float w = w_bf16 ? bf16_to_f32(wb.v[i]) : wf.v[i];
+            mult *= unit_offset ? (1.0 + w) : w;
+        }
+        float outv = val * mult;
+        if (io_bf16) {
+            yb.v[base + i] = f32_to_bf16(outv);
+        } else {
+            yf.v[base + i] = outv;
+        }
+    }
+}

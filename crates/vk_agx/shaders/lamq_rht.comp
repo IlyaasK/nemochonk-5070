@@ -1,0 +1,242 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Ultra-fast Bit-Exact FP32 Sylvester ⊗ Paley Randomized Hadamard Transform (RHT).
+// - `paley_addr` holds FP32 `±1.0f` rows of `P_b` (rht_in) or `P_b^T` (rht_out) as `Vec4Buf`
+//   (zero `bitfieldExtract` / `i2f`, 128-bit `vec4` loads!).
+// - `a == 32` (`N = 2304, b = 72` — 90% of Inkling-2 RHTs!): each subgroup processes one column `c`
+//   across all 32 `r = 0..31` simultaneously -> 100% uniform scalar broadcast on `P_72`, 5 register-only
+//   `subgroupShuffleXor` butterflies, ZERO `buf1` traffic, and ONLY ONE `barrier()` total!
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Buf { int8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+struct ExpertDesc {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint wpr;
+    uint period_len; // 0 => NVFP4 passthrough (skip RHT!)
+    uint tail_mask;
+    uint pack4;
+    float outer_scale;
+    uint _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { ExpertDesc v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;
+    uint64_t signs_addr;
+    uint64_t paley_addr;      // FP32 P_b (rht_in) or P_b^T (rht_out)
+    uint64_t out_addr;
+    uint64_t expert_ids_addr;
+    uint64_t desc_addr;
+    uint rows;
+    uint a;
+    uint b;
+    uint is_output;
+} p;
+
+shared vec4 buf0[768];   // up to 3072 floats (12 KiB)
+shared float buf1[3072]; // used only for b == 1 or a > 32 (12 KiB)
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+
+    if (p.desc_addr != 0ul) {
+        int eid = I32Buf(p.expert_ids_addr).v[row];
+        if (DescBuf(p.desc_addr).v[eid].period_len == 0u) {
+            return;
+        }
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint N = p.a * p.b;
+    uint row_off = row * N;
+    float inv_sqrt = inversesqrt(float(N));
+
+    F32Buf X = F32Buf(p.x_addr);
+    Vec4Buf X4 = Vec4Buf(p.x_addr);
+    F32Out OUT = F32Out(p.out_addr);
+
+    if (p.b == 1u) {
+        // Pure Sylvester FWHT (N = 1024 = 32 * 32): first 5 stages in register shuffles!
+        for (uint g = sg; g < (N >> 5u); g += 8u) {
+            uint idx = g * 32u + lane;
+            float v = X.v[row_off + idx];
+            if (p.is_output == 0u && p.signs_addr != 0ul) {
+                v *= float(I8Buf(p.signs_addr).v[idx]);
+            }
+            [[unroll]] for (uint s = 1u; s < 32u; s <<= 1u) {
+                float o = subgroupShuffleXor(v, s);
+                v = ((lane & s) == 0u) ? (v + o) : (o - v);
+            }
+            buf1[idx] = v;
+        }
+        barrier();
+
+        uint pairs = N >> 1u;
+        for (uint stride = 32u; stride < N; stride <<= 1u) {
+            for (uint q = tid; q < pairs; q += 256u) {
+                uint blk = q / stride;
+                uint off = q - blk * stride;
+                uint i0 = blk * (stride << 1u) + off;
+                uint i1 = i0 + stride;
+                float u = buf1[i0];
+                float v = buf1[i1];
+                buf1[i0] = u + v;
+                buf1[i1] = u - v;
+            }
+            barrier();
+        }
+
+        for (uint i = tid; i < N; i += 256u) {
+            float v = buf1[i] * inv_sqrt;
+            if (p.is_output != 0u && p.signs_addr != 0ul) {
+                v *= float(I8Buf(p.signs_addr).v[i]);
+            }
+            OUT.v[row_off + i] = v;
+        }
+        return;
+    }
+
+    // Load X into `buf0` as 128-bit vec4 (applying input signs if `is_output == 0`)
+    uint n4 = N >> 2u;
+    uint row_off4 = row * n4;
+    if (p.is_output == 0u && p.signs_addr != 0ul) {
+        I8Buf S = I8Buf(p.signs_addr);
+        for (uint i4 = tid; i4 < n4; i4 += 256u) {
+            uint i = i4 << 2u;
+            vec4 xv = X4.v[row_off4 + i4];
+            vec4 sv = vec4(float(S.v[i]), float(S.v[i + 1u]), float(S.v[i + 2u]), float(S.v[i + 3u]));
+            buf0[i4] = xv * sv;
+        }
+    } else {
+        for (uint i4 = tid; i4 < n4; i4 += 256u) {
+            buf0[i4] = X4.v[row_off4 + i4];
+        }
+    }
+    barrier();
+
+    Vec4Buf P4 = Vec4Buf(p.paley_addr);
+    uint b = p.b;
+    uint b4 = b >> 2u;
+
+    if (p.a == 16u) {
+        // ULTRA-FAST 1-BARRIER PATH for N = 1152 (a = 16, b = 72 — MoE dn RHT-in)!
+        // Each 32-lane subgroup runs TWO independent 16-lane halves (`c_base + 0` and `c_base + 1`)!
+        uint r = lane & 15u;
+        uint half_sg = lane >> 4u;
+        uint xbase4 = r * b4;
+        for (uint c_base = sg * 2u; c_base < b; c_base += 16u) {
+            uint c = c_base + half_sg;
+            float acc = 0.0;
+            if (c < b) {
+                uint pw_base = c * b4;
+                for (uint kw = 0u; kw < b4; ++kw) {
+                    acc += dot(buf0[xbase4 + kw], P4.v[pw_base + kw]);
+                }
+            }
+            [[unroll]] for (uint s = 1u; s < 16u; s <<= 1u) {
+                float o = subgroupShuffleXor(acc, s);
+                acc = ((r & s) == 0u) ? (acc + o) : (o - acc);
+            }
+            if (c < b) {
+                uint idx = r * b + c;
+                float v = acc * inv_sqrt;
+                if (p.is_output != 0u && p.signs_addr != 0ul) {
+                    v *= float(I8Buf(p.signs_addr).v[idx]);
+                }
+                OUT.v[row_off + idx] = v;
+            }
+        }
+        return;
+    }
+
+    if (p.a == 32u) {
+        // ULTRA-FAST 1-BARRIER PATH for N = 2304 (a = 32, b = 72)!
+        // Each subgroup computes column `c` across all 32 `r = lane` rows simultaneously ->
+        // 100% uniform scalar broadcast on `P4`, register-only 32-pt FWHT, ZERO `buf1` traffic!
+        uint xbase4 = lane * b4;
+        for (uint c = sg; c < b; c += 8u) {
+            uint pw_base = c * b4;
+            float acc = 0.0;
+            for (uint kw = 0u; kw < b4; ++kw) {
+                acc += dot(buf0[xbase4 + kw], P4.v[pw_base + kw]);
+            }
+            [[unroll]] for (uint s = 1u; s < 32u; s <<= 1u) {
+                float o = subgroupShuffleXor(acc, s);
+                acc = ((lane & s) == 0u) ? (acc + o) : (o - acc);
+            }
+            uint idx = lane * b + c;
+            float v = acc * inv_sqrt;
+            if (p.is_output != 0u && p.signs_addr != 0ul) {
+                v *= float(I8Buf(p.signs_addr).v[idx]);
+            }
+            OUT.v[row_off + idx] = v;
+        }
+        return;
+    }
+
+    // Fast path for a > 32 (e.g. N = 3072: a = 256 = 8*32, b = 12):
+    // Uniform broadcast on P4 + first 5 FWHT stages in register shuffles!
+    uint a32 = p.a >> 5u;
+    uint total_blocks = a32 * b;
+    for (uint blk_idx = sg; blk_idx < total_blocks; blk_idx += 8u) {
+        uint r_blk = blk_idx / b;
+        uint c = blk_idx - r_blk * b;
+        uint r = r_blk * 32u + lane;
+        uint xbase4 = r * b4;
+        uint pw_base = c * b4;
+        float acc = 0.0;
+        for (uint kw = 0u; kw < b4; ++kw) {
+            acc += dot(buf0[xbase4 + kw], P4.v[pw_base + kw]);
+        }
+        [[unroll]] for (uint s = 1u; s < 32u; s <<= 1u) {
+            float o = subgroupShuffleXor(acc, s);
+            acc = ((lane & s) == 0u) ? (acc + o) : (o - acc);
+        }
+        buf1[r * b + c] = acc;
+    }
+    barrier();
+
+    uint half_a = p.a >> 1u;
+    uint total_pairs = half_a * b;
+    for (uint stride = 32u; stride < p.a; stride <<= 1u) {
+        for (uint q = tid; q < total_pairs; q += 256u) {
+            uint pair_r = q / b;
+            uint c = q - pair_r * b;
+            uint blk = pair_r / stride;
+            uint off = pair_r - blk * stride;
+            uint r0 = blk * (stride << 1u) + off;
+            uint r1 = r0 + stride;
+            float u = buf1[r0 * b + c];
+            float v = buf1[r1 * b + c];
+            buf1[r0 * b + c] = u + v;
+            buf1[r1 * b + c] = u - v;
+        }
+        barrier();
+    }
+
+    for (uint i = tid; i < N; i += 256u) {
+        float v = buf1[i] * inv_sqrt;
+        if (p.is_output != 0u && p.signs_addr != 0ul) {
+            v *= float(I8Buf(p.signs_addr).v[i]);
+        }
+        OUT.v[row_off + i] = v;
+    }
+}

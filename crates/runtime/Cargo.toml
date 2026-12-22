@@ -1,0 +1,16 @@
+[package]
+name = "nemochonk-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Resin-inspired model-agnostic inference runtime substrate (ModelRunner, CachePool, SharedGumbel, PLD, DecodeGraphs, Profiler)"
+
+[lints]
+workspace = true
+
+[dependencies]
+smallvec.workspace = true
+libc = "0.2"
+nemochonk-cuda = { path = "../cuda" }
+nemochonk-tokenizer = { path = "../tokenizer" }

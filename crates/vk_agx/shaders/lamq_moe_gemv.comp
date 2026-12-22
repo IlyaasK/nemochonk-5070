@@ -1,0 +1,153 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Software-Pipelined Branchless Pure-RTR Indirect MoE GEMV (pre-masked zero-padded tiles).
+// Grid: (ceil_div(M, (WG_SG / SPLIT_K) * 32), 8, T), Block: (32, WG_SG, 1).
+layout(local_size_x = 32, local_size_y = 6, local_size_z = 1) in;
+layout(local_size_y_id = 0) in;
+
+layout(constant_id = 1) const uint SPLIT_K = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+struct ExpertDesc {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint wpr;       // padded words-per-row (`raw_wpr + 3`)
+    uint period_len;
+    uint tail_mask; // pre-applied at load time
+    uint pack4;
+    float outer_scale;
+    uint _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { ExpertDesc v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_raw_addr;
+    uint64_t x_rot_addr;
+    uint64_t expert_ids_addr;
+    uint64_t desc_addr;
+    uint64_t y_rtr_addr;
+    uint64_t y_nvfp4_addr;
+    uint T;
+    uint M;
+    uint N;
+    uint x_is_per_route;
+} p;
+
+shared float16_t sh_lut[4096];
+shared float sh_acc[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg = gl_LocalInvocationID.y;
+    uint wg_sg = gl_WorkGroupSize.y;
+    uint tid = sg * 32u + lane;
+    uint wg_thr = wg_sg * 32u;
+    uint k_slot = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    if (t >= p.T || k_slot >= 8u) return;
+
+    uint route = t * 8u + k_slot;
+    int eid = I32Buf(p.expert_ids_addr).v[route];
+    ExpertDesc d = DescBuf(p.desc_addr).v[eid];
+    if (d.period_len == 0u) return;
+
+    Uvec4Buf LUT4 = Uvec4Buf(d.lut_addr);
+    for (uint i = tid; i < 512u; i += wg_thr) {
+        uvec4 v = LUT4.v[i];
+        uint base = i * 8u;
+        vec2 p0 = unpackHalf2x16(v.x);
+        vec2 p1 = unpackHalf2x16(v.y);
+        vec2 p2 = unpackHalf2x16(v.z);
+        vec2 p3 = unpackHalf2x16(v.w);
+        sh_lut[base + 0u] = float16_t(p0.x);
+        sh_lut[base + 1u] = float16_t(p0.y);
+        sh_lut[base + 2u] = float16_t(p1.x);
+        sh_lut[base + 3u] = float16_t(p1.y);
+        sh_lut[base + 4u] = float16_t(p2.x);
+        sh_lut[base + 5u] = float16_t(p2.y);
+        sh_lut[base + 6u] = float16_t(p3.x);
+        sh_lut[base + 7u] = float16_t(p3.y);
+    }
+    barrier();
+
+    uint tiles_per_wg = wg_sg / SPLIT_K;
+    uint local_tile = sg / SPLIT_K;
+    uint k_idx = sg - local_tile * SPLIT_K;
+    uint tile_idx = gl_WorkGroupID.x * tiles_per_wg + local_tile;
+    uint m = tile_idx * 32u + lane;
+
+    uint x_row = (p.x_is_per_route != 0u) ? route : t;
+    uint n4 = p.N >> 2u;
+    uint xb4 = x_row * n4;
+
+    Vec4Buf X4 = Vec4Buf(p.x_rot_addr);
+    U32Buf CODES = U32Buf(d.codes_addr);
+    F16Buf SCALES = F16Buf(d.scales_addr);
+    F32Out Y = F32Out(p.y_rtr_addr);
+
+    uint o1 = d.pack4 & 0xFFu;
+    uint o2 = (d.pack4 >> 8u) & 0xFFu;
+    uint o3 = (d.pack4 >> 16u) & 0xFFu;
+    uint step4 = d.pack4 >> 24u;
+    uint tile_stride = d.wpr * 32u;
+
+    float acc = 0.0;
+    if (tile_idx * 32u < p.M) {
+        uint chunk = (n4 + SPLIT_K - 1u) / SPLIT_K;
+        uint it_start = k_idx * chunk;
+        uint it_end = min(it_start + chunk, n4);
+        if (it_start < it_end) {
+            uint tile_base = tile_idx * tile_stride + lane;
+            uint b0 = it_start * step4;
+            uint wi0 = b0 >> 5u;
+            uint bit_pos = b0 & 31u;
+            uint w0 = CODES.v[tile_base + wi0 * 32u];
+            uint w1 = CODES.v[tile_base + (wi0 + 1u) * 32u];
+            uint wi = wi0 + 2u;
+
+            for (uint it = it_start; it < it_end; ++it) {
+                uint next_bp = bit_pos + step4;
+                bool refill = (next_bp >= 32u);
+                uint w_next = refill ? CODES.v[tile_base + wi * 32u] : w1;
+                vec4 xv = X4.v[xb4 + (n4 - 1u - it)];
+
+                uint win = (w0 >> bit_pos) | ((w1 << 1u) << (31u - bit_pos));
+                float w3 = float(sh_lut[win & 0xFFFu]);
+                float w2 = float(sh_lut[(win >> o1) & 0xFFFu]);
+                float w1v = float(sh_lut[(win >> o2) & 0xFFFu]);
+                float w0v = float(sh_lut[(win >> o3) & 0xFFFu]);
+                acc = fma(xv.w, w3, fma(xv.z, w2, fma(xv.y, w1v, fma(xv.x, w0v, acc))));
+
+                w0 = refill ? w1 : w0;
+                w1 = w_next;
+                bit_pos = refill ? (next_bp - 32u) : next_bp;
+                wi += uint(refill);
+            }
+        }
+    }
+
+    if (SPLIT_K > 1u) {
+        sh_acc[sg * 32u + lane] = acc;
+        barrier();
+        if (k_idx == 0u && m < p.M) {
+            for (uint s = 1u; s < SPLIT_K; ++s) {
+                acc += sh_acc[(sg + s) * 32u + lane];
+            }
+            Y.v[route * p.M + m] = acc * float(SCALES.v[m]);
+        }
+    } else if (m < p.M) {
+        Y.v[route * p.M + m] = acc * float(SCALES.v[m]);
+    }
+}

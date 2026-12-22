@@ -1,0 +1,111 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Vectorized 128-bit BF16-weight x FP32-activation -> FP32-output GEMV/GEMM.
+// Specializable via `constant_id = 0` (`T_TILE = 1` for decode, `T_TILE = 8` for DSpark block_size=8!).
+// Grid: (ceil_div(M, 4), ceil_div(T, T_TILE), 1), Block: (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint T_TILE = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t y_addr;
+    uint T;
+    uint M;
+    uint K;
+    uint _pad;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg = gl_LocalInvocationID.y;
+    uint m = gl_WorkGroupID.x * 4u + sg;
+    uint t0 = gl_WorkGroupID.y * T_TILE;
+    if (m >= p.M || t0 >= p.T) return;
+
+    F32Out Y = F32Out(p.y_addr);
+
+    if (T_TILE == 1u) {
+        float acc = 0.0;
+        if ((p.K & 7u) == 0u) {
+            Uvec4Buf W8 = Uvec4Buf(p.w_addr);
+            Vec4Buf X4 = Vec4Buf(p.x_addr);
+            uint k8 = p.K >> 3u;
+            uint wb8 = m * k8;
+            uint xb4 = (t0 * p.K) >> 2u;
+            for (uint g = lane; g < k8; g += 32u) {
+                uvec4 q = W8.v[wb8 + g];
+                vec4 x = X4.v[xb4 + g * 2u + 0u];
+                acc = fma(x.x, uintBitsToFloat((q.x & 0xFFFFu) << 16u), acc);
+                acc = fma(x.y, uintBitsToFloat(q.x & 0xFFFF0000u), acc);
+                acc = fma(x.z, uintBitsToFloat((q.y & 0xFFFFu) << 16u), acc);
+                acc = fma(x.w, uintBitsToFloat(q.y & 0xFFFF0000u), acc);
+                x = X4.v[xb4 + g * 2u + 1u];
+                acc = fma(x.x, uintBitsToFloat((q.z & 0xFFFFu) << 16u), acc);
+                acc = fma(x.y, uintBitsToFloat(q.z & 0xFFFF0000u), acc);
+                acc = fma(x.z, uintBitsToFloat((q.w & 0xFFFFu) << 16u), acc);
+                acc = fma(x.w, uintBitsToFloat(q.w & 0xFFFF0000u), acc);
+            }
+        } else {
+            F32Buf X = F32Buf(p.x_addr);
+            U16Buf W = U16Buf(p.w_addr);
+            uint x_base = t0 * p.K;
+            uint w_base = m * p.K;
+            for (uint k = lane; k < p.K; k += 32u) {
+                float w = uintBitsToFloat(uint(W.v[w_base + k]) << 16u);
+                acc = fma(X.v[x_base + k], w, acc);
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            Y.v[t0 * p.M + m] = acc;
+        }
+        return;
+    }
+
+    // T_TILE == 8 GEMM path (DSpark block_size = 8: reads BF16 weights ONCE for all 8 tokens!)
+    uint t_cnt = min(T_TILE, p.T - t0);
+    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    uint k4 = p.K >> 2u;
+    uint k8 = p.K >> 3u;
+    Uvec4Buf W8 = Uvec4Buf(p.w_addr);
+    Vec4Buf X4 = Vec4Buf(p.x_addr);
+    uint wb8 = m * k8;
+    for (uint g = lane; g < k8; g += 32u) {
+        uvec4 q = W8.v[wb8 + g];
+        vec4 w0 = vec4(
+            uintBitsToFloat((q.x & 0xFFFFu) << 16u),
+            uintBitsToFloat(q.x & 0xFFFF0000u),
+            uintBitsToFloat((q.y & 0xFFFFu) << 16u),
+            uintBitsToFloat(q.y & 0xFFFF0000u)
+        );
+        vec4 w1 = vec4(
+            uintBitsToFloat((q.z & 0xFFFFu) << 16u),
+            uintBitsToFloat(q.z & 0xFFFF0000u),
+            uintBitsToFloat((q.w & 0xFFFFu) << 16u),
+            uintBitsToFloat(q.w & 0xFFFF0000u)
+        );
+        for (uint ti = 0u; ti < t_cnt; ++ti) {
+            uint xb = (t0 + ti) * k4 + g * 2u;
+            acc[ti] += dot(X4.v[xb + 0u], w0) + dot(X4.v[xb + 1u], w1);
+        }
+    }
+    for (uint ti = 0u; ti < t_cnt; ++ti) {
+        float sum = subgroupAdd(acc[ti]);
+        if (lane == 0u) {
+            Y.v[(t0 + ti) * p.M + m] = sum;
+        }
+    }
+}

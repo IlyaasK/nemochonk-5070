@@ -1,0 +1,17 @@
+[package]
+name = "nemochonk-quant-lowbit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-bit trellis quantization backends for RTX 5070 (sm_120a): LookAtMyQuant (lamq_trellis) & EXL3 (mul1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+nemochonk-cuda = { path = "../cuda" }
+nemochonk-model = { path = "../model" }
+nemochonk-kernels = { path = "../kernels" }

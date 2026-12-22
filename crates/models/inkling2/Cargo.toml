@@ -1,0 +1,20 @@
+[package]
+name = "nemochonk-inkling2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Inkling-2-Mini (26.4B Looped-48 MoE + 3-layer DSpark) RTX 5070 (sm_120a) inference runner"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+nemochonk-cuda = { path = "../../cuda" }
+nemochonk-model = { path = "../../model" }
+nemochonk-tokenizer = { path = "../../tokenizer" }
+nemochonk-kernels = { path = "../../kernels" }
+nemochonk-quant-lowbit = { path = "../../quant_lowbit" }
+nemochonk-runtime = { path = "../../runtime" }

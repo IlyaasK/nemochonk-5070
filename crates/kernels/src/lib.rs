@@ -1,6 +1,15 @@
 //! Raw CUDA kernel launches owned by the engine. All memory is caller-managed
 //! static scratch/arenas; no allocations happen in these methods.
 
+pub mod attn;
+pub mod context;
+pub mod nvfp4;
+pub mod recurrent;
+pub use attn::AttnSm120Kernels;
+pub use context::{Bf16GemmKernels, GpuContext, KernelArgs, SampleKernels};
+pub use nvfp4::Nvfp4Sm120Kernels;
+pub use recurrent::RecurrentSm120Kernels;
+
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{Context, Device, Event, Module, Stream};
 use nemochonk_model::codebooks::{ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256};

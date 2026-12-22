@@ -1,0 +1,190 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Bare-Metal W4A16 NVFP4 GEMV (T=1..16, column-stable!).
+//
+// Layout:
+// - codes:  [N, K/2] row-major uint8 (even col in low nibble, odd col in high nibble).
+// - scales: [N, K/16] row-major uint8 (F8_E4M3FN, nonnegative finite 0x00..0x7E).
+// - x:      [T, K] BF16 (uint16_t) or FP32 (flags bit 0 = io_bf16).
+// - y:      [T, N] BF16 (uint16_t) or FP32 (flags bit 1 = out_bf16).
+// - alpha:  FP32 scalar weight_scale_2.
+//
+// G13S Tuning:
+// - 4 SIMD-groups (128 threads): local_size_x = 32 (lanes along K), local_size_y = 4 (subgroups).
+// - Each SIMD-group processes NR0 = 4 output rows simultaneously, amortizing activation loads 4x!
+// - Each lane reads 8 bytes of codes (uvec2 = 16 FP4 weights) + 1 byte of E4M3FN scale per step
+//   -> 32 lanes read 256 contiguous code bytes (2 full 128B cache lines!) + 32 contiguous scale bytes.
+// - K-step = 32 * 16 = 512 elements/iter.
+// - Identical K-reduction order for every token column t = 0..T-1 -> bit-exact greedy parity!
+//
+// Dispatch: gx = ceil_div(N, 16), gy = T, gz = 1.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf    { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf   { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf            { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf            { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint N;
+    uint K;
+    float alpha;
+    uint flags; // bit 0: x_bf16, bit 1: y_bf16
+} p;
+
+const float E2M1_LUT[16] = float[16](
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+float decode_e4m3fn(uint u) {
+    uint e = (u >> 3u) & 0xfu;
+    uint m = u & 0x7u;
+    if (e == 0u) {
+        return float(m) * 0.001953125; // 2^-9
+    }
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16u) | 0x0040u);
+    return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint sg   = gl_LocalInvocationID.y; // 0..3
+    const uint row0 = (gl_WorkGroupID.x * 4u + sg) * 4u;
+    const uint t    = gl_WorkGroupID.y;
+
+    if (row0 >= p.N) {
+        return;
+    }
+
+    const uint groups_per_row = p.K >> 4u; // K / 16 (each group = 1 uvec2 code + 1 u8 scale)
+    const bool x_bf16 = (p.flags & 1u) != 0u;
+    const bool y_bf16 = (p.flags & 2u) != 0u;
+
+    Uvec2Buf codes = Uvec2Buf(p.codes_addr);
+    U8Buf scales   = U8Buf(p.scales_addr);
+    U32Buf x_u32   = U32Buf(p.x_addr);
+    F32Buf x_f32   = F32Buf(p.x_addr);
+    F32Buf y_f32   = F32Buf(p.y_addr);
+    U16Buf y_bf    = U16Buf(p.y_addr);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+
+    const uint r0 = row0;
+    const uint r1 = min(row0 + 1u, p.N - 1u);
+    const uint r2 = min(row0 + 2u, p.N - 1u);
+    const uint r3 = min(row0 + 3u, p.N - 1u);
+
+    const uint x_row_off = t * p.K;
+
+    [[dont_unroll]] for (uint g = lane; g < groups_per_row; g += 32u) {
+        // Load 16 activations ONCE and reuse across all 4 rows
+        float xv[16];
+        uint k_base = x_row_off + (g << 4u);
+        if (x_bf16) {
+            uint ubase = k_base >> 1u;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                uint pair = x_u32.v[ubase + j];
+                xv[2u * j + 0u] = uintBitsToFloat((pair & 0xffffu) << 16u);
+                xv[2u * j + 1u] = uintBitsToFloat(pair & 0xffff0000u);
+            }
+        } else {
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                xv[j] = x_f32.v[k_base + j];
+            }
+        }
+
+        // Unroll 4 rows with identical dot helper
+        uvec2 c0 = codes.v[r0 * groups_per_row + g];
+        float s0 = decode_e4m3fn(uint(scales.v[r0 * groups_per_row + g]));
+        float d0 = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c0.x >> (j * 4u)) & 0xfu;
+            d0 = fma(E2M1_LUT[nib], xv[j], d0);
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c0.y >> (j * 4u)) & 0xfu;
+            d0 = fma(E2M1_LUT[nib], xv[8u + j], d0);
+        }
+        acc0 = fma(d0, s0, acc0);
+
+        uvec2 c1 = codes.v[r1 * groups_per_row + g];
+        float s1 = decode_e4m3fn(uint(scales.v[r1 * groups_per_row + g]));
+        float d1 = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c1.x >> (j * 4u)) & 0xfu;
+            d1 = fma(E2M1_LUT[nib], xv[j], d1);
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c1.y >> (j * 4u)) & 0xfu;
+            d1 = fma(E2M1_LUT[nib], xv[8u + j], d1);
+        }
+        acc1 = fma(d1, s1, acc1);
+
+        uvec2 c2 = codes.v[r2 * groups_per_row + g];
+        float s2 = decode_e4m3fn(uint(scales.v[r2 * groups_per_row + g]));
+        float d2 = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c2.x >> (j * 4u)) & 0xfu;
+            d2 = fma(E2M1_LUT[nib], xv[j], d2);
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c2.y >> (j * 4u)) & 0xfu;
+            d2 = fma(E2M1_LUT[nib], xv[8u + j], d2);
+        }
+        acc2 = fma(d2, s2, acc2);
+
+        uvec2 c3 = codes.v[r3 * groups_per_row + g];
+        float s3 = decode_e4m3fn(uint(scales.v[r3 * groups_per_row + g]));
+        float d3 = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c3.x >> (j * 4u)) & 0xfu;
+            d3 = fma(E2M1_LUT[nib], xv[j], d3);
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint nib = (c3.y >> (j * 4u)) & 0xfu;
+            d3 = fma(E2M1_LUT[nib], xv[8u + j], d3);
+        }
+        acc3 = fma(d3, s3, acc3);
+    }
+
+    acc0 = subgroupAdd(acc0) * p.alpha;
+    acc1 = subgroupAdd(acc1) * p.alpha;
+    acc2 = subgroupAdd(acc2) * p.alpha;
+    acc3 = subgroupAdd(acc3) * p.alpha;
+
+    if (lane == 0u) {
+        uint y_base = t * p.N;
+        if (y_bf16) {
+            if (row0 + 0u < p.N) y_bf.v[y_base + row0 + 0u] = f32_to_bf16(acc0);
+            if (row0 + 1u < p.N) y_bf.v[y_base + row0 + 1u] = f32_to_bf16(acc1);
+            if (row0 + 2u < p.N) y_bf.v[y_base + row0 + 2u] = f32_to_bf16(acc2);
+            if (row0 + 3u < p.N) y_bf.v[y_base + row0 + 3u] = f32_to_bf16(acc3);
+        } else {
+            if (row0 + 0u < p.N) y_f32.v[y_base + row0 + 0u] = acc0;
+            if (row0 + 1u < p.N) y_f32.v[y_base + row0 + 1u] = acc1;
+            if (row0 + 2u < p.N) y_f32.v[y_base + row0 + 2u] = acc2;
+            if (row0 + 3u < p.N) y_f32.v[y_base + row0 + 3u] = acc3;
+        }
+    }
+}

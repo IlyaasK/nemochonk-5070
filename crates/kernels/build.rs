@@ -11,6 +11,9 @@ const KERNEL_SOURCES: &[&str] = &[
     "dsa",
     "sample",
     "engine_ops",
+    "attn_sm120",
+    "recurrent_sm120",
+    "nvfp4_sm120",
 ];
 
 fn find_nvcc() -> String {

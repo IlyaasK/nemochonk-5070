@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Plain RMSNorm (FP32 -> FP32, BF16 weight `w` with NO +1 offset, eps = 1e-6).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;   // [rows, dim] FP32
+    uint64_t w_addr;   // [dim] BF16 (0 => unweighted)
+    uint64_t out_addr; // [rows, dim] FP32
+    uint rows;
+    uint dim;
+    float eps;
+    uint _pad;
+} p;
+
+shared float sh_sum[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    F32Buf X = F32Buf(p.x_addr);
+    F32Out OUT = F32Out(p.out_addr);
+    uint base = row * p.dim;
+
+    float sq = 0.0;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float v = X.v[base + i];
+        sq = fma(v, v, sq);
+    }
+    sq = subgroupAdd(sq);
+    if (lane == 0u) sh_sum[sg] = sq;
+    barrier();
+
+    if (sg == 0u) {
+        float v = (lane < 8u) ? sh_sum[lane] : 0.0;
+        v = subgroupAdd(v);
+        if (lane == 0u) sh_sum[0] = v;
+    }
+    barrier();
+
+    float inv = inversesqrt(sh_sum[0] / float(p.dim) + p.eps);
+    if (p.w_addr != 0ul) {
+        U16Buf W = U16Buf(p.w_addr);
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float w = uintBitsToFloat(uint(W.v[i]) << 16u);
+            OUT.v[base + i] = X.v[base + i] * inv * w;
+        }
+    } else {
+        for (uint i = tid; i < p.dim; i += 256u) {
+            OUT.v[base + i] = X.v[base + i] * inv;
+        }
+    }
+}

@@ -6,7 +6,14 @@
 //! preserving `[THINK]` (34) and `[/THINK]` (35).
 
 mod chat;
+pub mod hf_bpe;
+pub mod muse;
 mod parser;
+mod traits;
+
+pub use hf_bpe::{HfBpe, HfChatDialect, SplitFlavor, ThinkTagParser};
+pub use muse::{muse_token_ids, MuseOutputParser};
+pub use traits::{OutputParser, SpecialAction, Tokenizer};
 
 pub mod token_ids {
     pub const UNK: u32 = 0;
@@ -153,7 +160,7 @@ pub struct SpecialToken {
 }
 
 /// Flat, allocation-free-on-lookup byte-slice -> BPE rank table.
-struct VocabIndex {
+pub(crate) struct VocabIndex {
     flat: Vec<u8>,
     /// `(offset, len)` into `flat`, indexed by BPE rank.
     spans: Vec<(u32, u32)>,
@@ -180,7 +187,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 impl VocabIndex {
-    fn new(entries: &[Vec<u8>]) -> Result<Self> {
+    pub(crate) fn new(entries: &[Vec<u8>]) -> Result<Self> {
         let total: usize = entries.iter().map(|e| e.len()).sum();
         let mut flat = Vec::with_capacity(total);
         let mut spans = Vec::with_capacity(entries.len());
@@ -222,7 +229,7 @@ impl VocabIndex {
     }
 
     #[inline]
-    fn lookup(&self, bytes: &[u8]) -> Option<u32> {
+    pub(crate) fn lookup(&self, bytes: &[u8]) -> Option<u32> {
         let mut slot = (hash_bytes(bytes) as usize) & self.mask;
         loop {
             let cur = self.table[slot];
@@ -763,7 +770,7 @@ pub fn split_pieces(text: &str) -> Vec<&str> {
     out
 }
 
-fn append_valid_utf8(pending: &mut Vec<u8>, out: &mut String) {
+pub(crate) fn append_valid_utf8(pending: &mut Vec<u8>, out: &mut String) {
     loop {
         if pending.is_empty() {
             break;
@@ -795,7 +802,7 @@ fn append_valid_utf8(pending: &mut Vec<u8>, out: &mut String) {
     }
 }
 
-fn flush_pending_lossy(pending: &mut Vec<u8>) -> String {
+pub(crate) fn flush_pending_lossy(pending: &mut Vec<u8>) -> String {
     let mut out = String::new();
     append_valid_utf8(pending, &mut out);
     if !pending.is_empty() {

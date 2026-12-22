@@ -1,0 +1,133 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused Per-Head GDN Gated RMSNorm + gdn_v_perm + signs_6144 + 1-barrier FWHT_1024 -> FP16 h_rot!
+// Eliminates 48 dispatches + 48 full CDM barriers + global attn_out roundtrips per token!
+//
+// 1 workgroup (256 threads = 8 subgroups) computes 1 block of 1024 elements = 8 grouped GDN heads!
+// Each subgroup `sg` (32 lanes x 4 elems = 128) handles 1 exact head:
+//   head_g = blk*8 + sg -> k = head_g / 3, r = head_g % 3 -> tiled vh = r*16 + k!
+// Only 4 KiB shmem, ONLY 1 barrier(), 6 parallel workgroups per token!
+//
+// Dispatch: gx = 6 (6144 / 1024), gy = T, gz = 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer I32Buf  { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer F16Buf           { float16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t o_addr;     // [T, 48, 128] FP32
+    uint64_t z_addr;     // [T, 48, 128] FP32
+    uint64_t norm_addr;  // [128] FP32
+    uint64_t signs_addr; // [6144] INT32 (+/-1)
+    uint64_t y_rot_addr; // [T, 6144] FP16
+    uint Hv;             // 48
+    float eps;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+shared float sm[1024];
+
+void main() {
+    const uint blk  = gl_WorkGroupID.x;       // 0..5
+    const uint t    = gl_WorkGroupID.y;       // 0..T-1
+    const uint tid  = gl_LocalInvocationID.x; // 0..255
+    const uint sg   = gl_SubgroupID;          // 0..7
+    const uint lane = gl_SubgroupInvocationID;// 0..31
+
+    const uint base_h  = blk * 1024u;
+    const uint row_off = t * 6144u;
+
+    // Exact gdn_v_perm mapping: grouped head_g = k*3 + r -> tiled vh = r*16 + k
+    const uint head_g = blk * 8u + sg;
+    const uint k      = head_g / 3u;
+    const uint r      = head_g - k * 3u;
+    const uint vh     = r * 16u + k;
+
+    Vec4Buf O    = Vec4Buf(p.o_addr);
+    Vec4Buf Z    = Vec4Buf(p.z_addr);
+    Vec4Buf W    = Vec4Buf(p.norm_addr);
+    I32Buf  S    = I32Buf(p.signs_addr);
+    F16Buf  Yrot = F16Buf(p.y_rot_addr);
+
+    // 1. Per-head Gated RMSNorm (32 lanes x vec4 = 128 elems, ZERO barrier!)
+    uint idx_v4 = (t * p.Hv + vh) * 32u + lane;
+    vec4 ov = O.v[idx_v4];
+    vec4 zv = Z.v[idx_v4];
+    vec4 wv = W.v[lane];
+
+    float ss = subgroupAdd(dot(ov, ov));
+    float inv_rms = inversesqrt(ss * (1.0 / 128.0) + p.eps);
+    vec4 silu_z = zv / (vec4(1.0) + exp(-zv));
+    vec4 out_v = (ov * inv_rms * wv) * silu_z;
+
+    // 2. Apply signs_6144 * 0.03125 right in registers!
+    uint g0 = base_h + tid * 4u;
+    float v0 = out_v.x * float(S.v[g0 + 0u]) * 0.03125;
+    float v1 = out_v.y * float(S.v[g0 + 1u]) * 0.03125;
+    float v2 = out_v.z * float(S.v[g0 + 2u]) * 0.03125;
+    float v3 = out_v.w * float(S.v[g0 + 3u]) * 0.03125;
+
+    // 3. 1-barrier 1024-pt FWHT!
+    float a0 = v0 + v1; float a1 = v0 - v1;
+    float a2 = v2 + v3; float a3 = v2 - v3;
+    v0 = a0 + a2; v2 = a0 - a2;
+    v1 = a1 + a3; v3 = a1 - a3;
+
+    [[unroll]] for (uint bit = 1u; bit < 32u; bit <<= 1u) {
+        float o0 = subgroupShuffleXor(v0, bit);
+        float o1 = subgroupShuffleXor(v1, bit);
+        float o2 = subgroupShuffleXor(v2, bit);
+        float o3 = subgroupShuffleXor(v3, bit);
+        bool hi = (lane & bit) != 0u;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+
+    uint sbase = tid * 4u;
+    sm[sbase + 0u] = v0;
+    sm[sbase + 1u] = v1;
+    sm[sbase + 2u] = v2;
+    sm[sbase + 3u] = v3;
+    barrier();
+
+    if (tid < 128u) {
+        float c0 = sm[tid +   0u];
+        float c1 = sm[tid + 128u];
+        float c2 = sm[tid + 256u];
+        float c3 = sm[tid + 384u];
+        float c4 = sm[tid + 512u];
+        float c5 = sm[tid + 640u];
+        float c6 = sm[tid + 768u];
+        float c7 = sm[tid + 896u];
+
+        float t0 = c0 + c1; float t1 = c0 - c1;
+        float t2 = c2 + c3; float t3 = c2 - c3;
+        float t4 = c4 + c5; float t5 = c4 - c5;
+        float t6 = c6 + c7; float t7 = c6 - c7;
+
+        c0 = t0 + t2; c2 = t0 - t2;
+        c1 = t1 + t3; c3 = t1 - t3;
+        c4 = t4 + t6; c6 = t4 - t6;
+        c5 = t5 + t7; c7 = t5 - t7;
+
+        Yrot.v[row_off + base_h + tid +   0u] = float16_t(c0 + c4);
+        Yrot.v[row_off + base_h + tid + 128u] = float16_t(c1 + c5);
+        Yrot.v[row_off + base_h + tid + 256u] = float16_t(c2 + c6);
+        Yrot.v[row_off + base_h + tid + 384u] = float16_t(c3 + c7);
+        Yrot.v[row_off + base_h + tid + 512u] = float16_t(c0 - c4);
+        Yrot.v[row_off + base_h + tid + 640u] = float16_t(c1 - c5);
+        Yrot.v[row_off + base_h + tid + 768u] = float16_t(c2 - c6);
+        Yrot.v[row_off + base_h + tid + 896u] = float16_t(c3 - c7);
+    }
+}

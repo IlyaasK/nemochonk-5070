@@ -1,0 +1,158 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Per-head QK-norm + NeoX split-half RoPE + KV cache write (SWA ring or global linear).
+//
+// Input `qkvg` is stacked [T, q_dim + 2*kv_dim + g_dim] (stride_in = q_dim + 2*kv_dim + g_dim)
+// where q_dim = Hq*D, kv_dim = Hkv*D, and optional gate g_dim = Hq*D.
+//
+// Dispatch: gx = Hq + 2*Hkv (head index: 0..Hq-1 = Q, Hq..Hq+Hkv-1 = K, Hq+Hkv..Hq+2*Hkv-1 = V),
+//           gy = T (token column 0..T-1).
+// Workgroup: 32 threads (1 SIMD-group) per head (D = 128 -> 4 elements/lane).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t qkv_addr;    // input [T, stride_in]
+    uint64_t q_out_addr;  // output Q [T, Hq, D]
+    uint64_t k_cache_addr;// output K cache [max_slots, Hkv, D]
+    uint64_t v_cache_addr;// output V cache [max_slots, Hkv, D]
+    uint64_t qk_norm_w;   // optional per-head weight [D] (0 if unweighted)
+    uint Hq;
+    uint Hkv;
+    uint D;               // head_dim (e.g. 128)
+    uint stride_in;
+    uint pos_base;        // position of token column 0
+    uint kv_ring_cap;     // 0 = linear (slot = pos), >0 = ring (slot = pos % kv_ring_cap)
+    float rope_theta;     // 0.0 = NoPE (skip RoPE)
+    float qk_scale;       // 3.87 for Muse Q, 1.0 otherwise
+    float rms_eps;        // 1e-5 or 1e-6
+    uint flags;           // bit 0: io_bf16, bit 1: do_qk_norm, bit 2: unit_offset_qk_w, bit 3: k_norm_w_separate (at qk_norm_w + D*elem)
+} p;
+
+float bf16_to_f32(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16u) | 0x0040u);
+    return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+    const uint hid  = gl_WorkGroupID.x;
+    const uint t    = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint D    = p.D;
+    const uint half_d = D >> 1u;
+    const uint pos  = p.pos_base + t;
+    const uint slot = (p.kv_ring_cap > 0u) ? (pos % p.kv_ring_cap) : pos;
+
+    const bool io_bf16 = (p.flags & 1u) != 0u;
+    const bool do_norm = (p.flags & 2u) != 0u;
+    const bool unit_w  = (p.flags & 4u) != 0u;
+
+    const bool is_q = hid < p.Hq;
+    const bool is_k = !is_q && (hid < p.Hq + p.Hkv);
+    const uint local_h = is_q ? hid : (is_k ? (hid - p.Hq) : (hid - p.Hq - p.Hkv));
+
+    const uint in_base = t * p.stride_in + hid * D;
+    const uint out_base = is_q
+        ? (t * p.Hq + local_h) * D
+        : (slot * p.Hkv + local_h) * D;
+
+    F32Buf in_f32 = F32Buf(p.qkv_addr);
+    U16Buf in_bf  = U16Buf(p.qkv_addr);
+    F32Buf out_f32 = F32Buf(is_q ? p.q_out_addr : (is_k ? p.k_cache_addr : p.v_cache_addr));
+    U16Buf out_bf  = U16Buf(is_q ? p.q_out_addr : (is_k ? p.k_cache_addr : p.v_cache_addr));
+
+    // V head: straight copy to V cache
+    if (!is_q && !is_k) {
+        for (uint i = lane; i < D; i += 32u) {
+            if (io_bf16) {
+                out_bf.v[out_base + i] = in_bf.v[in_base + i];
+            } else {
+                out_f32.v[out_base + i] = in_f32.v[in_base + i];
+            }
+        }
+        return;
+    }
+
+    // Q or K head: D <= 256 -> max 8 elements/lane; split-half pairs (i, i + half_d)
+    // Load pairs [0..half_d/32)
+    float lo[4];
+    float hi[4];
+    uint pairs = half_d / 32u; // 2 for D=128, 4 for D=256
+    float ss = 0.0;
+    for (uint p_idx = 0u; p_idx < pairs; ++p_idx) {
+        uint i0 = p_idx * 32u + lane;
+        uint i1 = i0 + half_d;
+        float v0 = io_bf16 ? bf16_to_f32(in_bf.v[in_base + i0]) : in_f32.v[in_base + i0];
+        float v1 = io_bf16 ? bf16_to_f32(in_bf.v[in_base + i1]) : in_f32.v[in_base + i1];
+        lo[p_idx] = v0;
+        hi[p_idx] = v1;
+        ss += v0 * v0 + v1 * v1;
+    }
+
+    if (do_norm) {
+        float tot_ss = subgroupAdd(ss);
+        float inv_rms = inversesqrt(tot_ss / float(D) + p.rms_eps);
+        float sc = is_q ? (inv_rms * p.qk_scale) : inv_rms;
+
+        bool has_w = p.qk_norm_w != 0ul;
+        uint w_off = (is_k && ((p.flags & 8u) != 0u)) ? D : 0u;
+        U16Buf wb = U16Buf(p.qk_norm_w);
+        F32Buf wf = F32Buf(p.qk_norm_w);
+
+        for (uint p_idx = 0u; p_idx < pairs; ++p_idx) {
+            uint i0 = p_idx * 32u + lane;
+            uint i1 = i0 + half_d;
+            float m0 = sc;
+            float m1 = sc;
+            if (has_w) {
+                float w0 = io_bf16 ? bf16_to_f32(wb.v[w_off + i0]) : wf.v[w_off + i0];
+                float w1 = io_bf16 ? bf16_to_f32(wb.v[w_off + i1]) : wf.v[w_off + i1];
+                m0 *= unit_w ? (1.0 + w0) : w0;
+                m1 *= unit_w ? (1.0 + w1) : w1;
+            }
+            lo[p_idx] *= m0;
+            hi[p_idx] *= m1;
+            if (io_bf16) {
+                lo[p_idx] = bf16_to_f32(f32_to_bf16(lo[p_idx]));
+                hi[p_idx] = bf16_to_f32(f32_to_bf16(hi[p_idx]));
+            }
+        }
+    }
+
+    // NeoX split-half RoPE if rope_theta > 0
+    if (p.rope_theta > 0.0) {
+        float log_theta = log(p.rope_theta);
+        for (uint p_idx = 0u; p_idx < pairs; ++p_idx) {
+            uint i0 = p_idx * 32u + lane;
+            float inv_freq = exp(-log_theta * (float(2u * i0) / float(D)));
+            float phi = float(pos) * inv_freq;
+            float c = cos(phi);
+            float s = sin(phi);
+            float a = lo[p_idx];
+            float b = hi[p_idx];
+            lo[p_idx] = a * c - b * s;
+            hi[p_idx] = b * c + a * s;
+        }
+    }
+
+    for (uint p_idx = 0u; p_idx < pairs; ++p_idx) {
+        uint i0 = p_idx * 32u + lane;
+        uint i1 = i0 + half_d;
+        if (io_bf16) {
+            out_bf.v[out_base + i0] = f32_to_bf16(lo[p_idx]);
+            out_bf.v[out_base + i1] = f32_to_bf16(hi[p_idx]);
+        } else {
+            out_f32.v[out_base + i0] = lo[p_idx];
+            out_f32.v[out_base + i1] = hi[p_idx];
+        }
+    }
+}

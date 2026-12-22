@@ -1,0 +1,32 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Combine top-8 MoE expert outputs: out[t, col] = sum_{k=0..7} route_out[(t*8 + k), col].
+// Grid: (ceil_div(dim, 256), tokens, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t route_out_addr; // [tokens * 8, dim] FP32
+    uint64_t out_addr;       // [tokens, dim] FP32
+    uint tokens;
+    uint dim;
+} p;
+
+void main() {
+    uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (col >= p.dim || t >= p.tokens) return;
+
+    F32Buf IN = F32Buf(p.route_out_addr);
+    uint base = t * 8u * p.dim + col;
+    float sum = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        sum += IN.v[base + k * p.dim];
+    }
+    F32Out(p.out_addr).v[t * p.dim + col] = sum;
+}

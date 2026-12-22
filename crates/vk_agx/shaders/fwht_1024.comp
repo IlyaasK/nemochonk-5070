@@ -1,0 +1,171 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Hyper-fast 1-barrier FWHT_1024 for Apple M1 Pro G13S (32-thread SIMD-groups, 4 KiB shmem!).
+//
+// 1 workgroup (256 threads = 8 SIMD-groups) transforms 1 contiguous 1024-element block:
+//   - Each thread holds 4 elements (v0, v1, v2, v3) = contiguous quad [4*tid .. 4*tid+3].
+//   - Stage 0..1 (strides 1, 2): 4-pt FWHT in registers (0 shuffles, 0 barriers!).
+//   - Stage 2..6 (strides 4, 8, 16, 32, 64): 5x subgroupShuffleXor across 32 lanes (0 barriers!).
+//   - Write to `shared float sm[1024]` (only 4 KiB!) -> ONE barrier()!
+//   - Stage 7..9 (strides 128, 256, 512): 8-pt FWHT across the 8 subgroups in registers -> store!
+//
+// Supports:
+//   - Forward sign-flip (`flags == 0`): y = H_1024(signs * x) * (1/32)
+//   - Inverse sign-flip (`flags & 1`):  y = signs * H_1024(x) * (1/32)  (for token_embd)
+//   - Fused GDN v-head permute (`flags & 2`, for ssm_out K=6144):
+//       reads x from tiled [(r*16 + k)*128 + d] where grouped index i = (k*3 + r)*128 + d!
+//
+// Dispatch: gx = H / 1024, gy = T, gz = 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;     // [T, H] FP32 (or gate when flags & 8)
+    uint64_t y_addr;     // [T, H] FP32 or FP16 (when flags & 4)
+    uint64_t signs_addr; // [H] INT32 (+/-1) or 0
+    uint64_t up_addr;    // [T, H] FP32 up projection (only when flags & 8: fused SwiGLU!)
+    uint H;
+    uint flags;          // bit 0: inverse, bit 1: gdn_v_perm, bit 2: out_f16, bit 3: fused_swiglu
+} p;
+
+shared float sm[1024];
+
+uint map_src_idx(uint grouped_i, bool gdn_v_perm) {
+    if (!gdn_v_perm) return grouped_i;
+    uint head_g = grouped_i >> 7u;      // 0..47 = k*3 + r
+    uint d      = grouped_i & 127u;     // 0..127
+    uint k      = head_g / 3u;          // 0..15
+    uint r      = head_g - k * 3u;      // 0..2
+    return ((r * 16u + k) << 7u) + d;
+}
+
+void main() {
+    const uint blk = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x; // 0..255
+    const uint base_h = blk * 1024u;
+    const uint row_off = t * p.H;
+    const bool inverse = (p.flags & 1u) != 0u;
+    const bool gdn_perm = (p.flags & 2u) != 0u;
+    const bool out_f16  = (p.flags & 4u) != 0u;
+    const bool fused_swiglu = (p.flags & 8u) != 0u;
+    const bool has_signs = p.signs_addr != 0ul;
+
+    F32Buf X = F32Buf(p.x_addr);
+    F32Buf U = F32Buf(p.up_addr);
+    F32Buf Y = F32Buf(p.y_addr);
+    F16Buf Y16 = F16Buf(p.y_addr);
+    I32Buf S = I32Buf(p.signs_addr);
+
+    // Load 4 contiguous elements [4*tid .. 4*tid+3] inside this 1024-block
+    uint g0 = base_h + tid * 4u;
+    float v0 = X.v[row_off + map_src_idx(g0 + 0u, gdn_perm)];
+    float v1 = X.v[row_off + map_src_idx(g0 + 1u, gdn_perm)];
+    float v2 = X.v[row_off + map_src_idx(g0 + 2u, gdn_perm)];
+    float v3 = X.v[row_off + map_src_idx(g0 + 3u, gdn_perm)];
+
+    if (fused_swiglu) {
+        v0 = (v0 / (1.0 + exp(-v0))) * U.v[row_off + g0 + 0u];
+        v1 = (v1 / (1.0 + exp(-v1))) * U.v[row_off + g0 + 1u];
+        v2 = (v2 / (1.0 + exp(-v2))) * U.v[row_off + g0 + 2u];
+        v3 = (v3 / (1.0 + exp(-v3))) * U.v[row_off + g0 + 3u];
+    }
+
+    if (has_signs && !inverse) {
+        v0 *= float(S.v[g0 + 0u]);
+        v1 *= float(S.v[g0 + 1u]);
+        v2 *= float(S.v[g0 + 2u]);
+        v3 *= float(S.v[g0 + 3u]);
+    }
+
+    // Apply 1/sqrt(1024) = 1/32 = 0.03125 exact power of 2 upfront
+    v0 *= 0.03125; v1 *= 0.03125; v2 *= 0.03125; v3 *= 0.03125;
+
+    // Stride 1 (pairs (0,1) and (2,3))
+    float a0 = v0 + v1; float a1 = v0 - v1;
+    float a2 = v2 + v3; float a3 = v2 - v3;
+    // Stride 2 (pairs (0,2) and (1,3))
+    v0 = a0 + a2; v2 = a0 - a2;
+    v1 = a1 + a3; v3 = a1 - a3;
+
+    // Strides 4, 8, 16, 32, 64 across the 32 lanes in each subgroup
+    uint lane = gl_SubgroupInvocationID;
+    for (uint bit = 1u; bit < 32u; bit <<= 1u) {
+        float o0 = subgroupShuffleXor(v0, bit);
+        float o1 = subgroupShuffleXor(v1, bit);
+        float o2 = subgroupShuffleXor(v2, bit);
+        float o3 = subgroupShuffleXor(v3, bit);
+        bool hi = (lane & bit) != 0u;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+
+    // Store 128-element subgroup results to shared memory
+    uint sbase = tid * 4u;
+    sm[sbase + 0u] = v0;
+    sm[sbase + 1u] = v1;
+    sm[sbase + 2u] = v2;
+    sm[sbase + 3u] = v3;
+    barrier();
+
+    // Now 8 subgroups of 128 elements need a 3-stage 8-pt FWHT across stride 128, 256, 512.
+    // Let threads 0..127 handle 1 element across all 8 subgroups (8 values in registers!),
+    // or all 256 threads handle 4 values each:
+    // Even simpler: tid < 128 handles offset `tid` across all 8 chunks [0..7]*128!
+    // To keep all 256 threads busy: each thread owns offset `o = tid & 127u` and either
+    // upper/lower 4 of the 8-pt transform? 128 threads x 8 floats is already <1 us,
+    // or all 256 threads do 4-pt on {0,128,256,384} + {512,640,768,896}! Let's use all 256:
+    // Thread `tid`: o = tid & 127u (0..127), half = tid >> 7u (0 or 1).
+    // Wait: both halves need to combine at stride 512, so let tid < 128 load all 8!
+    // Wait: 128 threads is 4 full SIMD-groups (100% full warps, 0 divergence!).
+    if (tid < 128u) {
+        float c0 = sm[tid +   0u];
+        float c1 = sm[tid + 128u];
+        float c2 = sm[tid + 256u];
+        float c3 = sm[tid + 384u];
+        float c4 = sm[tid + 512u];
+        float c5 = sm[tid + 640u];
+        float c6 = sm[tid + 768u];
+        float c7 = sm[tid + 896u];
+
+        // Stride 128
+        float t0 = c0 + c1; float t1 = c0 - c1;
+        float t2 = c2 + c3; float t3 = c2 - c3;
+        float t4 = c4 + c5; float t5 = c4 - c5;
+        float t6 = c6 + c7; float t7 = c6 - c7;
+        // Stride 256
+        c0 = t0 + t2; c2 = t0 - t2;
+        c1 = t1 + t3; c3 = t1 - t3;
+        c4 = t4 + t6; c6 = t4 - t6;
+        c5 = t5 + t7; c7 = t5 - t7;
+        // Stride 512
+        t0 = c0 + c4; t4 = c0 - c4;
+        t1 = c1 + c5; t5 = c1 - c5;
+        t2 = c2 + c6; t6 = c2 - c6;
+        t3 = c3 + c7; t7 = c3 - c7;
+
+        float out8[8] = float[8](t0, t1, t2, t3, t4, t5, t6, t7);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint dst_h = base_h + tid + k * 128u;
+            float val = out8[k];
+            if (has_signs && inverse) {
+                val *= float(S.v[dst_h]);
+            }
+            if (out_f16) {
+                Y16.v[row_off + dst_h] = float16_t(val);
+            } else {
+                Y.v[row_off + dst_h] = val;
+            }
+        }
+    }
+}

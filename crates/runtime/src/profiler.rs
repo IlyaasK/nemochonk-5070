@@ -1,6 +1,6 @@
 //! CUDA-event GPU phase timer + host wait timers, split by prefill/decode.
 
-use crate::ops::EResult;
+use crate::EResult;
 use nemochonk_cuda::{Event, Stream};
 use std::time::Duration;
 
@@ -28,8 +28,7 @@ pub enum Stage {
 #[derive(Debug, Clone)]
 pub struct Profiler {
     pub enabled: bool,
-    /// Only calibration needs per-slot latents; timing alone must not change the measured path.
-    pub(crate) collect_saliency: bool,
+    pub collect_saliency: bool,
     ms: [[f64; NUM_PHASES]; 2],
     stage: Stage,
     pub mtp_drafts: u64,
@@ -97,9 +96,6 @@ impl Profiler {
     }
 }
 
-/// Pre-allocated CUDA events for accurate per-segment GPU kernel timing.
-/// Events are recorded on the compute stream; `flush` synchronizes once and
-/// folds all completed segments into the profiler.
 pub struct GpuTimers {
     events: Vec<Event>,
     cursor: usize,

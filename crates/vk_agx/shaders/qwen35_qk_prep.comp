@@ -1,0 +1,120 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Qwen3.8 / Ternary-Bonsai Full-Attention Q/K/V Prep:
+// - `qg_addr`: [T, Hq=24, 2, D=256] FP32 -> head-interleaved [Q_h (256), Gate_h (256)]!
+//   Splits out `q_out [T, 24, 256]` (with per-head RMSNorm + partial NeoX RoPE on 0..64)
+//   and `gate_out [T, 24, 256]` (contiguous for fused sigmoid gate in gqa_decode!).
+// - `k_in_addr`: [T, Hkv=4, D=256] -> per-head RMSNorm + partial NeoX RoPE on 0..64 -> `k_cache [pos, 4, 256]`.
+// - `v_in_addr`: [T, Hkv=4, D=256] -> direct copy to `v_cache [pos, 4, 256]`.
+//
+// Dispatch: gx = Hq + 2*Hkv (24 + 8 = 32), gy = T, gz = 1.
+// Workgroup: 32 threads (1 SIMD-group per head; D=256 -> 8 floats/lane).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t qg_addr;
+    uint64_t k_in_addr;
+    uint64_t v_in_addr;
+    uint64_t q_norm_addr;
+    uint64_t k_norm_addr;
+    uint64_t q_out_addr;
+    uint64_t gate_out_addr;
+    uint64_t k_cache_addr;
+    uint64_t v_cache_addr;
+    uint Hq;        // 24
+    uint Hkv;       // 4
+    uint D;         // 256
+    uint rope_dim;  // 64 (first 64 of 256 dims rotated with NeoX split-half [0..32, 32..64])
+    uint pos_base;
+    float rope_theta; // 1e7
+    float eps;        // 1e-6
+} p;
+
+void main() {
+    const uint hid  = gl_WorkGroupID.x;
+    const uint t    = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint D    = p.D;
+    const uint pos  = p.pos_base + t;
+
+    const bool is_q = hid < p.Hq;
+    const bool is_k = !is_q && (hid < p.Hq + p.Hkv);
+
+    if (!is_q && !is_k) {
+        // V head: straight copy
+        uint hkv = hid - p.Hq - p.Hkv;
+        F32Buf Vin = F32Buf(p.v_in_addr);
+        F32Buf Vc  = F32Buf(p.v_cache_addr);
+        uint src_base = (t * p.Hkv + hkv) * D;
+        uint dst_base = (pos * p.Hkv + hkv) * D;
+        for (uint i = lane; i < D; i += 32u) {
+            Vc.v[dst_base + i] = Vin.v[src_base + i];
+        }
+        return;
+    }
+
+    F32Buf Wnorm = F32Buf(is_q ? p.q_norm_addr : p.k_norm_addr);
+    uint src_base;
+    uint dst_base;
+    F32Buf Src;
+    F32Buf Dst;
+
+    if (is_q) {
+        uint hq = hid;
+        Src = F32Buf(p.qg_addr);
+        Dst = F32Buf(p.q_out_addr);
+        src_base = (t * p.Hq + hq) * (2u * D);
+        dst_base = (t * p.Hq + hq) * D;
+
+        // Copy Gate_h [D..2*D) to contiguous gate_out
+        F32Buf Gout = F32Buf(p.gate_out_addr);
+        for (uint i = lane; i < D; i += 32u) {
+            Gout.v[dst_base + i] = Src.v[src_base + D + i];
+        }
+    } else {
+        uint hkv = hid - p.Hq;
+        Src = F32Buf(p.k_in_addr);
+        Dst = F32Buf(p.k_cache_addr);
+        src_base = (t * p.Hkv + hkv) * D;
+        dst_base = (pos * p.Hkv + hkv) * D;
+    }
+
+    // Load 8 elements per lane (D = 256 -> 8 * 32)
+    float vals[8];
+    float ss = 0.0;
+    for (uint e = 0u; e < 8u; ++e) {
+        uint d = e * 32u + lane;
+        float v = Src.v[src_base + d];
+        vals[e] = v;
+        ss += v * v;
+    }
+    float inv_rms = inversesqrt(subgroupAdd(ss) / float(D) + p.eps);
+    for (uint e = 0u; e < 8u; ++e) {
+        uint d = e * 32u + lane;
+        vals[e] = vals[e] * inv_rms * Wnorm.v[d];
+    }
+
+    // Partial NeoX RoPE on first rope_dim=64 dims:
+    // lane in 0..31 pairs vals[0] (dim lane) with vals[1] (dim lane + 32)!
+    if (p.rope_dim == 64u && p.rope_theta > 0.0) {
+        float inv_freq = exp(-log(p.rope_theta) * (float(2u * lane) / float(p.rope_dim)));
+        float phi = float(pos) * inv_freq;
+        float c = cos(phi);
+        float s = sin(phi);
+        float a = vals[0];
+        float b = vals[1];
+        vals[0] = a * c - b * s;
+        vals[1] = b * c + a * s;
+    }
+
+    for (uint e = 0u; e < 8u; ++e) {
+        uint d = e * 32u + lane;
+        Dst.v[dst_base + d] = vals[e];
+    }
+}

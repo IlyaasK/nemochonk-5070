@@ -95,7 +95,7 @@ impl InferenceBackend for MockBackend {
         self.max_context
     }
 
-    fn tokenizer(&self) -> &TekkenTokenizer {
+    fn tokenizer(&self) -> &dyn crate::Tokenizer {
         &self.tok
     }
 

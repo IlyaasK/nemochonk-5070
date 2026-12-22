@@ -1,0 +1,112 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Inkling-2 ShortConvolution (4-tap static `1/sqrt(5)` & global dynamic `1/3`).
+//   is_dynamic == 0: chronological (v_{t-3}*w0 + v_{t-2}*w1 + v_{t-1}*w2 + v_t*w3 + v_t) / sqrt(5)
+//                    with optional fused residual: y + attn_in + partial_in.
+//                    w_addr is [width, 4] BF16 (u16).
+//   is_dynamic != 0: reversed lag  (v_t*c0 + v_{t-1}*c1 + v_{t-2}*c2 + v_{t-3}*c3 + v_t) / 3
+//                    w_addr is [4, width] FP32, dyn_addr is [tokens, n_kv * 4] FP32.
+// Grid: (ceil_div(width, 256), tokens, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;          // [tokens, width] FP32
+    uint64_t state_in_addr;   // [3, state_stride] FP32 offset to this channel slice
+    uint64_t w_addr;          // static: [width, 4] BF16; dynamic: [4, width] FP32
+    uint64_t dyn_addr;        // dynamic only: [tokens, n_kv*4] FP32
+    uint64_t out_addr;        // [tokens, width] FP32
+    uint64_t state_out_addr;  // [3, state_stride] FP32 offset to this channel slice
+    uint64_t raw_out_addr;    // optional [tokens, state_stride] FP32 for speculative verify rollback (0 => disabled)
+    uint64_t attn_in_addr;    // optional residual 1 (static only, 0 => none)
+    uint64_t partial_in_addr; // optional residual 2 (static only, 0 => none)
+    uint tokens;
+    uint width;
+    uint head_dim;
+    uint state_stride;
+    uint is_dynamic;
+    uint _pad;
+} p;
+
+const float INV_SQRT5 = 0.44721359549995793;
+const float INV_3 = 0.33333333333333331;
+
+float hist_val(int src_t, uint col) {
+    if (src_t >= 0) {
+        return F32Buf(p.x_addr).v[uint(src_t) * p.width + col];
+    }
+    return F32Buf(p.state_in_addr).v[uint(src_t + 3) * p.state_stride + col];
+}
+
+void main() {
+    uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (col >= p.width || t >= p.tokens) return;
+
+    int ti = int(t);
+    float v0 = F32Buf(p.x_addr).v[t * p.width + col];
+    float v1 = hist_val(ti - 1, col);
+    float v2 = hist_val(ti - 2, col);
+    float v3 = hist_val(ti - 3, col);
+    float y;
+
+    if (p.is_dynamic == 0u) {
+        U16Buf W = U16Buf(p.w_addr);
+        uint wb = col * 4u;
+        float w0 = uintBitsToFloat(uint(W.v[wb + 0u]) << 16u);
+        float w1 = uintBitsToFloat(uint(W.v[wb + 1u]) << 16u);
+        float w2 = uintBitsToFloat(uint(W.v[wb + 2u]) << 16u);
+        float w3 = uintBitsToFloat(uint(W.v[wb + 3u]) << 16u);
+        float acc = fma(v3, w0, 0.0);
+        acc = fma(v2, w1, acc);
+        acc = fma(v1, w2, acc);
+        acc = fma(v0, w3, acc);
+        y = (acc + v0) * INV_SQRT5;
+        if (p.attn_in_addr != 0ul) {
+            float total = F32Buf(p.attn_in_addr).v[t * p.width + col];
+            if (p.partial_in_addr != 0ul) {
+                total += F32Buf(p.partial_in_addr).v[t * p.width + col];
+            }
+            y = total + y;
+        }
+    } else {
+        F32Buf SW = F32Buf(p.w_addr);
+        F32Buf DYN = F32Buf(p.dyn_addr);
+        uint kh = col / p.head_dim;
+        uint n_kv = p.width / p.head_dim;
+        uint db = t * (n_kv * 4u) + kh * 4u;
+        float c0 = SW.v[0u * p.width + col] + DYN.v[db + 0u];
+        float c1 = SW.v[1u * p.width + col] + DYN.v[db + 1u];
+        float c2 = SW.v[2u * p.width + col] + DYN.v[db + 2u];
+        float c3 = SW.v[3u * p.width + col] + DYN.v[db + 3u];
+        float acc = v0 * c0;
+        acc = fma(v1, c1, acc);
+        acc = fma(v2, c2, acc);
+        acc = fma(v3, c3, acc);
+        y = (acc + v0) * INV_3;
+    }
+
+    F32Out(p.out_addr).v[t * p.width + col] = y;
+
+    if (p.raw_out_addr != 0ul) {
+        F32Out(p.raw_out_addr).v[t * p.state_stride + col] = v0;
+    }
+    if (t == 0u && p.state_out_addr != 0ul) {
+        F32Out SO = F32Out(p.state_out_addr);
+        int toks = int(p.tokens);
+        for (int s = 0; s < 3; ++s) {
+            int src_t = toks - 3 + s;
+            float raw = (src_t >= 0)
+                ? F32Buf(p.x_addr).v[uint(src_t) * p.width + col]
+                : F32Buf(p.state_in_addr).v[uint(src_t + 3) * p.state_stride + col];
+            SO.v[uint(s) * p.state_stride + col] = raw;
+        }
+    }
+}

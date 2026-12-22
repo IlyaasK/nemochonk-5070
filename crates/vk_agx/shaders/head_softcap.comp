@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Final logit output multiplier + tanh softcapping (Muse-Glimmer: mult=1/sqrt(26), cap=20.0).
+// Out-of-range padded vocab entries [vocab_size..vocab_padded) are set to -INF.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t logits_addr; // [T, vocab_padded] FP32 in-place
+    uint vocab_size;
+    uint vocab_padded;
+    uint T;
+    float out_mult;
+    float softcap; // 0.0 = disable softcap
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.T * p.vocab_padded;
+    if (idx >= total) return;
+
+    uint v = idx % p.vocab_padded;
+    F32Buf buf = F32Buf(p.logits_addr);
+    if (v >= p.vocab_size) {
+        buf.v[idx] = uintBitsToFloat(0xff800000u); // -INFINITY
+        return;
+    }
+    float x = buf.v[idx] * p.out_mult;
+    if (p.softcap > 0.0) {
+        x = p.softcap * tanh(x / p.softcap);
+    }
+    buf.v[idx] = x;
+}

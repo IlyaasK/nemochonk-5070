@@ -6,8 +6,15 @@ members = [
     "crates/kernels",
     "crates/store",
     "crates/tokenizer",
+    "crates/runtime",
     "crates/engine",
     "crates/server",
+    "crates/models/muse_glimmer",
+    "crates/models/ternary_bonsai",
+    "crates/quant_lowbit",
+    "crates/models/inkling2",
+    "crates/models/qwen4",
+    "crates/models/nemotron35",
 ]
 
 [workspace.package]
@@ -45,5 +52,11 @@ path = "src/main.rs"
 nemochonk-cuda = { path = "crates/cuda" }
 nemochonk-model = { path = "crates/model" }
 nemochonk-kernels = { path = "crates/kernels" }
+nemochonk-runtime = { path = "crates/runtime" }
 nemochonk-engine = { path = "crates/engine" }
 nemochonk-server = { path = "crates/server" }
+nemochonk-muse-glimmer = { path = "crates/models/muse_glimmer" }
+nemochonk-ternary-bonsai = { path = "crates/models/ternary_bonsai" }
+nemochonk-inkling2 = { path = "crates/models/inkling2" }
+nemochonk-qwen4 = { path = "crates/models/qwen4" }
+nemochonk-nemotron35 = { path = "crates/models/nemotron35" }

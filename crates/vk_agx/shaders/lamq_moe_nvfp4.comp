@@ -1,0 +1,117 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Pure-NVFP4 Indirect MoE GEMV (4 rows/WG -> 576 WGs/expert -> 150+ GB/s on Apple G13S!).
+// Skips RTR experts (`period_len != 0`) immediately; runs concurrently with `lamq_moe_gemv`!
+// Grid: (ceil_div(M, 4), 8, T), Block: (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+struct ExpertDesc {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint wpr;
+    uint period_len; // 0 => NVFP4 (handle here); >0 => RTR (skip)
+    uint tail_mask;
+    uint pack4;
+    float outer_scale;
+    uint _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { ExpertDesc v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_raw_addr;
+    uint64_t x_rot_addr;
+    uint64_t expert_ids_addr;
+    uint64_t desc_addr;
+    uint64_t y_rtr_addr;
+    uint64_t y_nvfp4_addr;
+    uint T;
+    uint M;
+    uint N;
+    uint x_is_per_route;
+} p;
+
+const float E2M1_LUT[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
+float e4m3fn_lamq_to_f32(uint s) {
+    if ((s & 0x7Fu) == 0x7Fu) return 0.0;
+    float sign = ((s & 0x80u) != 0u) ? -1.0 : 1.0;
+    uint e = (s >> 3u) & 0xFu;
+    uint m = s & 0x7u;
+    if (e == 0u) return sign * float(m) * (1.0 / 512.0);
+    return sign * ldexp(1.0 + float(m) * 0.125, int(e) - 7);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg = gl_LocalInvocationID.y;
+    uint m = gl_WorkGroupID.x * 4u + sg;
+    uint k_slot = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    if (m >= p.M || t >= p.T || k_slot >= 8u) return;
+
+    uint route = t * 8u + k_slot;
+    int eid = I32Buf(p.expert_ids_addr).v[route];
+    ExpertDesc d = DescBuf(p.desc_addr).v[eid];
+    if (d.period_len != 0u) return;
+
+    uint x_row = (p.x_is_per_route != 0u) ? route : t;
+    uint n_groups = p.N >> 4u;
+    uint xb4 = x_row * (p.N >> 2u);
+    uint g_base = m * n_groups;
+
+    Vec4Buf X4 = Vec4Buf(p.x_raw_addr);
+    Uvec2Buf CODES2 = Uvec2Buf(d.codes_addr);
+    U8Buf SCALES = U8Buf(d.scales_addr);
+    F32Out Y = F32Out(p.y_nvfp4_addr);
+
+    float acc = 0.0;
+    for (uint grp = lane; grp < n_groups; grp += 32u) {
+        float sc = e4m3fn_lamq_to_f32(uint(SCALES.v[g_base + grp]));
+        uvec2 c8 = CODES2.v[g_base + grp];
+        uint x4i = xb4 + grp * 4u;
+        vec4 x0 = X4.v[x4i + 0u];
+        vec4 x1 = X4.v[x4i + 1u];
+        vec4 x2 = X4.v[x4i + 2u];
+        vec4 x3 = X4.v[x4i + 3u];
+        uint w = c8.x;
+        float sub = x0.x * E2M1_LUT[w & 0xFu]
+                  + x0.y * E2M1_LUT[(w >> 4u) & 0xFu]
+                  + x0.z * E2M1_LUT[(w >> 8u) & 0xFu]
+                  + x0.w * E2M1_LUT[(w >> 12u) & 0xFu]
+                  + x1.x * E2M1_LUT[(w >> 16u) & 0xFu]
+                  + x1.y * E2M1_LUT[(w >> 20u) & 0xFu]
+                  + x1.z * E2M1_LUT[(w >> 24u) & 0xFu]
+                  + x1.w * E2M1_LUT[(w >> 28u) & 0xFu];
+        w = c8.y;
+        sub += x2.x * E2M1_LUT[w & 0xFu]
+             + x2.y * E2M1_LUT[(w >> 4u) & 0xFu]
+             + x2.z * E2M1_LUT[(w >> 8u) & 0xFu]
+             + x2.w * E2M1_LUT[(w >> 12u) & 0xFu]
+             + x3.x * E2M1_LUT[(w >> 16u) & 0xFu]
+             + x3.y * E2M1_LUT[(w >> 20u) & 0xFu]
+             + x3.z * E2M1_LUT[(w >> 24u) & 0xFu]
+             + x3.w * E2M1_LUT[(w >> 28u) & 0xFu];
+        acc = fma(sub, sc, acc);
+    }
+
+    acc = subgroupAdd(acc) * d.outer_scale;
+    if (lane == 0u) {
+        Y.v[route * p.M + m] = acc;
+    }
+}

@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Project r_out [rows, n_q, 16] FP32 @ rel_proj [16, rel_extent] BF16 -> rel_logits [rows, n_q, rel_extent] FP32.
+// Grid: (n_q, rows, 1), Block: (128, 1, 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t r_out_addr;
+    uint64_t rel_proj_addr;
+    uint64_t rel_logits_addr;
+    uint rows;
+    uint n_q;
+    uint rel_extent;
+    uint _pad;
+} p;
+
+shared float sh_r[16];
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (t >= p.rows || qh >= p.n_q) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (tid < 16u) {
+        sh_r[tid] = F32Buf(p.r_out_addr).v[(t * p.n_q + qh) * 16u + tid];
+    }
+    barrier();
+
+    U16Buf RP = U16Buf(p.rel_proj_addr);
+    F32Out OUT = F32Out(p.rel_logits_addr);
+    uint dst_base = (t * p.n_q + qh) * p.rel_extent;
+
+    for (uint col = tid; col < p.rel_extent; col += 128u) {
+        float acc = 0.0;
+        for (uint k = 0u; k < 16u; ++k) {
+            float w = uintBitsToFloat(uint(RP.v[k * p.rel_extent + col]) << 16u);
+            acc = fma(sh_r[k], w, acc);
+        }
+        OUT.v[dst_base + col] = acc;
+    }
+}

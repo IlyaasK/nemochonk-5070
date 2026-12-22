@@ -1,18 +1,13 @@
 //! Zero-GPU CPU suffix / prompt-lookup drafter (PLD).
 //!
-//! A 128 KiB rolling token ring plus 2-way set-associative 4-gram and 3-gram
-//! position tables (64 KiB + 32 KiB) total 224 KiB of ordinary host memory and
-//! never touch the GPU. The drafter proposes up to 3 continuation tokens from
-//! the most recent matching suffix occurrence; the engine feeds these guesses
-//! into the existing exact greedy verify pass, so accepted output is
-//! bit-identical to plain greedy decoding.
+//! Fixed 224 KiB rolling token ring + 2-way 4-gram and 3-gram tables over
+//! arbitrary `u32` token IDs. Reusable across every model family.
 
 pub const RING_CAP: usize = 32_768;
 pub const GRAM4_SETS: usize = 8_192;
 pub const GRAM4_WAYS: usize = 2;
 pub const GRAM3_SETS: usize = 4_096;
 pub const GRAM3_WAYS: usize = 2;
-/// Fixed host memory footprint: ring 128 KiB + 4-gram 64 KiB + 3-gram 32 KiB.
 pub const MEMORY_BYTES: usize = (RING_CAP + GRAM4_SETS * GRAM4_WAYS + GRAM3_SETS * GRAM3_WAYS) * 4;
 
 const EMPTY: u32 = u32::MAX;
@@ -90,7 +85,6 @@ impl SuffixDrafter {
             table[idx + 1] = pos;
             return;
         }
-        // 2-way LRU: replace the older absolute position.
         let age_a = now.wrapping_sub(a);
         let age_b = now.wrapping_sub(b);
         if age_a >= age_b {
@@ -106,7 +100,6 @@ impl SuffixDrafter {
         self.gram3.fill(EMPTY);
     }
 
-    /// Seed the trailing `<= 32,768` prompt tokens in O(N).
     pub fn seed(&mut self, prompt: &[u32]) {
         self.reset();
         let start = prompt.len().saturating_sub(RING_CAP);
@@ -115,7 +108,6 @@ impl SuffixDrafter {
         }
     }
 
-    /// O(1) ring insert plus 4-gram and 3-gram table updates.
     pub fn push(&mut self, tok: u32) {
         let pos = self.total;
         let now = pos as u32;
@@ -137,7 +129,7 @@ impl SuffixDrafter {
         }
         let idx = ((hash as usize) & (sets - 1)) * 2;
         let base = self.base();
-        let mut best: Option<(u64, u64)> = None; // (age, absolute pos)
+        let mut best: Option<(u64, u64)> = None;
         for way in 0..2 {
             let entry = table[idx + way];
             if entry == EMPTY {
@@ -145,17 +137,18 @@ impl SuffixDrafter {
             }
             let age = (self.total as u32).wrapping_sub(entry) as u64;
             if age == 0 || age > self.total {
-                continue; // future/unknown position
+                continue;
             }
             let p = self.total - age;
-            // Reject stale entries whose matched context has wrapped out of
-            // the ring or whose continuation would be at/past the live head.
             if p < base + n as u64 || p >= self.total {
                 continue;
             }
             let mut matches = true;
             for i in 0..n {
-                match (self.token_at(p - n as u64 + i as u64), self.token_at(self.total - n as u64 + i as u64)) {
+                match (
+                    self.token_at(p - n as u64 + i as u64),
+                    self.token_at(self.total - n as u64 + i as u64),
+                ) {
                     (Some(a), Some(b)) if a == b => {}
                     _ => {
                         matches = false;
@@ -173,8 +166,6 @@ impl SuffixDrafter {
         best.map(|(_, p)| p)
     }
 
-    /// Propose up to `max_k` (clamped to `MAX_PROPOSE = 7`) continuation tokens,
-    /// returning `(drafts, match_gram_len)` (`4` for 4-gram, `3` for 3-gram, `0` for none).
     pub fn propose_with_gram(&self, max_k: usize) -> (Drafts, usize) {
         let k = max_k.min(MAX_PROPOSE);
         if k == 0 || self.total == 0 {
@@ -206,8 +197,6 @@ impl SuffixDrafter {
         (Drafts::new(), 0)
     }
 
-    /// Propose up to `max_k` (clamped to `MAX_PROPOSE = 7`) continuation tokens,
-    /// trying the 4-gram table first and falling back to 3-gram.
     pub fn propose(&self, max_k: usize) -> Drafts {
         self.propose_with_gram(max_k).0
     }
@@ -222,16 +211,12 @@ mod tests {
     #[test]
     fn suffix_drafter_prefers_4gram_over_newer_3gram() {
         let mut d = SuffixDrafter::new();
-        // First occurrence of (a,b,c,d) -> X at pos 4.
         for t in [10u32, 20, 30, 40, 99] {
             d.push(t);
         }
-        // Newer occurrence of the 3-gram suffix (b,c,d) -> Y at pos 8.
         for t in [11u32, 20, 30, 40, 77] {
             d.push(t);
         }
-        // Current suffix is (a,b,c,d); the 4-gram entry still points at X=99,
-        // while the 3-gram table's newest entry points at Y=77.
         for t in [10u32, 20, 30, 40] {
             d.push(t);
         }
@@ -247,21 +232,15 @@ mod tests {
         for t in [7u32, 8, 9, 50, 51, 52] {
             d.push(t);
         }
-        // 3-gram (7,8,9)->50; 4-gram for current context (pushed next) not
-        // present, so fallback to 3-gram must fire.
         d.push(7);
         d.push(8);
         d.push(9);
         let p = d.propose(3);
         assert_eq!(&p[..], &[50, 51, 52]);
-        // Candidate occurrence at the very end of history proposes only the
-        // tokens that exist before the current head.
         let mut d = SuffixDrafter::new();
         for t in [1u32, 2, 3, 4, 5, 2, 3, 4] {
             d.push(t);
         }
-        // Current suffix (2,3,4) matched earlier at pos 5? The continuation
-        // from pos 5 is the same suffix tail; bounded by total=8.
         let p = d.propose(3);
         assert!(p.len() <= 3);
         assert!(p.iter().all(|&t| [1u32, 2, 3, 4, 5].contains(&t)));
@@ -275,8 +254,6 @@ mod tests {
         for t in [10u32, 20, 30, 40, 99] {
             d.push(t);
         }
-        // Fill well past the ring capacity so the original continuation at
-        // position 4 has wrapped out of the live window.
         for i in 0..(RING_CAP + 1024) {
             d.push(1_000 + (i as u32 % 257));
         }
@@ -287,7 +264,6 @@ mod tests {
             d.propose(3).is_empty(),
             "stale wrapped entries must not produce proposals"
         );
-        // Memory remains fixed after heavy use.
         assert_eq!(d.memory_bytes(), MEMORY_BYTES);
         assert_eq!(d.len(), RING_CAP);
     }
@@ -313,3 +289,4 @@ mod tests {
         assert_eq!(d.memory_bytes(), MEMORY_BYTES);
     }
 }
+

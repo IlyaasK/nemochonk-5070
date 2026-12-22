@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Cross-Pass MessageController Step 3 (100% COALESCED transposed `[rank, dim]` BF16 weights!):
+//   gain   = tanh(hidden[row] @ gain_w_T[:, col])
+//   forget = tanh(hidden[row] @ forget_w_T[:, col])
+//   out[row, col] = (1 - forget) * dest[row, col] + gain * msg[row, col]
+// Grid: (ceil_div(dim, 256), rows, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t hidden_addr;   // [rows, rank] FP32 (rank <= 64)
+    uint64_t gain_w_addr;   // [rank, dim] BF16 (transposed at load time for 100% coalesced reads!)
+    uint64_t forget_w_addr; // [rank, dim] BF16 (transposed at load time!)
+    uint64_t dest_addr;     // [rows, dim] FP32
+    uint64_t msg_addr;      // [rows, dim] FP32
+    uint64_t out_addr;      // [rows, dim] FP32
+    uint rows;
+    uint dim;
+    uint rank;
+    uint _pad;
+} p;
+
+shared float sh_h[64];
+
+void main() {
+    uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+
+    if (gl_LocalInvocationID.x < p.rank) {
+        sh_h[gl_LocalInvocationID.x] = F32Buf(p.hidden_addr).v[row * p.rank + gl_LocalInvocationID.x];
+    }
+    barrier();
+
+    if (col >= p.dim) return;
+    U16Buf GW = U16Buf(p.gain_w_addr);
+    U16Buf FW = U16Buf(p.forget_w_addr);
+
+    float g_acc = 0.0;
+    float f_acc = 0.0;
+    uint dim = p.dim;
+    for (uint r = 0u; r < p.rank; ++r) {
+        float h = sh_h[r];
+        uint w_idx = r * dim + col;
+        float gw = uintBitsToFloat(uint(GW.v[w_idx]) << 16u);
+        float fw = uintBitsToFloat(uint(FW.v[w_idx]) << 16u);
+        g_acc = fma(h, gw, g_acc);
+        f_acc = fma(h, fw, f_acc);
+    }
+
+    float gain = tanh(g_acc);
+    float forget = tanh(f_acc);
+    uint idx = row * dim + col;
+    float d = F32Buf(p.dest_addr).v[idx];
+    float m = F32Buf(p.msg_addr).v[idx];
+    F32Out(p.out_addr).v[idx] = (1.0 - forget) * d + gain * m;
+}

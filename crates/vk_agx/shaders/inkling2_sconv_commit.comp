@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Recover exact 3-tap sconv state at accepted prefix `committed` (1..=verify_tokens) across all 48 visits.
+// Grid: (ceil_div(visits * 3 * state_stride, 256), 1, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t initial_state_addr; // [visits, 3, state_stride] FP32
+    uint64_t raw_inputs_addr;    // [visits, verify_tokens, state_stride] FP32
+    uint64_t dst_state_addr;     // [visits, 3, state_stride] FP32
+    uint visits;
+    uint verify_tokens;
+    uint state_stride;
+    uint committed;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.visits * 3u * p.state_stride;
+    if (idx >= total) return;
+
+    uint col = idx % p.state_stride;
+    uint tmp = idx / p.state_stride;
+    uint slot = tmp % 3u;
+    uint visit = tmp / 3u;
+
+    int src = int(p.committed) + int(slot) - 3;
+    float v = (src < 0)
+        ? F32Buf(p.initial_state_addr).v[(visit * 3u + uint(src + 3)) * p.state_stride + col]
+        : F32Buf(p.raw_inputs_addr).v[(visit * p.verify_tokens + uint(src)) * p.state_stride + col];
+    F32Out(p.dst_state_addr).v[idx] = v;
+}

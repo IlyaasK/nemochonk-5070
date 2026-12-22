@@ -1,0 +1,158 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S GQA Attention (decode & prefill, T >= 1, column-stable!).
+//
+// One workgroup (128 threads = 4 SIMD-groups of 32 lanes) handles 1 (token column t, Q head hq).
+// Each of the 4 SIMD-groups scans 1/4 of the keys in [k_start, k_end] using online softmax,
+// then merges the 4 partial (m, l, o) states cleanly in shared memory — 100% identical reduction
+// order for any pos regardless of T -> bit-exact greedy parity between T=1 and speculative T=K+1!
+//
+// Optional fused elementwise sigmoid attention gate (Muse-Glimmer & Qwen3.8!):
+//   when gate_addr != 0: out[t, hq, d] = bf16_or_f32(bf16_or_f32(attn_o) * sigmoid(g[t, hq, d]))
+//
+// Dispatch: gx = Hq, gy = T, gz = 1.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t q_addr;       // [T, Hq, D]
+    uint64_t k_cache_addr; // [cap, Hkv, D]
+    uint64_t v_cache_addr; // [cap, Hkv, D]
+    uint64_t gate_addr;    // optional [T, gate_stride] (0 if none; offset to gate start already added)
+    uint64_t out_addr;     // [T, Hq, D]
+    uint Hq;
+    uint Hkv;
+    uint D;                // 128 (4 elems/lane)
+    uint pos_base;
+    uint window;           // 0 = global causal [0..pos], >0 = sliding [max(0, pos+1-window)..pos]
+    uint kv_ring_cap;      // 0 = linear, >0 = slot = k % kv_ring_cap
+    uint gate_stride;      // stride in elements between token rows of gate_addr
+    float scale;           // 1.0 / sqrt(D)
+    uint flags;            // bit 0: io_bf16
+} p;
+
+shared float s_m[4];
+shared float s_l[4];
+shared float s_o[4 * 256];
+
+float bf16_to_f32(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+uint16_t f32_to_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16u) | 0x0040u);
+    return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+    const uint hq   = gl_WorkGroupID.x;
+    const uint t    = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint sg   = gl_LocalInvocationID.y; // 0..3
+    const uint D    = p.D;
+    const uint epl  = D >> 5u; // 4 for D=128, 8 for D=256
+    const uint hkv  = hq / (p.Hq / p.Hkv);
+    const uint pos  = p.pos_base + t;
+    const uint k_start = (p.window > 0u && pos + 1u > p.window) ? (pos + 1u - p.window) : 0u;
+    const uint k_end   = pos + 1u;
+    const bool io_bf16 = (p.flags & 1u) != 0u;
+
+    F32Buf qf = F32Buf(p.q_addr);
+    U16Buf qb = U16Buf(p.q_addr);
+    F32Buf kf = F32Buf(p.k_cache_addr);
+    U16Buf kb = U16Buf(p.k_cache_addr);
+    F32Buf vf = F32Buf(p.v_cache_addr);
+    U16Buf vb = U16Buf(p.v_cache_addr);
+
+    // Load Q into registers
+    float qv[8];
+    uint q_base = (t * p.Hq + hq) * D;
+    for (uint e = 0u; e < epl; ++e) {
+        uint d = lane + e * 32u;
+        qv[e] = io_bf16 ? bf16_to_f32(qb.v[q_base + d]) : qf.v[q_base + d];
+    }
+
+    float m_i = -3.402823466e+38;
+    float l_i = 0.0;
+    float o_i[8];
+    for (uint e = 0u; e < epl; ++e) o_i[e] = 0.0;
+
+    // Each subgroup iterates strided by 4 keys
+    [[dont_unroll]] for (uint kpos = k_start + sg; kpos < k_end; kpos += 4u) {
+        uint slot = (p.kv_ring_cap > 0u) ? (kpos % p.kv_ring_cap) : kpos;
+        uint kv_base = (slot * p.Hkv + hkv) * D;
+
+        float dot = 0.0;
+        for (uint e = 0u; e < epl; ++e) {
+            uint d = lane + e * 32u;
+            float kv = io_bf16 ? bf16_to_f32(kb.v[kv_base + d]) : kf.v[kv_base + d];
+            dot = fma(qv[e], kv, dot);
+        }
+        float score = subgroupAdd(dot) * p.scale;
+
+        float m_new = max(m_i, score);
+        float alpha = exp(m_i - m_new);
+        float prob  = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        m_i = m_new;
+
+        for (uint e = 0u; e < epl; ++e) {
+            uint d = lane + e * 32u;
+            float vv = io_bf16 ? bf16_to_f32(vb.v[kv_base + d]) : vf.v[kv_base + d];
+            o_i[e] = fma(o_i[e], alpha, prob * vv);
+        }
+    }
+
+    if (lane == 0u) {
+        s_m[sg] = m_i;
+        s_l[sg] = l_i;
+    }
+    for (uint e = 0u; e < epl; ++e) {
+        s_o[sg * 256u + lane + e * 32u] = o_i[e];
+    }
+    barrier();
+
+    // Subgroup 0 merges all 4 subgroups
+    if (sg == 0u) {
+        float m_all = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+        float w0 = (s_l[0] > 0.0) ? exp(s_m[0] - m_all) : 0.0;
+        float w1 = (s_l[1] > 0.0) ? exp(s_m[1] - m_all) : 0.0;
+        float w2 = (s_l[2] > 0.0) ? exp(s_m[2] - m_all) : 0.0;
+        float w3 = (s_l[3] > 0.0) ? exp(s_m[3] - m_all) : 0.0;
+        float inv_l = 1.0 / (s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3);
+
+        F32Buf of = F32Buf(p.out_addr);
+        U16Buf ob = U16Buf(p.out_addr);
+        bool has_gate = p.gate_addr != 0ul;
+        F32Buf gf = F32Buf(p.gate_addr);
+        U16Buf gb = U16Buf(p.gate_addr);
+
+        uint out_base = (t * p.Hq + hq) * D;
+        uint g_base = t * p.gate_stride + hq * D;
+
+        for (uint e = 0u; e < epl; ++e) {
+            uint d = lane + e * 32u;
+            float acc = (s_o[0u * 256u + d] * w0 + s_o[1u * 256u + d] * w1
+                       + s_o[2u * 256u + d] * w2 + s_o[3u * 256u + d] * w3) * inv_l;
+            if (io_bf16) {
+                acc = bf16_to_f32(f32_to_bf16(acc));
+            }
+            if (has_gate) {
+                float gv = io_bf16 ? bf16_to_f32(gb.v[g_base + d]) : gf.v[g_base + d];
+                float sig = 1.0 / (1.0 + exp(-gv));
+                acc *= sig;
+            }
+            if (io_bf16) {
+                ob.v[out_base + d] = f32_to_bf16(acc);
+            } else {
+                of.v[out_base + d] = acc;
+            }
+        }
+    }
+}

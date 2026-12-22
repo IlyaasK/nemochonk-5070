@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// DSpark: Mix 4 target taps [4, tap_row_stride, dim] FP32 with softmax alpha[4], then plain RMSNorm (BF16 weight).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t taps_addr;
+    uint64_t weight_addr; // [dim] BF16
+    uint64_t out_addr;    // [rows, dim] FP32
+    float a0;
+    float a1;
+    float a2;
+    float a3;
+    uint rows;
+    uint tap_row_stride;
+    uint dim;
+    float eps;
+} p;
+
+shared float sh_sum[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    F32Buf TAPS = F32Buf(p.taps_addr);
+    uint t0 = (0u * p.tap_row_stride + row) * p.dim;
+    uint t1 = (1u * p.tap_row_stride + row) * p.dim;
+    uint t2 = (2u * p.tap_row_stride + row) * p.dim;
+    uint t3 = (3u * p.tap_row_stride + row) * p.dim;
+
+    float sq = 0.0;
+    for (uint col = tid; col < p.dim; col += 256u) {
+        float m = p.a0 * TAPS.v[t0 + col] + p.a1 * TAPS.v[t1 + col]
+                + p.a2 * TAPS.v[t2 + col] + p.a3 * TAPS.v[t3 + col];
+        sq = fma(m, m, sq);
+    }
+    sq = subgroupAdd(sq);
+    if (lane == 0u) sh_sum[sg] = sq;
+    barrier();
+    if (sg == 0u) {
+        float v = (lane < 8u) ? sh_sum[lane] : 0.0;
+        v = subgroupAdd(v);
+        if (lane == 0u) sh_sum[0] = v;
+    }
+    barrier();
+
+    float inv = inversesqrt(sh_sum[0] / float(p.dim) + p.eps);
+    U16Buf W = U16Buf(p.weight_addr);
+    F32Out OUT = F32Out(p.out_addr);
+    uint dst = row * p.dim;
+    for (uint col = tid; col < p.dim; col += 256u) {
+        float m = p.a0 * TAPS.v[t0 + col] + p.a1 * TAPS.v[t1 + col]
+                + p.a2 * TAPS.v[t2 + col] + p.a3 * TAPS.v[t3 + col];
+        float w = uintBitsToFloat(uint(W.v[col]) << 16u);
+        OUT.v[dst + col] = m * inv * w;
+    }
+}

@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Simple coalesced FP32 GEMV for small F32 projections (e.g. GDN ssm_alpha / ssm_beta [48, 5120]).
+// 1 SIMD-group (32 threads) per output row, 4 subgroups (4 rows) per workgroup.
+// Dispatch: gx = ceil_div(N, 4), gy = T, gz = 1.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t w_addr; // [N, K] FP32
+    uint64_t x_addr; // [T, K] FP32
+    uint64_t y_addr; // [T, N] FP32
+    uint N;
+    uint K;          // multiple of 4
+    uint _pad0;
+    uint _pad1;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row  = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint t    = gl_WorkGroupID.y;
+    if (row >= p.N) return;
+
+    Vec4Buf W = Vec4Buf(p.w_addr);
+    Vec4Buf X = Vec4Buf(p.x_addr);
+    F32Buf  Y = F32Buf(p.y_addr);
+
+    uint k4 = p.K >> 2u;
+    uint w_base = row * k4;
+    uint x_base = t * k4;
+
+    float acc = 0.0;
+    for (uint i = lane; i < k4; i += 32u) {
+        acc += dot(W.v[w_base + i], X.v[x_base + i]);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        Y.v[t * p.N + row] = acc;
+    }
+}

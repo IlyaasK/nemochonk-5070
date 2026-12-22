@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Causal depthwise Conv1d (kernel=4, no bias) + SiLU for Qwen3.8 / Ternary-Bonsai GDN (D=10240).
+// conv_state: [3, D] FP32 ([t-3, t-2, t-1] oldest to newest), updated in-place.
+// weight: [D, 4] FP32 (GGML [4, 10240], 4 contiguous floats per channel).
+// Dispatch: gx = ceil_div(D, 256), gy = 1, gz = 1.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;     // [T, D] FP32
+    uint64_t w_addr;     // [D, 4] FP32
+    uint64_t state_addr; // [3, D] FP32
+    uint64_t out_addr;   // [T, D] FP32
+    uint T;
+    uint D;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.D) return;
+
+    F32Buf X = F32Buf(p.x_addr);
+    vec4 w = Vec4Buf(p.w_addr).v[c];
+    F32Buf S = F32Buf(p.state_addr);
+    F32Buf O = F32Buf(p.out_addr);
+
+    float s0 = S.v[0u * p.D + c];
+    float s1 = S.v[1u * p.D + c];
+    float s2 = S.v[2u * p.D + c];
+
+    for (uint t = 0u; t < p.T; ++t) {
+        float cur = X.v[t * p.D + c];
+        float acc = fma(w.x, s0, fma(w.y, s1, fma(w.z, s2, w.w * cur)));
+        O.v[t * p.D + c] = acc / (1.0 + exp(-acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+
+    S.v[0u * p.D + c] = s0;
+    S.v[1u * p.D + c] = s1;
+    S.v[2u * p.D + c] = s2;
+}

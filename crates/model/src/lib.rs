@@ -3,7 +3,9 @@
 mod codebooks_b64;
 pub mod codebooks;
 pub mod config;
+pub mod detect;
 pub mod pack;
+pub mod pack_v2;
 pub mod safetensors;
 pub mod sha256;
 

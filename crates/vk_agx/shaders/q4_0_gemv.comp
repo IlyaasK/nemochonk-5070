@@ -1,0 +1,125 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Fast Repacked 128-Bit Q4_0 GEMV (for Ternary-Bonsai blk.64 MTP!):
+//   - Repacked from GGML block_q4_0 (18 B = 2 B fp16 scale + 16 B qs) into:
+//       codes:  [N, K/32] uvec4 (16 B, 100% 128-bit coalesced 512 B bursts across 32 lanes!)
+//       scales: [N, K/32] float16_t
+//   - Tiles K in chunks of 1024 FP32 -> shared f16vec4 sh_x[256] (2 KiB, 100% coalesced load!).
+//   - 4 SIMD-groups (128 threads), NR0 = 2 rows/subgroup (8 rows/WG), FP16 hfma -> ~140+ GB/s!
+//
+// Dispatch: gx = ceil_div(N, 8), gy = T, gz = 1.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf  { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer F16Buf   { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf           { float v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t codes_addr;  // [N, K/32] uvec4
+    uint64_t scales_addr; // [N, K/32] float16_t
+    uint64_t x_addr;      // [T, K] FP32
+    uint64_t y_addr;      // [T, N] FP32
+    uint N;
+    uint K;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+shared f16vec4 sh_x[256]; // 1024 FP16 elements (2 KiB)
+
+f16vec4 q4_dot_word(uint word, f16vec4 xlo, f16vec4 xhi, f16vec4 acc) {
+    f16vec4 lo = f16vec4(
+        float16_t(int(word & 0xFu) - 8),
+        float16_t(int((word >> 8u) & 0xFu) - 8),
+        float16_t(int((word >> 16u) & 0xFu) - 8),
+        float16_t(int((word >> 24u) & 0xFu) - 8)
+    );
+    f16vec4 hi = f16vec4(
+        float16_t(int((word >> 4u) & 0xFu) - 8),
+        float16_t(int((word >> 12u) & 0xFu) - 8),
+        float16_t(int((word >> 20u) & 0xFu) - 8),
+        float16_t(int(word >> 28u) - 8)
+    );
+    acc = fma(lo, xlo, acc);
+    acc = fma(hi, xhi, acc);
+    return acc;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint sg   = gl_LocalInvocationID.y; // 0..3
+    const uint tid  = sg * 32u + lane;        // 0..127
+    const uint row0 = (gl_WorkGroupID.x * 4u + sg) * 2u;
+    const uint t    = gl_WorkGroupID.y;
+
+    const uint r0 = min(row0, p.N - 1u);
+    const uint r1 = min(row0 + 1u, p.N - 1u);
+    const uint nb = p.K >> 5u;        // K / 32
+    const uint x_v4_stride = p.K >> 2u;
+    const uint x_row_v4 = t * x_v4_stride;
+
+    Uvec4Buf W  = Uvec4Buf(p.codes_addr);
+    F16Buf   S  = F16Buf(p.scales_addr);
+    Vec4Buf  X4 = Vec4Buf(p.x_addr);
+    F32Buf   Y  = F32Buf(p.y_addr);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    [[dont_unroll]] for (uint k0 = 0u; k0 < p.K; k0 += 1024u) {
+        // 100% coalesced load of 1024 FP32 -> 256 f16vec4 into sh_x (2 vec4 per thread!)
+        uint base_v4 = k0 >> 2u;
+        uint i0 = base_v4 + tid;
+        uint i1 = base_v4 + tid + 128u;
+        sh_x[tid]        = (i0 < x_v4_stride) ? f16vec4(X4.v[x_row_v4 + i0]) : f16vec4(0.0hf);
+        sh_x[tid + 128u] = (i1 < x_v4_stride) ? f16vec4(X4.v[x_row_v4 + i1]) : f16vec4(0.0hf);
+        barrier();
+
+        uint ib = (k0 >> 5u) + lane;
+        if (ib < nb) {
+            uvec4 c0 = W.v[r0 * nb + ib];
+            uvec4 c1 = W.v[r1 * nb + ib];
+            float d0 = float(S.v[r0 * nb + ib]);
+            float d1 = float(S.v[r1 * nb + ib]);
+
+            uint xb = lane * 8u;
+            f16vec4 xl0 = sh_x[xb + 0u]; f16vec4 xh0 = sh_x[xb + 4u];
+            f16vec4 xl1 = sh_x[xb + 1u]; f16vec4 xh1 = sh_x[xb + 5u];
+            f16vec4 xl2 = sh_x[xb + 2u]; f16vec4 xh2 = sh_x[xb + 6u];
+            f16vec4 xl3 = sh_x[xb + 3u]; f16vec4 xh3 = sh_x[xb + 7u];
+
+            f16vec4 s0 = f16vec4(0.0hf);
+            s0 = q4_dot_word(c0.x, xl0, xh0, s0);
+            s0 = q4_dot_word(c0.y, xl1, xh1, s0);
+            s0 = q4_dot_word(c0.z, xl2, xh2, s0);
+            s0 = q4_dot_word(c0.w, xl3, xh3, s0);
+
+            f16vec4 s1 = f16vec4(0.0hf);
+            s1 = q4_dot_word(c1.x, xl0, xh0, s1);
+            s1 = q4_dot_word(c1.y, xl1, xh1, s1);
+            s1 = q4_dot_word(c1.z, xl2, xh2, s1);
+            s1 = q4_dot_word(c1.w, xl3, xh3, s1);
+
+            acc0 = fma(float((s0.x + s0.y) + (s0.z + s0.w)), d0, acc0);
+            acc1 = fma(float((s1.x + s1.y) + (s1.z + s1.w)), d1, acc1);
+        }
+        barrier();
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+
+    if (lane == 0u) {
+        uint y_base = t * p.N;
+        if (row0 + 0u < p.N) Y.v[y_base + row0 + 0u] = acc0;
+        if (row0 + 1u < p.N) Y.v[y_base + row0 + 1u] = acc1;
+    }
+}

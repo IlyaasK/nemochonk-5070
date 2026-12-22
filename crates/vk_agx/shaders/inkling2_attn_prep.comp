@@ -1,0 +1,122 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Inkling-2 Attention Prologue:
+//   gx in [0, n_q)                 -> Q head (scale + L2 clip + optional global tau) -> q_out FP32
+//   gx in [n_q, n_q + n_kv)        -> KV head (K L2 clip + V unweighted RMSNorm) -> FP16 k/v_cache
+//   gx in [n_q + n_kv, 2*n_q+n_kv) -> R head (scale + L2 clip + optional global tau) -> r_out FP32
+// Grid: (2 * n_q + n_kv, tokens, 1), Block: (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t q_addr;         // [tokens, n_q * 128] FP32
+    uint64_t r_addr;         // [tokens, n_q * 16] FP32
+    uint64_t k_addr;         // [tokens, n_kv * 128] FP32 (post k_sconv)
+    uint64_t v_addr;         // [tokens, n_kv * 128] FP32 (post v_sconv)
+    uint64_t q_scale_addr;   // [n_q, 128] BF16
+    uint64_t rel_scale_addr; // [n_q, 16] BF16
+    uint64_t q_out_addr;     // [tokens, n_q, 128] FP32
+    uint64_t r_out_addr;     // [tokens, n_q, 16] FP32
+    uint64_t k_cache_addr;   // [cap, n_kv, 128] FP16
+    uint64_t v_cache_addr;   // [cap, n_kv, 128] FP16
+    uint tokens;
+    uint start_pos;
+    uint n_q;
+    uint n_kv;
+    float qk_clip;
+    float rel_clip;
+    float eps;
+    uint is_global;
+    float log_n_floor;
+    float log_alpha;
+    uint ring_cap;
+    uint _pad;
+} p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (t >= p.tokens) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint pos = p.start_pos + t;
+
+    float tau = 1.0;
+    if (p.is_global != 0u) {
+        float ratio = max(float(pos + 1u) / p.log_n_floor, 1.0);
+        tau = 1.0 + p.log_alpha * log(ratio);
+    }
+
+    if (h < p.n_q) {
+        uint base = (t * p.n_q + h) * 128u + lane * 4u;
+        uint sbase = h * 128u + lane * 4u;
+        F32Buf Q = F32Buf(p.q_addr);
+        U16Buf QS = U16Buf(p.q_scale_addr);
+        float v0 = Q.v[base + 0u] * uintBitsToFloat(uint(QS.v[sbase + 0u]) << 16u);
+        float v1 = Q.v[base + 1u] * uintBitsToFloat(uint(QS.v[sbase + 1u]) << 16u);
+        float v2 = Q.v[base + 2u] * uintBitsToFloat(uint(QS.v[sbase + 2u]) << 16u);
+        float v3 = Q.v[base + 3u] * uintBitsToFloat(uint(QS.v[sbase + 3u]) << 16u);
+
+        float norm = sqrt(subgroupAdd(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3));
+        float mult = min(p.qk_clip / (norm + 1e-6), 1.0) * tau;
+
+        F32Out QO = F32Out(p.q_out_addr);
+        QO.v[base + 0u] = v0 * mult;
+        QO.v[base + 1u] = v1 * mult;
+        QO.v[base + 2u] = v2 * mult;
+        QO.v[base + 3u] = v3 * mult;
+    } else if (h < p.n_q + p.n_kv) {
+        uint kh = h - p.n_q;
+        uint d = lane * 4u;
+        uint src_base = (t * p.n_kv + kh) * 128u + d;
+        F32Buf K = F32Buf(p.k_addr);
+        F32Buf V = F32Buf(p.v_addr);
+
+        float k0 = K.v[src_base + 0u], k1 = K.v[src_base + 1u];
+        float k2 = K.v[src_base + 2u], k3 = K.v[src_base + 3u];
+        float ksq = subgroupAdd(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+        float km = min(p.qk_clip / (sqrt(ksq) + 1e-6), 1.0);
+
+        float v0 = V.v[src_base + 0u], v1 = V.v[src_base + 1u];
+        float v2 = V.v[src_base + 2u], v3 = V.v[src_base + 3u];
+        float vsq = subgroupAdd(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+        float vinv = inversesqrt(vsq * (1.0 / 128.0) + p.eps);
+
+        uint slot = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+        uint dst_base = (slot * p.n_kv + kh) * 128u + d;
+        F16Out KC = F16Out(p.k_cache_addr);
+        F16Out VC = F16Out(p.v_cache_addr);
+        KC.v[dst_base + 0u] = float16_t(k0 * km);
+        KC.v[dst_base + 1u] = float16_t(k1 * km);
+        KC.v[dst_base + 2u] = float16_t(k2 * km);
+        KC.v[dst_base + 3u] = float16_t(k3 * km);
+        VC.v[dst_base + 0u] = float16_t(v0 * vinv);
+        VC.v[dst_base + 1u] = float16_t(v1 * vinv);
+        VC.v[dst_base + 2u] = float16_t(v2 * vinv);
+        VC.v[dst_base + 3u] = float16_t(v3 * vinv);
+    } else {
+        uint rh = h - p.n_q - p.n_kv;
+        if (rh >= p.n_q) return;
+        uint base = (t * p.n_q + rh) * 16u;
+        uint sbase = rh * 16u;
+        float rv = 0.0;
+        if (lane < 16u) {
+            float rs = uintBitsToFloat(uint(U16Buf(p.rel_scale_addr).v[sbase + lane]) << 16u);
+            rv = F32Buf(p.r_addr).v[base + lane] * rs;
+        }
+        float norm = sqrt(subgroupAdd(rv * rv));
+        float mult = min(p.rel_clip / (norm + 1e-6), 1.0) * tau;
+        if (lane < 16u) {
+            F32Out(p.r_out_addr).v[base + lane] = rv * mult;
+        }
+    }
+}
