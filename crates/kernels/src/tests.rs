@@ -730,7 +730,7 @@ fn dense_int8_prefill_tiles_and_four_token_decode() {
         let rounded: Vec<_> = expect.iter().copied().map(f32_to_bf16_bits).collect();
         assert_eq!(got, rounded, "INT8 BF16 {m}x{n}x{k}");
         if k == 3072 {
-            for rows in [1, 4] {
+            for rows in [1, 4, 5, 7, 8] {
                 let xf = &x[..rows * k];
                 let got = gpu.int8_gemv_f32(&w, &scales, xf, rows, n, k).unwrap();
                 let got_bf = gpu.int8_gemv_bf16(&w, &scales, xf, rows, n, k).unwrap();

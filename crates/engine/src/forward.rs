@@ -87,6 +87,13 @@ pub enum LogitsMode {
     AllRows { greedy: bool },
 }
 
+/// Packed tree topology for M <= 8 lossless tree-structured verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeSpec {
+    pub parent_packed: u32,
+    pub mask_packed: u64,
+}
+
 #[derive(Clone, Copy)]
 struct LookTarget {
     moe_idx: usize,
@@ -358,6 +365,7 @@ pub struct ForwardCtx<'a> {
     // Match the four-row greedy verifier's projection and attention reductions
     // even when only the committed token survives the draft gate.
     pub(crate) short_verify: bool,
+    pub(crate) tree: Option<TreeSpec>,
     pub(crate) imma_cache: Cell<Option<(u64, usize, usize, bool)>>,
 }
 
@@ -403,12 +411,12 @@ impl<'a> ForwardCtx<'a> {
     fn attention_projections(
         &self, x: u64, rows: usize, projections: &[(Int8Linear, u64)],
     ) -> EResult<()> {
-        if self.math != PrefillMath::Stable && (1..=4).contains(&rows) && x & 31 == 0
+        if self.math != PrefillMath::Stable && (1..=8).contains(&rows) && x & 31 == 0
             && projections.iter().all(|(w, _)| {
                 w.k == DIM && w.n < 16384 && w.n % 16 == 0 && w.w & 15 == 0
             })
         {
-            return self.gpu.attention_decode(x, rows, self.short_verify || rows == 4, projections);
+            return self.gpu.attention_decode(x, rows, self.short_verify || rows >= 4, projections);
         }
         // At least a full 64x128 wave. A catch-up pass may request K,V
         // without Q; never project a skipped head or change decode arithmetic.
@@ -519,8 +527,8 @@ impl<'a> ForwardCtx<'a> {
 
     fn ffn_w1(&self, w: Int8Linear, x: u64, h: u64, rows: usize, batch: usize) -> EResult<()> {
         self.imma_cache.set(None);
-        if self.math != PrefillMath::Stable && batch <= 4 && x & 31 == 0 && w.w & 15 == 0 {
-            return self.gpu.ffn_decode(w, x, h, rows, self.short_verify || batch == 4);
+        if self.math != PrefillMath::Stable && batch <= 8 && x & 31 == 0 && w.w & 15 == 0 {
+            return self.gpu.ffn_decode(w, x, h, rows, self.short_verify || batch >= 4);
         }
         if self.math.imma() && Gpu::wide_imma(rows, w.n, w.k) && (x | h) & 15 == 0 {
             let row = self.row_imma(rows, w.n, w.k);
@@ -1312,7 +1320,43 @@ impl<'a> ForwardCtx<'a> {
                 dsa.wproj.w, x, self.p(lay.dsa_idx_wp), rows, 4, DIM, false, self.math.projection_batch(batch_rows),
             )?;
         }
-        if batch_rows == 1 && !self.short_verify && self.math != PrefillMath::Stable {
+        if let Some(tree) = self.tree {
+            // Exact tree-masked DSA (M <= 8, skip == 0).
+            // Use sparse top-2048 only when pos0 >= 2048 so every node has
+            // >= 2049 strictly visible keys and -FLT_MAX siblings can never
+            // enter top-2048; for pos0 < 2048 run dense tree-masked MQA.
+            let splits = if self.math != PrefillMath::Stable {
+                if rows <= 4 { 48 } else { 24 }
+            } else {
+                12
+            };
+            let partials = self.p(lay.dsa_partials_b);
+            if pos0 >= 2048 {
+                let (scores_base, tile) = self.scratch.score_tile(rows, total_keys);
+                if tile < rows {
+                    return Err("tree DSA score tile smaller than tree rows".into());
+                }
+                let topk_base = self.p(lay.dsa_topk_b);
+                self.gpu.dsa_indexer_scores_tree(
+                    self.p(lay.dsa_qidx), self.p(lay.dsa_idx_wp), cp.idx,
+                    total_keys, pos0, rows, total_keys, tree.mask_packed, scores_base,
+                )?;
+                self.gpu.dsa_indexer_topk2048_batched(
+                    scores_base, total_keys, pos0, rows, 2048, topk_base,
+                )?;
+                let cp = attention_kv(topk_base, rows)?;
+                self.gpu.dsa_mqa_attn_nvfp4_batched(
+                    self.p(lay.dsa_q), cp.k_q, cp.k_s, cp.v_q, cp.v_s, topk_base,
+                    pos0, rows, splits, self.p(lay.dsa_attn), partials,
+                )?;
+            } else {
+                let cp = attention_kv(0, rows)?;
+                self.gpu.dsa_mqa_tree_batched(
+                    self.p(lay.dsa_q), cp.k_q, cp.k_s, cp.v_q, cp.v_s,
+                    pos0, rows, tree.mask_packed, splits, self.p(lay.dsa_attn), partials,
+                )?;
+            }
+        } else if batch_rows == 1 && !self.short_verify && self.math != PrefillMath::Stable {
             let (idx_ptr, n_attend) = if total_keys > 2048 {
                 self.gpu.dsa_indexer_scores(
                     self.p(lay.dsa_qidx), self.p(lay.dsa_idx_wp), cp.idx,
@@ -1577,6 +1621,15 @@ impl<'a> ForwardCtx<'a> {
             }
         };
         let recurrent = |state: crate::state::GdpPtrs, n| -> EResult<()> {
+            if let Some(tree) = self.tree {
+                self.gpu.gdp_conv_qkv_tree(self.scratch, gdp, state, sp, n, tree.parent_packed)?;
+                return self.gpu.gdp_delta_tree(
+                    self.p(lay.gdp_q_conv), self.p(lay.gdp_k_conv), self.p(lay.gdp_v_conv),
+                    self.p(lay.gdp_gate), self.p(lay.gdp_decay), self.p(lay.gdp_beta),
+                    gdp.a_log, gdp.dt_bias, gdp.o_norm, state.s, sp.s, self.p(lay.gdp_z),
+                    n, tree.parent_packed,
+                );
+            }
             self.gpu.gdp_conv_qkv(self.scratch, gdp, state, sp, n)?;
             self.gpu.gdp_recurrent(
                 self.p(lay.gdp_q_conv), self.p(lay.gdp_k_conv), self.p(lay.gdp_v_conv),
@@ -3016,7 +3069,7 @@ impl<'a> ForwardCtx<'a> {
         let nblocks = self.weights.blocks.len();
         let stable = self.math == PrefillMath::Stable;
         let graphs = self.graphs.blocks(rows, save_gdp_snapshots, self.short_verify)
-            .filter(|_| !stable && self.capture.is_none());
+            .filter(|_| !stable && self.capture.is_none() && self.tree.is_none());
         for bi in 0..nblocks {
             let block = self.weights.blocks[bi].clone();
             // Invalidate cached quantized activation at block boundaries so

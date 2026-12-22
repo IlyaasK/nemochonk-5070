@@ -210,7 +210,7 @@ __device__ __forceinline__ void narrow_mma(const A* a, const uint16_t* b,
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int group = lane / 4, pair = lane % 4;
     int row = (quant ? block : int(blockIdx.y)) * 16 + group;
-    int col = quant ? group % 4 : block * 8 + group;
+    int col = quant ? group : block * 8 + group;
     int rows = quant ? N : M, cols = quant ? M : N;
     const A* a0 = a + (size_t)min(row, rows - 1) * K + pair * 8;
     const A* a1 = a + (size_t)min(row + 8, rows - 1) * K + pair * 8;
@@ -345,7 +345,7 @@ __device__ __forceinline__ void int8_gemv(const int8_t* w, const float* scales,
     // widths to split-K MMA changes BF16 rounding and greedy tokens.
     // The raw grid has twice as many CTAs as narrow_mma needs.
     const bool wide = ((uintptr_t)x & 31) == 0 && ((uintptr_t)w & 15) == 0 && K % 16 == 0;
-    if (M == 4 && K == 3072 && N < 16384 && aligned16(w, x)) {
+    if (M >= 4 && M <= 8 && K == 3072 && N < 16384 && aligned16(w, x)) {
         if (blockIdx.x * 16 < N) narrow_mma(w, x, scales, out, M, N);
     } else if (wide && M >= 1 && M <= 4) {
         gemv<true>(w, scales, x, out, M, N, K);
@@ -363,9 +363,10 @@ int8_gemv_bf16_kernel(const int8_t* w, const float* scales, const uint16_t* x,
 extern "C" __global__ void __launch_bounds__(256, 4)
 int8_gemv_f32_kernel(const int8_t* w, const float* scales, const uint16_t* x,
                      float* out, int M, int N, int K) {
-    if (N >= 16384 && (M == 1 || M == 4)) {
+    if (N >= 16384 && (M == 1 || (M >= 4 && M <= 8))) {
         if (M == 1) gemv_rows<1, true>(w, scales, x, out, M, N, K);
-        else gemv_rows<4, true>(w, scales, x, out, M, N, K);
+        else if (M == 4) gemv_rows<4, true>(w, scales, x, out, M, N, K);
+        else gemv_rows<8, true>(w, scales, x, out, M, N, K);
     } else {
         int8_gemv(w, scales, x, out, M, N, K);
     }

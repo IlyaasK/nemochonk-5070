@@ -3,11 +3,18 @@
 
 // Two CTAs per layer. Snapshots are region-major, then row-major;
 // live state holds one contiguous row of each region. Copy raw bits.
+// Supports up to 3 scratch-shared snapshot regions (0..split1, split1..split2,
+// split2..32) so 7-row M=8 verification snapshots require 0 extra VRAM.
 extern "C" __global__ void gdp_snapshot_restore_kernel(
-    const uint4* __restrict__ src, uint4* __restrict__ dst, int row, int rows,
+    const uint4* __restrict__ src0, const uint4* __restrict__ src1,
+    const uint4* __restrict__ src2, int split1, int split2,
+    uint4* __restrict__ dst, int row, int rows,
     int src_stride, int dst_stride, int s, int q, int k, int v) {
-    src += blockIdx.y * src_stride;
-    dst += blockIdx.y * dst_stride;
+    int l = blockIdx.y;
+    const uint4* src = (l < split1) ? (src0 + (size_t)l * src_stride)
+                     : (l < split2) ? (src1 + (size_t)(l - split1) * src_stride)
+                                    : (src2 + (size_t)(l - split2) * src_stride);
+    dst += (size_t)l * dst_stride;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int step = gridDim.x * blockDim.x;
     for (int i = first; i < s + q + k + v; i += step) {

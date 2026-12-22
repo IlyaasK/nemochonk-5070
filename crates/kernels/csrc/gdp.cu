@@ -53,7 +53,7 @@ __device__ __forceinline__ void conv_channel(
         s0 = s1;
         s1 = s2;
         s2 = v;
-        if (snapshots) {
+        if (snapshots && t < 7) {
             float* snap = snapshots + ((size_t)t * C + c) * 3;
             snap[0] = s0;
             snap[1] = s1;
@@ -98,7 +98,7 @@ extern "C" __global__ void gdp_conv1d_silu_kernel(
         s0 = s1;
         s1 = s2;
         s2 = x;
-        if (snapshots) {
+        if (snapshots && t < 7) {
             float* snap = snapshots + ((size_t)t * C + c) * 3;
             snap[0] = s0;
             snap[1] = s1;
@@ -127,6 +127,62 @@ extern "C" __global__ void gdp_conv1d_silu_qkv_kernel(
                  is_q ? qo : is_v ? vo : ko, is_q ? qs : is_v ? vs : ks,
                  is_q ? q_snap : is_v ? v_snap : k_snap, M,
                  is_q ? 3072 : is_v ? 4608 : 9216, c - (is_q ? 0 : is_v ? 12288 : 3072));
+}
+
+// Tree-structured conv1d+SiLU for M <= 8 speculative verification trees.
+// Nibble t of parent_packed gives parent[t] (< t; 0xF for root t=0).
+__device__ __forceinline__ void conv_channel_tree(
+    const uint16_t* x, const uint16_t* weight, uint16_t* out, float* state,
+    float* snapshots, int M, int C, int c, uint32_t parent_packed) {
+    const ushort4 w = reinterpret_cast<const ushort4*>(weight)[c];
+    float w0 = bf16_to_f32_dev(w.x), w1 = bf16_to_f32_dev(w.y);
+    float w2 = bf16_to_f32_dev(w.z), w3 = bf16_to_f32_dev(w.w);
+    state += 3 * c;
+    x += c;
+    out += c;
+    float s0 = state[0], s1 = state[1], s2 = state[2];
+    for (int t = 0; t < M; ++t) {
+        if (t > 0) {
+            int p = (parent_packed >> (4 * t)) & 0xF;
+            if (p != t - 1) {
+                const float* sp = snapshots + ((size_t)p * C + c) * 3;
+                s0 = sp[0];
+                s1 = sp[1];
+                s2 = sp[2];
+            }
+        }
+        float v = bf16_to_f32_dev(x[t * C]);
+        float y = fmaf(s1, w1, s0 * w0);
+        y = fmaf(s2, w2, y);
+        y = fmaf(v, w3, y);
+        out[t * C] = f32_to_bf16_bits_dev(y * fast_sigmoid(y));
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        if (snapshots && t < 7) {
+            float* snap = snapshots + ((size_t)t * C + c) * 3;
+            snap[0] = s0;
+            snap[1] = s1;
+            snap[2] = s2;
+        }
+    }
+    state[0] = s0;
+    state[1] = s1;
+    state[2] = s2;
+}
+
+extern "C" __global__ void gdp_conv1d_silu_qkv_tree_kernel(
+    const uint16_t* q, const uint16_t* qw, uint16_t* qo, float* qs, float* q_snap,
+    const uint16_t* k, const uint16_t* kw, uint16_t* ko, float* ks, float* k_snap,
+    const uint16_t* v, const uint16_t* vw, uint16_t* vo, float* vs, float* v_snap,
+    int M, uint32_t parent_packed) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    bool is_q = c < 3072, is_v = c >= 12288;
+    conv_channel_tree(is_q ? q : is_v ? v : k, is_q ? qw : is_v ? vw : kw,
+                      is_q ? qo : is_v ? vo : ko, is_q ? qs : is_v ? vs : ks,
+                      is_q ? q_snap : is_v ? v_snap : k_snap, M,
+                      is_q ? 3072 : is_v ? 4608 : 9216,
+                      c - (is_q ? 0 : is_v ? 12288 : 3072), parent_packed);
 }
 
 // Generic copy for MTP state snapshot/restore (F32 arrays).
@@ -257,7 +313,84 @@ extern "C" __global__ void gdp_delta_h3_gate_norm_kernel(
         __syncthreads();
         if (!warp)
             normalize_head(gated[lane], gated[lane + 32], norm0, norm1, out + head * DV, lane);
-        if (snapshots) {
+        if (snapshots && m < 7) {
+            float4* snap = reinterpret_cast<float4*>(snapshots + head * SDIM);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) snap[idx + i * 4] = s[i];
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) S[idx + i * 4] = s[i];
+}
+
+// Tree-structured GDP recurrence + gate norm for M <= 8 speculative trees.
+// Reloads state from snapshots[parent[m]] whenever parent[m] != m - 1.
+extern "C" __global__ void gdp_delta_h3_gate_norm_tree_kernel(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    const uint16_t* __restrict__ gate_raw,
+    const float* __restrict__ decay,
+    const float* __restrict__ beta,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    const uint16_t* __restrict__ o_norm,
+    float* __restrict__ state,
+    float* __restrict__ snapshots,
+    uint16_t* __restrict__ out,
+    int M,
+    uint32_t parent_packed) {
+    int h = blockIdx.x;
+    if (h >= HEADS) return;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ GdpToken token;
+    __shared__ float gate[DV], gated[DV];
+    int row = tid >> 2;
+    int part = tid & 3;
+    int idx = row * (DQK / 4) + part;
+    float4* S = reinterpret_cast<float4*>(state + h * SDIM);
+    float4 s[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s[i] = S[idx + i * 4];
+
+    float a = -expf(bf16_to_f32_dev(a_log[h]));
+    float bias = bf16_to_f32_dev(dt_bias[h]);
+    float norm0 = bf16_to_f32_dev(o_norm[h * DV + lane]);
+    float norm1 = bf16_to_f32_dev(o_norm[h * DV + lane + 32]);
+
+    for (int m = 0; m < M; ++m) {
+        if (m > 0) {
+            int p = (parent_packed >> (4 * m)) & 0xF;
+            if (p != m - 1) {
+                const float4* sp = reinterpret_cast<const float4*>(
+                    snapshots + ((size_t)p * HEADS + h) * SDIM);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) s[i] = sp[idx + i * 4];
+            }
+        }
+        size_t head = (size_t)m * HEADS + h;
+        float values[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r)
+            values[r] = bf16_to_f32_dev(v[(head * NR + r) * DV + row]);
+        if (warp < 4) {
+            prepare_vector(token, q, k, head, warp, lane);
+        } else if (warp < 6) {
+            int j = tid - 128;
+            float gr = bf16_to_f32_dev(gate_raw[head * DV + j]);
+            gate[j] = gr / (1.0f + expf(-gr));
+        } else if (warp == 6 && lane < NR) {
+            token.gain[lane] = sigmoid_dev(beta[head * NR + lane]);
+        } else if (tid == 224) {
+            token.decay_factor = expf(a * softplus_dev(decay[head] + bias));
+        }
+        __syncthreads();
+        float y = update_state(s, token, values, part) * gate[row];
+        if (!part) gated[row] = y;
+        __syncthreads();
+        if (!warp)
+            normalize_head(gated[lane], gated[lane + 32], norm0, norm1, out + head * DV, lane);
+        if (snapshots && m < 7) {
             float4* snap = reinterpret_cast<float4*>(snapshots + head * SDIM);
             #pragma unroll
             for (int i = 0; i < 8; ++i) snap[idx + i * 4] = s[i];
@@ -336,7 +469,7 @@ extern "C" __global__ void gdp_delta_h3_split_kernel(
                 const Prepared& src = tile[slot ^ 1][t];
                 float y = update_state(s, src.token, values[t], part) * src.gate[row % 32];
                 if (!part) gated[head * DV + row] = y;
-                if (snapshots) {
+                if (snapshots && (m + t) < 7) {
                     float4* snap = reinterpret_cast<float4*>(snapshots + (size_t)head * SDIM);
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) snap[idx + i * 4] = s[i];

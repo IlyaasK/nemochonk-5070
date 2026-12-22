@@ -16,7 +16,7 @@ pub const GRAM3_WAYS: usize = 2;
 pub const MEMORY_BYTES: usize = (RING_CAP + GRAM4_SETS * GRAM4_WAYS + GRAM3_SETS * GRAM3_WAYS) * 4;
 
 const EMPTY: u32 = u32::MAX;
-const MAX_PROPOSE: usize = 3;
+pub const MAX_PROPOSE: usize = 7;
 pub type Drafts = smallvec::SmallVec<[u32; MAX_PROPOSE]>;
 
 pub struct SuffixDrafter {
@@ -173,12 +173,12 @@ impl SuffixDrafter {
         best.map(|(_, p)| p)
     }
 
-    /// Propose up to `max_k` (clamped to 3) continuation tokens, trying the
-    /// 4-gram table first and falling back to 3-gram. Never reads past head.
-    pub fn propose(&self, max_k: usize) -> Drafts {
+    /// Propose up to `max_k` (clamped to `MAX_PROPOSE = 7`) continuation tokens,
+    /// returning `(drafts, match_gram_len)` (`4` for 4-gram, `3` for 3-gram, `0` for none).
+    pub fn propose_with_gram(&self, max_k: usize) -> (Drafts, usize) {
         let k = max_k.min(MAX_PROPOSE);
         if k == 0 || self.total == 0 {
-            return Drafts::new();
+            return (Drafts::new(), 0);
         }
         for &(n, sets) in &[(4usize, GRAM4_SETS), (3usize, GRAM3_SETS)] {
             if self.total < n as u64 {
@@ -200,10 +200,16 @@ impl SuffixDrafter {
                 q += 1;
             }
             if !out.is_empty() {
-                return out;
+                return (out, n);
             }
         }
-        Drafts::new()
+        (Drafts::new(), 0)
+    }
+
+    /// Propose up to `max_k` (clamped to `MAX_PROPOSE = 7`) continuation tokens,
+    /// trying the 4-gram table first and falling back to 3-gram.
+    pub fn propose(&self, max_k: usize) -> Drafts {
+        self.propose_with_gram(max_k).0
     }
 }
 

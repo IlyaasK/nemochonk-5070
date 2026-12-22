@@ -53,7 +53,8 @@ fn active_memory_plan_and_short_chunk_scores() -> EResult<()> {
         let plan = KvPlan::new(ctx, true, true);
         assert_eq!(plan.host, ctx * 9 * 320);
         assert!(plan.device - ctx * 9 * 132 < 35 << 20);
-        assert_eq!(ScratchLayout::new(512, ctx, 64).total, 464_258_048);
+        // +8 MiB vs A31 (464_258_048) for M=8 logits (+4 MiB) + draft probs (+4 MiB).
+        assert_eq!(ScratchLayout::new(512, ctx, 64).total, 472_646_656);
         for m in [8, 16, 32, 128, 256, 512] {
             let s = Scratch::alloc(m, ctx, 1)?;
             for n in [131072, 131073, 262145, 524289, ctx]
@@ -404,5 +405,80 @@ fn active_decode_direct_and_staged_mqa() -> EResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn tree_dsa_and_gdp_kernels_sanitizer_check() -> EResult<()> {
+    let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new()?;
+    let scratch = Scratch::alloc(16, 4096, 1)?;
+    let states = StateManager::allocate(&gpu, 4096, true, false, None)?;
+    let lay = scratch.layout;
+    let rows = 6usize;
+    // Tree: 0 -> 1 -> 2 -> 3 and 0 -> 4 -> 5
+    let parent_packed: u32 = 0xF | (0 << 4) | (1 << 8) | (2 << 12) | (0 << 16) | (4 << 20);
+    let mask_packed: u64 = 0x01
+        | (0x03u64 << 8)
+        | (0x07u64 << 16)
+        | (0x0Fu64 << 24)
+        | (0x11u64 << 32)
+        | (0x31u64 << 40);
+
+    // 1) GDP tree conv + delta + snapshot restore
+    let q_conv_w = bf16(3072 * 4, 1)?;
+    let k_conv_w = bf16(9216 * 4, 2)?;
+    let v_conv_w = bf16(4608 * 4, 3)?;
+    let a_log = bf16(24, 4)?;
+    let dt_bias = bf16(24, 5)?;
+    let o_norm = bf16(24 * 64, 6)?;
+    let dummy_lin = crate::weights::Int8Linear { w: 0, scale: 0, n: 0, k: 0 };
+    let dummy_bf16 = crate::weights::Bf16Mat { w: 0, n: 0, k: 0 };
+    let gdp = crate::weights::GdpWeights {
+        wq: dummy_lin, wk: dummy_lin, wv: dummy_lin, wo: dummy_lin, wo_gate: dummy_lin,
+        w_decay: dummy_bf16, w_beta: dummy_bf16,
+        q_conv: q_conv_w.ptr(), k_conv: k_conv_w.ptr(), v_conv: v_conv_w.ptr(),
+        a_log: a_log.ptr(), dt_bias: dt_bias.ptr(), o_norm: o_norm.ptr(),
+    };
+    gpu.zero_f32(scratch.p(lay.gdp_q), rows * 3072 / 2)?;
+    gpu.zero_f32(scratch.p(lay.gdp_k), rows * 9216 / 2)?;
+    gpu.zero_f32(scratch.p(lay.gdp_v), rows * 4608 / 2)?;
+    gpu.zero_f32(scratch.p(lay.gdp_gate), rows * 1536 / 2)?;
+    gpu.zero_f32(scratch.p(lay.gdp_decay), rows * 24)?;
+    gpu.zero_f32(scratch.p(lay.gdp_beta), rows * 72)?;
+    let gs = states.gdp_ptr(0);
+    let sp = states.snap_ptr(0).unwrap();
+    gpu.gdp_conv_qkv_tree(&scratch, &gdp, gs, sp, rows, parent_packed)?;
+    gpu.gdp_delta_tree(
+        scratch.p(lay.gdp_q_conv), scratch.p(lay.gdp_k_conv), scratch.p(lay.gdp_v_conv),
+        scratch.p(lay.gdp_gate), scratch.p(lay.gdp_decay), scratch.p(lay.gdp_beta),
+        gdp.a_log, gdp.dt_bias, gdp.o_norm, gs.s, sp.s, scratch.p(lay.gdp_z),
+        rows, parent_packed,
+    )?;
+    states.restore_gdp_snapshot(&gpu, 4)?;
+
+    // 2) DSA tree MQA (both count <= 128 and 128 < count < 2048), tree indexer, and KV compaction.
+    let cp = states.kv_ptr(0);
+    gpu.zero_f32(scratch.p(lay.dsa_q), rows * 4096 / 2)?;
+    gpu.zero_f32(scratch.p(lay.dsa_qidx), rows * 512 / 2)?;
+    gpu.zero_f32(scratch.p(lay.dsa_idx_wp), rows * 4 / 2)?;
+    for pos0 in [16usize, 200usize] {
+        gpu.dsa_mqa_tree_batched(
+            scratch.p(lay.dsa_q), cp.k_q, cp.k_s, cp.v_q, cp.v_s,
+            pos0, rows, mask_packed, 12, scratch.p(lay.dsa_attn), scratch.p(lay.dsa_partials_b),
+        )?;
+    }
+    let pos0 = 2056usize;
+    let total_keys = pos0 + rows;
+    gpu.dsa_indexer_scores_tree(
+        scratch.p(lay.dsa_qidx), scratch.p(lay.dsa_idx_wp), cp.idx,
+        total_keys, pos0, rows, total_keys, mask_packed, scratch.p(lay.dsa_scores_b),
+    )?;
+    gpu.dsa_indexer_topk2048_batched(
+        scratch.p(lay.dsa_scores_b), total_keys, pos0, rows, 2048, scratch.p(lay.dsa_topk_b),
+    )?;
+    let nodes_packed: u32 = 0 | (4 << 4) | (5 << 8);
+    gpu.dsa_kv_compact_tree(cp, pos0, 3, nodes_packed)?;
+    gpu.compute.synchronize()?;
     Ok(())
 }

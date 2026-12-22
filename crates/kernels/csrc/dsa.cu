@@ -410,6 +410,77 @@ extern "C" __global__ void dsa_indexer_scores_fp8_exact_kernel(
     }
 }
 
+// Tree-structured exact FP8 indexer scorer for M <= 8 verification trees.
+// Byte t of mask_packed gives the 8-bit ancestor bitmask for node t (including self).
+extern "C" __global__ void dsa_indexer_scores_fp8_tree_kernel(
+    const uint16_t* __restrict__ q_idx, const uint16_t* __restrict__ w_h,
+    const uint8_t* __restrict__ k_cache, int n_keys, int pos0, int queries,
+    int stride, uint64_t mask_packed, float* __restrict__ scores) {
+    int lane = threadIdx.x & 31;
+    int first = blockIdx.x * 32 + (threadIdx.x >> 5) * 4;
+    if (first >= stride) return;
+    int j = first + (lane >> 3);
+    int end = min(n_keys, pos0 + queries - 1);
+    float2 k0[4], k1[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t packed = 0;
+        if (first + i < end) {
+            const uint8_t* row = k_cache + (size_t)(first + i) * 132;
+            packed = reinterpret_cast<const uint32_t*>(row)[lane];
+        }
+        k0[i] = unpack_fp8(packed);
+        k1[i] = unpack_fp8(packed >> 16);
+    }
+    bool writer = (lane & 7) == 0 && j < stride;
+    float scale = writer && j < end
+        ? *reinterpret_cast<const float*>(k_cache + (size_t)j * 132 + 128) : 0.f;
+    #pragma unroll 1
+    for (int t = 0; t < queries; ++t) {
+        unsigned mask_t = (unsigned)((mask_packed >> (8 * t)) & 0xFFu);
+        float score = 0.f;
+        if (first < pos0 + queries)
+            score = indexer_dot(q_idx + t * 512, w_h + t * 4, k0, k1) * scale;
+        if (writer) {
+            bool is_self = (j == pos0 + t);
+            bool visible = (j < pos0)
+                || (j < pos0 + queries && ((mask_t >> (j - pos0)) & 1u) && !is_self);
+            scores[(size_t)t * stride + j] =
+                visible ? score : (is_self ? FLT_MAX : -FLT_MAX);
+        }
+    }
+}
+
+// Compact winning tree path rows [nodes[0], ..., nodes[len-1]] in-place into
+// contiguous slots [pos0, ..., pos0+len-1]. Since parent[i] < i, nodes[s] >= s
+// always holds, so sequential s = 0..len never clobbers an unread source row.
+extern "C" __global__ void dsa_kv_compact_tree_kernel(
+    uint8_t* __restrict__ k_q, uint16_t* __restrict__ k_s,
+    uint8_t* __restrict__ v_q, uint16_t* __restrict__ v_s,
+    uint8_t* __restrict__ idx, int pos0, int len, uint32_t nodes_packed) {
+    int tid = threadIdx.x;
+    for (int s = 0; s < len; ++s) {
+        int src_node = (int)((nodes_packed >> (4 * s)) & 0xFu);
+        if (src_node != s) {
+            size_t src = (size_t)(pos0 + src_node);
+            size_t dst = (size_t)(pos0 + s);
+            if (tid < 128) {
+                k_q[dst * 128 + tid] = k_q[src * 128 + tid];
+                v_q[dst * 128 + tid] = v_q[src * 128 + tid];
+            }
+            if (tid < 16) {
+                k_s[dst * 16 + tid] = k_s[src * 16 + tid];
+                v_s[dst * 16 + tid] = v_s[src * 16 + tid];
+            }
+            if (tid < 33) {
+                reinterpret_cast<uint32_t*>(idx + dst * 132)[tid] =
+                    reinterpret_cast<const uint32_t*>(idx + src * 132)[tid];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Per-head query scales fold in the signed indexer weights. Keep the causal
 // mask and the current-token sentinel identical to the BF16 scorer.
 extern "C" __global__ void dsa_pack_queries_fp8_kernel(
@@ -1545,13 +1616,21 @@ __device__ __forceinline__ uint4 decode_block(uint32_t packed, uint16_t scale) {
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
+__device__ __forceinline__ int nth_set_bit8(unsigned mask, int k) {
+    #pragma unroll
+    for (int i = 0; i < 7; ++i) {
+        if (i < k) mask &= mask - 1u;
+    }
+    return __ffs(mask) - 1;
+}
+
 // Full is the engine's complete causal top-2048 with twelve splits.
 // The generic path also accepts short rows and -1 padding.
-template<bool Full = false>
+template<bool Full = false, bool Tree = false>
 __device__ __forceinline__ void split_attention(
     const uint16_t* q, const uint8_t* k_q, const uint16_t* k_s,
     const uint8_t* v_q, const uint16_t* v_s, const int32_t* indices,
-    int count, float* partials) {
+    int count, float* partials, int tree_pos0 = 0, unsigned tree_mask = 0) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int r = lane / 4, p = lane % 4;
     q += blockIdx.y * 4096;
@@ -1566,6 +1645,10 @@ __device__ __forceinline__ void split_attention(
             for (int i = blockIdx.x; i < count; i += gridDim.x) {
                 int pos = indices ? indices[i] : i;
                 if (pos < 0) continue;
+                if constexpr (Tree) {
+                    if (pos >= tree_pos0)
+                        pos = tree_pos0 + nth_set_bit8(tree_mask, pos - tree_pos0);
+                }
                 int d = pos*32 + lane;
                 float k[8], v[8];
                 unpack_nvfp4(reinterpret_cast<const uint32_t*>(k_q)[d], k_s[d/2], k);
@@ -1631,8 +1714,13 @@ __device__ __forceinline__ void split_attention(
                 values[t][lane] = decode_block(vq[i], vs[i]);
             } else {
                 int pos = __shfl_sync(0xffffffffu, positions, (it%8)*4+i);
+                bool ok = pos >= 0;
+                if constexpr (Tree) {
+                    if (ok && pos >= tree_pos0)
+                        pos = tree_pos0 + nth_set_bit8(tree_mask, pos - tree_pos0);
+                }
                 int d = max(pos, 0)*32 + lane;
-                if (!lane) valid[t] = pos >= 0;
+                if (!lane) valid[t] = ok;
                 keys[t][lane] = decode_block(reinterpret_cast<const uint32_t*>(k_q)[d], k_s[d/2]);
                 values[t][lane] = decode_block(reinterpret_cast<const uint32_t*>(v_q)[d], v_s[d/2]);
             }
@@ -1751,6 +1839,18 @@ extern "C" __global__ void dsa_mqa_attn_nvfp4_batched_split_kernel(
     int n = pos0 + blockIdx.y + 1;
     const int32_t* indices = n > 2048 ? topk_base + blockIdx.y * 2048 : nullptr;
     split_attention(q, k_q, k_s, v_q, v_s, indices, min(n, 2048), partials);
+}
+
+// Dense tree-masked MQA for pos0 < 2048 and queries <= 8.
+extern "C" __global__ void dsa_mqa_attn_nvfp4_tree_split_kernel(
+    const uint16_t* q, const uint8_t* k_q, const uint16_t* k_s,
+    const uint8_t* v_q, const uint16_t* v_s, int pos0, int queries,
+    uint64_t mask_packed, float* partials) {
+    (void)queries;
+    unsigned mask_t = (unsigned)((mask_packed >> (8 * blockIdx.y)) & 0xFFu);
+    int n_visible = pos0 + __popc(mask_t);
+    split_attention<false, true>(
+        q, k_q, k_s, v_q, v_s, nullptr, n_visible, partials, pos0, mask_t);
 }
 
 // Only for full rows produced by the causal selector (no padding).

@@ -150,7 +150,7 @@ const DSA_MAX_PARTIALS: usize = 256;
 const DSA_PARTIAL_BYTES: usize = DSA_MAX_PARTIALS * 16 * (256 + 4) * size_of::<f32>();
 // Match Blocks in sample.cu: four rows of IDs precede the maxima.
 const ARGMAX_BLOCKS: u32 = 96;
-const SAMPLE_SCRATCH_BYTES: usize = 160 * 1024;
+const SAMPLE_SCRATCH_BYTES: usize = 320 * 1024;
 
 pub struct Kernels {
     m_norm: Module,
@@ -2328,7 +2328,7 @@ impl Kernels {
         let s = self.sample_scratch.ptr();
         self.raw_launch(
             RawModule::Sample, "gpu_argmax_f32_kernel",
-            &[Ptr(logits), I32(n), Ptr(s), Ptr(s + 16 * u64::from(ARGMAX_BLOCKS))],
+            &[Ptr(logits), I32(n), Ptr(s), Ptr(s + 32 * u64::from(ARGMAX_BLOCKS))],
             (ARGMAX_BLOCKS, rows, 1), (256, 1, 1),
         )?;
         if id != 0 {

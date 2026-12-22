@@ -15,7 +15,7 @@ pub mod state;
 pub mod weights;
 
 use crate::cache::{CacheStats, HotCache, RamPins};
-use crate::forward::{ForwardCtx, GroupChunkSpec, LogitsMode, PrefillMath};
+use crate::forward::{ForwardCtx, GroupChunkSpec, LogitsMode, PrefillMath, TreeSpec};
 use crate::graphs::EngineGraphs;
 use crate::hot_profile::{HotProfile, PROFILE_BYTES};
 use crate::ops::{EResult, Gpu};
@@ -426,6 +426,7 @@ pub struct Engine {
     pld_proposed: u64,
     pld_accepted: u64,
     pld_steps: u64,
+    pld_streak: usize,
     capture_prefill_logits: bool,
     last_prefill_logits: Vec<f32>,
     prefix: prefix_cache::PrefixCache,
@@ -681,6 +682,161 @@ fn stochastic_draft_gate(peak: f32, ram_bytes: u64) -> (bool, bool) {
         (0.55, 0.85)
     };
     (peak >= keep, peak >= continue_at)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeMode {
+    Off,
+    Linear,
+    PldTree,
+    Full,
+}
+
+fn tree_mode() -> TreeMode {
+    static MODE: std::sync::LazyLock<TreeMode> = std::sync::LazyLock::new(|| {
+        match std::env::var("NEMOCHONK_TREE_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("off" | "0" | "false") => TreeMode::Off,
+            Some("linear") => TreeMode::Linear,
+            Some("pld" | "pld_only") => TreeMode::PldTree,
+            _ => TreeMode::Full,
+        }
+    });
+    *MODE
+}
+
+fn tree_extend_margin(ram_bytes: u64) -> f32 {
+    static OVERRIDE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+        std::env::var("NEMOCHONK_EXTEND_MARGIN")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+    });
+    if let Some(v) = *OVERRIDE {
+        return v;
+    }
+    if ram_bytes > 10 * GIB {
+        3.5
+    } else if ram_bytes > 8 * GIB {
+        4.5
+    } else {
+        6.5
+    }
+}
+
+fn tree_branch_margin(ram_bytes: u64) -> f32 {
+    static OVERRIDE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+        std::env::var("NEMOCHONK_BRANCH_MARGIN")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+    });
+    if let Some(v) = *OVERRIDE {
+        return v;
+    }
+    if ram_bytes > 10 * GIB {
+        1.6
+    } else {
+        0.0
+    }
+}
+
+/// Lossless M <= 8 speculative verification tree rooted at `last_tok` (node 0).
+/// Nodes are stored in strict topological order (`parent[i] < i` for `i > 0`).
+#[derive(Debug, Clone)]
+struct SpecTree {
+    tokens: [u32; LOGIT_ROWS],
+    parent: [i8; LOGIT_ROWS],
+    len: usize,
+}
+
+impl SpecTree {
+    fn new(root_tok: u32) -> Self {
+        let mut tokens = [0u32; LOGIT_ROWS];
+        let mut parent = [-1i8; LOGIT_ROWS];
+        tokens[0] = root_tok;
+        parent[0] = -1;
+        Self {
+            tokens,
+            parent,
+            len: 1,
+        }
+    }
+
+    fn push(&mut self, parent: usize, tok: u32) -> usize {
+        assert!(self.len < LOGIT_ROWS && parent < self.len);
+        let id = self.len;
+        self.tokens[id] = tok;
+        self.parent[id] = parent as i8;
+        self.len += 1;
+        id
+    }
+
+    fn is_linear(&self) -> bool {
+        (1..self.len).all(|i| self.parent[i] as usize == i - 1)
+    }
+
+    fn to_tree_spec(&self) -> Option<TreeSpec> {
+        if self.is_linear() {
+            return None;
+        }
+        let mut parent_packed = 0xFu32;
+        for i in 1..self.len {
+            parent_packed |= ((self.parent[i] as u32) & 0xF) << (4 * i);
+        }
+        let mut mask_packed = 0u64;
+        for i in 0..self.len {
+            let mut m = 0u8;
+            let mut cur = i as i8;
+            while cur >= 0 {
+                m |= 1u8 << (cur as u32);
+                cur = self.parent[cur as usize];
+            }
+            mask_packed |= (m as u64) << (8 * i);
+        }
+        Some(TreeSpec {
+            parent_packed,
+            mask_packed,
+        })
+    }
+
+    /// Walk exact greedy target predictions from root 0. Returns
+    /// `(winning_node_path, accepted_draft_tokens, correction_or_bonus_token)`.
+    fn walk_greedy(
+        &self,
+        preds: &[u32],
+    ) -> (smallvec::SmallVec<[usize; LOGIT_ROWS]>, pld::Drafts, u32) {
+        let mut path = smallvec::SmallVec::<[usize; LOGIT_ROWS]>::new();
+        let mut accepted = pld::Drafts::new();
+        let mut cur = 0usize;
+        path.push(0);
+        loop {
+            let pred = preds[cur];
+            let next_node = ((cur + 1)..self.len)
+                .find(|&c| self.parent[c] as usize == cur && self.tokens[c] == pred);
+            match next_node {
+                Some(c) => {
+                    path.push(c);
+                    accepted.push(pred);
+                    cur = c;
+                }
+                None => return (path, accepted, pred),
+            }
+        }
+    }
+
+    fn is_contiguous(path: &[usize]) -> bool {
+        path.iter().enumerate().all(|(s, &node)| node == s)
+    }
+
+    fn nodes_packed(path: &[usize]) -> u32 {
+        let mut packed = 0u32;
+        for (s, &node) in path.iter().enumerate() {
+            packed |= ((node as u32) & 0xF) << (4 * s);
+        }
+        packed
+    }
 }
 
 /// Rollback/catch-up bookkeeping for speculative MTP: after accepting `r`
@@ -1051,6 +1207,7 @@ impl Engine {
             pld_proposed: 0,
             pld_accepted: 0,
             pld_steps: 0,
+            pld_streak: 0,
             capture_prefill_logits: false,
             last_prefill_logits: Vec::new(),
             prefix,
@@ -1243,7 +1400,7 @@ impl Engine {
             }
             let m = chunk.min(n - start);
             self.gather_embed(&prompt_ids[start..start + m], self.scratch.p(lay.embed))?;
-            self.run_main_forward(m, start, false, LogitsMode::None, n > chunk)?;
+            self.run_main_forward(m, start, false, LogitsMode::None, n > chunk, None)?;
             self.main_pos = start + m;
             start += m;
         }
@@ -1292,10 +1449,14 @@ impl Engine {
         save_snapshots: bool,
         logits_mode: LogitsMode,
         prefill_q39_combine: bool,
+        tree: Option<TreeSpec>,
     ) -> EResult<()> {
         let stable = self.prefix.stable_math;
-        let short_verify = !stable && matches!(logits_mode, LogitsMode::AllRows { greedy: true }) && rows < LOGIT_ROWS;
-        if !stable && self.prefix.capture().is_none() {
+        let short_verify = !stable
+            && tree.is_none()
+            && matches!(logits_mode, LogitsMode::AllRows { greedy: true })
+            && rows < 4;
+        if !stable && self.prefix.capture().is_none() && tree.is_none() && rows <= 4 {
             self.ensure_block_graphs(rows, save_snapshots, short_verify)?;
         }
         {
@@ -1336,6 +1497,7 @@ impl Engine {
                 capture: self.prefix.capture(),
                 prefill_q39_combine: stable || prefill_q39_combine,
                 short_verify,
+                tree,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.forward_main(rows, pos0, save_snapshots, logits_mode)?;
@@ -1396,6 +1558,7 @@ impl Engine {
                 capture: self.prefix.capture(),
                 prefill_q39_combine: true,
                 short_verify: false,
+                tree: None,
                 imma_cache: std::cell::Cell::new(None),
             };
             if specs.len() > ctx.scratch.group_cap_chunks {
@@ -1462,6 +1625,7 @@ impl Engine {
                 capture: self.prefix.capture(),
                 prefill_q39_combine: false,
                 short_verify: false,
+                tree: None,
                 imma_cache: std::cell::Cell::new(None),
             };
             ctx.finalize_group_chunk(tok_off, rows, logits_mode, streamed)?;
@@ -1584,6 +1748,7 @@ impl Engine {
             capture: None,
             prefill_q39_combine: false,
             short_verify: false,
+            tree: None,
             imma_cache: std::cell::Cell::new(None),
         };
         let short = self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB);
@@ -1679,32 +1844,270 @@ impl Engine {
         Ok((token, f32::from_le_bytes(bytes[4..].try_into().unwrap())))
     }
 
-    /// Prime/catch-up already produced the first logits. Reject a weak draft
-    /// before paying for its expert routes, or keep it but skip the next head.
-    fn draft_chain(&mut self, depth: usize) -> EResult<pld::Drafts> {
+    /// Read `{ id, margin, second_id }` (12 bytes) written by `argmax_top2`.
+    fn read_draft_top2(&self) -> EResult<(u32, f32, u32)> {
+        let mut bytes = [0u8; 12];
+        let result = self.scratch.p(self.scratch.layout.sample_id);
+        self.gpu.d2h(&mut bytes, result, &self.gpu.compute)?;
+        self.gpu.compute.synchronize()?;
+        let map_col = |col: u32| -> u32 {
+            self.shortlist
+                .as_ref()
+                .filter(|_| self.draft_vocab < VOCAB)
+                .map_or(col, |s| s.ids.get(col as usize).copied().unwrap_or(VOCAB as u32))
+        };
+        let col1 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let margin = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let col2 = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        Ok((map_col(col1), margin, map_col(col2)))
+    }
+
+    fn read_argmax_rows(&self, rows: usize) -> EResult<[u32; LOGIT_ROWS]> {
+        let mut bytes = [0u8; LOGIT_ROWS * 4];
+        self.gpu.d2h(
+            &mut bytes[..rows * 4],
+            self.scratch.p(self.scratch.layout.sample_id),
+            &self.gpu.compute,
+        )?;
+        self.gpu.compute.synchronize()?;
+        let mut out = [0u32; LOGIT_ROWS];
+        for i in 0..rows {
+            out[i] = u32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        Ok(out)
+    }
+
+    /// Compact non-contiguous winning tree path rows into contiguous KV and
+    /// `h_final` slots `[base_pos .. base_pos + path.len()]`.
+    fn compact_winning_path(&mut self, base_pos: usize, path: &[usize]) -> EResult<()> {
+        if SpecTree::is_contiguous(path) {
+            return Ok(());
+        }
+        let nodes_packed = SpecTree::nodes_packed(path);
+        for layer in 0..state::DSA_MAIN_LAYERS {
+            self.gpu.dsa_kv_compact_tree(
+                self.states.kv_ptr(layer),
+                base_pos,
+                path.len(),
+                nodes_packed,
+            )?;
+        }
+        if let Some(stage) = &self.states.stage {
+            stage.invalidate(&self.gpu)?;
+        }
+        let h_final = self.scratch.p(self.scratch.layout.h_final);
+        for (s, &node) in path.iter().enumerate() {
+            if node != s {
+                self.gpu.d2d(
+                    h_final + (s * DIM * 2) as u64,
+                    h_final + (node * DIM * 2) as u64,
+                    DIM * 2,
+                    &self.gpu.compute,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unified lossless greedy drafter supporting linear depth-7 chains and
+    /// 2-branch trees (`PLD + MTP` and uncertain-root `MTP top-2`), M <= 8.
+    fn draft_spec_tree(
+        &mut self,
+        last_tok: u32,
+        max_drafts: usize,
+        pld_active: bool,
+        can_branch: bool,
+    ) -> EResult<(SpecTree, bool)> {
+        let mut tree = SpecTree::new(last_tok);
+        if max_drafts == 0 {
+            return Ok((tree, false));
+        }
+        let mode = tree_mode();
+        let cap_drafts = if mode == TreeMode::Off {
+            max_drafts.min(3)
+        } else {
+            max_drafts.min(LOGIT_ROWS - 1)
+        };
+        let (pld_props, pld_gram) = if pld_active {
+            self.pld_drafter.propose_with_gram(cap_drafts)
+        } else {
+            (pld::Drafts::new(), 0)
+        };
+        if !pld_props.is_empty() && mode == TreeMode::Off {
+            self.pld_steps += 1;
+            let mut cur = 0usize;
+            for &tok in pld_props.iter().take(cap_drafts) {
+                cur = tree.push(cur, tok);
+            }
+            self.pld_proposed += (tree.len - 1) as u64;
+            return Ok((tree, true));
+        }
+        let t_draft = Instant::now();
+        let lay = self.scratch.layout;
+        let result = self.scratch.p(lay.sample_id);
         let (keep_margin, continue_margin) = if self.ram_budget_bytes <= 10 * GIB {
             (1.5, 4.0)
         } else {
             (0.5, 2.0)
         };
-        let lay = self.scratch.layout;
-        let result = self.scratch.p(lay.sample_id);
-        let mut drafts = pld::Drafts::new();
-        while drafts.len() < depth {
-            if !self.mtp_argmax_done {
-                self.gpu.argmax_margin(self.scratch.p(lay.logits), self.draft_vocab, result)?;
+        if !self.mtp_argmax_done {
+            self.gpu.argmax_top2(self.scratch.p(lay.logits), self.draft_vocab, result)?;
+        }
+        let (m1, margin1, a1) = self.read_draft_top2()?;
+
+        if !pld_props.is_empty() {
+            self.pld_steps += 1;
+            let low_ram = self.ram_budget_bytes <= 8 * GIB;
+            if pld_props[0] == m1 {
+                // Both suffix match and MTP agree on token 1: high confidence!
+                // Gate depth-7 horizon on 4-gram match (or sustained streak) so
+                // noisy 3-gram prose matches never waste NVMe reads.
+                let pld_cap = if pld_gram >= 4 {
+                    if self.pld_streak >= 1 || !low_ram {
+                        cap_drafts
+                    } else {
+                        5.min(cap_drafts)
+                    }
+                } else if !low_ram && self.pld_streak >= 1 {
+                    5.min(cap_drafts)
+                } else if self.pld_streak >= 2 {
+                    5.min(cap_drafts)
+                } else {
+                    3.min(cap_drafts)
+                };
+                let mut cur = 0usize;
+                for &tok in pld_props.iter().take(pld_cap) {
+                    cur = tree.push(cur, tok);
+                }
+                self.pld_proposed += (tree.len - 1) as u64;
+                self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                return Ok((tree, true));
             }
-            let (tok, margin) = self.read_draft()?;
-            if margin < keep_margin {
-                break;
+            if !can_branch || mode == TreeMode::Linear || margin1 < keep_margin || cap_drafts < 2 {
+                // Disagreement without branching: stay conservative (<=3 unless sustained 4-gram streak).
+                let pld_cap = if pld_gram >= 4 && self.pld_streak >= 2 {
+                    cap_drafts
+                } else {
+                    3.min(cap_drafts)
+                };
+                let mut cur = 0usize;
+                for &tok in pld_props.iter().take(pld_cap) {
+                    cur = tree.push(cur, tok);
+                }
+                self.pld_proposed += (tree.len - 1) as u64;
+                self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                return Ok((tree, true));
             }
-            drafts.push(tok);
-            if drafts.len() == depth || margin < continue_margin {
+            // Disagreement between suffix match and MTP!
+            // On NVMe-bound configs (<=8 GiB) with no streak and a weak 3-gram,
+            // don't inflate batch size past 4: stay linear <=3 on whichever is stronger.
+            if low_ram && pld_gram < 4 && self.pld_streak == 0 {
+                let mut cur = 0usize;
+                for &tok in pld_props.iter().take(3.min(cap_drafts)) {
+                    cur = tree.push(cur, tok);
+                }
+                self.pld_proposed += (tree.len - 1) as u64;
+                self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+                return Ok((tree, true));
+            }
+            // Unified 2-branch PLD + MTP tree: Branch A = PLD, Branch B = MTP.
+            let mtp_cap = if low_ram {
+                2
+            } else if pld_gram >= 4 && self.pld_streak >= 1 && pld_props.len() >= 5 {
+                2
+            } else {
+                3
+            }
+            .min(cap_drafts - 1);
+            let mut mtp_branch = smallvec::SmallVec::<[u32; 3]>::new();
+            mtp_branch.push(m1);
+            let mut cur_tok = m1;
+            let mut cur_margin = margin1;
+            while mtp_branch.len() < mtp_cap && cur_margin >= continue_margin {
+                let pos = self.mtp_pos;
+                self.run_mtp_forward(1, pos, &[cur_tok], self.scratch.p(lay.mtp_h_in), true, false)?;
+                self.gpu.d2d(
+                    self.scratch.p(lay.mtp_h_in),
+                    self.scratch.p(lay.mtp_h_out),
+                    DIM * 2,
+                    &self.gpu.compute,
+                )?;
+                self.mtp_pos += 1;
+                if !self.mtp_argmax_done {
+                    self.gpu.argmax_top2(self.scratch.p(lay.logits), self.draft_vocab, result)?;
+                }
+                let (tok, margin, _) = self.read_draft_top2()?;
+                if margin < keep_margin {
+                    break;
+                }
+                mtp_branch.push(tok);
+                cur_tok = tok;
+                cur_margin = margin;
+            }
+            let a_max = if low_ram {
+                if pld_gram >= 4 && self.pld_streak >= 1 { 4 } else { 2 }
+            } else if pld_gram >= 4 {
+                if self.pld_streak >= 1 { 5 } else { 4 }
+            } else {
+                3
+            };
+            let a_len = pld_props
+                .len()
+                .min(a_max)
+                .min(cap_drafts - mtp_branch.len());
+            let mut cur = 0usize;
+            for &tok in &pld_props[..a_len] {
+                cur = tree.push(cur, tok);
+            }
+            let mut b_cur = 0usize;
+            for &tok in &mtp_branch {
+                b_cur = tree.push(b_cur, tok);
+            }
+            self.pld_proposed += a_len as u64;
+            self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+            return Ok((tree, true));
+        }
+
+        // Pure MTP linear depth 1..=7 or Top-2 uncertain-root tree (M <= 8).
+        if margin1 < keep_margin {
+            self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+            return Ok((tree, false));
+        }
+        let ext_margin = tree_extend_margin(self.ram_budget_bytes);
+        let b_margin = tree_branch_margin(self.ram_budget_bytes);
+        let want_top2 = mode == TreeMode::Full
+            && can_branch
+            && cap_drafts >= 3
+            && b_margin > 0.0
+            && margin1 < b_margin
+            && a1 != m1
+            && (a1 as usize) < VOCAB;
+        let root_mtp_pos = self.mtp_pos;
+        if want_top2 {
+            // lay.streams[0..DIM*2] is dead before run_main_forward and untouched by forward_mtp.
+            self.gpu.d2d(
+                self.scratch.p(lay.streams),
+                self.scratch.p(lay.mtp_h_in),
+                DIM * 2,
+                &self.gpu.compute,
+            )?;
+        }
+        let a_cap = if want_top2 {
+            cap_drafts.min(4)
+        } else {
+            cap_drafts
+        };
+        let mut cur = tree.push(0, m1);
+        let mut cur_tok = m1;
+        let mut cur_margin = margin1;
+        let mut depth = 1usize;
+        while depth < a_cap {
+            let req = if depth < 3 { continue_margin } else { ext_margin };
+            if cur_margin < req {
                 break;
             }
             let pos = self.mtp_pos;
-            let h_in = self.scratch.p(lay.mtp_h_in);
-            self.run_mtp_forward(1, pos, &[tok], h_in, true, false)?;
+            self.run_mtp_forward(1, pos, &[cur_tok], self.scratch.p(lay.mtp_h_in), true, false)?;
             self.gpu.d2d(
                 self.scratch.p(lay.mtp_h_in),
                 self.scratch.p(lay.mtp_h_out),
@@ -1712,8 +2115,56 @@ impl Engine {
                 &self.gpu.compute,
             )?;
             self.mtp_pos += 1;
+            if !self.mtp_argmax_done {
+                self.gpu.argmax_top2(self.scratch.p(lay.logits), self.draft_vocab, result)?;
+            }
+            let (tok, margin, _) = self.read_draft_top2()?;
+            let keep_req = if depth < 3 { keep_margin } else { ext_margin };
+            if margin < keep_req {
+                break;
+            }
+            cur = tree.push(cur, tok);
+            cur_tok = tok;
+            cur_margin = margin;
+            depth += 1;
         }
-        Ok(drafts)
+        if want_top2 && tree.len < 1 + cap_drafts {
+            self.gpu.d2d(
+                self.scratch.p(lay.mtp_h_in),
+                self.scratch.p(lay.streams),
+                DIM * 2,
+                &self.gpu.compute,
+            )?;
+            self.mtp_pos = root_mtp_pos;
+            let mut b_cur = tree.push(0, a1);
+            let mut b_tok = a1;
+            let b_ext = (1 + cap_drafts - tree.len).min(2);
+            for _ in 0..b_ext {
+                let pos = self.mtp_pos;
+                self.run_mtp_forward(1, pos, &[b_tok], self.scratch.p(lay.mtp_h_in), true, false)?;
+                self.gpu.d2d(
+                    self.scratch.p(lay.mtp_h_in),
+                    self.scratch.p(lay.mtp_h_out),
+                    DIM * 2,
+                    &self.gpu.compute,
+                )?;
+                self.mtp_pos += 1;
+                if !self.mtp_argmax_done {
+                    self.gpu.argmax_top2(self.scratch.p(lay.logits), self.draft_vocab, result)?;
+                }
+                let (tok, margin, _) = self.read_draft_top2()?;
+                if margin < continue_margin {
+                    break;
+                }
+                b_cur = tree.push(b_cur, tok);
+                b_tok = tok;
+                if margin < ext_margin {
+                    break;
+                }
+            }
+        }
+        self.prof.add(Phase::MtpDraft, t_draft.elapsed());
+        Ok((tree, false))
     }
 
     /// Normalize MTP logits into `mtp_draft_probs[slot]` and sample one draft
@@ -1739,13 +2190,25 @@ impl Engine {
     fn draft_chain_stochastic(
         &mut self,
         opts: &GenOptions,
-        depth: usize,
+        max_drafts: usize,
     ) -> EResult<pld::Drafts> {
         let lay = self.scratch.layout;
+        let depth = if tree_mode() == TreeMode::Off {
+            max_drafts.min(3)
+        } else {
+            max_drafts.min(LOGIT_ROWS - 1)
+        };
+        let ext_peak = if self.ram_budget_bytes <= 8 * GIB { 0.995 } else { 0.92 };
         let mut drafts = pld::Drafts::new();
         for slot in 0..depth {
             let (tok, peak) = self.sample_draft_from_logits(slot, opts)?;
-            let (keep, more) = stochastic_draft_gate(peak, self.ram_budget_bytes);
+            let (keep, more) = if slot < 3 {
+                let (k, m) = stochastic_draft_gate(peak, self.ram_budget_bytes);
+                let m = if slot == 2 { m && peak >= ext_peak } else { m };
+                (k, m)
+            } else {
+                (peak >= ext_peak, peak >= ext_peak)
+            };
             if !keep {
                 break;
             }
@@ -1824,6 +2287,7 @@ impl Engine {
         }
         let lay = self.scratch.layout;
         self.pld_drafter.seed(prompt_ids);
+        self.pld_streak = 0;
         self.last_prefill_logits.clear();
 
         let mut emitted: Vec<u32> = Vec::with_capacity(opts.max_tokens);
@@ -1909,105 +2373,156 @@ impl Engine {
                 let mut last_tok = t0;
                 while emitted.len() < opts.max_tokens {
                     let base_pos = self.main_pos;
-                    let max_drafts = self.config.ctx.saturating_sub(base_pos + 1).min(3);
+                    let max_drafts = self
+                        .config
+                        .ctx
+                        .saturating_sub(base_pos + 1)
+                        .min(LOGIT_ROWS - 1);
                     if max_drafts == 0 {
                         break;
                     }
                     let pld_active = self.config.pld && greedy;
-                    let mut used_pld = false;
-                    let mut drafts = if greedy {
-                        let pld_props = if pld_active {
-                            self.pld_drafter.propose(max_drafts)
-                        } else {
-                            pld::Drafts::new()
-                        };
-                        if !pld_props.is_empty() {
-                            used_pld = true;
-                            self.pld_steps += 1;
-                            self.pld_proposed += pld_props.len() as u64;
-                            pld_props
-                        } else {
-                            let t_draft = Instant::now();
-                            let drafts = self.draft_chain(max_drafts)?;
-                            self.prof.add(Phase::MtpDraft, t_draft.elapsed());
-                            drafts
-                        }
+                    // Never straddle the 2048 dense->sparse DSA threshold with a branch.
+                    let can_branch = base_pos >= 2048 || base_pos + LOGIT_ROWS <= 2048;
+                    let (tree, used_pld) = if greedy {
+                        self.draft_spec_tree(last_tok, max_drafts, pld_active, can_branch)?
                     } else {
                         let t_draft = Instant::now();
                         let drafts = self.draft_chain_stochastic(opts, max_drafts)?;
                         self.prof.add(Phase::MtpDraft, t_draft.elapsed());
-                        drafts
+                        let mut tr = SpecTree::new(last_tok);
+                        let mut cur = 0usize;
+                        for &tok in &drafts {
+                            cur = tr.push(cur, tok);
+                        }
+                        (tr, false)
                     };
-                    drafts.truncate(max_drafts);
-                    let k = drafts.len();
-                    let mv = k + 1;
-                    let mut verify_toks = [last_tok; LOGIT_ROWS];
-                    verify_toks[1..mv].copy_from_slice(&drafts);
-                    self.gather_embed(
-                        &verify_toks[..mv],
-                        self.scratch.p(lay.embed),
-                    )?;
+                    let mv = tree.len;
+                    let k = mv - 1;
+                    let tree_spec = tree.to_tree_spec();
+                    self.gather_embed(&tree.tokens[..mv], self.scratch.p(lay.embed))?;
                     self.run_main_forward(
                         mv,
                         base_pos,
                         k != 0,
                         LogitsMode::AllRows { greedy },
                         false,
+                        tree_spec,
                     )?;
                     let t_verify = Instant::now();
-                    let (r, next_tok) = if greedy {
-                        self.gpu.greedy_verify(self.scratch.p(lay.logits), VOCAB,
-                            &drafts, self.scratch.p(lay.spec_result))?;
-                        let (accepted, next) = self.read_spec_result()?;
-                        (accepted as usize, next)
-                    } else if k == 0 {
-                        (0, self.sample_logits_row(0, opts)?)
-                    } else {
-                        let mut dargs = [0u32; 3];
-                        for i in 0..k {
-                            dargs[i] = drafts[i];
+                    let (path, accepted_drafts, next_tok) = if greedy {
+                        if tree.is_linear() && k <= 3 {
+                            self.gpu.greedy_verify(
+                                self.scratch.p(lay.logits),
+                                VOCAB,
+                                &tree.tokens[1..mv],
+                                self.scratch.p(lay.spec_result),
+                            )?;
+                            let (accepted, next) = self.read_spec_result()?;
+                            let r = accepted as usize;
+                            let mut path = smallvec::SmallVec::<[usize; LOGIT_ROWS]>::new();
+                            for s in 0..=r {
+                                path.push(s);
+                            }
+                            let mut acc = pld::Drafts::new();
+                            acc.extend_from_slice(&tree.tokens[1..=r]);
+                            (path, acc, next)
+                        } else {
+                            self.gpu.argmax_rows(
+                                self.scratch.p(lay.logits),
+                                VOCAB,
+                                mv,
+                                self.scratch.p(lay.sample_id),
+                            )?;
+                            let preds = self.read_argmax_rows(mv)?;
+                            tree.walk_greedy(&preds[..mv])
                         }
+                    } else if k == 0 {
+                        let next = self.sample_logits_row(0, opts)?;
+                        let mut path = smallvec::SmallVec::<[usize; LOGIT_ROWS]>::new();
+                        path.push(0);
+                        (path, pld::Drafts::new(), next)
+                    } else {
                         self.rng_counter = self.rng_counter.wrapping_add(1);
                         let round_counter = self.rng_counter;
-                        self.gpu.spec_verify(
-                            self.scratch.p(lay.logits),
-                            self.scratch.p(lay.mtp_draft_probs),
-                            dargs[0],
-                            dargs[1],
-                            dargs[2],
-                            k,
-                            VOCAB,
-                            self.draft_vocab,
-                            self.shortlist.as_ref().filter(|_| self.draft_vocab < VOCAB)
-                                .map_or(0, |s| s.device_reverse.ptr()),
-                            opts.temperature,
-                            opts.top_p,
-                            opts.seed,
-                            round_counter,
-                            self.scratch.p(lay.spec_probs),
-                            self.scratch.p(lay.spec_result),
-                        )?;
-                        let (r, next_tok) = self.read_spec_result()?;
-                        if r as usize > k {
+                        let rev = self
+                            .shortlist
+                            .as_ref()
+                            .filter(|_| self.draft_vocab < VOCAB)
+                            .map_or(0, |s| s.device_reverse.ptr());
+                        if k <= 3 {
+                            let mut dargs = [0u32; 3];
+                            dargs[..k].copy_from_slice(&tree.tokens[1..mv]);
+                            self.gpu.spec_verify(
+                                self.scratch.p(lay.logits),
+                                self.scratch.p(lay.mtp_draft_probs),
+                                dargs[0],
+                                dargs[1],
+                                dargs[2],
+                                k,
+                                VOCAB,
+                                self.draft_vocab,
+                                rev,
+                                opts.temperature,
+                                opts.top_p,
+                                opts.seed,
+                                round_counter,
+                                self.scratch.p(lay.spec_probs),
+                                self.scratch.p(lay.spec_result),
+                            )?;
+                        } else {
+                            self.gpu.spec_verify_multi(
+                                self.scratch.p(lay.logits),
+                                self.scratch.p(lay.mtp_draft_probs),
+                                &tree.tokens[1..mv],
+                                VOCAB,
+                                self.draft_vocab,
+                                rev,
+                                opts.temperature,
+                                opts.top_p,
+                                opts.seed,
+                                round_counter,
+                                self.scratch.p(lay.spec_probs),
+                                self.scratch.p(lay.spec_result),
+                            )?;
+                        }
+                        let (accepted, next) = self.read_spec_result()?;
+                        let r = accepted as usize;
+                        if r > k {
                             return Err("spec verify accepted count exceeds k".into());
                         }
-                        (r as usize, next_tok)
+                        let mut path = smallvec::SmallVec::<[usize; LOGIT_ROWS]>::new();
+                        for s in 0..=r {
+                            path.push(s);
+                        }
+                        let mut acc = pld::Drafts::new();
+                        acc.extend_from_slice(&tree.tokens[1..=r]);
+                        (path, acc, next)
                     };
+                    let r = accepted_drafts.len();
                     self.prof.add(Phase::MtpVerify, t_verify.elapsed());
                     self.decode_runtime_step(r + 1)?;
                     self.prof.mtp_drafts += k as u64;
                     self.prof.mtp_accepted += r as u64;
                     self.prof.mtp_rounds += 1;
                     if used_pld {
-                        self.pld_accepted += r as u64;
+                        if SpecTree::is_contiguous(&path) {
+                            self.pld_accepted += r as u64;
+                            if r >= 3 {
+                                self.pld_streak = self.pld_streak.saturating_add(1);
+                            } else if r < 2 {
+                                self.pld_streak = 0;
+                            }
+                        } else {
+                            self.pld_streak = 0;
+                        }
                     }
 
                     // Emit accepted drafts then correction/bonus token.
-                    for i in 0..r {
+                    for &tok in &accepted_drafts {
                         if emitted.len() >= opts.max_tokens {
                             break;
                         }
-                        let tok = drafts[i];
                         Self::emit_token(
                             self.tokenizer.as_ref(),
                             tok,
@@ -2046,7 +2561,17 @@ impl Engine {
                     }
                     if stop {
                         if !cancelled && self.prefix.active {
-                            last_row = self.close_verify(base_pos, n + emitted.len() - 1, &drafts, greedy)?;
+                            let committed = n + emitted.len() - 1;
+                            let row = committed - base_pos - 1;
+                            self.compact_winning_path(base_pos, &path[..=row])?;
+                            last_row = self.close_verify(
+                                base_pos,
+                                committed,
+                                &accepted_drafts,
+                                path[row],
+                                mv,
+                                greedy,
+                            )?;
                         }
                         break;
                     }
@@ -2062,11 +2587,16 @@ impl Engine {
                             }
                         }
                     }
-                    // Roll back main state to snapshot row r, and MTP cache to base_pos.
+                    // Compact winning tree path, roll back main GDP state to
+                    // win_node (skipping restore when win_node == mv - 1), and
+                    // catch up MTP cache from base_pos.
                     let t_catch = Instant::now();
-                    let (new_pos, catch_toks) = spec_rollback_plan(base_pos, r, &drafts, next_tok);
-                    if k != 0 {
-                        self.states.restore_gdp_snapshot(&self.gpu, r)?;
+                    let win_node = path[r];
+                    self.compact_winning_path(base_pos, &path)?;
+                    let (new_pos, catch_toks) =
+                        spec_rollback_plan(base_pos, r, &accepted_drafts, next_tok);
+                    if k != 0 && win_node < mv - 1 {
+                        self.states.restore_gdp_snapshot(&self.gpu, win_node)?;
                     }
                     self.main_pos = new_pos;
                     last_row = r;
@@ -2110,6 +2640,7 @@ impl Engine {
                         false,
                         LogitsMode::LastRow,
                         false,
+                        None,
                     )?;
                     self.main_pos += 1;
                     let next = self.sample_logits_row(0, opts)?;
@@ -3737,7 +4268,7 @@ mod tests {
                     eng.graphs.enabled = enabled;
                     eng.reset_sequence(false)?;
                     eng.gather_embed(&tokens[..rows], eng.scratch.p(lay.embed))?;
-                    eng.run_main_forward(rows, 0, snapshots, LogitsMode::AllRows { greedy }, false)?;
+                    eng.run_main_forward(rows, 0, snapshots, LogitsMode::AllRows { greedy }, false, None)?;
                     assert_eq!(eng.graphs.blocks(rows, snapshots, greedy && rows < 4).is_some(), enabled);
                     let logits = read(&eng, eng.scratch.p(lay.logits), rows * VOCAB * 4)?;
                     if snapshots {
@@ -4329,5 +4860,302 @@ mod tests {
         assert_eq!(ia.tokens, ib.tokens, "imma prefill deterministic");
         eng.config.imma_prefill = false;
         let _ = std::fs::remove_file(&profile);
+    }
+
+    #[test]
+    fn spec_tree_encoding_and_walk_greedy() {
+        let mut linear = SpecTree::new(10);
+        let n1 = linear.push(0, 20);
+        let n2 = linear.push(n1, 30);
+        assert!(linear.is_linear());
+        assert!(linear.to_tree_spec().is_none());
+        let (path, acc, next) = linear.walk_greedy(&[20, 30, 99]);
+        assert_eq!(path.as_slice(), &[0, 1, 2]);
+        assert_eq!(acc.as_slice(), &[20, 30]);
+        assert_eq!(next, 99);
+        assert!(SpecTree::is_contiguous(&path));
+        let _ = n2;
+
+        // 2-branch tree: Branch A = 0->1->2->3, Branch B = 0->4->5
+        let mut tr = SpecTree::new(100);
+        let a1 = tr.push(0, 11);
+        let a2 = tr.push(a1, 12);
+        let _a3 = tr.push(a2, 13);
+        let b1 = tr.push(0, 21);
+        let _b2 = tr.push(b1, 22);
+        assert!(!tr.is_linear());
+        let spec = tr.to_tree_spec().expect("branching tree must emit TreeSpec");
+        // parent_packed nibbles: [0]=F, [1]=0, [2]=1, [3]=2, [4]=0, [5]=4
+        assert_eq!(spec.parent_packed & 0xF, 0xF);
+        assert_eq!((spec.parent_packed >> 4) & 0xF, 0);
+        assert_eq!((spec.parent_packed >> 8) & 0xF, 1);
+        assert_eq!((spec.parent_packed >> 12) & 0xF, 2);
+        assert_eq!((spec.parent_packed >> 16) & 0xF, 0);
+        assert_eq!((spec.parent_packed >> 20) & 0xF, 4);
+        // mask_packed bytes:
+        // node 0: {0}=0x01, node 1: {0,1}=0x03, node 2: {0,1,2}=0x07,
+        // node 3: {0,1,2,3}=0x0F, node 4: {0,4}=0x11, node 5: {0,4,5}=0x31
+        assert_eq!((spec.mask_packed >> 0) & 0xFF, 0x01);
+        assert_eq!((spec.mask_packed >> 8) & 0xFF, 0x03);
+        assert_eq!((spec.mask_packed >> 16) & 0xFF, 0x07);
+        assert_eq!((spec.mask_packed >> 24) & 0xFF, 0x0F);
+        assert_eq!((spec.mask_packed >> 32) & 0xFF, 0x11);
+        assert_eq!((spec.mask_packed >> 40) & 0xFF, 0x31);
+
+        // Branch B wins completely (0 -> 4 -> 5 -> 777)
+        let (path_b, acc_b, next_b) = tr.walk_greedy(&[21, 99, 99, 99, 22, 777]);
+        assert_eq!(path_b.as_slice(), &[0, 4, 5]);
+        assert_eq!(acc_b.as_slice(), &[21, 22]);
+        assert_eq!(next_b, 777);
+        assert!(!SpecTree::is_contiguous(&path_b));
+        assert_eq!(SpecTree::nodes_packed(&path_b), 0 | (4 << 4) | (5 << 8));
+    }
+
+    #[test]
+    fn argmax_top2_and_argmax_rows_match_reference() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let n = 65536usize;
+        let rows = 8usize;
+        let mut host = vec![0f32; rows * n];
+        let expected_top1 = [7u32, 1234, 65535, 0, 32768, 4097, 8191, 50000];
+        let expected_top2 = [19u32, 1235, 100, 1, 32767, 4096, 8192, 49999];
+        for r in 0..rows {
+            for i in 0..n {
+                host[r * n + i] = -5.0 + ((i.wrapping_mul(17) ^ r.wrapping_mul(31)) % 100) as f32 * 0.01;
+            }
+            host[r * n + expected_top1[r] as usize] = 12.5;
+            host[r * n + expected_top2[r] as usize] = 10.25;
+        }
+        let logits = cuda::DeviceBuf::alloc(rows * n * 4)?;
+        logits.copy_from_host(unsafe {
+            std::slice::from_raw_parts(host.as_ptr().cast(), rows * n * 4)
+        })?;
+        let out = cuda::DeviceBuf::alloc(256)?;
+
+        // Check argmax_top2 on every row.
+        for r in 0..rows {
+            gpu.argmax_top2(logits.ptr() + (r * n * 4) as u64, n, out.ptr())?;
+            gpu.compute.synchronize()?;
+            let mut b = [0u8; 12];
+            gpu.d2h(&mut b, out.ptr(), &gpu.compute)?;
+            gpu.compute.synchronize()?;
+            let id1 = u32::from_le_bytes(b[0..4].try_into().unwrap());
+            let margin = f32::from_le_bytes(b[4..8].try_into().unwrap());
+            let id2 = u32::from_le_bytes(b[8..12].try_into().unwrap());
+            assert_eq!(id1, expected_top1[r], "top1 row {r}");
+            assert_eq!(id2, expected_top2[r], "top2 row {r}");
+            assert!((margin - 2.25).abs() < 1e-5, "margin row {r}: {margin}");
+        }
+
+        // Check argmax_rows for 1..=8 rows.
+        for m in 1..=rows {
+            gpu.argmax_rows(logits.ptr(), n, m, out.ptr())?;
+            gpu.compute.synchronize()?;
+            let mut b = vec![0u8; m * 4];
+            gpu.d2h(&mut b, out.ptr(), &gpu.compute)?;
+            gpu.compute.synchronize()?;
+            for r in 0..m {
+                let got = u32::from_le_bytes(b[r * 4..(r + 1) * 4].try_into().unwrap());
+                assert_eq!(got, expected_top1[r], "argmax_rows m={m} row={r}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spec_verify_multi_matches_target_distribution_k1_to_k7() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let n = 4096usize;
+        let logits_dev = cuda::DeviceBuf::alloc(8 * n * 4)?;
+        let draft_probs_dev = cuda::DeviceBuf::alloc(7 * n * 4)?;
+        let ws_dev = cuda::DeviceBuf::alloc(n * 4)?;
+        let out_dev = cuda::DeviceBuf::alloc(8)?;
+
+        // Construct clean peaked target & draft distributions so rows 0..accept_target
+        // match (p == q == 1 at draft[r]) and row accept_target diverges (p[alt] == 1).
+        for k in [1usize, 4, 5, 7] {
+            for accept_target in [0usize, k / 2, k] {
+                let mut logits = vec![-20.0f32; (k + 1) * n];
+                let mut q_probs = vec![0.0f32; k * n];
+                let drafts: Vec<u32> = (0..k).map(|i| (100 + i * 17) as u32).collect();
+                let alt_tok = 2048u32;
+                let bonus_tok = 3072u32;
+                for r in 0..k {
+                    q_probs[r * n + drafts[r] as usize] = 1.0;
+                    if r < accept_target {
+                        logits[r * n + drafts[r] as usize] = 20.0;
+                    } else {
+                        logits[r * n + alt_tok as usize] = 20.0;
+                    }
+                }
+                logits[k * n + bonus_tok as usize] = 20.0;
+                logits_dev.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(logits.as_ptr().cast(), logits.len() * 4)
+                })?;
+                draft_probs_dev.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(q_probs.as_ptr().cast(), q_probs.len() * 4)
+                })?;
+                gpu.spec_verify_multi(
+                    logits_dev.ptr(),
+                    draft_probs_dev.ptr(),
+                    &drafts,
+                    n,
+                    n,
+                    0,
+                    1.0,
+                    1.0,
+                    12345,
+                    (k * 10 + accept_target) as u64,
+                    ws_dev.ptr(),
+                    out_dev.ptr(),
+                )?;
+                gpu.compute.synchronize()?;
+                let mut res = [0u8; 8];
+                out_dev.copy_to_host(&mut res)?;
+                let accepted = i32::from_le_bytes(res[0..4].try_into().unwrap()) as usize;
+                let next_tok = u32::from_le_bytes(res[4..8].try_into().unwrap());
+                assert_eq!(accepted, accept_target, "k={k} accept_target={accept_target}");
+                let expected_next = if accept_target == k { bonus_tok } else { alt_tok };
+                assert_eq!(next_tok, expected_next, "k={k} accept_target={accept_target}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tree_forward_and_kv_compaction_match_linear_branches() -> EResult<()> {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let profile = dir.join(format!("tree_parity_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&profile);
+        let mut eng = Engine::new(EngineConfig {
+            model_dir: PathBuf::from(nemochonk_model::DEFAULT_CHECKPOINT_DIR),
+            ram_gb: 4.0,
+            ctx: 4096,
+            mtp: true,
+            chunk_size: 256,
+            profile_path: Some(profile.clone()),
+            ..EngineConfig::default()
+        })?;
+        eng.suppress_profile_save();
+        let lay = eng.scratch.layout;
+
+        let read_all_logits = |e: &Engine, rows: usize| -> EResult<Vec<f32>> {
+            let mut bytes = vec![0u8; rows * VOCAB * 4];
+            e.gpu.d2h(&mut bytes, e.scratch.p(lay.logits), &e.gpu.compute)?;
+            e.gpu.compute.synchronize()?;
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        };
+
+        // 2-branch tree: Branch A = [t0, a1, a2, a3], Branch B = [t0, b1, b2],
+        // followed by continuation token `t_cont` after compacting Branch B.
+        let mut tr = SpecTree::new(447);
+        let a1 = tr.push(0, 924);
+        let a2 = tr.push(a1, 13401);
+        let _a3 = tr.push(a2, 815);
+        let b1 = tr.push(0, 1200);
+        let _b2 = tr.push(b1, 2500);
+        let tree_spec = tr.to_tree_spec().unwrap();
+        let branch_a = [447u32, 924, 13401, 815];
+        let branch_b = [447u32, 1200, 2500];
+        let t_cont = 777u32;
+
+        // Test BOTH dense (pos0 = 16 < 2048) AND sparse top-2048 (pos0 = 2056 >= 2048).
+        for base_pos in [16usize, 2056usize] {
+            let prefix_toks: Vec<u32> = (0..base_pos)
+                .map(|i| 300 + ((i * 37) % 1000) as u32)
+                .collect();
+
+            let prefill_prefix = |e: &mut Engine| -> EResult<()> {
+                e.reset_sequence(false)?;
+                e.prefix.stable_math = true;
+                let mut pos = 0usize;
+                while pos < prefix_toks.len() {
+                    let m = e.chunk_size.min(prefix_toks.len() - pos);
+                    e.gather_embed(&prefix_toks[pos..pos + m], e.scratch.p(lay.embed))?;
+                    e.run_main_forward(m, pos, false, LogitsMode::None, false, None)?;
+                    pos += m;
+                }
+                Ok(())
+            };
+
+            // 1) Reference Branch A linear forward.
+            prefill_prefix(&mut eng)?;
+            eng.gather_embed(&branch_a, eng.scratch.p(lay.embed))?;
+            eng.run_main_forward(4, base_pos, false, LogitsMode::AllRows { greedy: true }, false, None)?;
+            let ref_a = read_all_logits(&eng, 4)?;
+
+            // 2) Reference Branch B linear forward + continuation token.
+            prefill_prefix(&mut eng)?;
+            eng.gather_embed(&branch_b, eng.scratch.p(lay.embed))?;
+            eng.run_main_forward(3, base_pos, false, LogitsMode::AllRows { greedy: true }, false, None)?;
+            let ref_b = read_all_logits(&eng, 3)?;
+            eng.gather_embed(&[t_cont], eng.scratch.p(lay.embed))?;
+            eng.run_main_forward(1, base_pos + 3, false, LogitsMode::LastRow, false, None)?;
+            let ref_cont = read_all_logits(&eng, 1)?;
+
+            // 3) Single 6-node Tree forward + in-place Branch B compaction + continuation token!
+            prefill_prefix(&mut eng)?;
+            eng.gather_embed(&tr.tokens[..6], eng.scratch.p(lay.embed))?;
+            eng.run_main_forward(6, base_pos, true, LogitsMode::AllRows { greedy: true }, false, Some(tree_spec))?;
+            let tree_logits = read_all_logits(&eng, 6)?;
+
+            let compare = |a: &[f32], b: &[f32]| {
+                let mut max_d = 0f32;
+                let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+                let (mut arg_a, mut best_a) = (0usize, f32::NEG_INFINITY);
+                let (mut arg_b, mut best_b) = (0usize, f32::NEG_INFINITY);
+                for v in 0..VOCAB {
+                    let xa = a[v];
+                    let xb = b[v];
+                    max_d = max_d.max((xa - xb).abs());
+                    dot += (xa as f64) * (xb as f64);
+                    na += (xa as f64) * (xa as f64);
+                    nb += (xb as f64) * (xb as f64);
+                    if xa > best_a { best_a = xa; arg_a = v; }
+                    if xb > best_b { best_b = xb; arg_b = v; }
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                (cos, max_d, arg_a, arg_b)
+            };
+
+            // Compare all 4 Branch A nodes (0, 1, 2, 3) and Branch B nodes (4, 5).
+            for (r, node) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                let (cos, max_d, aa, ab) = compare(
+                    &tree_logits[node * VOCAB..(node + 1) * VOCAB],
+                    &ref_a[r * VOCAB..(r + 1) * VOCAB],
+                );
+                assert!(max_d == 0.0 && aa == ab,
+                    "base_pos={base_pos} branch A node={node} cos={cos} max_diff={max_d}");
+            }
+            for (r, node) in [(1, 4), (2, 5)] {
+                let (cos, max_d, aa, ab) = compare(
+                    &tree_logits[node * VOCAB..(node + 1) * VOCAB],
+                    &ref_b[r * VOCAB..(r + 1) * VOCAB],
+                );
+                assert!(max_d == 0.0 && aa == ab,
+                    "base_pos={base_pos} branch B node={node} cos={cos} max_diff={max_d}");
+            }
+
+            // Compact Branch B [0, 4, 5] (note: node 5 == mv - 1, so live GDP state is ALREADY node 5!).
+            eng.compact_winning_path(base_pos, &[0, 4, 5])?;
+            eng.gather_embed(&[t_cont], eng.scratch.p(lay.embed))?;
+            eng.run_main_forward(1, base_pos + 3, false, LogitsMode::LastRow, false, None)?;
+            let got_cont = read_all_logits(&eng, 1)?;
+            let (cos, max_cont, aa, ab) = compare(&got_cont, &ref_cont);
+            assert!(
+                max_cont == 0.0 && aa == ab,
+                "base_pos={base_pos} post-compaction continuation cos={cos} max_diff={max_cont}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&profile);
+        Ok(())
     }
 }

@@ -15,8 +15,8 @@ const GDP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp.cubin"));
 const DSA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsa.cubin"));
 const SAMPLE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample.cubin"));
 const OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine_ops.cubin"));
-// sample.cu Scratch plus up to four parallel target distributions for MTP.
-const SAMPLE_SCRATCH_BYTES: usize = 160 * 1024;
+// sample.cu Scratch plus up to eight parallel target distributions for M=8 verify.
+const SAMPLE_SCRATCH_BYTES: usize = 320 * 1024;
 const ARGMAX_BLOCKS: u32 = 96;
 
 fn ceil_div(a: usize, b: usize) -> u32 {
@@ -235,14 +235,17 @@ kernels! {
         gdp_conv1d_silu_kernel,
         gdp_conv1d_silu_tiled_kernel,
         gdp_conv1d_silu_qkv_kernel,
+        gdp_conv1d_silu_qkv_tree_kernel,
         gdp_delta_h3_wy_kernel,
         gdp_delta_h3_wy_fast_kernel,
         gdp_delta_h3_split_kernel,
         gdp_gate_norm_kernel,
         gdp_delta_h3_gate_norm_kernel,
+        gdp_delta_h3_gate_norm_tree_kernel,
     ],
     _dsa: DSA_CUBIN => [
         dsa_kv_append_nvfp4_kernel,
+        dsa_kv_compact_tree_kernel,
         dsa_stage_visible_kernel,
         dsa_stage_selected_kernel,
         dsa_stage_selected_persistent_kernel,
@@ -251,6 +254,7 @@ kernels! {
         dsa_indexer_k_append_128_fp8_kernel,
         dsa_indexer_scores_fp8_kernel,
         dsa_indexer_scores_fp8_exact_kernel,
+        dsa_indexer_scores_fp8_tree_kernel,
         dsa_indexer_scores_fp8_batched_kernel,
         dsa_pack_queries_fp8_kernel,
         dsa_indexer_qmma_kernel,
@@ -266,6 +270,7 @@ kernels! {
         dsa_mqa_merge12_kernel,
         dsa_mqa_merge4_kernel,
         dsa_mqa_attn_nvfp4_batched_split_kernel,
+        dsa_mqa_attn_nvfp4_tree_split_kernel,
         dsa_mqa_attn_nvfp4_batched_merge_kernel,
         dsa_mqa_split_kernel,
         dsa_mqa_merge_kernel,
@@ -274,8 +279,10 @@ kernels! {
     _sample: SAMPLE_CUBIN => [
         gpu_argmax_f32_kernel,
         gpu_greedy_verify_kernel,
+        gpu_argmax_rows_merge_kernel,
         gpu_argmax_margin_f32_kernel,
         gpu_argmax_margin_merge_kernel,
+        gpu_argmax_top2_merge_kernel,
         gpu_argmax_merge_kernel,
         gpu_sample_top_p_kernel,
         gpu_sample_from_probs_kernel,
@@ -284,6 +291,7 @@ kernels! {
         gpu_top_p_digit_kernel,
         gpu_normalize_kernel,
         gpu_spec_verify_kernel,
+        gpu_spec_verify_multi_kernel,
         gpu_spec_distribution_kernel,
     ],
 }
@@ -330,7 +338,7 @@ impl Gpu {
         cb8d256.copy_from_host(&ABSVQ8D_U8_K256)?;
         Ok(Gpu {
             k,
-            sample_scratch: cuda::DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES + 4 * crate::scratch::VOCAB * 4)?,
+            sample_scratch: cuda::DeviceBuf::alloc(SAMPLE_SCRATCH_BYTES + crate::scratch::LOGIT_ROWS * crate::scratch::VOCAB * 4)?,
             cb4d,
             cb8d16,
             cb8d256,
@@ -677,8 +685,8 @@ impl Gpu {
     ) -> EResult<()> {
         debug_assert_eq!(w.k, crate::scratch::DIM);
         debug_assert_eq!((w.w & 15) | (x & 31), 0);
-        debug_assert!((1..=4).contains(&rows));
-        let (func, width) = if split_k || rows == 4 {
+        debug_assert!((1..=8).contains(&rows));
+        let (func, width) = if split_k || rows >= 4 {
             (self.k.int8_verify_ffn_bf16_kernel, 16)
         } else {
             (self.k.int8_ffn_bf16_kernel, 8)
@@ -1741,12 +1749,35 @@ impl Gpu {
                 &self.compute, &mut a)
     }
 
-    pub fn gdp_snapshot_restore(&self, src: u64, dst: u64, row: usize) -> EResult<()> {
+    pub(crate) fn gdp_conv_qkv_tree(
+        &self, scratch: &crate::scratch::Scratch, gdp: &crate::weights::GdpWeights,
+        gs: crate::state::GdpPtrs, sp: crate::state::GdpSnapPtrs, rows: usize,
+        parent_packed: u32,
+    ) -> EResult<()> {
+        let lay = scratch.layout;
+        let mut a = Args::new();
+        for (input, weight, output, state, snap) in [
+            (lay.gdp_q, gdp.q_conv, lay.gdp_q_conv, gs.q_conv, sp.q_conv),
+            (lay.gdp_k, gdp.k_conv, lay.gdp_k_conv, gs.k_conv, sp.k_conv),
+            (lay.gdp_v, gdp.v_conv, lay.gdp_v_conv, gs.v_conv, sp.v_conv),
+        ] {
+            a.p(scratch.p(input)).p(weight).p(scratch.p(output)).p(state).p(snap);
+        }
+        a.i(rows as i32).i(parent_packed as i32);
+        self.go(self.k.gdp_conv1d_silu_qkv_tree_kernel, (66, 1, 1), (256, 1, 1),
+                &self.compute, &mut a)
+    }
+
+    pub fn gdp_snapshot_restore(
+        &self, bases: [u64; 3], split1: usize, split2: usize, dst: u64, row: usize,
+    ) -> EResult<()> {
         use crate::state::*;
         // Counts and strides are in uint4 units, not bytes.
         let mut a = Args::new();
-        a.p(src).p(dst).i(row as i32).i(MAX_VERIFY as i32)
-            .i((snapshot_bytes() / GDP_LAYERS / 16) as i32)
+        a.p(bases[0]).p(bases[1]).p(bases[2])
+            .i(split1 as i32).i(split2 as i32)
+            .p(dst).i(row as i32).i(MAX_SNAPS as i32)
+            .i((snapshot_layer_bytes() / 16) as i32)
             .i((state_bytes() / GDP_LAYERS / 16) as i32);
         for n in [S_ELEMS, CONV_Q_ELEMS, CONV_K_ELEMS, CONV_V_ELEMS] {
             assert_eq!(n % 4, 0);
@@ -1754,6 +1785,25 @@ impl Gpu {
         }
         self.go(self.k.gdp_snapshot_restore_kernel, (2, GDP_LAYERS as u32, 1),
                 (256, 1, 1), &self.compute, &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdp_delta_tree(
+        &self, q: u64, k: u64, v: u64, gate_raw: u64, decay: u64, beta: u64,
+        a_log: u64, dt_bias: u64, o_norm: u64, state: u64, snapshots: u64,
+        out: u64, rows: usize, parent_packed: u32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q).p(k).p(v).p(gate_raw).p(decay).p(beta)
+            .p(a_log).p(dt_bias).p(o_norm).p(state).p(snapshots).p(out)
+            .i(rows as i32).i(parent_packed as i32);
+        self.go(
+            self.k.gdp_delta_h3_gate_norm_tree_kernel,
+            (24, 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2159,6 +2209,88 @@ impl Gpu {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_indexer_scores_tree(
+        &self,
+        q_idx: u64,
+        w_h: u64,
+        k_cache: u64,
+        n_keys: usize,
+        pos0: usize,
+        queries: usize,
+        stride: usize,
+        mask_packed: u64,
+        scores: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q_idx).p(w_h).p(k_cache)
+            .i(n_keys as i32).i(pos0 as i32).i(queries as i32).i(stride as i32)
+            .p(mask_packed).p(scores);
+        self.go(
+            self.k.dsa_indexer_scores_fp8_tree_kernel,
+            (ceil_div(stride, 32), 1, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_tree_batched(
+        &self,
+        q: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_s: u64,
+        pos0: usize,
+        queries: usize,
+        mask_packed: u64,
+        splits: usize,
+        out: u64,
+        partials: u64,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(q).p(k_q).p(k_s).p(v_q).p(v_s)
+            .i(pos0 as i32).i(queries as i32).p(mask_packed).p(partials);
+        self.go(
+            self.k.dsa_mqa_attn_nvfp4_tree_split_kernel,
+            (splits as u32, queries as u32, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )?;
+        let mut m = Args::new();
+        m.p(partials).i(splits as i32).p(out);
+        self.go(
+            self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
+            (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
+            (256, 1, 1),
+            &self.compute,
+            &mut m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_kv_compact_tree(
+        &self,
+        cp: crate::state::CachePtrs,
+        pos0: usize,
+        len: usize,
+        nodes_packed: u32,
+    ) -> EResult<()> {
+        let mut a = Args::new();
+        a.p(cp.k_q).p(cp.k_s).p(cp.v_q).p(cp.v_s).p(cp.idx)
+            .i(pos0 as i32).i(len as i32).i(nodes_packed as i32);
+        self.go(
+            self.k.dsa_kv_compact_tree_kernel,
+            (1, 1, 1),
+            (128, 1, 1),
+            &self.compute,
+            &mut a,
+        )
+    }
+
     /// Caller supplies [queries, 16, splits * 260] F32 scratch. Prefer
     /// min(48, 192 / queries) splits; indices are unused for dense rows.
     #[allow(clippy::too_many_arguments)]
@@ -2275,7 +2407,7 @@ impl Gpu {
         let s = self.sample_scratch.ptr();
         let blocks = ARGMAX_BLOCKS;
         self.sample_go(self.k.gpu_argmax_f32_kernel, blocks, rows, 256,
-                       Args::new().p(logits).i(n as i32).p(s).p(s + 16 * u64::from(blocks)))
+                       Args::new().p(logits).i(n as i32).p(s).p(s + 32 * u64::from(blocks)))
     }
 
     pub fn greedy_verify(&self, logits: u64, n: usize, drafts: &[u32], out: u64) -> EResult<()> {
@@ -2287,11 +2419,26 @@ impl Gpu {
                 .i(ids[0] as i32).i(ids[1] as i32).i(ids[2] as i32).p(out))
     }
 
+    pub fn argmax_rows(&self, logits: u64, n: usize, rows: usize, out_ids: u64) -> EResult<()> {
+        self.sample_max(logits, n, rows as u32)?;
+        self.sample_go(self.k.gpu_argmax_rows_merge_kernel, rows as u32, 1, 32,
+                       Args::new().p(self.sample_scratch.ptr()).i(rows as i32).p(out_ids))
+    }
+
     pub fn argmax_margin(&self, logits: u64, n: usize, out: u64) -> EResult<()> {
         let s = self.sample_scratch.ptr();
         self.sample_go(self.k.gpu_argmax_margin_f32_kernel, ARGMAX_BLOCKS, 1, 256,
                        Args::new().p(logits).i(n as i32).p(s))?;
         self.sample_go(self.k.gpu_argmax_margin_merge_kernel, 1, 1, 32,
+                       Args::new().p(s).p(out))
+    }
+
+    /// Writes `{ u32 id, f32 margin, u32 second_id }` (12 bytes) into `out`.
+    pub fn argmax_top2(&self, logits: u64, n: usize, out: u64) -> EResult<()> {
+        let s = self.sample_scratch.ptr();
+        self.sample_go(self.k.gpu_argmax_margin_f32_kernel, ARGMAX_BLOCKS, 1, 256,
+                       Args::new().p(logits).i(n as i32).p(s))?;
+        self.sample_go(self.k.gpu_argmax_top2_merge_kernel, 1, 1, 32,
                        Args::new().p(s).p(out))
     }
 
@@ -2409,6 +2556,48 @@ impl Gpu {
             Args::new().p(target).p(draft_probs).i(draft0 as i32).i(draft1 as i32)
                 .i(draft2 as i32).i(k as i32).i(n as i32).i(draft_vocab as i32)
                 .p(reverse).p(seed).p(round_counter).p(s).p(out_result))?;
+        self.sample_go(self.k.gpu_spec_distribution_kernel, 128, 1, 256,
+            Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).i(draft_vocab as i32)
+                .p(reverse).p(s).p(out_result).p(probs_ws))?;
+        self.sample_cdf(probs_ws, n, 1, 1.0, seed, round_counter, out_result, k as i32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec_verify_multi(
+        &self,
+        logits_rows: u64,
+        draft_probs: u64,
+        drafts: &[u32],
+        n: usize,
+        draft_vocab: usize,
+        reverse: u64,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        round_counter: u64,
+        probs_ws: u64,
+        out_result: u64,
+    ) -> EResult<()> {
+        let k = drafts.len();
+        if !(1..=7).contains(&k) || !(1..=crate::scratch::VOCAB).contains(&n)
+            || !(1..=n).contains(&draft_vocab)
+            || (reverse == 0 && draft_vocab != n)
+            || drafts.iter().any(|&d| d as usize >= n)
+        {
+            return Err("invalid multi-draft speculative sampling batch".into());
+        }
+        let mut d = [0u32; 7];
+        d[..k].copy_from_slice(drafts);
+        let s = self.sample_scratch.ptr();
+        let target = s + SAMPLE_SCRATCH_BYTES as u64;
+        self.sample_distribution(logits_rows, target, n, (k + 1) as u32, temperature, top_p, None)?;
+        let mut a = Args::new();
+        a.p(target).p(draft_probs)
+            .i(d[0] as i32).i(d[1] as i32).i(d[2] as i32).i(d[3] as i32)
+            .i(d[4] as i32).i(d[5] as i32).i(d[6] as i32)
+            .i(k as i32).i(n as i32).i(draft_vocab as i32)
+            .p(reverse).p(seed).p(round_counter).p(s).p(out_result);
+        self.sample_go(self.k.gpu_spec_verify_multi_kernel, 64, 1, 32, &mut a)?;
         self.sample_go(self.k.gpu_spec_distribution_kernel, 128, 1, 256,
             Args::new().p(target).p(draft_probs).i(k as i32).i(n as i32).i(draft_vocab as i32)
                 .p(reverse).p(s).p(out_result).p(probs_ws))?;

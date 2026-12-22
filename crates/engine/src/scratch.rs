@@ -9,7 +9,7 @@ pub const HIDDEN: usize = 4096;
 pub const LATENT: usize = 768;
 pub const TOPK: usize = 10;
 pub const VOCAB: usize = 262144;
-pub const LOGIT_ROWS: usize = 4;
+pub const LOGIT_ROWS: usize = 8;
 pub const DSA_BATCH: usize = 16;
 pub(crate) const SCORE_KEYS: usize = 131_072;
 // 80 x 12 x 16 x 260 floats of partials occupy 15.2 MiB. Larger
@@ -254,7 +254,7 @@ impl ScratchLayout {
         let look_weights = b.a(m * TOPK * 4);
         let logits = b.a(LOGIT_ROWS * VOCAB * 4);
         let probs = b.a(VOCAB * 4);
-        let mtp_draft_probs = b.a(3 * VOCAB * 4);
+        let mtp_draft_probs = b.a((LOGIT_ROWS - 1) * VOCAB * 4);
         let spec_probs = b.a(VOCAB * 4);
         let spec_result = b.a(8);
         let sample_id = b.a(256);
@@ -350,9 +350,20 @@ impl ScratchLayout {
 }
 
 /// Rollback is live only from speculative verification to restore, never
-/// during prompt prefill. Keep the entire first chunk for decode streams.
+/// during prompt prefill. Keep MAX_VERIFY decode stream rows untouched and
+/// borrow idle prefill-only scratch regions (streams tail + group MoE + moe_z_slots)
+/// so M=8 (7-snapshot) verification requires 0 extra VRAM.
 pub(crate) fn fits_snapshots(m: usize, chunks: usize) -> bool {
-    chunks.min(RESIDENT_CHUNKS).saturating_sub(1) * m * 3 * DIM * 4 >= crate::state::snapshot_bytes()
+    let lb = crate::state::snapshot_layer_bytes();
+    let g = if chunks > 1 { chunks.min(RESIDENT_CHUNKS) } else { 0 };
+    let group_tokens = g * m;
+    let s0_bytes = group_tokens.max(m) * 3 * DIM * 4;
+    let s0_used = (crate::state::MAX_VERIFY * 3 * DIM * 4 + 255) & !255;
+    let n0 = s0_bytes.saturating_sub(s0_used) / lb;
+    let n1 = (group_tokens * (LATENT * 16 + DIM * 2)) / lb;
+    let s2_used = (crate::state::MAX_VERIFY * TOPK * LATENT * 4 + 255) & !255;
+    let n2 = (m * TOPK * LATENT * 4).saturating_sub(s2_used) / lb;
+    n0 + n1 + n2 >= crate::state::GDP_LAYERS
 }
 
 pub struct Scratch {
@@ -431,11 +442,32 @@ impl Scratch {
     pub fn raw(&self) -> &cuda::DeviceBuf {
         &self.buf
     }
-    pub(crate) fn snapshot_storage(&self) -> Option<(Arc<cuda::DeviceBuf>, u64)> {
-        fits_snapshots(self.m_cap, self.group_cap_chunks).then(|| {
-            let base = self.p(self.layout.group_streams) + (self.m_cap * 3 * DIM * 4) as u64;
-            (Arc::clone(&self.buf), base)
-        })
+    pub(crate) fn snapshot_regions(&self) -> Option<(Arc<cuda::DeviceBuf>, [u64; 3], usize, usize)> {
+        let lay = self.layout;
+        let lb = crate::state::snapshot_layer_bytes();
+        let s0_off = (lay.group_streams as usize + crate::state::MAX_VERIFY * 3 * DIM * 4 + 255) & !255;
+        let s0_end = lay.embed as usize;
+        let n0 = s0_end.saturating_sub(s0_off) / lb;
+        if n0 >= crate::state::GDP_LAYERS {
+            let b0 = self.base() + s0_off as u64;
+            return Some((Arc::clone(&self.buf), [b0, b0, b0], crate::state::GDP_LAYERS, crate::state::GDP_LAYERS));
+        }
+        let s1_off = lay.group_moe_x_rot as usize;
+        let s1_end = lay.moe_cpu_out as usize;
+        let n1 = s1_end.saturating_sub(s1_off) / lb;
+        let s2_off =
+            (lay.moe_z_slots as usize + crate::state::MAX_VERIFY * TOPK * LATENT * 4 + 255) & !255;
+        let s2_end = lay.moe_shared_h as usize;
+        let n2 = s2_end.saturating_sub(s2_off) / lb;
+        if n0 + n1 + n2 >= crate::state::GDP_LAYERS {
+            let split1 = n0.min(crate::state::GDP_LAYERS);
+            let split2 = (n0 + n1).min(crate::state::GDP_LAYERS);
+            let b0 = self.base() + s0_off as u64;
+            let b1 = self.base() + s1_off as u64;
+            let b2 = self.base() + s2_off as u64;
+            return Some((Arc::clone(&self.buf), [b0, b1, b2], split1, split2));
+        }
+        None
     }
     pub fn counters(&self) -> u64 {
         self.p(self.layout.moe_counters)

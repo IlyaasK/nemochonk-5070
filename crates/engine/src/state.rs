@@ -10,7 +10,10 @@ mod active_tests;
 pub const DSA_MAIN_LAYERS: usize = 8;
 pub const DSA_MTP_LAYER: usize = 8;
 pub const GDP_LAYERS: usize = 32;
-pub const MAX_VERIFY: usize = 4;
+pub const MAX_VERIFY: usize = 8;
+/// Number of saved rollback snapshots per GDP layer (`MAX_VERIFY - 1`):
+/// row `M - 1` (last node) already resides in live GDP state when accepted!
+pub const MAX_SNAPS: usize = MAX_VERIFY - 1;
 pub const MAX_CONTEXT: usize = 1 << 20;
 pub(crate) const STAGE_ROWS: usize = 48;
 pub(crate) const STAGE_HALF_ROWS: usize = STAGE_ROWS / 2;
@@ -177,9 +180,13 @@ pub struct StateManager {
     cache_offs: Vec<CacheOffsets>,
     state_buf: DeviceBuf,
     gdp_offs: Vec<GdpPtrs>,
-    // Retain the owning allocation even when snapshots occupy a scratch tail.
+    // Retain the owning allocation even when snapshots occupy scratch regions.
     snap_buf: Option<Arc<DeviceBuf>>,
     snap_offs: Vec<GdpSnapPtrs>,
+    snap_bases: [u64; 3],
+    snap_split1: usize,
+    snap_split2: usize,
+    snap_shared: bool,
 }
 
 fn align256(x: usize) -> usize {
@@ -202,10 +209,14 @@ impl GdpPtrs {
     }
 }
 
+pub fn snapshot_layer_bytes() -> usize {
+    let s_snap = MAX_SNAPS * S_BYTES;
+    let conv_snap = MAX_SNAPS * CONV_ELEMS * 4;
+    align256(s_snap + conv_snap)
+}
+
 pub fn snapshot_bytes() -> usize {
-    let s_snap = MAX_VERIFY * S_BYTES;
-    let conv_snap = MAX_VERIFY * CONV_ELEMS * 4;
-    align256(GDP_LAYERS * align256(s_snap + conv_snap))
+    align256(GDP_LAYERS * snapshot_layer_bytes())
 }
 
 pub fn kv_bytes(ctx: usize, with_mtp: bool) -> usize {
@@ -269,25 +280,30 @@ impl StateManager {
         gpu.h2d(st_base, &zeros, &gpu.compute)?;
         gpu.compute.synchronize()?;
 
-        let (snap_buf, snap_offs) = if with_mtp {
-            let (sb, base) = match scratch.and_then(|s| s.snapshot_storage()) {
-                Some(shared) => shared,
+        let (snap_buf, snap_offs, snap_bases, snap_split1, snap_split2, snap_shared) = if with_mtp {
+            let (sb, bases, split1, split2, shared) = match scratch.and_then(|s| s.snapshot_regions()) {
+                Some((buf, bases, s1, s2)) => (buf, bases, s1, s2, true),
                 None => {
                     let buf = Arc::new(DeviceBuf::alloc(snapshot_bytes())?);
-                    let base = buf.ptr();
-                    (buf, base)
+                    let b0 = buf.ptr();
+                    (buf, [b0, b0, b0], GDP_LAYERS, GDP_LAYERS, false)
                 }
             };
-            let s_snap = MAX_VERIFY * S_BYTES;
-            let conv_snap = MAX_VERIFY * CONV_ELEMS * 4;
-            let layer_bytes = align256(s_snap + conv_snap);
+            let s_snap = MAX_SNAPS * S_BYTES;
+            let layer_bytes = snapshot_layer_bytes();
             let mut offs = Vec::with_capacity(GDP_LAYERS);
             for l in 0..GDP_LAYERS {
-                let b = base + (l * layer_bytes) as u64;
+                let b = if l < split1 {
+                    bases[0] + (l * layer_bytes) as u64
+                } else if l < split2 {
+                    bases[1] + ((l - split1) * layer_bytes) as u64
+                } else {
+                    bases[2] + ((l - split2) * layer_bytes) as u64
+                };
                 let s = b;
                 let q_conv = s + s_snap as u64;
-                let k_conv = q_conv + (MAX_VERIFY * CONV_Q_ELEMS * 4) as u64;
-                let v_conv = k_conv + (MAX_VERIFY * CONV_K_ELEMS * 4) as u64;
+                let k_conv = q_conv + (MAX_SNAPS * CONV_Q_ELEMS * 4) as u64;
+                let v_conv = k_conv + (MAX_SNAPS * CONV_K_ELEMS * 4) as u64;
                 offs.push(GdpSnapPtrs {
                     s,
                     q_conv,
@@ -295,9 +311,9 @@ impl StateManager {
                     v_conv,
                 });
             }
-            (Some(sb), offs)
+            (Some(sb), offs, bases, split1, split2, shared)
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), [0; 3], 0, 0, false)
         };
 
         Ok(StateManager {
@@ -311,6 +327,10 @@ impl StateManager {
             gdp_offs,
             snap_buf,
             snap_offs,
+            snap_bases,
+            snap_split1,
+            snap_split2,
+            snap_shared,
         })
     }
 
@@ -343,13 +363,21 @@ impl StateManager {
         self.snap_offs.get(gdp_idx).copied()
     }
 
-    /// Restore all GDP states (S + conv q/k/v) from snapshot row `row` (0..MAX_VERIFY).
+    /// Restore all GDP states (S + conv q/k/v) from snapshot row `row` (0..MAX_SNAPS).
     pub fn restore_gdp_snapshot(&self, gpu: &Gpu, row: usize) -> EResult<()> {
-        if row >= MAX_VERIFY {
+        if row >= MAX_SNAPS {
             return Err("snapshot row out of range".into());
         }
-        let base = self.snap_offs.first().ok_or("GDP snapshots disabled")?.s;
-        gpu.gdp_snapshot_restore(base, self.state_buf.ptr(), row)
+        if self.snap_offs.is_empty() {
+            return Err("GDP snapshots disabled".into());
+        }
+        gpu.gdp_snapshot_restore(
+            self.snap_bases,
+            self.snap_split1,
+            self.snap_split2,
+            self.state_buf.ptr(),
+            row,
+        )
     }
 
     pub fn kv_len_bytes(&self) -> usize {
@@ -358,11 +386,13 @@ impl StateManager {
     pub fn state_len_bytes(&self) -> usize {
         self.state_buf.len()
     }
-    /// Additional VRAM; a shared tail is already charged to scratch.
+    /// Additional VRAM; scratch-shared regions are already charged to scratch.
     pub fn snap_len_bytes(&self) -> usize {
-        self.snap_buf.as_ref()
-            .filter(|b| b.ptr() == self.snap_offs[0].s)
-            .map_or(0, |b| b.len())
+        if self.snap_shared {
+            0
+        } else {
+            self.snap_buf.as_ref().map_or(0, |b| b.len())
+        }
     }
     pub fn raw_kv(&self) -> &DeviceBuf {
         &self.kv_buf
@@ -381,22 +411,24 @@ fn gdp_restore_all_regions_byte_exact() -> EResult<()> {
     let shared = StateManager::allocate(&gpu, 16, true, false, Some(&scratch))?;
     assert_eq!(shared.snap_len_bytes(), 0);
     let base = shared.snap_ptr(0).unwrap().s;
-    assert!(base >= scratch.p(scratch.layout.streams) + (512 * 3 * 3072 * 4));
-    assert!(base + snapshot_bytes() as u64 <= scratch.p(scratch.layout.embed));
+    assert!(base >= scratch.p(scratch.layout.streams) + (MAX_VERIFY * 3 * 3072 * 4) as u64);
     drop(scratch);
     check_restore(&gpu, shared)
 }
 
 #[cfg(test)]
 fn check_restore(gpu: &Gpu, state: StateManager) -> EResult<()> {
-    let snap = state.snap_ptr(0).unwrap().s;
+    let lb = snapshot_layer_bytes();
     let mut input = vec![0u8; snapshot_bytes()];
     for (i, word) in input.chunks_exact_mut(4).enumerate() {
         word.copy_from_slice(&(i as u32).wrapping_mul(0x9e3779b9).to_ne_bytes());
     }
-    gpu.h2d(snap, &input, &gpu.compute)?;
+    for layer in 0..GDP_LAYERS {
+        let dst = state.snap_ptr(layer).unwrap().s;
+        gpu.h2d(dst, &input[layer * lb..(layer + 1) * lb], &gpu.compute)?;
+    }
     let mut actual = vec![0; state_bytes()];
-    for row in 0..MAX_VERIFY {
+    for row in 0..MAX_SNAPS {
         state.restore_gdp_snapshot(gpu, row)?;
         gpu.compute.synchronize()?;
         state.state_buf.copy_to_host(&mut actual)?;
@@ -405,12 +437,12 @@ fn check_restore(gpu: &Gpu, state: StateManager) -> EResult<()> {
             let b = state.gdp_ptr(layer);
             for (src, dst, n) in [(a.s, b.s, S_ELEMS), (a.q_conv, b.q_conv, CONV_Q_ELEMS),
                     (a.k_conv, b.k_conv, CONV_K_ELEMS), (a.v_conv, b.v_conv, CONV_V_ELEMS)] {
-                let i = (src - snap) as usize + row * n * 4;
+                let i = layer * lb + (src - a.s) as usize + row * n * 4;
                 let j = (dst - state.state_buf.ptr()) as usize;
                 assert!(input[i..i+n*4] == actual[j..j+n*4], "layer {layer}, row {row}, offset {j}");
             }
         }
     }
-    assert!(state.restore_gdp_snapshot(gpu, MAX_VERIFY).is_err());
+    assert!(state.restore_gdp_snapshot(gpu, MAX_SNAPS).is_err());
     Ok(())
 }

@@ -26,22 +26,28 @@ __device__ __forceinline__ ArgMax warp_best(ArgMax a) {
 
 struct TopTwo {
     ArgMax first;
-    float second;
+    ArgMax second;
 };
 
 template<bool Margin>
 __device__ __forceinline__ void consider(TopTwo& a, float v, int i) {
-    if constexpr (Margin)
-        a.second = fmaxf(a.second, fminf(a.first.val, v));
-    a.first = better(a.first, {v, i});
+    if constexpr (Margin) {
+        ArgMax cand = {v, i};
+        ArgMax best = better(a.first, cand);
+        ArgMax loser = (best.idx == a.first.idx) ? cand : a.first;
+        a.second = better(a.second, loser);
+        a.first = best;
+    } else {
+        a.first = better(a.first, {v, i});
+    }
 }
 
 template<bool Margin>
 __device__ __forceinline__ TopTwo reduce_warp(TopTwo a) {
     ArgMax best = warp_best(a.first);
     if constexpr (Margin) {
-        float other = a.first.idx == best.idx ? a.second : a.first.val;
-        a.second = warp_best({other, int(threadIdx.x & 31)}).val;
+        ArgMax other = a.first.idx == best.idx ? a.second : a.first;
+        a.second = warp_best(other);
     }
     return {best, a.second};
 }
@@ -50,7 +56,7 @@ template<bool Margin>
 __device__ __forceinline__ TopTwo scan(const float* logits, int n) {
     __shared__ TopTwo warps[8];
     int tid = threadIdx.x, start = blockIdx.x * 256 + tid, step = gridDim.x * 256;
-    TopTwo a = {{-INFINITY, INT_MAX}, -INFINITY};
+    TopTwo a = {{-INFINITY, INT_MAX}, {-INFINITY, INT_MAX}};
     // Odd row strides can leave subsequent rows unaligned.
     int vectors = (uintptr_t(logits) & 15) ? 0 : n / 4;
     for (int j = start; j < vectors; j += step) {
@@ -89,17 +95,29 @@ extern "C" __global__ void gpu_argmax_margin_f32_kernel(
 }
 
 struct Draft { unsigned id; float margin; };
+struct DraftTop2 { unsigned id; float margin; unsigned second_id; };
 
-extern "C" __global__ void gpu_argmax_margin_merge_kernel(
-    const TopTwo* partials, Draft* out) {
-    TopTwo a = {{-INFINITY, INT_MAX}, -INFINITY};
+__device__ __forceinline__ TopTwo merge_toptwo(const TopTwo* partials) {
+    TopTwo a = {{-INFINITY, INT_MAX}, {-INFINITY, INT_MAX}};
     for (int i = threadIdx.x; i < Blocks; i += 32) {
         TopTwo b = partials[i];
         consider<true>(a, b.first.val, b.first.idx);
-        a.second = fmaxf(a.second, b.second);
+        consider<true>(a, b.second.val, b.second.idx);
     }
-    a = reduce_warp<true>(a);
-    if (!threadIdx.x) *out = {unsigned(a.first.idx), a.first.val - a.second};
+    return reduce_warp<true>(a);
+}
+
+extern "C" __global__ void gpu_argmax_margin_merge_kernel(
+    const TopTwo* partials, Draft* out) {
+    TopTwo a = merge_toptwo(partials);
+    if (!threadIdx.x) *out = {unsigned(a.first.idx), a.first.val - a.second.val};
+}
+
+extern "C" __global__ void gpu_argmax_top2_merge_kernel(
+    const TopTwo* partials, DraftTop2* out) {
+    TopTwo a = merge_toptwo(partials);
+    if (!threadIdx.x)
+        *out = {unsigned(a.first.idx), a.first.val - a.second.val, unsigned(a.second.idx)};
 }
 
 // Prefix estimates are used solely to predict the exponent of a chunk's
@@ -115,12 +133,12 @@ struct Row {
     Chunk chunks[MaxChunks];
 };
 struct Scratch {
-    unsigned ids[4][Blocks];
-    float maxima[4][Blocks];
-    Row rows[4];
+    unsigned ids[8][Blocks];
+    float maxima[8][Blocks];
+    Row rows[8];
     float residual[256];
 };
-static_assert(sizeof(Scratch) <= 160 * 1024);
+static_assert(sizeof(Scratch) <= 320 * 1024);
 
 __device__ __forceinline__ ArgMax row_best(const Scratch* s, int row) {
     int lane = threadIdx.x & 31;
@@ -154,6 +172,15 @@ extern "C" __global__ void gpu_greedy_verify_kernel(
             return;
         }
     }
+}
+
+// One warp per row (grid.x = rows <= 8): exact argmax IDs for tree/depth-7 greedy verify.
+extern "C" __global__ void gpu_argmax_rows_merge_kernel(
+    const Scratch* s, int rows, uint32_t* out_ids) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    uint32_t id = row_best(s, row).idx;
+    if (!threadIdx.x) out_ids[row] = id;
 }
 
 // Random123 Philox4x32-10. Counter = (lo, hi, 0, 0); key = (lo, hi).
@@ -416,6 +443,40 @@ extern "C" __global__ void gpu_spec_verify_kernel(
         for (int base = 0; base < n; base += 8 * 256) {
             int j = base + (lane / 4) * 256 + first;
             int i = accepted * n + j;
+            float v = j < n ? fmaxf(0.0f, probs[i] -
+                proposal(draft_probs, accepted, j, draft_vocab, reverse)) : 0;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t)
+                residual += __shfl_sync(Full, v, t * 4 + (lane & 3));
+        }
+    }
+    if (lane < 4) s->residual[blockIdx.x * 4 + lane] = residual;
+}
+
+// Multi-draft exact rejection sampler supporting k = 1..=7 (M <= 8).
+extern "C" __global__ void gpu_spec_verify_multi_kernel(
+    const float* probs, const float* draft_probs,
+    int d0, int d1, int d2, int d3, int d4, int d5, int d6,
+    int k, int n, int draft_vocab, const int* reverse, uint64_t seed, uint64_t round,
+    Scratch* s, SpecResult* out) {
+    int lane = threadIdx.x;
+    bool reject = false;
+    if (lane < k) {
+        int d = lane == 0 ? d0 : lane == 1 ? d1 : lane == 2 ? d2
+              : lane == 3 ? d3 : lane == 4 ? d4 : lane == 5 ? d5 : d6;
+        float pd = probs[(size_t)lane * n + d];
+        float qd = proposal(draft_probs, lane, d, draft_vocab, reverse);
+        float u = uniform(seed ^ 0x4143434550543031ULL, round * 8 + lane);
+        reject = pd <= 0.0f || (qd > 0.0f && u >= fminf(1.0f, pd / qd));
+    }
+    int accepted = __ffs(__ballot_sync(Full, reject) | (1u << k)) - 1;
+    if (!blockIdx.x && !lane) out->accepted = accepted;
+    float residual = 0;
+    if (accepted < k) {
+        int first = blockIdx.x * 4 + (lane & 3);
+        for (int base = 0; base < n; base += 8 * 256) {
+            int j = base + (lane / 4) * 256 + first;
+            size_t i = (size_t)accepted * n + j;
             float v = j < n ? fmaxf(0.0f, probs[i] -
                 proposal(draft_probs, accepted, j, draft_vocab, reverse)) : 0;
             #pragma unroll

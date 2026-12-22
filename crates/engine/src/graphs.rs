@@ -13,13 +13,15 @@
 //! operation separates the draft front from the full/shortlisted tails.
 
 use crate::ops::{EResult, Gpu};
-use crate::scratch::{Scratch, LOGIT_ROWS};
+use crate::scratch::Scratch;
 use crate::state::{GdpSnapPtrs, StateManager};
 use crate::weights::{
     BlockWeights, FfnWeights, GdpWeights, Int8Linear, MixerWeights, ModelWeights,
 };
 use nemochonk_cuda::{CaptureMode, GraphExec};
 use nemochonk_model::config::ExpertFormat;
+
+const GRAPH_ROWS: usize = 4;
 
 pub const DIM: usize = 3072;
 pub const HIDDEN: usize = 4096;
@@ -65,7 +67,7 @@ pub struct EngineGraphs {
     pub enabled: bool,
     // Only one reduction mode per row count is live at a time. Replacing
     // that mode on a later turn keeps the cache inside the graph budget.
-    blocks: [Option<(Shape, Vec<BlockGraph>)>; LOGIT_ROWS],
+    blocks: [Option<(Shape, Vec<BlockGraph>)>; GRAPH_ROWS],
     pub mtp: Option<MtpGraphs>,
 }
 
@@ -75,7 +77,7 @@ impl EngineGraphs {
             return None;
         }
         let (shape, blocks) = self.blocks.get(rows.checked_sub(1)?)?.as_ref()?;
-        (shape.split_k == (short_verify || rows == LOGIT_ROWS)).then_some(blocks)
+        (shape.split_k == (short_verify || rows == GRAPH_ROWS)).then_some(blocks)
     }
 
     pub fn count(&self) -> usize {
@@ -291,7 +293,7 @@ fn capture_mtp(
             }
             if argmax {
                 let vocab = short.map_or(VOCAB, |s| s.ids.len());
-                gpu.argmax_margin(p(lay.logits), vocab, p(lay.sample_id))?;
+                gpu.argmax_top2(p(lay.logits), vocab, p(lay.sample_id))?;
             }
             Ok(())
         })
@@ -346,12 +348,12 @@ impl crate::Engine {
     pub(super) fn ensure_block_graphs(
         &mut self, rows: usize, snapshots: bool, short_verify: bool,
     ) -> EResult<()> {
-        if !self.graphs.enabled || !(1..=LOGIT_ROWS).contains(&rows) || snapshots != (rows > 1)
+        if !self.graphs.enabled || !(1..=GRAPH_ROWS).contains(&rows) || snapshots != (rows > 1)
             || self.graphs.blocks(rows, snapshots, short_verify).is_some()
         {
             return Ok(());
         }
-        let shape = Shape { rows, split_k: short_verify || rows == LOGIT_ROWS };
+        let shape = Shape { rows, split_k: short_verify || rows == GRAPH_ROWS };
         self.capture_batch(|engine| {
             engine.graphs.blocks[rows - 1] = None;
             let r_ids = mapped_dev(&engine.router_host_ids)?;

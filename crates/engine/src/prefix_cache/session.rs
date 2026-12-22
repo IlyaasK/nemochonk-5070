@@ -122,7 +122,7 @@ impl Engine {
                     } else {
                         LogitsMode::None
                     };
-                    self.run_main_forward(rows, start, false, mode, n > chunk)?;
+                    self.run_main_forward(rows, start, false, mode, n > chunk, None)?;
                     if mtp && !is_last_prompt {
                         self.run_mtp_forward(
                             rows,
@@ -175,11 +175,13 @@ impl Engine {
         base: usize,
         committed: usize,
         drafts: &[u32],
+        snap_row: usize,
+        mv: usize,
         greedy: bool,
     ) -> EResult<usize> {
         let row = committed - base - 1;
-        if !drafts.is_empty() {
-            self.states.restore_gdp_snapshot(&self.gpu, row)?;
+        if mv > 1 && snap_row < mv - 1 {
+            self.states.restore_gdp_snapshot(&self.gpu, snap_row)?;
         }
         self.main_pos = committed;
         if row > 0 {
