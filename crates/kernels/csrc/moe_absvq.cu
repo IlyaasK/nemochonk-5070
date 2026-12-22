@@ -1697,29 +1697,35 @@ __device__ __forceinline__ void down_chunk_8d256(
     int row, int c, const uint4 (*stage)[32], float (&acc)[Tiles][4]) {
     constexpr int Stride = 64, Chunks = 16;
     int q = threadIdx.x % 32 / 4, pair = threadIdx.x % 4;
-    uint4 raw[2];
-    #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        int index = (row + r * 8) * Chunks + c;
-        raw[r] = reinterpret_cast<const uint4*>(bytes + index * Stride)[pair];
-    }
+    const uint8_t* w0_base = bytes + (row * Chunks + c) * Stride + pair * 16;
+    const uint8_t* w1_base = bytes + ((row + 8) * Chunks + c) * Stride + pair * 16;
     float partial[Tiles][4] = {};
     #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        uint4 a[2];
+    for (int half = 0; half < 2; ++half) {
+        uint2 r0, r1;
+        asm("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+            : "=r"(r0.x), "=r"(r0.y) : "l"(w0_base + half * 8));
+        asm("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+            : "=r"(r1.x), "=r"(r1.y) : "l"(w1_base + half * 8));
         #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            unsigned word = (reinterpret_cast<const uint32_t*>(&raw[r])[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
-            unsigned idx = word & 255u, s = word >> 8;
-            uint2 lo = table[0][idx], hi = table[1][idx];
-            a[r] = make_uint4(apply_pair_signs<0>(lo.x, s), apply_pair_signs<1>(lo.y, s),
-                              apply_pair_signs<2>(hi.x, s), apply_pair_signs<3>(hi.y, s));
-        }
-        #pragma unroll
-        for (int i = 0; i < Tiles; ++i) {
-            uint4 b = stage[i * 8 + q][stage_col(q, pair * 8 + k)];
-            grouped_mma(partial[i], a[0].x, a[1].x, a[0].y, a[1].y, b.x, b.y);
-            grouped_mma(partial[i], a[0].z, a[1].z, a[0].w, a[1].w, b.z, b.w);
+        for (int s = 0; s < 4; ++s) {
+            int k = half * 4 + s;
+            unsigned w0 = ((s < 2 ? r0.x : r0.y) >> (16 * (s & 1))) & 0xFFFFu;
+            unsigned w1 = ((s < 2 ? r1.x : r1.y) >> (16 * (s & 1))) & 0xFFFFu;
+            unsigned i0 = w0 & 255u, s0 = w0 >> 8;
+            unsigned i1 = w1 & 255u, s1 = w1 >> 8;
+            uint2 lo0 = table[0][i0], lo1 = table[0][i1];
+            uint2 hi0 = table[1][i0], hi1 = table[1][i1];
+            unsigned a0x = apply_pair_signs<0>(lo0.x, s0), a0y = apply_pair_signs<1>(lo0.y, s0);
+            unsigned a1x = apply_pair_signs<0>(lo1.x, s1), a1y = apply_pair_signs<1>(lo1.y, s1);
+            unsigned a0z = apply_pair_signs<2>(hi0.x, s0), a0w = apply_pair_signs<3>(hi0.y, s0);
+            unsigned a1z = apply_pair_signs<2>(hi1.x, s1), a1w = apply_pair_signs<3>(hi1.y, s1);
+            #pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                uint4 b = stage[i * 8 + q][stage_col(q, pair * 8 + k)];
+                grouped_mma(partial[i], a0x, a1x, a0y, a1y, b.x, b.y);
+                grouped_mma(partial[i], a0z, a1z, a0w, a1w, b.z, b.w);
+            }
         }
     }
     float sc[2];
