@@ -4,6 +4,7 @@ pub mod cache;
 pub mod forward;
 mod generate;
 pub mod hot_profile;
+pub mod lamq_nano;
 pub mod ops;
 mod prefix_cache;
 pub use nemochonk_runtime::{

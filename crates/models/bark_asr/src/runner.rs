@@ -1,0 +1,1326 @@
+//! End-to-end bare-metal `sm_120a` inference runner for `Underdog-Bark-3.0-Pro` and `Plus`.
+
+use crate::audio::{
+    load_wav, resample_linear, split_at_pauses, MelFrontend, DEFAULT_LEADING_PAD_SAMPLES,
+    HOP_LENGTH, SAMPLE_RATE,
+};
+use crate::config::{BarkAsrConfig, BarkFormat, BarkPrecision, BarkVocab};
+use crate::kernels::{BarkSm120Kernels, ACT_BIAS, ACT_NONE, ACT_SILU};
+use crate::weights::{BarkLinear, BarkWeights};
+use nemochonk_cuda::{CaptureMode, Context, Device, DeviceBuf, Event, GraphExec, PinnedBuf, Stream};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct TranscriptToken {
+    pub id: u32,
+    pub text: String,
+    pub frame: u32,
+    pub duration_frames: u32,
+    pub timestamp_s: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptResult {
+    pub text: String,
+    pub tokens: Vec<TranscriptToken>,
+    pub audio_duration_s: f32,
+    pub frontend_ms: f64,
+    pub encoder_ms: f64,
+    pub decode_ms: f64,
+    pub total_ms: f64,
+    pub realtime_factor: f64,
+}
+
+struct ScratchBufs {
+    max_t_mel: usize,
+    max_t_enc: usize,
+    max_pcm: usize,
+    pcm_f32: DeviceBuf,
+    fe_window: DeviceBuf,
+    fe_tw_re: DeviceBuf,
+    fe_tw_im: DeviceBuf,
+    fe_mel: DeviceBuf,
+    mel_f32: DeviceBuf,
+    sub_b0: DeviceBuf, // [T1, 256, 64] bf16
+    sub_b1: DeviceBuf, // [T2, 256, 32] bf16
+    sub_b2: DeviceBuf, // [T3, 256, 16] bf16
+    x: DeviceBuf,      // [T, 1024] bf16
+    norm: DeviceBuf,   // [T, 1024] bf16
+    ff_h: DeviceBuf,   // [T, 4096] bf16
+    tmp_d: DeviceBuf,  // [T, 1024] bf16
+    q: DeviceBuf,      // [T, 1024] bf16
+    k: DeviceBuf,      // [T, 1024] bf16
+    v: DeviceBuf,      // [T, 1024] bf16
+    pos_emb: DeviceBuf, // [2T-1, 1024] bf16
+    rel_k: DeviceBuf,   // [2T-1, 1024] bf16
+    bd_raw: DeviceBuf,  // [H, T, 2T-1] bf16
+    conv_u: DeviceBuf,  // [T, 2048] bf16
+    conv_g: DeviceBuf,  // [T, 1024] bf16
+    enc_proj: DeviceBuf, // [T, 640] bf16
+    // Optional MXFP8 dynamic activation scratch.
+    act_q: DeviceBuf, // [2T-1, 4096] u8
+    act_s: DeviceBuf, // [2T-1, 128] u8
+    // TDT decoder scratch + outputs.
+    tdt_ws: DeviceBuf,
+    tdt_tokens: DeviceBuf,
+    tdt_frames: DeviceBuf,
+    tdt_durs: DeviceBuf,
+    tdt_count: DeviceBuf,
+    zero_hdr: PinnedBuf, // 64 zero bytes for async reset
+}
+
+impl ScratchBufs {
+    fn alloc(cfg: &BarkAsrConfig, max_t_mel: usize, fe: &MelFrontend) -> Result<Self, String> {
+        let e = &cfg.encoder_config;
+        let h = e.hidden_size;
+        let inter = e.intermediate_size;
+        let nh = e.num_attention_heads;
+        let hd = cfg.decoder_hidden_size;
+        let t1 = (max_t_mel - 1) / 2 + 1;
+        let t2 = (t1 - 1) / 2 + 1;
+        let t3 = (t2 - 1) / 2 + 1;
+        let max_t_enc = t3.max(16);
+        let n_pos = 2 * max_t_enc - 1;
+        let bd_stride = (n_pos + 7) & !7;
+        let max_out_tokens = max_t_enc * cfg.max_symbols_per_step;
+        let max_pcm = (max_t_mel * HOP_LENGTH).max(SAMPLE_RATE);
+
+        let a = |bytes: usize| DeviceBuf::alloc(bytes.max(16)).map_err(|err| err.to_string());
+        let upload_f32 = |v: &[f32]| -> Result<DeviceBuf, String> {
+            let b = a(v.len() * 4)?;
+            let raw = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            b.copy_from_host(raw).map_err(|err| err.to_string())?;
+            Ok(b)
+        };
+        let zero_hdr = PinnedBuf::alloc(64).map_err(|err| err.to_string())?;
+        zero_hdr.write_bytes(0, &[0u8; 64]).map_err(|err| err.to_string())?;
+
+        Ok(Self {
+            max_t_mel,
+            max_t_enc,
+            max_pcm,
+            pcm_f32: a(max_pcm * 4)?,
+            fe_window: upload_f32(&fe.window_f32())?,
+            fe_tw_re: upload_f32(&fe.tw_re_f32())?,
+            fe_tw_im: upload_f32(&fe.tw_im_f32())?,
+            fe_mel: upload_f32(&fe.mel_filters)?,
+            mel_f32: a(max_t_mel * e.num_mel_bins * 4)?,
+            sub_b0: a(t1 * 256 * 64 * 2)?,
+            sub_b1: a(t2 * 256 * 32 * 2)?,
+            sub_b2: a(t3 * 256 * 16 * 2)?,
+            x: a(max_t_enc * h * 2)?,
+            norm: a(max_t_enc * h * 2)?,
+            ff_h: a(max_t_enc * inter * 2)?,
+            tmp_d: a(max_t_enc * h * 2)?,
+            q: a(max_t_enc * h * 2)?,
+            k: a(max_t_enc * h * 2)?,
+            v: a(max_t_enc * h * 2)?,
+            pos_emb: a(n_pos * h * 2)?,
+            rel_k: a(n_pos * h * 2)?,
+            bd_raw: a(nh * max_t_enc * bd_stride * 2)?,
+            conv_u: a(max_t_enc * 2 * h * 2)?,
+            conv_g: a(max_t_enc * h * 2)?,
+            enc_proj: a(max_t_enc * hd * 2)?,
+            act_q: a(n_pos * inter)?,
+            act_s: a(n_pos * (inter / 32))?,
+            tdt_ws: a(64 + 7 * hd * 4 + 512 * 4 + 8 * hd * 4)?,
+            tdt_tokens: a(max_out_tokens * 4)?,
+            tdt_frames: a(max_out_tokens * 4)?,
+            tdt_durs: a(max_out_tokens * 4)?,
+            tdt_count: a(16)?,
+            zero_hdr,
+        })
+    }
+}
+
+pub struct BarkAsrEngine {
+    pub config: BarkAsrConfig,
+    pub format: BarkFormat,
+    pub precision: BarkPrecision,
+    pub vocab: BarkVocab,
+    frontend: MelFrontend,
+    kernels: BarkSm120Kernels,
+    weights: BarkWeights,
+    scratch: ScratchBufs,
+    ev_start: Event,
+    ev_enc_end: Event,
+    ev_dec_end: Event,
+    graphs: HashMap<(usize, usize), GraphExec>,
+    pub use_cuda_graph: bool,
+    stream: Stream,
+    pub leading_pad_samples: usize,
+    pub max_chunk_s: f64,
+    pub min_chunk_s: f64,
+    // Dropped LAST so all CUDA DeviceBuf/Event/Stream/Module/GraphExec handles release while context is alive!
+    _ctx: Context,
+}
+
+// Safety: all GPU state belongs to the primary CUDA context; callers serialize access
+// with `&mut self` (or `Mutex<BarkAsrEngine>` in `serve_audio`), and `transcribe_pcm_single_pass`
+// calls `self._ctx.set_current()` so worker threads always bind the primary context.
+unsafe impl Send for BarkAsrEngine {}
+
+impl BarkAsrEngine {
+    pub fn load(model_dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load_with_precision(model_dir, BarkPrecision::Native)
+    }
+
+    pub fn load_with_precision(
+        model_dir: impl AsRef<Path>,
+        precision: BarkPrecision,
+    ) -> Result<Self, String> {
+        let model_dir = model_dir.as_ref();
+        let (format, config) = BarkAsrConfig::from_model_dir(model_dir)?;
+        let vocab = BarkVocab::from_model_dir(model_dir, &config)?;
+        let dev = Device::get(0).map_err(|e| e.to_string())?;
+        let ctx = Context::primary(&dev).map_err(|e| e.to_string())?;
+        // Pin up to 30 MiB (RTX 5070 HW max = 31,457,280 B) of the 48 MiB L2 cache so the 17.7 MB INT8 TDT decoder+joint stays 100% L2-resident!
+        let _ = nemochonk_cuda::set_persisting_l2_cache_size(30 << 20);
+        let stream = Stream::non_blocking().map_err(|e| e.to_string())?;
+        let kernels = BarkSm120Kernels::load(&dev).map_err(|e| e.to_string())?;
+        let weights = BarkWeights::load(model_dir, &config, format, precision, &kernels, &stream)?;
+        let frontend = MelFrontend::new();
+        // Default scratch supports single-pass clips up to ~65 s (6501 mel frames -> 813 enc frames).
+        let scratch = ScratchBufs::alloc(&config, 6505, &frontend)?;
+        let ev_start = Event::new().map_err(|e| e.to_string())?;
+        let ev_enc_end = Event::new().map_err(|e| e.to_string())?;
+        let ev_dec_end = Event::new().map_err(|e| e.to_string())?;
+        Ok(Self {
+            config,
+            format,
+            precision,
+            vocab,
+            frontend,
+            kernels,
+            weights,
+            scratch,
+            ev_start,
+            ev_enc_end,
+            ev_dec_end,
+            graphs: HashMap::new(),
+            use_cuda_graph: true,
+            stream,
+            leading_pad_samples: DEFAULT_LEADING_PAD_SAMPLES,
+            max_chunk_s: 30.0,
+            min_chunk_s: 5.0,
+            _ctx: ctx,
+        })
+    }
+
+    pub fn vram_weights_bytes(&self) -> usize {
+        self.weights.total_vram_bytes
+    }
+
+    pub fn bench_gemm_shapes(&mut self) -> Result<(), String> {
+        let ev0 = Event::new().map_err(|e| e.to_string())?;
+        let ev1 = Event::new().map_err(|e| e.to_string())?;
+        let max_m = 4128usize;
+        let a_bf = DeviceBuf::alloc(max_m * 4096 * 2).map_err(|e| e.to_string())?;
+        let a_q = DeviceBuf::alloc(max_m * 4096).map_err(|e| e.to_string())?;
+        let a_s = DeviceBuf::alloc(max_m * 128).map_err(|e| e.to_string())?;
+        let b_bf = DeviceBuf::alloc(4096 * 1024 * 2).map_err(|e| e.to_string())?;
+        let b_q = DeviceBuf::alloc(4096 * 1024).map_err(|e| e.to_string())?;
+        let b_s = DeviceBuf::alloc(4096 * 32).map_err(|e| e.to_string())?;
+        let c = DeviceBuf::alloc(max_m * 4096 * 2).map_err(|e| e.to_string())?;
+        let run_one = |label: &str, m: usize, n: usize, k: usize, use_fp8: bool, with_quant: bool| -> Result<(), String> {
+            let f = || -> Result<(), String> {
+                if use_fp8 {
+                    if with_quant {
+                        self.kernels.mxfp8_quant(&self.stream, a_bf.ptr(), a_q.ptr(), a_s.ptr(), m, k).map_err(|e| e.to_string())?;
+                    }
+                    self.kernels.mxfp8_gemm(&self.stream, a_q.ptr(), a_s.ptr(), b_q.ptr(), b_s.ptr(), c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
+                } else {
+                    self.kernels.bf16_gemm(&self.stream, a_bf.ptr(), b_bf.ptr(), 0, c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
+                }
+            };
+            f()?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            let iters = 10;
+            ev0.record(&self.stream).map_err(|e| e.to_string())?;
+            for _ in 0..iters { f()?; }
+            ev1.record(&self.stream).map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            let ms = Event::elapsed_ms(&ev0, &ev1).map_err(|e| e.to_string())? as f64 / iters as f64;
+            let tf = (2.0 * m as f64 * n as f64 * k as f64 / 1e12) / (ms / 1000.0);
+            let peak = if use_fp8 { 286.0 } else { 144.0 };
+            println!("  {label:28} M={m:4} N={n:4} K={k:4} => {ms:.4}ms | {tf:6.1} TF ({:5.1}% of {peak:.0} TF)", 100.0 * tf / peak);
+            Ok(())
+        };
+        for (m, n, k) in [(693, 4096, 1024), (693, 1024, 4096), (4128, 4096, 1024), (4128, 1024, 4096), (4128, 1024, 1024)] {
+            run_one("BF16 HMMA", m, n, k, false, false)?;
+            run_one("MXFP8 QMMA.SF (no quant)", m, n, k, true, false)?;
+            run_one("MXFP8 QMMA.SF (+quant)", m, n, k, true, true)?;
+        }
+        Ok(())
+    }
+
+    /// Profile per-stage GPU time across 1 single pass (100%-synced CUDA events).
+    pub fn profile_breakdown(&mut self, pcm_16k: &[f32]) -> Result<(), String> {
+        let feats = self.frontend.extract(pcm_16k, self.leading_pad_samples);
+        if feats.n_frames > self.scratch.max_t_mel {
+            self.scratch = ScratchBufs::alloc(&self.config, feats.n_frames, &self.frontend)?;
+        }
+        let mel_bytes = unsafe {
+            std::slice::from_raw_parts(feats.data.as_ptr() as *const u8, feats.data.len() * 4)
+        };
+        self.scratch.mel_f32.copy_from_host(mel_bytes).map_err(|e| e.to_string())?;
+        let e = &self.config.encoder_config;
+        let h = e.hidden_size;
+        let inter = e.intermediate_size;
+        let nh = e.num_attention_heads;
+        let conv_k = e.conv_kernel_size;
+        let eps = 1e-5f32;
+        let t1 = (feats.n_frames - 1) / 2 + 1;
+        let vt1 = (feats.valid_frames - 1) / 2 + 1;
+        let t2 = (t1 - 1) / 2 + 1;
+        let vt2 = (vt1 - 1) / 2 + 1;
+        let t3 = (t2 - 1) / 2 + 1;
+        let vt3 = (vt2 - 1) / 2 + 1;
+        let n_pos = 2 * t3 - 1;
+        let scale_log2e = (1.0f32 / (self.config.head_dim() as f32).sqrt()) * std::f32::consts::LOG2_E;
+        let sc = &self.scratch;
+        let s = &self.weights.subsampling;
+
+        let ev0 = Event::new().map_err(|er| er.to_string())?;
+        let ev1 = Event::new().map_err(|er| er.to_string())?;
+        let time_op = |f: &dyn Fn() -> Result<(), String>| -> Result<f64, String> {
+            ev0.record(&self.stream).map_err(|er| er.to_string())?;
+            f()?;
+            ev1.record(&self.stream).map_err(|er| er.to_string())?;
+            self.stream.synchronize().map_err(|er| er.to_string())?;
+            Ok(Event::elapsed_ms(&ev0, &ev1).map_err(|er| er.to_string())? as f64)
+        };
+
+        let sub_ms = time_op(&|| {
+            let pw3_elems = t2 * 256 * 32;
+            let pw3_tmp = sc.sub_b0.ptr() + (pw3_elems * 2) as u64;
+            self.kernels.subsampling_conv0_relu(&self.stream, sc.mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sc.sub_b0.ptr(), feats.n_frames, feats.valid_frames, t1, vt1).map_err(|er| er.to_string())?;
+            self.kernels.subsampling_dw_conv(&self.stream, sc.sub_b0.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sc.sub_b1.ptr(), 256, t1, vt1, 64, t2, vt2, 32).map_err(|er| er.to_string())?;
+            self.kernels.tcf_to_tfc(&self.stream, sc.sub_b1.ptr(), sc.sub_b0.ptr(), t2, 256, 32).map_err(|er| er.to_string())?;
+            self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.conv3_w.ptr(), 0, pw3_tmp, t2 * 32, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
+            self.kernels.tfc_to_tcf_bias_relu(&self.stream, pw3_tmp, s.conv3_b.ptr(), sc.sub_b0.ptr(), t2, vt2, 256, 32).map_err(|er| er.to_string())?;
+            self.kernels.subsampling_dw_conv(&self.stream, sc.sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sc.sub_b2.ptr(), 256, t2, vt2, 32, t3, vt3, 16).map_err(|er| er.to_string())?;
+            self.kernels.tcf_to_tfc(&self.stream, sc.sub_b2.ptr(), sc.sub_b1.ptr(), t3, 256, 16).map_err(|er| er.to_string())?;
+            self.kernels.bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.conv6_w.ptr(), 0, sc.sub_b2.ptr(), t3 * 16, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
+            self.kernels.tfc_to_tcf_bias_relu(&self.stream, sc.sub_b2.ptr(), s.conv6_b.ptr(), sc.sub_b0.ptr(), t3, vt3, 256, 16).map_err(|er| er.to_string())?;
+            self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), sc.x.ptr(), t3, h, 4096, ACT_BIAS).map_err(|er| er.to_string())?;
+            self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), sc.pos_emb.ptr(), t3, h).map_err(|er| er.to_string())
+        })?;
+
+        let (mut t_ln, mut t_ffn, mut t_qkv, mut t_bd, mut t_fa, mut t_o, mut t_conv_pw, mut t_conv_dw) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for layer in &self.weights.layers {
+            t_ln += time_op(&|| self.kernels.layernorm(&self.stream, sc.x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), sc.norm.ptr(), t3, h, eps).map_err(|er| er.to_string()))?;
+            t_ffn += time_op(&|| {
+                self.run_linear(&layer.ff1_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
+                self.run_linear(&layer.ff1_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)
+            })?;
+            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), sc.norm.ptr(), t3, h, 0.5, eps).map_err(|er| er.to_string()))?;
+            t_qkv += time_op(&|| {
+                self.run_linear(&layer.q_proj, sc.norm.ptr(), sc.q.ptr(), t3, h, h, ACT_NONE)?;
+                self.run_linear(&layer.k_proj, sc.norm.ptr(), sc.k.ptr(), t3, h, h, ACT_NONE)?;
+                self.run_linear(&layer.v_proj, sc.norm.ptr(), sc.v.ptr(), t3, h, h, ACT_NONE)?;
+                self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)
+            })?;
+            t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
+            t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
+            t_o += time_op(&|| self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
+            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
+            t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE))?;
+            t_conv_dw += time_op(&|| {
+                self.kernels.glu_mask(&self.stream, sc.conv_u.ptr(), sc.conv_g.ptr(), t3, vt3, h).map_err(|er| er.to_string())?;
+                self.kernels.conv_dw_bn_silu(&self.stream, sc.conv_g.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.norm.ptr(), t3, vt3, h, conv_k).map_err(|er| er.to_string())
+            })?;
+            t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
+            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
+            t_ffn += time_op(&|| {
+                self.run_linear(&layer.ff2_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
+                self.run_linear(&layer.ff2_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)
+            })?;
+            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), sc.x.ptr(), t3, h, 0.5, eps).map_err(|er| er.to_string()))?;
+        }
+        let sum = sub_ms + t_ln + t_ffn + t_qkv + t_bd + t_fa + t_o + t_conv_pw + t_conv_dw;
+        println!(
+            "PROFILE {:?}/{:?} T={vt3}: sum={sum:.3}ms | sub={sub_ms:.3} ln={t_ln:.3} ffn={t_ffn:.3} qkv+rel={t_qkv:.3} bd={t_bd:.3} fa={t_fa:.3} o={t_o:.3} cpw={t_conv_pw:.3} cdw+glu={t_conv_dw:.3}",
+            self.format, self.precision
+        );
+        Ok(())
+    }
+
+    fn run_linear(
+        &self,
+        lin: &BarkLinear,
+        a: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        act: i32,
+    ) -> Result<(), String> {
+        match lin {
+            BarkLinear::Bf16(w) => self
+                .kernels
+                .bf16_gemm(&self.stream, a, w.ptr(), 0, c, m, n, k, act)
+                .map_err(|e| e.to_string()),
+            BarkLinear::Levels2 { codes, lut8 } => self
+                .kernels
+                .levels2_gemm(&self.stream, a, codes.ptr(), lut8.ptr(), c, m, n, k, act)
+                .map_err(|e| e.to_string()),
+            BarkLinear::Mxfp8 { q, s } => {
+                self.kernels
+                    .mxfp8_quant(
+                        &self.stream,
+                        a,
+                        self.scratch.act_q.ptr(),
+                        self.scratch.act_s.ptr(),
+                        m,
+                        k,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .mxfp8_gemm(
+                        &self.stream,
+                        self.scratch.act_q.ptr(),
+                        self.scratch.act_s.ptr(),
+                        q.ptr(),
+                        s.ptr(),
+                        c,
+                        m,
+                        n,
+                        k,
+                        act,
+                    )
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn run_linear_prequant(
+        &self,
+        lin: &BarkLinear,
+        a_bf16: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        act: i32,
+    ) -> Result<(), String> {
+        match lin {
+            BarkLinear::Mxfp8 { q, s } => self
+                .kernels
+                .mxfp8_gemm(
+                    &self.stream,
+                    self.scratch.act_q.ptr(),
+                    self.scratch.act_s.ptr(),
+                    q.ptr(),
+                    s.ptr(),
+                    c,
+                    m,
+                    n,
+                    k,
+                    act,
+                )
+                .map_err(|e| e.to_string()),
+            other => self.run_linear(other, a_bf16, c, m, n, k, act),
+        }
+    }
+
+    /// Run encoder only and return projected `[T_enc, 640]` FP32 features (for numerical parity checks!).
+    pub fn encode_pcm_debug(&mut self, pcm_16k: &[f32]) -> Result<(Vec<f32>, usize, f64), String> {
+        let feats = self.frontend.extract(pcm_16k, self.leading_pad_samples);
+        if feats.valid_frames == 0 {
+            return Ok((Vec::new(), 0, 0.0));
+        }
+        if feats.n_frames > self.scratch.max_t_mel {
+            self.scratch = ScratchBufs::alloc(&self.config, feats.n_frames, &self.frontend)?;
+        }
+        let mel_bytes = unsafe {
+            std::slice::from_raw_parts(feats.data.as_ptr() as *const u8, feats.data.len() * 4)
+        };
+        self.scratch
+            .mel_f32
+            .copy_from_host(mel_bytes)
+            .map_err(|e| e.to_string())?;
+
+        self.ev_start.record(&self.stream).map_err(|e| e.to_string())?;
+        let t_enc = self.launch_encoder(feats.n_frames, feats.valid_frames)?;
+        self.ev_enc_end.record(&self.stream).map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let enc_ms = Event::elapsed_ms(&self.ev_start, &self.ev_enc_end).map_err(|e| e.to_string())? as f64;
+
+        let hd = self.config.decoder_hidden_size;
+        let mut raw = vec![0u8; t_enc * hd * 2];
+        let ep_slice = DeviceBuf::alloc(t_enc * hd * 2).map_err(|e| e.to_string())?;
+        nemochonk_cuda::memcpy_d2d_async(
+            ep_slice.ptr(),
+            self.scratch.enc_proj.ptr(),
+            t_enc * hd * 2,
+            Some(&self.stream),
+        )
+        .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        ep_slice.copy_to_host(&mut raw).map_err(|e| e.to_string())?;
+        let out: Vec<f32> = raw
+            .chunks_exact(2)
+            .map(|c| crate::bark_format::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        Ok((out, t_enc, enc_ms))
+    }
+
+    fn launch_encoder(&self, n_frames: usize, valid_mel: usize) -> Result<usize, String> {
+        let e = &self.config.encoder_config;
+        let h = e.hidden_size;
+        let inter = e.intermediate_size;
+        let nh = e.num_attention_heads;
+        let hd = self.config.decoder_hidden_size;
+        let conv_k = e.conv_kernel_size;
+        let eps = 1e-5f32;
+
+        let t1 = (n_frames - 1) / 2 + 1;
+        let vt1 = (valid_mel - 1) / 2 + 1;
+        let t2 = (t1 - 1) / 2 + 1;
+        let vt2 = (vt1 - 1) / 2 + 1;
+        let t3 = (t2 - 1) / 2 + 1;
+        let vt3 = (vt2 - 1) / 2 + 1;
+        if t3 > self.scratch.max_t_enc {
+            return Err(format!("encoded len {t3} exceeds scratch {}", self.scratch.max_t_enc));
+        }
+
+        let s = &self.weights.subsampling;
+        let sc = &self.scratch;
+        self.kernels
+            .subsampling_conv0_relu(
+                &self.stream,
+                sc.mel_f32.ptr(),
+                s.conv0_w.ptr(),
+                s.conv0_b.ptr(),
+                sc.sub_b0.ptr(),
+                n_frames,
+                valid_mel,
+                t1,
+                vt1,
+            )
+            .map_err(|err| err.to_string())?;
+        self.kernels
+            .subsampling_dw_conv(
+                &self.stream,
+                sc.sub_b0.ptr(),
+                s.conv2_w.ptr(),
+                s.conv2_b.ptr(),
+                sc.sub_b1.ptr(),
+                256,
+                t1,
+                vt1,
+                64,
+                t2,
+                vt2,
+                32,
+            )
+            .map_err(|err| err.to_string())?;
+        // Pointwise conv3 on HMMA Tensor Cores: [t2, 256, 32] -> [t2*32, 256] -> GEMM -> [t2, 256, 32]
+        // Note: sub_b0 is sized for t1*256*64 (4x larger than sub_b1=t2*256*32!).
+        // Use second half of sub_b0 as GEMM output buffer to avoid aliasing.
+        let pw3_elems = t2 * 256 * 32;
+        let pw3_tmp = sc.sub_b0.ptr() + (pw3_elems * 2) as u64;
+        self.kernels
+            .tcf_to_tfc(&self.stream, sc.sub_b1.ptr(), sc.sub_b0.ptr(), t2, 256, 32)
+            .map_err(|err| err.to_string())?;
+        self.kernels
+            .bf16_gemm(
+                &self.stream,
+                sc.sub_b0.ptr(),
+                s.conv3_w.ptr(),
+                0,
+                pw3_tmp,
+                t2 * 32,
+                256,
+                256,
+                ACT_NONE,
+            )
+            .map_err(|err| err.to_string())?;
+        self.kernels
+            .tfc_to_tcf_bias_relu(
+                &self.stream,
+                pw3_tmp,
+                s.conv3_b.ptr(),
+                sc.sub_b0.ptr(),
+                t2,
+                vt2,
+                256,
+                32,
+            )
+            .map_err(|err| err.to_string())?;
+        self.kernels
+            .subsampling_dw_conv(
+                &self.stream,
+                sc.sub_b0.ptr(),
+                s.conv5_w.ptr(),
+                s.conv5_b.ptr(),
+                sc.sub_b2.ptr(),
+                256,
+                t2,
+                vt2,
+                32,
+                t3,
+                vt3,
+                16,
+            )
+            .map_err(|err| err.to_string())?;
+        // Pointwise conv6 on HMMA Tensor Cores: [t3, 256, 16] -> [t3*16, 256] -> GEMM -> [t3, 256, 16]
+        self.kernels
+            .tcf_to_tfc(&self.stream, sc.sub_b2.ptr(), sc.sub_b1.ptr(), t3, 256, 16)
+            .map_err(|err| err.to_string())?;
+        self.kernels
+            .bf16_gemm(
+                &self.stream,
+                sc.sub_b1.ptr(),
+                s.conv6_w.ptr(),
+                0,
+                sc.sub_b2.ptr(),
+                t3 * 16,
+                256,
+                256,
+                ACT_NONE,
+            )
+            .map_err(|err| err.to_string())?;
+        self.kernels
+            .tfc_to_tcf_bias_relu(
+                &self.stream,
+                sc.sub_b2.ptr(),
+                s.conv6_b.ptr(),
+                sc.sub_b0.ptr(),
+                t3,
+                vt3,
+                256,
+                16,
+            )
+            .map_err(|err| err.to_string())?;
+
+        // Subsampling linear: [t3, 4096] -> [t3, 1024] + bias
+        self.kernels
+            .bf16_gemm(
+                &self.stream,
+                sc.sub_b0.ptr(),
+                s.linear_w.ptr(),
+                s.linear_b.ptr(),
+                sc.x.ptr(),
+                t3,
+                h,
+                256 * 16,
+                ACT_BIAS,
+            )
+            .map_err(|err| err.to_string())?;
+
+        // Relative positional embedding: [2*t3 - 1, 1024]
+        self.kernels
+            .rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), sc.pos_emb.ptr(), t3, h)
+            .map_err(|err| err.to_string())?;
+
+        let n_pos = 2 * t3 - 1;
+        let scale_log2e = (1.0f32 / (self.config.head_dim() as f32).sqrt()) * std::f32::consts::LOG2_E;
+
+        for layer in &self.weights.layers {
+            // 1) FFN1 (0.5 residual): norm_ff1 -> W1+SiLU -> W2
+            self.kernels
+                .layernorm(
+                    &self.stream,
+                    sc.x.ptr(),
+                    layer.norm_ff1_w.ptr(),
+                    layer.norm_ff1_b.ptr(),
+                    sc.norm.ptr(),
+                    t3,
+                    h,
+                    eps,
+                )
+                .map_err(|err| err.to_string())?;
+            self.run_linear(&layer.ff1_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
+            self.run_linear(&layer.ff1_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)?;
+
+            // Fused x += 0.5 * ff1; norm = LN_att(x)
+            self.kernels
+                .residual_scale_layernorm(
+                    &self.stream,
+                    sc.x.ptr(),
+                    sc.tmp_d.ptr(),
+                    layer.norm_att_w.ptr(),
+                    layer.norm_att_b.ptr(),
+                    sc.norm.ptr(),
+                    t3,
+                    h,
+                    0.5,
+                    eps,
+                )
+                .map_err(|err| err.to_string())?;
+
+            // 2) Relative Multi-Head Self-Attention (quantize `norm` ONCE for Q, K, V in MXFP8!)
+            if self.precision == BarkPrecision::Mxfp8 {
+                self.kernels
+                    .mxfp8_quant(
+                        &self.stream,
+                        sc.norm.ptr(),
+                        sc.act_q.ptr(),
+                        sc.act_s.ptr(),
+                        t3,
+                        h,
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+            self.run_linear_prequant(&layer.q_proj, sc.norm.ptr(), sc.q.ptr(), t3, h, h, ACT_NONE)?;
+            self.run_linear_prequant(&layer.k_proj, sc.norm.ptr(), sc.k.ptr(), t3, h, h, ACT_NONE)?;
+            self.run_linear_prequant(&layer.v_proj, sc.norm.ptr(), sc.v.ptr(), t3, h, h, ACT_NONE)?;
+            self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+
+            self.kernels
+                .rel_bd_hmma(
+                    &self.stream,
+                    sc.q.ptr(),
+                    layer.bias_v.ptr(),
+                    sc.rel_k.ptr(),
+                    sc.bd_raw.ptr(),
+                    t3,
+                    vt3,
+                    nh,
+                )
+                .map_err(|err| err.to_string())?;
+            self.kernels
+                .rel_flash_attn(
+                    &self.stream,
+                    sc.q.ptr(),
+                    sc.k.ptr(),
+                    sc.v.ptr(),
+                    layer.bias_u.ptr(),
+                    sc.bd_raw.ptr(),
+                    sc.norm.ptr(),
+                    t3,
+                    vt3,
+                    nh,
+                    scale_log2e,
+                )
+                .map_err(|err| err.to_string())?;
+            self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE)?;
+
+            // Fused x += attn; norm = LN_conv(x)
+            self.kernels
+                .residual_scale_layernorm(
+                    &self.stream,
+                    sc.x.ptr(),
+                    sc.tmp_d.ptr(),
+                    layer.norm_conv_w.ptr(),
+                    layer.norm_conv_b.ptr(),
+                    sc.norm.ptr(),
+                    t3,
+                    h,
+                    1.0,
+                    eps,
+                )
+                .map_err(|err| err.to_string())?;
+
+            // 3) Convolution Module: pw1 -> GLU+mask -> dw_conv+BN+SiLU -> pw2
+            self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE)?;
+            self.kernels
+                .glu_mask(&self.stream, sc.conv_u.ptr(), sc.conv_g.ptr(), t3, vt3, h)
+                .map_err(|err| err.to_string())?;
+            self.kernels
+                .conv_dw_bn_silu(
+                    &self.stream,
+                    sc.conv_g.ptr(),
+                    layer.conv_dw.ptr(),
+                    layer.bn_scale.ptr(),
+                    layer.bn_bias.ptr(),
+                    sc.norm.ptr(),
+                    t3,
+                    vt3,
+                    h,
+                    conv_k,
+                )
+                .map_err(|err| err.to_string())?;
+            self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE)?;
+
+            // Fused x += conv; norm = LN_ff2(x)
+            self.kernels
+                .residual_scale_layernorm(
+                    &self.stream,
+                    sc.x.ptr(),
+                    sc.tmp_d.ptr(),
+                    layer.norm_ff2_w.ptr(),
+                    layer.norm_ff2_b.ptr(),
+                    sc.norm.ptr(),
+                    t3,
+                    h,
+                    1.0,
+                    eps,
+                )
+                .map_err(|err| err.to_string())?;
+
+            // 4) FFN2 (0.5 residual) + norm_out
+            self.run_linear(&layer.ff2_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
+            self.run_linear(&layer.ff2_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)?;
+            self.kernels
+                .residual_scale_layernorm(
+                    &self.stream,
+                    sc.x.ptr(),
+                    sc.tmp_d.ptr(),
+                    layer.norm_out_w.ptr(),
+                    layer.norm_out_b.ptr(),
+                    sc.x.ptr(),
+                    t3,
+                    h,
+                    0.5,
+                    eps,
+                )
+                .map_err(|err| err.to_string())?;
+            // Wait: subtle bug! residual_scale_layernorm writes x AND norm_out!
+            // Writing norm_out = x is safe only after mean/var reads x — which it IS because of __syncthreads()!
+            // Wait: what if we need un-normed x? NO! In ParakeetEncoderBlock:
+            //   hidden_states = hidden_states + 0.5 * ff2_output
+            //   hidden_states = self.norm_out(hidden_states)
+            //   return hidden_states
+            // So overwriting x with norm_out is 100% exact!
+        }
+
+        // Encoder projector: [t3, 1024] -> [t3, 640] + bias
+        self.kernels
+            .bf16_gemm(
+                &self.stream,
+                sc.x.ptr(),
+                self.weights.decoder.enc_proj_w.ptr(),
+                self.weights.decoder.enc_proj_b.ptr(),
+                sc.enc_proj.ptr(),
+                t3,
+                hd,
+                h,
+                ACT_BIAS,
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(vt3)
+    }
+
+    fn launch_tdt_decode(&self, vt3: usize, max_out: usize) -> Result<(), String> {
+        let d = &self.weights.decoder;
+        if let Some(ref i8) = d.i8 {
+            self.kernels
+                .tdt_greedy_decode_i8_dp4a(
+                    &self.stream,
+                    self.scratch.enc_proj.ptr(),
+                    vt3,
+                    self.config.decoder_hidden_size,
+                    self.config.vocab_size,
+                    self.config.blank_token_id,
+                    &self.config.durations,
+                    self.config.max_symbols_per_step,
+                    max_out,
+                    i8.ptrs_dev.ptr(),
+                    self.scratch.tdt_ws.ptr(),
+                    self.scratch.tdt_tokens.ptr(),
+                    self.scratch.tdt_frames.ptr(),
+                    self.scratch.tdt_durs.ptr(),
+                    self.scratch.tdt_count.ptr(),
+                    self.kernels.max_tdt_ctas,
+                )
+                .map_err(|e| e.to_string())
+        } else if let Some(ref fp8) = d.fp8 {
+            self.kernels
+                .tdt_greedy_decode_fp8(
+                    &self.stream,
+                    self.scratch.enc_proj.ptr(),
+                    vt3,
+                    self.config.decoder_hidden_size,
+                    self.config.vocab_size,
+                    self.config.blank_token_id,
+                    &self.config.durations,
+                    self.config.max_symbols_per_step,
+                    max_out,
+                    fp8.ptrs_dev.ptr(),
+                    self.scratch.tdt_ws.ptr(),
+                    self.scratch.tdt_tokens.ptr(),
+                    self.scratch.tdt_frames.ptr(),
+                    self.scratch.tdt_durs.ptr(),
+                    self.scratch.tdt_count.ptr(),
+                    self.kernels.max_tdt_ctas,
+                )
+                .map_err(|e| e.to_string())
+        } else {
+            self.kernels
+                .tdt_greedy_decode(
+                    &self.stream,
+                    self.scratch.enc_proj.ptr(),
+                    vt3,
+                    self.config.decoder_hidden_size,
+                    self.config.vocab_size,
+                    self.config.blank_token_id,
+                    &self.config.durations,
+                    self.config.max_symbols_per_step,
+                    max_out,
+                    d.emb.ptr(),
+                    d.w_ih0.ptr(),
+                    d.w_hh0.ptr(),
+                    d.b0.ptr(),
+                    d.w_ih1.ptr(),
+                    d.w_hh1.ptr(),
+                    d.b1.ptr(),
+                    d.dec_proj_w.ptr(),
+                    d.dec_proj_b.ptr(),
+                    d.joint_w.ptr(),
+                    d.joint_b.ptr(),
+                    self.scratch.tdt_ws.ptr(),
+                    self.scratch.tdt_tokens.ptr(),
+                    self.scratch.tdt_frames.ptr(),
+                    self.scratch.tdt_durs.ptr(),
+                    self.scratch.tdt_count.ptr(),
+                    self.kernels.max_tdt_ctas,
+                )
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn launch_encoder_and_decode(
+        &self,
+        n_frames: usize,
+        valid_frames: usize,
+        max_out: usize,
+    ) -> Result<(), String> {
+        let vt3 = self.launch_encoder(n_frames, valid_frames)?;
+        self.launch_tdt_decode(vt3, max_out)
+    }
+
+    /// Transcribe a single chunk (`pcm_16k` without pause splitting) on GPU — including GPU FFT-512 log-mel!
+    pub fn transcribe_pcm_single_pass(
+        &mut self,
+        pcm_16k: &[f32],
+    ) -> Result<TranscriptResult, String> {
+        self._ctx.set_current().map_err(|e| e.to_string())?;
+        let t_total = Instant::now();
+        let audio_duration_s = pcm_16k.len() as f32 / SAMPLE_RATE as f32;
+        let total_len = self.leading_pad_samples + pcm_16k.len();
+        let valid_frames = total_len / HOP_LENGTH;
+        if valid_frames == 0 {
+            return Ok(TranscriptResult {
+                text: String::new(),
+                tokens: Vec::new(),
+                audio_duration_s,
+                frontend_ms: 0.0,
+                encoder_ms: 0.0,
+                decode_ms: 0.0,
+                total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+                realtime_factor: 0.0,
+            });
+        }
+        let n_frames = 1 + total_len / HOP_LENGTH;
+        if n_frames > self.scratch.max_t_mel || pcm_16k.len() > self.scratch.max_pcm {
+            self.graphs.clear();
+            self.scratch = ScratchBufs::alloc(&self.config, n_frames, &self.frontend)?;
+        }
+
+        let t_fe = Instant::now();
+        let pcm_bytes = unsafe {
+            std::slice::from_raw_parts(pcm_16k.as_ptr() as *const u8, pcm_16k.len() * 4)
+        };
+        if !pcm_16k.is_empty() {
+            nemochonk_cuda::memcpy_h2d_async(
+                self.scratch.pcm_f32.ptr(),
+                pcm_bytes.as_ptr(),
+                pcm_bytes.len(),
+                Some(&self.stream),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.kernels
+            .stft_mel(
+                &self.stream,
+                self.scratch.pcm_f32.ptr(),
+                pcm_16k.len(),
+                self.leading_pad_samples,
+                self.scratch.fe_window.ptr(),
+                self.scratch.fe_tw_re.ptr(),
+                self.scratch.fe_tw_im.ptr(),
+                self.scratch.fe_mel.ptr(),
+                self.scratch.mel_f32.ptr(),
+                n_frames,
+                valid_frames,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .mel_norm(&self.stream, self.scratch.mel_f32.ptr(), valid_frames)
+            .map_err(|e| e.to_string())?;
+        // Async zero 64-byte TDT barrier header before decoder starts.
+        nemochonk_cuda::memcpy_h2d_async(
+            self.scratch.tdt_ws.ptr(),
+            self.scratch.zero_hdr.as_ptr(),
+            64,
+            Some(&self.stream),
+        )
+        .map_err(|e| e.to_string())?;
+        let frontend_ms = t_fe.elapsed().as_secs_f64() * 1000.0;
+
+        let vt1 = (valid_frames - 1) / 2 + 1;
+        let vt2 = (vt1 - 1) / 2 + 1;
+        let vt3 = (vt2 - 1) / 2 + 1;
+        let max_out = vt3 * self.config.max_symbols_per_step;
+
+        if self.use_cuda_graph {
+            let key = (n_frames, valid_frames);
+            if !self.graphs.contains_key(&key) {
+                self.stream
+                    .begin_capture(CaptureMode::ThreadLocal)
+                    .map_err(|e| e.to_string())?;
+                let cap_res = self.launch_encoder_and_decode(n_frames, valid_frames, max_out);
+                if let Err(err) = cap_res {
+                    let _ = self.stream.end_capture();
+                    return Err(err);
+                }
+                let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
+                let exec = graph.instantiate().map_err(|e| e.to_string())?;
+                let _ = exec.upload(&self.stream);
+                self.stream.synchronize().map_err(|e| e.to_string())?;
+                if self.graphs.len() >= 16 {
+                    self.graphs.clear();
+                }
+                self.graphs.insert(key, exec);
+            }
+            self.ev_start.record(&self.stream).map_err(|e| e.to_string())?;
+            let exec = &self.graphs[&key];
+            exec.launch(&self.stream).map_err(|e| e.to_string())?;
+            self.ev_dec_end.record(&self.stream).map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+        } else {
+            self.ev_start.record(&self.stream).map_err(|e| e.to_string())?;
+            let _ = self.launch_encoder(n_frames, valid_frames)?;
+            self.ev_enc_end.record(&self.stream).map_err(|e| e.to_string())?;
+            self.launch_tdt_decode(vt3, max_out)?;
+            self.ev_dec_end.record(&self.stream).map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+        }
+
+        let (encoder_ms, decode_ms) = if self.use_cuda_graph {
+            (
+                Event::elapsed_ms(&self.ev_start, &self.ev_dec_end).map_err(|e| e.to_string())? as f64,
+                0.0,
+            )
+        } else {
+            (
+                Event::elapsed_ms(&self.ev_start, &self.ev_enc_end).map_err(|e| e.to_string())? as f64,
+                Event::elapsed_ms(&self.ev_enc_end, &self.ev_dec_end).map_err(|e| e.to_string())? as f64,
+            )
+        };
+
+        let mut cnt_buf = [0u8; 4];
+        nemochonk_cuda::memcpy_dtoh_async(
+            cnt_buf.as_mut_ptr(),
+            self.scratch.tdt_count.ptr(),
+            4,
+            Some(&self.stream),
+        )
+        .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let n_out = (i32::from_le_bytes(cnt_buf).max(0) as usize).min(max_out);
+
+        let mut toks_raw = vec![0u8; n_out * 4];
+        let mut frms_raw = vec![0u8; n_out * 4];
+        let mut durs_raw = vec![0u8; n_out * 4];
+        if n_out > 0 {
+            nemochonk_cuda::memcpy_dtoh_async(
+                toks_raw.as_mut_ptr(),
+                self.scratch.tdt_tokens.ptr(),
+                n_out * 4,
+                Some(&self.stream),
+            )
+            .map_err(|e| e.to_string())?;
+            nemochonk_cuda::memcpy_dtoh_async(
+                frms_raw.as_mut_ptr(),
+                self.scratch.tdt_frames.ptr(),
+                n_out * 4,
+                Some(&self.stream),
+            )
+            .map_err(|e| e.to_string())?;
+            nemochonk_cuda::memcpy_dtoh_async(
+                durs_raw.as_mut_ptr(),
+                self.scratch.tdt_durs.ptr(),
+                n_out * 4,
+                Some(&self.stream),
+            )
+            .map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+        }
+
+        let frame_s = (8 * HOP_LENGTH) as f32 / SAMPLE_RATE as f32;
+        let mut ids = Vec::with_capacity(n_out);
+        let mut tokens = Vec::with_capacity(n_out);
+        for i in 0..n_out {
+            let id = u32::from_le_bytes(toks_raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let frame = u32::from_le_bytes(frms_raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let dur = u32::from_le_bytes(durs_raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let text = self
+                .vocab
+                .pieces
+                .get(id as usize)
+                .cloned()
+                .unwrap_or_default();
+            ids.push(id);
+            tokens.push(TranscriptToken {
+                id,
+                text,
+                frame,
+                duration_frames: dur,
+                timestamp_s: (frame as f32 * frame_s - self.leading_pad_samples as f32 / SAMPLE_RATE as f32).max(0.0),
+            });
+        }
+        let text = self.vocab.decode_ids(&ids);
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let realtime_factor = if total_ms > 0.0 {
+            (audio_duration_s as f64 * 1000.0) / total_ms
+        } else {
+            0.0
+        };
+
+        Ok(TranscriptResult {
+            text,
+            tokens,
+            audio_duration_s,
+            frontend_ms,
+            encoder_ms,
+            decode_ms,
+            total_ms,
+            realtime_factor,
+        })
+    }
+
+    /// Transcribe arbitrary-length mono 16 kHz PCM audio (pause-splitting at > `max_chunk_s`).
+    pub fn transcribe_pcm(&mut self, pcm_16k: &[f32]) -> Result<TranscriptResult, String> {
+        let chunks = split_at_pauses(pcm_16k, self.max_chunk_s, self.min_chunk_s);
+        if chunks.len() == 1 {
+            return self.transcribe_pcm_single_pass(chunks[0]);
+        }
+        let t_total = Instant::now();
+        let mut texts = Vec::with_capacity(chunks.len());
+        let mut all_tokens = Vec::new();
+        let mut frontend_ms = 0.0;
+        let mut encoder_ms = 0.0;
+        let mut decode_ms = 0.0;
+        let mut offset_s = 0.0f32;
+        for chunk in chunks {
+            let r = self.transcribe_pcm_single_pass(chunk)?;
+            if !r.text.is_empty() {
+                texts.push(r.text);
+            }
+            for mut tok in r.tokens {
+                tok.timestamp_s += offset_s;
+                all_tokens.push(tok);
+            }
+            frontend_ms += r.frontend_ms;
+            encoder_ms += r.encoder_ms;
+            decode_ms += r.decode_ms;
+            offset_s += chunk.len() as f32 / SAMPLE_RATE as f32;
+        }
+        let audio_duration_s = pcm_16k.len() as f32 / SAMPLE_RATE as f32;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let realtime_factor = if total_ms > 0.0 {
+            (audio_duration_s as f64 * 1000.0) / total_ms
+        } else {
+            0.0
+        };
+        Ok(TranscriptResult {
+            text: texts.join(" "),
+            tokens: all_tokens,
+            audio_duration_s,
+            frontend_ms,
+            encoder_ms,
+            decode_ms,
+            total_ms,
+            realtime_factor,
+        })
+    }
+
+    pub fn transcribe_wav(&mut self, path: impl AsRef<Path>) -> Result<TranscriptResult, String> {
+        let wav = load_wav(path.as_ref())?;
+        let pcm = resample_linear(&wav.samples, wav.sample_rate, SAMPLE_RATE as u32);
+        self.transcribe_pcm(&pcm)
+    }
+
+    pub fn transcribe_wav_bytes(&mut self, wav_bytes: &[u8]) -> Result<TranscriptResult, String> {
+        self._ctx.set_current().map_err(|e| e.to_string())?;
+        let wav = crate::audio::parse_wav_bytes(wav_bytes)?;
+        let pcm = resample_linear(&wav.samples, wav.sample_rate, SAMPLE_RATE as u32);
+        self.transcribe_pcm(&pcm)
+    }
+
+    /// Benchmark equal-length batched inference (`B=1, 8, 32`) on `pcm_16k`.
+    /// Runs GPU STFT+mel for each item, a single batched `[B*T, D]` Conformer encoder pass
+    /// (zero extra weight reads!), and `B` L2-pinned TDT greedy decodes.
+    /// Returns `(enc_ms, dec_ms, total_ms, item0_text, item0_ids)` (100%-synced median of 3).
+    pub fn bench_batch(
+        &mut self,
+        pcm_16k: &[f32],
+        batch: usize,
+    ) -> Result<(f64, f64, f64, String, Vec<u32>), String> {
+        let e = &self.config.encoder_config;
+        let h = e.hidden_size;
+        let inter = e.intermediate_size;
+        let nh = e.num_attention_heads;
+        let hd = self.config.decoder_hidden_size;
+        let conv_k = e.conv_kernel_size;
+        let eps = 1e-5f32;
+        let total_len = self.leading_pad_samples + pcm_16k.len();
+        let valid_mel = total_len / HOP_LENGTH;
+        let n_frames = 1 + total_len / HOP_LENGTH;
+        let t1 = (n_frames - 1) / 2 + 1;
+        let vt1 = (valid_mel - 1) / 2 + 1;
+        let t2 = (t1 - 1) / 2 + 1;
+        let vt2 = (vt1 - 1) / 2 + 1;
+        let t3 = (t2 - 1) / 2 + 1;
+        let vt3 = (vt2 - 1) / 2 + 1;
+        let bt = batch * t3;
+        let n_pos = 2 * t3 - 1;
+        let bd_stride = (n_pos + 7) & !7;
+        let max_out = vt3 * self.config.max_symbols_per_step;
+        let scale_log2e = (1.0f32 / (self.config.head_dim() as f32).sqrt()) * std::f32::consts::LOG2_E;
+
+        let a = |bytes: usize| DeviceBuf::alloc(bytes.max(16)).map_err(|err| err.to_string());
+        let pcm_f32 = a(batch * pcm_16k.len() * 4)?;
+        let mel_f32 = a(batch * n_frames * e.num_mel_bins * 4)?;
+        let sub_b0 = a(batch * t1 * 256 * 64 * 2)?;
+        let sub_b1 = a(batch * t2 * 256 * 32 * 2)?;
+        let sub_b2 = a(batch * t3 * 256 * 16 * 2)?;
+        let x = a(bt * h * 2)?;
+        let norm = a(bt * h * 2)?;
+        let ff_h = a(bt * inter * 2)?;
+        let tmp_d = a(bt * h * 2)?;
+        let q = a(bt * h * 2)?;
+        let k = a(bt * h * 2)?;
+        let v = a(bt * h * 2)?;
+        let pos_emb = a(n_pos * h * 2)?;
+        let rel_k = a(n_pos * h * 2)?;
+        let bd_raw = a(batch * nh * t3 * bd_stride * 2)?;
+        let conv_u = a(bt * 2 * h * 2)?;
+        let conv_g = a(bt * h * 2)?;
+        let enc_proj = a(bt * hd * 2)?;
+        let act_q = a(bt.max(n_pos) * inter)?;
+        let act_s = a(bt.max(n_pos) * (inter / 32))?;
+
+        let pcm_bytes = unsafe {
+            std::slice::from_raw_parts(pcm_16k.as_ptr() as *const u8, pcm_16k.len() * 4)
+        };
+        for bi in 0..batch {
+            nemochonk_cuda::memcpy_h2d_async(
+                pcm_f32.ptr() + (bi * pcm_16k.len() * 4) as u64,
+                pcm_bytes.as_ptr(),
+                pcm_bytes.len(),
+                Some(&self.stream),
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        self.stream.synchronize().map_err(|err| err.to_string())?;
+
+        let run_lin_b = |lin: &BarkLinear, inp: u64, out: u64, m: usize, n: usize, kk: usize, act: i32| -> Result<(), String> {
+            match lin {
+                BarkLinear::Bf16(w) => self.kernels.bf16_gemm(&self.stream, inp, w.ptr(), 0, out, m, n, kk, act).map_err(|err| err.to_string()),
+                BarkLinear::Levels2 { codes, lut8 } => self.kernels.levels2_gemm(&self.stream, inp, codes.ptr(), lut8.ptr(), out, m, n, kk, act).map_err(|err| err.to_string()),
+                BarkLinear::Mxfp8 { q: wq, s: ws } => {
+                    self.kernels.mxfp8_quant(&self.stream, inp, act_q.ptr(), act_s.ptr(), m, kk).map_err(|err| err.to_string())?;
+                    self.kernels.mxfp8_gemm(&self.stream, act_q.ptr(), act_s.ptr(), wq.ptr(), ws.ptr(), out, m, n, kk, act).map_err(|err| err.to_string())
+                }
+            }
+        };
+        let run_lin_preq_b = |lin: &BarkLinear, inp: u64, out: u64, m: usize, n: usize, kk: usize, act: i32| -> Result<(), String> {
+            match lin {
+                BarkLinear::Mxfp8 { q: wq, s: ws } => self.kernels.mxfp8_gemm(&self.stream, act_q.ptr(), act_s.ptr(), wq.ptr(), ws.ptr(), out, m, n, kk, act).map_err(|err| err.to_string()),
+                other => run_lin_b(other, inp, out, m, n, kk, act),
+            }
+        };
+
+        let mut enc_times = Vec::new();
+        let mut dec_times = Vec::new();
+        let mut tot_times = Vec::new();
+        let mut item0_ids = Vec::new();
+        let mut item0_text = String::new();
+
+        for iter in 0..4 {
+            let t_wall = Instant::now();
+            for bi in 0..batch {
+                let mp = mel_f32.ptr() + (bi * n_frames * e.num_mel_bins * 4) as u64;
+                let pp = pcm_f32.ptr() + (bi * pcm_16k.len() * 4) as u64;
+                self.kernels.stft_mel(&self.stream, pp, pcm_16k.len(), self.leading_pad_samples, self.scratch.fe_window.ptr(), self.scratch.fe_tw_re.ptr(), self.scratch.fe_tw_im.ptr(), self.scratch.fe_mel.ptr(), mp, n_frames, valid_mel).map_err(|err| err.to_string())?;
+                self.kernels.mel_norm(&self.stream, mp, valid_mel).map_err(|err| err.to_string())?;
+            }
+            self.ev_start.record(&self.stream).map_err(|err| err.to_string())?;
+            let s = &self.weights.subsampling;
+            self.kernels.subsampling_conv0_relu_b(&self.stream, mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sub_b0.ptr(), n_frames, valid_mel, t1, vt1, batch).map_err(|err| err.to_string())?;
+            self.kernels.subsampling_dw_conv_b(&self.stream, sub_b0.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sub_b1.ptr(), 256, t1, vt1, 64, t2, vt2, 32, batch).map_err(|err| err.to_string())?;
+            let pw3_elems = batch * t2 * 256 * 32;
+            let pw3_tmp = sub_b0.ptr() + (pw3_elems * 2) as u64;
+            self.kernels.tcf_to_tfc(&self.stream, sub_b1.ptr(), sub_b0.ptr(), batch * t2, 256, 32).map_err(|err| err.to_string())?;
+            self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.conv3_w.ptr(), 0, pw3_tmp, batch * t2 * 32, 256, 256, ACT_NONE).map_err(|err| err.to_string())?;
+            self.kernels.tfc_to_tcf_bias_relu_b(&self.stream, pw3_tmp, s.conv3_b.ptr(), sub_b0.ptr(), t2, vt2, 256, 32, batch).map_err(|err| err.to_string())?;
+            self.kernels.subsampling_dw_conv_b(&self.stream, sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sub_b2.ptr(), 256, t2, vt2, 32, t3, vt3, 16, batch).map_err(|err| err.to_string())?;
+            self.kernels.tcf_to_tfc(&self.stream, sub_b2.ptr(), sub_b1.ptr(), batch * t3, 256, 16).map_err(|err| err.to_string())?;
+            self.kernels.bf16_gemm(&self.stream, sub_b1.ptr(), s.conv6_w.ptr(), 0, sub_b2.ptr(), batch * t3 * 16, 256, 256, ACT_NONE).map_err(|err| err.to_string())?;
+            self.kernels.tfc_to_tcf_bias_relu_b(&self.stream, sub_b2.ptr(), s.conv6_b.ptr(), sub_b0.ptr(), t3, vt3, 256, 16, batch).map_err(|err| err.to_string())?;
+            self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), x.ptr(), bt, h, 4096, ACT_BIAS).map_err(|err| err.to_string())?;
+            self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), pos_emb.ptr(), t3, h).map_err(|err| err.to_string())?;
+
+            for layer in &self.weights.layers {
+                self.kernels.layernorm(&self.stream, x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), norm.ptr(), bt, h, eps).map_err(|err| err.to_string())?;
+                run_lin_b(&layer.ff1_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
+                run_lin_b(&layer.ff1_w2, ff_h.ptr(), tmp_d.ptr(), bt, h, inter, ACT_NONE)?;
+                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), norm.ptr(), bt, h, 0.5, eps).map_err(|err| err.to_string())?;
+                if self.precision == BarkPrecision::Mxfp8 {
+                    self.kernels.mxfp8_quant(&self.stream, norm.ptr(), act_q.ptr(), act_s.ptr(), bt, h).map_err(|err| err.to_string())?;
+                }
+                run_lin_preq_b(&layer.q_proj, norm.ptr(), q.ptr(), bt, h, h, ACT_NONE)?;
+                run_lin_preq_b(&layer.k_proj, norm.ptr(), k.ptr(), bt, h, h, ACT_NONE)?;
+                run_lin_preq_b(&layer.v_proj, norm.ptr(), v.ptr(), bt, h, h, ACT_NONE)?;
+                run_lin_b(&layer.rel_k_proj, pos_emb.ptr(), rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+                self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
+                self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                run_lin_b(&layer.o_proj, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
+                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
+                run_lin_b(&layer.conv_pw1, norm.ptr(), conv_u.ptr(), bt, 2 * h, h, ACT_NONE)?;
+                self.kernels.glu_mask_b(&self.stream, conv_u.ptr(), conv_g.ptr(), t3, vt3, h, batch).map_err(|err| err.to_string())?;
+                self.kernels.conv_dw_bn_silu_b(&self.stream, conv_g.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), norm.ptr(), t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                run_lin_b(&layer.conv_pw2, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
+                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
+                run_lin_b(&layer.ff2_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
+                run_lin_b(&layer.ff2_w2, ff_h.ptr(), tmp_d.ptr(), bt, h, inter, ACT_NONE)?;
+                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), x.ptr(), bt, h, 0.5, eps).map_err(|err| err.to_string())?;
+            }
+            self.kernels.bf16_gemm(&self.stream, x.ptr(), self.weights.decoder.enc_proj_w.ptr(), self.weights.decoder.enc_proj_b.ptr(), enc_proj.ptr(), bt, hd, h, ACT_BIAS).map_err(|err| err.to_string())?;
+            self.ev_enc_end.record(&self.stream).map_err(|err| err.to_string())?;
+
+            for bi in 0..batch {
+                nemochonk_cuda::memcpy_h2d_async(self.scratch.tdt_ws.ptr(), self.scratch.zero_hdr.as_ptr(), 64, Some(&self.stream)).map_err(|err| err.to_string())?;
+                let ep_ptr = enc_proj.ptr() + (bi * t3 * hd * 2) as u64;
+                let d = &self.weights.decoder;
+                if let Some(ref i8) = d.i8 {
+                    self.kernels.tdt_greedy_decode_i8_dp4a(&self.stream, ep_ptr, vt3, hd, self.config.vocab_size, self.config.blank_token_id, &self.config.durations, self.config.max_symbols_per_step, max_out, i8.ptrs_dev.ptr(), self.scratch.tdt_ws.ptr(), self.scratch.tdt_tokens.ptr(), self.scratch.tdt_frames.ptr(), self.scratch.tdt_durs.ptr(), self.scratch.tdt_count.ptr(), self.kernels.max_tdt_ctas).map_err(|err| err.to_string())?;
+                } else {
+                    self.kernels.tdt_greedy_decode(&self.stream, ep_ptr, vt3, hd, self.config.vocab_size, self.config.blank_token_id, &self.config.durations, self.config.max_symbols_per_step, max_out, d.emb.ptr(), d.w_ih0.ptr(), d.w_hh0.ptr(), d.b0.ptr(), d.w_ih1.ptr(), d.w_hh1.ptr(), d.b1.ptr(), d.dec_proj_w.ptr(), d.dec_proj_b.ptr(), d.joint_w.ptr(), d.joint_b.ptr(), self.scratch.tdt_ws.ptr(), self.scratch.tdt_tokens.ptr(), self.scratch.tdt_frames.ptr(), self.scratch.tdt_durs.ptr(), self.scratch.tdt_count.ptr(), self.kernels.max_tdt_ctas).map_err(|err| err.to_string())?;
+                }
+                if iter == 0 && bi == 0 {
+                    self.stream.synchronize().map_err(|err| err.to_string())?;
+                    let mut cb = [0u8; 4];
+                    nemochonk_cuda::memcpy_dtoh_async(cb.as_mut_ptr(), self.scratch.tdt_count.ptr(), 4, Some(&self.stream)).map_err(|err| err.to_string())?;
+                    self.stream.synchronize().map_err(|err| err.to_string())?;
+                    let n_out = (i32::from_le_bytes(cb).max(0) as usize).min(max_out);
+                    let mut tr = vec![0u8; n_out * 4];
+                    if n_out > 0 {
+                        nemochonk_cuda::memcpy_dtoh_async(tr.as_mut_ptr(), self.scratch.tdt_tokens.ptr(), n_out * 4, Some(&self.stream)).map_err(|err| err.to_string())?;
+                        self.stream.synchronize().map_err(|err| err.to_string())?;
+                    }
+                    item0_ids = tr.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                    item0_text = self.vocab.decode_ids(&item0_ids);
+                }
+            }
+            self.ev_dec_end.record(&self.stream).map_err(|err| err.to_string())?;
+            self.stream.synchronize().map_err(|err| err.to_string())?;
+            if iter >= 1 {
+                enc_times.push(Event::elapsed_ms(&self.ev_start, &self.ev_enc_end).map_err(|err| err.to_string())? as f64);
+                dec_times.push(Event::elapsed_ms(&self.ev_enc_end, &self.ev_dec_end).map_err(|err| err.to_string())? as f64);
+                tot_times.push(t_wall.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        enc_times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        dec_times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        tot_times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        Ok((enc_times[1], dec_times[1], tot_times[1], item0_text, item0_ids))
+    }
+}

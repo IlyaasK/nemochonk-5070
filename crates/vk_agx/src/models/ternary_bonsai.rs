@@ -137,6 +137,43 @@ struct GdnRecPush {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnWyPrepPush {
+    qkv_addr: u64,
+    alpha_addr: u64,
+    beta_addr: u64,
+    ssm_a_addr: u64,
+    dt_bias_addr: u64,
+    wy_w_addr: u64,
+    wy_u0_addr: u64,
+    wy_qg_addr: u64,
+    wy_ke_addr: u64,
+    wy_a_addr: u64,
+    wy_gend_addr: u64,
+    t: u32,
+    hv: u32,
+    hk: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnWyStatePush {
+    wy_w_addr: u64,
+    wy_u0_addr: u64,
+    wy_qg_addr: u64,
+    wy_ke_addr: u64,
+    wy_a_addr: u64,
+    wy_gend_addr: u64,
+    state_addr: u64,
+    out_addr: u64,
+    t: u32,
+    hv: u32,
+    num_chunks: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct GdnNormPush {
     o_addr: u64,
     z_addr: u64,
@@ -188,6 +225,24 @@ struct GqaDecodePush {
     scale: f32,
     flags: u32,
     _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GqaPrefillPush {
+    q_addr: u64,
+    k_cache_addr: u64,
+    v_cache_addr: u64,
+    gate_addr: u64,
+    out_addr: u64,
+    t: u32,
+    hq: u32,
+    hkv: u32,
+    pos_base: u32,
+    gate_stride: u32,
+    scale: f32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -647,9 +702,13 @@ struct TrunkLayerAddrs {
     ffn_gate: Pq2Mat,
     ffn_up: Pq2Mat,
     ffn_down: Pq2Mat,
+    #[allow(dead_code)]
     attn_gate_ptq_off: usize,
+    #[allow(dead_code)]
     attn_q_ptq_off: usize,
+    #[allow(dead_code)]
     ffn_up_ptq_off: usize,
+    #[allow(dead_code)]
     ffn_down_ptq_off: usize,
     state_idx: usize,
 }
@@ -679,15 +738,19 @@ struct BonsaiPipelines {
     fwht_1024: ComputePipeline,
     pq2_gemv: [ComputePipeline; 4], // T_BATCH = 1, 2, 3, 4
     pq2_gemm_cm: Option<ComputePipeline>,
+    pq2_gemm_cm8: Option<ComputePipeline>,
     ptq1_0_embed: ComputePipeline,
     q4_0_gemv: ComputePipeline,
     f32_gemv: ComputePipeline,
     swiglu: ComputePipeline,
     gdn_conv1d_silu: ComputePipeline,
     gdn_recurrence: ComputePipeline,
+    gdn_wy_prep: Option<ComputePipeline>,
+    gdn_wy_state: Option<ComputePipeline>,
     gdn_norm_fwht: ComputePipeline,
     qwen35_qk_prep: ComputePipeline,
     gqa_decode: ComputePipeline,
+    gqa_prefill: ComputePipeline,
     copy_vec4: ComputePipeline,
 }
 
@@ -758,6 +821,12 @@ pub struct TernaryBonsaiEngine {
     mtp_h_buf: UnifiedBuffer,
     mtp_e_buf: UnifiedBuffer,
     logits_buf: UnifiedBuffer,
+    wy_scratch_buf: UnifiedBuffer,
+    wy_off_u0: usize,
+    wy_off_qg: usize,
+    wy_off_ke: usize,
+    wy_off_a: usize,
+    wy_off_gend: usize,
     pub pos: usize,
     pub mtp_pos: usize,
 }
@@ -765,6 +834,24 @@ pub struct TernaryBonsaiEngine {
 #[inline]
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
+}
+
+#[inline]
+fn pq2_slices(buf: &UnifiedBuffer, mat: Pq2Mat, n_start: usize, n_len: usize, k: usize) -> (&[u8], &[u16]) {
+    debug_assert!(n_start.is_multiple_of(16) && n_len.is_multiple_of(16) && k.is_multiple_of(128));
+    let base = buf.addr();
+    let v4_per_row = k / 64;
+    let k_blocks = k / 128;
+    let t_start = n_start / 16;
+    let t_len = n_len / 16;
+    let c_off = (mat.codes - base) as usize + t_start * v4_per_row * 256;
+    let c_len = t_len * v4_per_row * 256;
+    let s_off = (mat.scales - base) as usize + t_start * k_blocks * 32;
+    let s_len = t_len * k_blocks * 16;
+    let raw = buf.as_slice();
+    let codes = &raw[c_off..c_off + c_len];
+    let scales = unsafe { std::slice::from_raw_parts(raw.as_ptr().add(s_off) as *const u16, s_len) };
+    (codes, scales)
 }
 
 impl TernaryBonsaiEngine {
@@ -1023,6 +1110,11 @@ impl TernaryBonsaiEngine {
         } else {
             None
         };
+        let pq2_gemm_cm8 = if ctx.caps.has_coopmat {
+            Some(ctx.create_pipeline(shaders::PQ2_GEMM_CM8_SPV, &[])?)
+        } else {
+            None
+        };
 
         let pipes = BonsaiPipelines {
             rmsnorm: ctx.create_pipeline(shaders::RMSNORM_SPV, &[])?,
@@ -1030,15 +1122,27 @@ impl TernaryBonsaiEngine {
             fwht_1024: ctx.create_pipeline(shaders::FWHT_1024_SPV, &[])?,
             pq2_gemv,
             pq2_gemm_cm,
+            pq2_gemm_cm8,
             ptq1_0_embed: ctx.create_pipeline(shaders::PTQ1_0_EMBED_SPV, &[])?,
             q4_0_gemv: ctx.create_pipeline(shaders::Q4_0_GEMV_SPV, &[])?,
             f32_gemv: ctx.create_pipeline(shaders::F32_GEMV_SPV, &[])?,
             swiglu: ctx.create_pipeline(shaders::SWIGLU_SPV, &[])?,
             gdn_conv1d_silu: ctx.create_pipeline(shaders::GDN_CONV1D_SILU_SPV, &[])?,
             gdn_recurrence: ctx.create_pipeline(shaders::GDN_RECURRENCE_SPV, &[])?,
+            gdn_wy_prep: if ctx.caps.has_coopmat {
+                Some(ctx.create_pipeline(shaders::GDN_WY_PREP_SPV, &[])?)
+            } else {
+                None
+            },
+            gdn_wy_state: if ctx.caps.has_coopmat {
+                Some(ctx.create_pipeline(shaders::GDN_WY_STATE_SPV, &[])?)
+            } else {
+                None
+            },
             gdn_norm_fwht: ctx.create_pipeline(shaders::GDN_NORM_FWHT_SPV, &[])?,
             qwen35_qk_prep: ctx.create_pipeline(shaders::QWEN35_QK_PREP_SPV, &[])?,
             gqa_decode: ctx.create_pipeline(shaders::GQA_DECODE_SPV, &[])?,
+            gqa_prefill: ctx.create_pipeline(shaders::GQA_PREFILL_SPV, &[])?,
             copy_vec4: ctx.create_pipeline(shaders::COPY_VEC4_SPV, &[])?,
         };
 
@@ -1088,6 +1192,16 @@ impl TernaryBonsaiEngine {
         let mtp_h_buf = ctx.alloc_buffer(max_batch * cfg.h * 4)?;
         let mtp_e_buf = ctx.alloc_buffer(max_batch * cfg.h * 4)?;
         let logits_buf = ctx.alloc_buffer(4 * cfg.vocab * 4)?;
+        let max_wy_chunks = max_batch.div_ceil(64) * cfg.gdn_hv;
+        let wy_sz_64x128 = align_up(max_wy_chunks * 64 * 128 * 2, 256);
+        let wy_sz_64x64 = align_up(max_wy_chunks * 64 * 64 * 2, 256);
+        let wy_sz_gend = align_up(max_wy_chunks * 4, 256);
+        let wy_off_u0 = wy_sz_64x128;
+        let wy_off_qg = wy_off_u0 + wy_sz_64x128;
+        let wy_off_ke = wy_off_qg + wy_sz_64x128;
+        let wy_off_a = wy_off_ke + wy_sz_64x128;
+        let wy_off_gend = wy_off_a + wy_sz_64x64;
+        let wy_scratch_buf = ctx.alloc_buffer(wy_off_gend + wy_sz_gend)?;
 
         let amx = nemochonk_amx_m1::AmxExecutor::new_p_clusters();
         let use_amx_prefill = nemochonk_amx_m1::is_amx_available();
@@ -1154,6 +1268,12 @@ impl TernaryBonsaiEngine {
             mtp_h_buf,
             mtp_e_buf,
             logits_buf,
+            wy_scratch_buf,
+            wy_off_u0,
+            wy_off_qg,
+            wy_off_ke,
+            wy_off_a,
+            wy_off_gend,
             pos: 0,
             mtp_pos: 0,
         })
@@ -1191,7 +1311,7 @@ impl TernaryBonsaiEngine {
             self.runner.dispatch(
                 &self.pipes.pq2_gemv[(t - 1) as usize],
                 &Pq2GemvPush { codes_addr: mat.codes, scales_addr: mat.scales, x_addr, y_addr, n, k, _pad0: 0, _pad1: 0 },
-                n.div_ceil(16), 1, 1,
+                n.div_ceil(32), 1, 1,
             );
         } else if let Some(ref cm_pipe) = self.pipes.pq2_gemm_cm {
             self.runner.dispatch(
@@ -1257,7 +1377,7 @@ impl TernaryBonsaiEngine {
         let kv_layer_bytes = self.cfg.max_ctx * self.cfg.n_head_kv * self.cfg.head_dim * 4;
 
         let t_total = std::time::Instant::now();
-        let use_het = t >= 128 && self.use_amx_prefill && self.pipes.pq2_gemm_cm.is_some();
+        let use_het = t >= 64 && self.use_amx_prefill && self.pipes.pq2_gemm_cm.is_some();
 
         self.runner.begin()?;
 
@@ -1324,12 +1444,14 @@ impl TernaryBonsaiEngine {
                 };
 
                 if use_het {
-                    // Heterogeneous GDN QKV (GPU 62.5%) || attn_gate (Dual-AMX ZERO-COPY strided FP16->FP32!)
+                    // Heterogeneous GDN: GPU attn_qkv[0..7680] (46.9%) || Dual-AMX PQ2-Tiled16 attn_qkv[7680..10240] + attn_gate[0..6144] (53.1%)!
                     self.runner.submit_and_wait()?;
                     let h_us = h as usize;
+                    let n_qkv_gpu = 7680usize;
+                    let n_qkv_amx = 10240 - n_qkv_gpu;
 
                     self.runner.begin()?;
-                    self.dispatch_pq2(layer.attn_qkv, self.h_rot_buf.addr(), qkv_dst, 10240, h, t_u32);
+                    self.dispatch_pq2_cm_strided(layer.attn_qkv, self.h_rot_buf.addr(), qkv_dst, n_qkv_gpu as u32, h, t_u32, 10240);
                     self.runner.dispatch(
                         &self.pipes.f32_gemv,
                         &GemvPush { w_addr: layer.ssm_alpha, x_addr: self.h_norm_buf.addr(), y_addr: alpha_dst, n: 48, k: h, _pad0: 0, _pad1: 0 },
@@ -1342,13 +1464,26 @@ impl TernaryBonsaiEngine {
                     );
                     let t_g0 = self.runner.submit_async()?;
 
-                    let row_bytes_g = (h_us / 128) * 28;
-                    let w_gate = &self.gguf.raw_data()[layer.attn_gate_ptq_off .. layer.attn_gate_ptq_off + 6144 * row_bytes_g];
-                    nemochonk_amx_m1::ternary_ptq1_0_gemm_f16_to_f32_strided(
+                    let (c_qkv, s_qkv) = pq2_slices(&self._pq2_weights_buf, layer.attn_qkv, n_qkv_gpu, n_qkv_amx, h_us);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
                         &self.amx,
                         &self.h_rot_buf.as_u16_slice()[..t * h_us],
                         h_us,
-                        w_gate,
+                        c_qkv,
+                        s_qkv,
+                        &mut self.qkv_buf.as_f32_mut_slice()[n_qkv_gpu..],
+                        10240,
+                        t,
+                        n_qkv_amx,
+                        h_us,
+                    );
+                    let (c_gate, s_gate) = pq2_slices(&self._pq2_weights_buf, layer.attn_gate, 0, 6144, h_us);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
+                        &self.amx,
+                        &self.h_rot_buf.as_u16_slice()[..t * h_us],
+                        h_us,
+                        c_gate,
+                        s_gate,
                         &mut self.z_gate_buf.as_f32_mut_slice()[..t * 6144],
                         6144,
                         t,
@@ -1374,19 +1509,92 @@ impl TernaryBonsaiEngine {
                 }
 
                 let conv_state_off = layer.state_idx * 3 * 10240 * 4;
-                self.runner.dispatch(
-                    &self.pipes.gdn_conv1d_silu,
-                    &GdnConvPush { x_addr: qkv_dst, w_addr: layer.ssm_conv1d, state_addr: self.gdn_conv_states.addr_at(conv_state_off), out_addr: self.qkv_conv_buf.addr(), t: t_u32, d: 10240, _pad0: 0, _pad1: 0 },
-                    10240u32.div_ceil(256), 1, 1,
-                );
+                let conv_state_addr = self.gdn_conv_states.addr_at(conv_state_off);
+                if t >= 16 {
+                    self.runner.dispatch(
+                        &self.pipes.gdn_conv1d_silu,
+                        &GdnConvPush { x_addr: qkv_dst, w_addr: layer.ssm_conv1d, state_addr: conv_state_addr, out_addr: self.qkv_conv_buf.addr(), t: t_u32, d: 10240, _pad0: 1, _pad1: 0 },
+                        10240u32.div_ceil(256), t_u32.div_ceil(8), 1,
+                    );
+                    self.runner.barrier();
+                    self.runner.dispatch(
+                        &self.pipes.gdn_conv1d_silu,
+                        &GdnConvPush { x_addr: qkv_dst, w_addr: layer.ssm_conv1d, state_addr: conv_state_addr, out_addr: self.qkv_conv_buf.addr(), t: t_u32, d: 10240, _pad0: 2, _pad1: 0 },
+                        10240u32.div_ceil(256), 1, 1,
+                    );
+                } else {
+                    self.runner.dispatch(
+                        &self.pipes.gdn_conv1d_silu,
+                        &GdnConvPush { x_addr: qkv_dst, w_addr: layer.ssm_conv1d, state_addr: conv_state_addr, out_addr: self.qkv_conv_buf.addr(), t: t_u32, d: 10240, _pad0: 0, _pad1: 0 },
+                        10240u32.div_ceil(256), 1, 1,
+                    );
+                }
                 self.runner.barrier();
 
                 let ssm_state_off = layer.state_idx * self.cfg.gdn_hv * self.cfg.gdn_d * self.cfg.gdn_d * 4;
-                self.runner.dispatch(
-                    &self.pipes.gdn_recurrence,
-                    &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: alpha_dst, beta_addr: beta_dst, ssm_a_addr: layer.ssm_a, dt_bias_addr: layer.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_state_off), out_addr: self.attn_out_buf.addr(), t: t_u32, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 },
-                    self.cfg.gdn_hv as u32, (self.cfg.gdn_d / 4) as u32, 1,
-                );
+                if t >= 64 {
+                    if let (Some(wy_prep), Some(wy_state)) = (&self.pipes.gdn_wy_prep, &self.pipes.gdn_wy_state) {
+                        let num_chunks = t_u32.div_ceil(64);
+                        let wy_w = self.wy_scratch_buf.addr();
+                        let wy_u0 = self.wy_scratch_buf.addr_at(self.wy_off_u0);
+                        let wy_qg = self.wy_scratch_buf.addr_at(self.wy_off_qg);
+                        let wy_ke = self.wy_scratch_buf.addr_at(self.wy_off_ke);
+                        let wy_a = self.wy_scratch_buf.addr_at(self.wy_off_a);
+                        let wy_gend = self.wy_scratch_buf.addr_at(self.wy_off_gend);
+                        self.runner.dispatch(
+                            wy_prep,
+                            &GdnWyPrepPush {
+                                qkv_addr: self.qkv_conv_buf.addr(),
+                                alpha_addr: alpha_dst,
+                                beta_addr: beta_dst,
+                                ssm_a_addr: layer.ssm_a,
+                                dt_bias_addr: layer.ssm_dt_bias,
+                                wy_w_addr: wy_w,
+                                wy_u0_addr: wy_u0,
+                                wy_qg_addr: wy_qg,
+                                wy_ke_addr: wy_ke,
+                                wy_a_addr: wy_a,
+                                wy_gend_addr: wy_gend,
+                                t: t_u32,
+                                hv: self.cfg.gdn_hv as u32,
+                                hk: self.cfg.gdn_hk as u32,
+                                _pad: 0,
+                            },
+                            num_chunks, self.cfg.gdn_hv as u32, 1,
+                        );
+                        self.runner.barrier();
+                        self.runner.dispatch(
+                            wy_state,
+                            &GdnWyStatePush {
+                                wy_w_addr: wy_w,
+                                wy_u0_addr: wy_u0,
+                                wy_qg_addr: wy_qg,
+                                wy_ke_addr: wy_ke,
+                                wy_a_addr: wy_a,
+                                wy_gend_addr: wy_gend,
+                                state_addr: self.gdn_ssm_states.addr_at(ssm_state_off),
+                                out_addr: self.attn_out_buf.addr(),
+                                t: t_u32,
+                                hv: self.cfg.gdn_hv as u32,
+                                num_chunks,
+                                _pad: 0,
+                            },
+                            self.cfg.gdn_hv as u32, 8, 1,
+                        );
+                    } else {
+                        self.runner.dispatch(
+                            &self.pipes.gdn_recurrence,
+                            &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: alpha_dst, beta_addr: beta_dst, ssm_a_addr: layer.ssm_a, dt_bias_addr: layer.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_state_off), out_addr: self.attn_out_buf.addr(), t: t_u32, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 },
+                            self.cfg.gdn_hv as u32, 2, 1,
+                        );
+                    }
+                } else {
+                    self.runner.dispatch(
+                        &self.pipes.gdn_recurrence,
+                        &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: alpha_dst, beta_addr: beta_dst, ssm_a_addr: layer.ssm_a, dt_bias_addr: layer.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_state_off), out_addr: self.attn_out_buf.addr(), t: t_u32, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 },
+                        self.cfg.gdn_hv as u32, 2, 1,
+                    );
+                }
                 self.runner.barrier();
 
                 self.runner.dispatch(
@@ -1406,14 +1614,41 @@ impl TernaryBonsaiEngine {
                 );
                 self.runner.barrier();
 
-                self.dispatch_pq2(layer.ssm_out, self.h_rot_buf.addr(), self.proj_out_buf.addr(), h, 6144, t_u32);
-                self.runner.barrier();
-            } else {
                 if use_het {
-                    // Heterogeneous Full-Attn: GPU attn_q[0..6656] + k + v (60.7%) || Dual-AMX attn_q[6656..12288] (39.3%, ZERO-COPY!)
+                    // Heterogeneous ssm_out [5120, 6144]: GPU [0..2304] (45%) || Dual-AMX PQ2-Tiled16 [2304..5120] (55%)!
                     self.runner.submit_and_wait()?;
                     let h_us = h as usize;
-                    let n_q_gpu = 6656usize;
+                    let n_o_gpu = 2304usize;
+                    let n_o_amx = h_us - n_o_gpu;
+                    self.runner.begin()?;
+                    self.dispatch_pq2_cm_strided(layer.ssm_out, self.h_rot_buf.addr(), self.proj_out_buf.addr(), n_o_gpu as u32, 6144, t_u32, h);
+                    let t_go = self.runner.submit_async()?;
+
+                    let (c_o, s_o) = pq2_slices(&self._pq2_weights_buf, layer.ssm_out, n_o_gpu, n_o_amx, 6144);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
+                        &self.amx,
+                        &self.h_rot_buf.as_u16_slice()[..t * 6144],
+                        6144,
+                        c_o,
+                        s_o,
+                        &mut self.proj_out_buf.as_f32_mut_slice()[n_o_gpu..],
+                        h_us,
+                        t,
+                        n_o_amx,
+                        6144,
+                    );
+                    self.runner.wait_fence(t_go)?;
+                    self.runner.begin()?;
+                } else {
+                    self.dispatch_pq2(layer.ssm_out, self.h_rot_buf.addr(), self.proj_out_buf.addr(), h, 6144, t_u32);
+                    self.runner.barrier();
+                }
+            } else {
+                if use_het {
+                    // Heterogeneous Full-Attn: GPU attn_q[0..4608] + k + v (46.4%) || Dual-AMX PQ2-Tiled16 attn_q[4608..12288] (53.6%)!
+                    self.runner.submit_and_wait()?;
+                    let h_us = h as usize;
+                    let n_q_gpu = 4608usize;
                     let n_q_amx = 12288 - n_q_gpu;
                     self.runner.begin()?;
                     self.dispatch_pq2_cm_strided(layer.attn_q, self.h_rot_buf.addr(), self.qkv_buf.addr(), n_q_gpu as u32, h, t_u32, 12288);
@@ -1421,13 +1656,13 @@ impl TernaryBonsaiEngine {
                     self.dispatch_pq2(layer.attn_v, self.h_rot_buf.addr(), self.v_buf.addr(), 1024, h, t_u32);
                     let t_gq = self.runner.submit_async()?;
 
-                    let row_bytes_q = (h_us / 128) * 28;
-                    let w_q_amx = &self.gguf.raw_data()[layer.attn_q_ptq_off + n_q_gpu * row_bytes_q .. layer.attn_q_ptq_off + 12288 * row_bytes_q];
-                    nemochonk_amx_m1::ternary_ptq1_0_gemm_f16_to_f32_strided(
+                    let (c_q, s_q) = pq2_slices(&self._pq2_weights_buf, layer.attn_q, n_q_gpu, n_q_amx, h_us);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
                         &self.amx,
                         &self.h_rot_buf.as_u16_slice()[..t * h_us],
                         h_us,
-                        w_q_amx,
+                        c_q,
+                        s_q,
                         &mut self.qkv_buf.as_f32_mut_slice()[n_q_gpu..],
                         12288,
                         t,
@@ -1462,18 +1697,33 @@ impl TernaryBonsaiEngine {
                 );
                 self.runner.barrier();
 
-                self.runner.dispatch(
-                    &self.pipes.gqa_decode,
-                    &GqaDecodePush {
-                        q_addr: self.q_buf.addr(), k_cache_addr, v_cache_addr,
-                        gate_addr: self.z_gate_buf.addr(), out_addr: self.attn_out_buf.addr(),
-                        hq: self.cfg.n_head as u32, hkv: self.cfg.n_head_kv as u32, d: self.cfg.head_dim as u32,
-                        pos_base: self.pos as u32, window: 0, kv_ring_cap: 0,
-                        gate_stride: (self.cfg.n_head * self.cfg.head_dim) as u32,
-                        scale: 1.0 / (self.cfg.head_dim as f32).sqrt(), flags: 0, _pad: 0,
-                    },
-                    self.cfg.n_head as u32, t_u32, 1,
-                );
+                if t >= 16 && self.cfg.head_dim == 256 && self.cfg.n_head == self.cfg.n_head_kv * 6 {
+                    self.runner.dispatch(
+                        &self.pipes.gqa_prefill,
+                        &GqaPrefillPush {
+                            q_addr: self.q_buf.addr(), k_cache_addr, v_cache_addr,
+                            gate_addr: self.z_gate_buf.addr(), out_addr: self.attn_out_buf.addr(),
+                            t: t_u32, hq: self.cfg.n_head as u32, hkv: self.cfg.n_head_kv as u32,
+                            pos_base: self.pos as u32,
+                            gate_stride: (self.cfg.n_head * self.cfg.head_dim) as u32,
+                            scale: 1.0 / (self.cfg.head_dim as f32).sqrt(), _pad0: 0, _pad1: 0,
+                        },
+                        self.cfg.n_head_kv as u32, t_u32.div_ceil(2), 1,
+                    );
+                } else {
+                    self.runner.dispatch(
+                        &self.pipes.gqa_decode,
+                        &GqaDecodePush {
+                            q_addr: self.q_buf.addr(), k_cache_addr, v_cache_addr,
+                            gate_addr: self.z_gate_buf.addr(), out_addr: self.attn_out_buf.addr(),
+                            hq: self.cfg.n_head as u32, hkv: self.cfg.n_head_kv as u32, d: self.cfg.head_dim as u32,
+                            pos_base: self.pos as u32, window: 0, kv_ring_cap: 0,
+                            gate_stride: (self.cfg.n_head * self.cfg.head_dim) as u32,
+                            scale: 1.0 / (self.cfg.head_dim as f32).sqrt(), flags: 0, _pad: 0,
+                        },
+                        self.cfg.n_head as u32, t_u32, 1,
+                    );
+                }
                 self.runner.barrier();
 
                 self.runner.dispatch(
@@ -1483,8 +1733,35 @@ impl TernaryBonsaiEngine {
                 );
                 self.runner.barrier();
 
-                self.dispatch_pq2(layer.attn_output, self.h_rot_buf.addr(), self.proj_out_buf.addr(), h, 6144, t_u32);
-                self.runner.barrier();
+                if use_het {
+                    // Heterogeneous attn_output [5120, 6144]: GPU [0..2304] (45%) || Dual-AMX PQ2-Tiled16 [2304..5120] (55%)!
+                    self.runner.submit_and_wait()?;
+                    let h_us = h as usize;
+                    let n_o_gpu = 2304usize;
+                    let n_o_amx = h_us - n_o_gpu;
+                    self.runner.begin()?;
+                    self.dispatch_pq2_cm_strided(layer.attn_output, self.h_rot_buf.addr(), self.proj_out_buf.addr(), n_o_gpu as u32, 6144, t_u32, h);
+                    let t_go = self.runner.submit_async()?;
+
+                    let (c_o, s_o) = pq2_slices(&self._pq2_weights_buf, layer.attn_output, n_o_gpu, n_o_amx, 6144);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
+                        &self.amx,
+                        &self.h_rot_buf.as_u16_slice()[..t * 6144],
+                        6144,
+                        c_o,
+                        s_o,
+                        &mut self.proj_out_buf.as_f32_mut_slice()[n_o_gpu..],
+                        h_us,
+                        t,
+                        n_o_amx,
+                        6144,
+                    );
+                    self.runner.wait_fence(t_go)?;
+                    self.runner.begin()?;
+                } else {
+                    self.dispatch_pq2(layer.attn_output, self.h_rot_buf.addr(), self.proj_out_buf.addr(), h, 6144, t_u32);
+                    self.runner.barrier();
+                }
             }
 
             self.runner.dispatch(
@@ -1506,31 +1783,43 @@ impl TernaryBonsaiEngine {
             self.runner.barrier();
 
             if use_het {
-                // Heterogeneous GPU (Borealis CoopMat 8x8x8) + Dual-P-Cluster Apple AMX ZERO-COPY Strided FP16->FP32!
+                // Heterogeneous GPU CoopMat (45.8%) + Turbo PQ2-Tiled16 NEON Dual-AMX (54.2%)!
                 self.runner.submit_and_wait()?;
 
-                // 1. ffn_gate (100% GPU) + ffn_up split (GPU [0..3584] || Dual-AMX [3584..17408] = 39.7% AMX, ZERO copies!)
+                // 1. ffn_gate[0..15872] (GPU = 45.6%) || ffn_gate[15872..17408] + ffn_up[0..17408] (Dual-AMX = 54.4%!)
                 let h_us = h as usize;
                 let ff_us = ff as usize;
-                let n_up_gpu = 3584usize;
-                let n_up_amx = ff_us - n_up_gpu;
+                let n_g_gpu = 15872usize;
+                let n_g_amx = ff_us - n_g_gpu;
 
                 self.runner.begin()?;
-                self.dispatch_pq2_cm_strided(layer.ffn_gate, self.h_rot_buf.addr(), self.ffn_gate_buf.addr(), ff, h, t_u32, ff);
-                self.dispatch_pq2_cm_strided(layer.ffn_up, self.h_rot_buf.addr(), self.ffn_up_buf.addr(), n_up_gpu as u32, h, t_u32, ff);
+                self.dispatch_pq2_cm_strided(layer.ffn_gate, self.h_rot_buf.addr(), self.ffn_gate_buf.addr(), n_g_gpu as u32, h, t_u32, ff);
                 let t_g1 = self.runner.submit_async()?;
 
-                let row_bytes_up = (h_us / 128) * 28;
-                let w_up_amx = &self.gguf.raw_data()[layer.ffn_up_ptq_off + n_up_gpu * row_bytes_up .. layer.ffn_up_ptq_off + ff_us * row_bytes_up];
-                nemochonk_amx_m1::ternary_ptq1_0_gemm_f16_to_f32_strided(
+                let (c_g, s_g) = pq2_slices(&self._pq2_weights_buf, layer.ffn_gate, n_g_gpu, n_g_amx, h_us);
+                nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
                     &self.amx,
                     &self.h_rot_buf.as_u16_slice()[..t * h_us],
                     h_us,
-                    w_up_amx,
-                    &mut self.ffn_up_buf.as_f32_mut_slice()[n_up_gpu..],
+                    c_g,
+                    s_g,
+                    &mut self.ffn_gate_buf.as_f32_mut_slice()[n_g_gpu..],
                     ff_us,
                     t,
-                    n_up_amx,
+                    n_g_amx,
+                    h_us,
+                );
+                let (c_up, s_up) = pq2_slices(&self._pq2_weights_buf, layer.ffn_up, 0, ff_us, h_us);
+                nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
+                    &self.amx,
+                    &self.h_rot_buf.as_u16_slice()[..t * h_us],
+                    h_us,
+                    c_up,
+                    s_up,
+                    &mut self.ffn_up_buf.as_f32_mut_slice()[..t * ff_us],
+                    ff_us,
+                    t,
+                    ff_us,
                     h_us,
                 );
                 self.runner.wait_fence(t_g1)?;
@@ -1544,21 +1833,21 @@ impl TernaryBonsaiEngine {
                 );
                 self.runner.submit_and_wait()?;
 
-                // 3. ffn_down split (GPU [0..3072] = 60% || Dual-AMX [3072..5120] = 40%, ZERO copies!)
-                let n_dn_gpu = 3072usize;
+                // 3. ffn_down split: GPU [0..2304] (45%) || Dual-AMX PQ2-Tiled16 [2304..5120] (55%, L2-blocked KC=2048!)
+                let n_dn_gpu = 2304usize;
                 let n_dn_amx = h_us - n_dn_gpu;
 
                 self.runner.begin()?;
                 self.dispatch_pq2_cm_strided(layer.ffn_down, self.h_rot_buf.addr(), self.proj_out_buf.addr(), n_dn_gpu as u32, ff, t_u32, h);
                 let t_g2 = self.runner.submit_async()?;
 
-                let row_bytes_dn = (ff_us / 128) * 28;
-                let w_dn_amx = &self.gguf.raw_data()[layer.ffn_down_ptq_off + n_dn_gpu * row_bytes_dn .. layer.ffn_down_ptq_off + h_us * row_bytes_dn];
-                nemochonk_amx_m1::ternary_ptq1_0_gemm_f16_to_f32_strided(
+                let (c_dn, s_dn) = pq2_slices(&self._pq2_weights_buf, layer.ffn_down, n_dn_gpu, n_dn_amx, ff_us);
+                nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
                     &self.amx,
                     &self.h_rot_buf.as_u16_slice()[..t * ff_us],
                     ff_us,
-                    w_dn_amx,
+                    c_dn,
+                    s_dn,
                     &mut self.proj_out_buf.as_f32_mut_slice()[n_dn_gpu..],
                     h_us,
                     t,
@@ -1665,7 +1954,7 @@ impl TernaryBonsaiEngine {
             self.runner.dispatch(
                 &self.pipes.gdn_recurrence,
                 &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: alpha_src, beta_addr: beta_src, ssm_a_addr: layer.ssm_a, dt_bias_addr: layer.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_off), out_addr: self.attn_out_buf.addr(), t: n_keep as u32, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 },
-                self.cfg.gdn_hv as u32, (self.cfg.gdn_d / 4) as u32, 1,
+                self.cfg.gdn_hv as u32, 2, 1,
             );
             self.runner.barrier();
         }
@@ -2291,7 +2580,7 @@ impl TernaryBonsaiEngine {
                 let ssm_off = l.state_idx * self.cfg.gdn_hv * self.cfg.gdn_d * self.cfg.gdn_d * 4;
                 self.runner.dispatch(&self.pipes.gdn_conv1d_silu, &GdnConvPush { x_addr: self.qkv_buf.addr(), w_addr: l.ssm_conv1d, state_addr: self.gdn_conv_states.addr_at(conv_off), out_addr: self.qkv_conv_buf.addr(), t: 1, d: 10240, _pad0: 0, _pad1: 0 }, 10240u32.div_ceil(256), 1, 1);
                 self.runner.barrier();
-                self.runner.dispatch(&self.pipes.gdn_recurrence, &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: self.alpha_buf.addr(), beta_addr: self.beta_buf.addr(), ssm_a_addr: l.ssm_a, dt_bias_addr: l.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_off), out_addr: self.attn_out_buf.addr(), t: 1, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 }, self.cfg.gdn_hv as u32, (self.cfg.gdn_d / 4) as u32, 1);
+                self.runner.dispatch(&self.pipes.gdn_recurrence, &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: self.alpha_buf.addr(), beta_addr: self.beta_buf.addr(), ssm_a_addr: l.ssm_a, dt_bias_addr: l.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_off), out_addr: self.attn_out_buf.addr(), t: 1, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 }, self.cfg.gdn_hv as u32, 2, 1);
                 self.runner.barrier();
                 self.runner.dispatch(&self.pipes.gdn_norm_fwht, &GdnNormFwhtPush { o_addr: self.attn_out_buf.addr(), z_addr: self.z_gate_buf.addr(), norm_addr: l.ssm_norm, signs_addr: self.signs_6144_addr, y_rot_addr: self.h_rot_buf.addr(), hv: self.cfg.gdn_hv as u32, eps: self.cfg.rms_eps, _pad0: 0, _pad1: 0 }, 6, 1, 1);
                 self.runner.barrier();
@@ -2333,34 +2622,169 @@ impl TernaryBonsaiEngine {
                 best_cm_s * 1e3, flops / (best_cm_s * 1e12), (flops / (best_cm_s * 1e12)) / 4.93 * 100.0
             );
 
-            // 3b. Heterogeneous GPU CoopMat + Dual-P-Cluster Apple AMX ZERO-COPY Strided 64x FFN (T=512)!
+            // 2b-cm8: Test pq2_gemm_cm8 (BM=8, BN=64, BK=64) at T=4!
+            if let Some(ref cm8) = self.pipes.pq2_gemm_cm8 {
+                let mut best_cm8 = f64::INFINITY;
+                for _ in 0..3 {
+                    self.runner.begin()?;
+                    for l in &self.layers {
+                        self.runner.dispatch(cm8, &Pq2GemmCmPush { codes_addr: l.ffn_gate.codes, scales_addr: l.ffn_gate.scales, x_addr: self.h_rot_buf.addr(), y_addr: self.ffn_gate_buf.addr(), t: 4, n: ff, k: h, _pad: 0 }, ff.div_ceil(64), 1, 1);
+                        self.runner.dispatch(cm8, &Pq2GemmCmPush { codes_addr: l.ffn_up.codes, scales_addr: l.ffn_up.scales, x_addr: self.h_rot_buf.addr(), y_addr: self.ffn_up_buf.addr(), t: 4, n: ff, k: h, _pad: 0 }, ff.div_ceil(64), 1, 1);
+                        self.runner.dispatch(cm8, &Pq2GemmCmPush { codes_addr: l.ffn_down.codes, scales_addr: l.ffn_down.scales, x_addr: self.h_rot_buf.addr(), y_addr: self.proj_out_buf.addr(), t: 4, n: h, k: ff, _pad: 0 }, h.div_ceil(64), 1, 1);
+                    }
+                    let (w, g) = self.runner.submit_and_wait()?;
+                    best_cm8 = best_cm8.min(g.unwrap_or(w));
+                }
+                println!(
+                    "[prof] 64x FFN PQ2 CoopMat8 (T=4, 4.546 GB): {:.3} ms -> {:.1} GB/s ({:.1}% of 200)",
+                    best_cm8 * 1e3, ffn_bytes / (best_cm8 * 1e9), ffn_bytes / (best_cm8 * 2e9)
+                );
+            }
+
+            // 3b. Isolate 48x GDN recurrence (T=512) & 16x GQA decode (T=512)
+            self.runner.begin()?;
+            for l in &self.layers {
+                if !l.is_full_attn {
+                    let ssm_off = l.state_idx * self.cfg.gdn_hv * self.cfg.gdn_d * self.cfg.gdn_d * 4;
+                    self.runner.dispatch(
+                        &self.pipes.gdn_recurrence,
+                        &GdnRecPush { qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: self.alpha_buf.addr(), beta_addr: self.beta_buf.addr(), ssm_a_addr: l.ssm_a, dt_bias_addr: l.ssm_dt_bias, state_addr: self.gdn_ssm_states.addr_at(ssm_off), out_addr: self.attn_out_buf.addr(), t: t_pp, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0 },
+                        self.cfg.gdn_hv as u32, 2, 1,
+                    );
+                }
+            }
+            let (wg512, gg512) = self.runner.submit_and_wait()?;
+            println!("[prof] 48x GDN sequential recurrence (T=512): {:.1} ms", gg512.unwrap_or(wg512) * 1e3);
+
+            if let (Some(wy_prep), Some(wy_state)) = (&self.pipes.gdn_wy_prep, &self.pipes.gdn_wy_state) {
+                let num_chunks = t_pp.div_ceil(64);
+                let wy_w = self.wy_scratch_buf.addr();
+                let wy_u0 = self.wy_scratch_buf.addr_at(self.wy_off_u0);
+                let wy_qg = self.wy_scratch_buf.addr_at(self.wy_off_qg);
+                let wy_ke = self.wy_scratch_buf.addr_at(self.wy_off_ke);
+                let wy_a = self.wy_scratch_buf.addr_at(self.wy_off_a);
+                let wy_gend = self.wy_scratch_buf.addr_at(self.wy_off_gend);
+                self.runner.begin()?;
+                for l in &self.layers {
+                    if !l.is_full_attn {
+                        let ssm_off = l.state_idx * self.cfg.gdn_hv * self.cfg.gdn_d * self.cfg.gdn_d * 4;
+                        self.runner.dispatch(
+                            wy_prep,
+                            &GdnWyPrepPush {
+                                qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: self.alpha_buf.addr(), beta_addr: self.beta_buf.addr(),
+                                ssm_a_addr: l.ssm_a, dt_bias_addr: l.ssm_dt_bias,
+                                wy_w_addr: wy_w, wy_u0_addr: wy_u0, wy_qg_addr: wy_qg, wy_ke_addr: wy_ke, wy_a_addr: wy_a, wy_gend_addr: wy_gend,
+                                t: t_pp, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0,
+                            },
+                            num_chunks, self.cfg.gdn_hv as u32, 1,
+                        );
+                        self.runner.barrier();
+                        self.runner.dispatch(
+                            wy_state,
+                            &GdnWyStatePush {
+                                wy_w_addr: wy_w, wy_u0_addr: wy_u0, wy_qg_addr: wy_qg, wy_ke_addr: wy_ke, wy_a_addr: wy_a, wy_gend_addr: wy_gend,
+                                state_addr: self.gdn_ssm_states.addr_at(ssm_off), out_addr: self.attn_out_buf.addr(),
+                                t: t_pp, hv: self.cfg.gdn_hv as u32, num_chunks, _pad: 0,
+                            },
+                            self.cfg.gdn_hv as u32, 8, 1,
+                        );
+                        self.runner.barrier();
+                    }
+                }
+                let (wwy, gwy) = self.runner.submit_and_wait()?;
+                let wy_ms = gwy.unwrap_or(wwy) * 1e3;
+                // Also isolate prep vs state!
+                self.runner.begin()?;
+                for l in &self.layers {
+                    if !l.is_full_attn {
+                        self.runner.dispatch(
+                            wy_prep,
+                            &GdnWyPrepPush {
+                                qkv_addr: self.qkv_conv_buf.addr(), alpha_addr: self.alpha_buf.addr(), beta_addr: self.beta_buf.addr(),
+                                ssm_a_addr: l.ssm_a, dt_bias_addr: l.ssm_dt_bias,
+                                wy_w_addr: wy_w, wy_u0_addr: wy_u0, wy_qg_addr: wy_qg, wy_ke_addr: wy_ke, wy_a_addr: wy_a, wy_gend_addr: wy_gend,
+                                t: t_pp, hv: self.cfg.gdn_hv as u32, hk: self.cfg.gdn_hk as u32, _pad: 0,
+                            },
+                            num_chunks, self.cfg.gdn_hv as u32, 1,
+                        );
+                        self.runner.barrier();
+                    }
+                }
+                let (wpr, gpr) = self.runner.submit_and_wait()?;
+                println!(
+                    "[prof] 48x GDN Chunkwise WY C=64 (T=512): {:.1} ms (prep={:.1} ms, state={:.1} ms, {:.2}x vs seq!)",
+                    wy_ms, gpr.unwrap_or(wpr) * 1e3, wy_ms - gpr.unwrap_or(wpr) * 1e3, (gg512.unwrap_or(wg512) * 1e3) / wy_ms
+                );
+            }
+
+            // 3b2. Isolate 16x gqa_decode (T=512) & 128x rmsnorm_fwht_1024 (T=512)!
+            let kv_layer_bytes = self.cfg.max_ctx * self.cfg.n_head_kv * self.cfg.head_dim * 4;
+            self.runner.begin()?;
+            for l in &self.layers {
+                if l.is_full_attn {
+                    let kv_off = l.state_idx * kv_layer_bytes;
+                    self.runner.dispatch(
+                        &self.pipes.gqa_decode,
+                        &GqaDecodePush {
+                            q_addr: self.q_buf.addr(), k_cache_addr: self.kv_k_cache.addr_at(kv_off), v_cache_addr: self.kv_v_cache.addr_at(kv_off),
+                            gate_addr: self.z_gate_buf.addr(), out_addr: self.attn_out_buf.addr(),
+                            hq: self.cfg.n_head as u32, hkv: self.cfg.n_head_kv as u32, d: self.cfg.head_dim as u32,
+                            pos_base: 0, window: 0, kv_ring_cap: 0,
+                            gate_stride: (self.cfg.n_head * self.cfg.head_dim) as u32,
+                            scale: 1.0 / (self.cfg.head_dim as f32).sqrt(), flags: 0, _pad: 0,
+                        },
+                        self.cfg.n_head as u32, t_pp, 1,
+                    );
+                }
+            }
+            let (wgq, ggq) = self.runner.submit_and_wait()?;
+            self.runner.begin()?;
+            for l in &self.layers {
+                if l.is_full_attn {
+                    let kv_off = l.state_idx * kv_layer_bytes;
+                    self.runner.dispatch(
+                        &self.pipes.gqa_prefill,
+                        &GqaPrefillPush {
+                            q_addr: self.q_buf.addr(), k_cache_addr: self.kv_k_cache.addr_at(kv_off), v_cache_addr: self.kv_v_cache.addr_at(kv_off),
+                            gate_addr: self.z_gate_buf.addr(), out_addr: self.attn_out_buf.addr(),
+                            t: t_pp, hq: self.cfg.n_head as u32, hkv: self.cfg.n_head_kv as u32,
+                            pos_base: 0, gate_stride: (self.cfg.n_head * self.cfg.head_dim) as u32,
+                            scale: 1.0 / (self.cfg.head_dim as f32).sqrt(), _pad0: 0, _pad1: 0,
+                        },
+                        self.cfg.n_head_kv as u32, t_pp.div_ceil(2), 1,
+                    );
+                }
+            }
+            let (wgqp, ggqp) = self.runner.submit_and_wait()?;
+            println!(
+                "[prof] 16x GQA (T=512): decode_vec4={:.1} ms -> prefill_12x={:.1} ms ({:.2}x!)",
+                ggq.unwrap_or(wgq) * 1e3, ggqp.unwrap_or(wgqp) * 1e3, ggq.unwrap_or(wgq) / ggqp.unwrap_or(wgqp)
+            );
+
+            // 3c. Heterogeneous GPU CoopMat + Turbo PQ2-Tiled16 NEON Dual-AMX 64x FFN (T=512)!
             if nemochonk_amx_m1::is_amx_available() {
                 let h_us = h as usize;
                 let ff_us = ff as usize;
                 let t_us = t_pp as usize;
-                let n_up_gpu = 3584usize;
-                let n_up_amx = ff_us - n_up_gpu;
-                let n_dn_gpu = 3072usize;
+                let n_dn_gpu = 2560usize;
                 let n_dn_amx = h_us - n_dn_gpu;
-                let row_bytes_up = (h_us / 128) * 28;
-                let row_bytes_dn = (ff_us / 128) * 28;
                 let t0 = std::time::Instant::now();
                 for il in 0..self.layers.len() {
                     let l = self.layers[il];
                     self.runner.begin()?;
                     self.dispatch_pq2_cm_strided(l.ffn_gate, self.h_rot_buf.addr(), self.ffn_gate_buf.addr(), ff, h, t_pp, ff);
-                    self.dispatch_pq2_cm_strided(l.ffn_up, self.h_rot_buf.addr(), self.ffn_up_buf.addr(), n_up_gpu as u32, h, t_pp, ff);
                     let tg = self.runner.submit_async()?;
-                    let w_up = &self.gguf.raw_data()[l.ffn_up_ptq_off + n_up_gpu * row_bytes_up .. l.ffn_up_ptq_off + ff_us * row_bytes_up];
-                    nemochonk_amx_m1::ternary_ptq1_0_gemm_f16_to_f32_strided(
+                    let (c_up, s_up) = pq2_slices(&self._pq2_weights_buf, l.ffn_up, 0, ff_us, h_us);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
                         &self.amx,
                         &self.h_rot_buf.as_u16_slice()[..t_us * h_us],
                         h_us,
-                        w_up,
-                        &mut self.ffn_up_buf.as_f32_mut_slice()[n_up_gpu..],
+                        c_up,
+                        s_up,
+                        &mut self.ffn_up_buf.as_f32_mut_slice()[..t_us * ff_us],
                         ff_us,
                         t_us,
-                        n_up_amx,
+                        ff_us,
                         h_us,
                     );
                     self.runner.wait_fence(tg)?;
@@ -2368,12 +2792,13 @@ impl TernaryBonsaiEngine {
                     self.runner.begin()?;
                     self.dispatch_pq2_cm_strided(l.ffn_down, self.h_rot_buf.addr(), self.proj_out_buf.addr(), n_dn_gpu as u32, ff, t_pp, h);
                     let tg2 = self.runner.submit_async()?;
-                    let w_dn = &self.gguf.raw_data()[l.ffn_down_ptq_off + n_dn_gpu * row_bytes_dn .. l.ffn_down_ptq_off + h_us * row_bytes_dn];
-                    nemochonk_amx_m1::ternary_ptq1_0_gemm_f16_to_f32_strided(
+                    let (c_dn, s_dn) = pq2_slices(&self._pq2_weights_buf, l.ffn_down, n_dn_gpu, n_dn_amx, ff_us);
+                    nemochonk_amx_m1::ternary_pq2_tiled16_gemm_f16_to_f32_strided(
                         &self.amx,
                         &self.h_rot_buf.as_u16_slice()[..t_us * ff_us],
                         ff_us,
-                        w_dn,
+                        c_dn,
+                        s_dn,
                         &mut self.proj_out_buf.as_f32_mut_slice()[n_dn_gpu..],
                         h_us,
                         t_us,
@@ -2384,7 +2809,7 @@ impl TernaryBonsaiEngine {
                 }
                 let het_s = t0.elapsed().as_secs_f64();
                 println!(
-                    "[prof] 64x FFN GPU+Dual-AMX-FP16 Zero-Copy Strided (T=512): {:.3} ms -> {:.2} TFLOPS ({:.1}% of 4.93 TF GPU-only ceiling, {:.2}x vs GPU-only!)",
+                    "[prof] 64x FFN GPU+Dual-AMX-PQ2-Tiled16 (T=512): {:.3} ms -> {:.2} TFLOPS ({:.1}% of 4.93 TF GPU ceiling, {:.2}x vs GPU-only!)",
                     het_s * 1e3, flops / (het_s * 1e12), (flops / (het_s * 1e12)) / 4.93 * 100.0, best_cm_s / het_s
                 );
             }

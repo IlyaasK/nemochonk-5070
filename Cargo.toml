@@ -15,6 +15,7 @@ members = [
     "crates/models/inkling2",
     "crates/models/qwen4",
     "crates/models/nemotron35",
+    "crates/models/bark_asr",
 ]
 
 [workspace.package]
@@ -60,3 +61,5 @@ nemochonk-ternary-bonsai = { path = "crates/models/ternary_bonsai" }
 nemochonk-inkling2 = { path = "crates/models/inkling2" }
 nemochonk-qwen4 = { path = "crates/models/qwen4" }
 nemochonk-nemotron35 = { path = "crates/models/nemotron35" }
+nemochonk-bark-asr = { path = "crates/models/bark_asr" }
+serde_json = { workspace = true }

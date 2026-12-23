@@ -5,8 +5,8 @@ use crate::http::{
     write_anthropic_error, write_error, write_json_response, HttpRequest, SseWriter,
 };
 use crate::{
-    AppState, FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, OutputParser,
-    SpecialAction, Timings, TokenEvent, Tokenizer, ToolChoice,
+    AppBackend, AppState, FinishReason, GenerateRequest, GenerateUsage, InferenceBackend,
+    OutputParser, SpecialAction, Timings, TokenEvent, Tokenizer, ToolChoice,
 };
 use nemochonk_tokenizer::{
     AssistantEvent, ChatMessage, Ending, ReasoningEffort, RenderRequest, Role, ToolCall,
@@ -66,6 +66,7 @@ pub(crate) fn handle_request(
             write_json_response(&mut stream, 200, &json!({"status": "ok"}))
         }
         ("GET", "/v1/models") => handle_models(state, &mut stream),
+        ("POST", "/v1/audio/transcriptions") => handle_audio_transcriptions(state, &mut stream, &req),
         ("POST", "/v1/chat/completions") => handle_chat(state, stream, &req),
         ("POST", "/v1/messages") => handle_messages(state, stream, &req),
         ("POST", "/v1/token/encode")
@@ -76,6 +77,7 @@ pub(crate) fn handle_request(
                 path,
                 "/health"
                     | "/v1/models"
+                    | "/v1/audio/transcriptions"
                     | "/v1/chat/completions"
                     | "/v1/messages"
                     | "/v1/token/encode"
@@ -104,18 +106,221 @@ pub(crate) fn handle_request(
 }
 
 fn handle_models(state: &AppState, stream: &mut TcpStream) -> io::Result<()> {
-    let backend = state.backend.as_ref();
-    let body = json!({
-        "object": "list",
-        "data": [{
-            "id": backend.model_id(),
-            "object": "model",
-            "created": 0,
-            "owned_by": "nemochonk",
-            "max_model_len": backend.max_context(),
-        }]
-    });
+    let body = match &state.backend {
+        AppBackend::Llm(backend) => json!({
+            "object": "list",
+            "data": [{
+                "id": backend.model_id(),
+                "object": "model",
+                "created": 0,
+                "owned_by": "nemochonk",
+                "max_model_len": backend.max_context(),
+            }]
+        }),
+        AppBackend::Audio(backend) => json!({
+            "object": "list",
+            "data": [{
+                "id": backend.model_id(),
+                "object": "model",
+                "created": 0,
+                "owned_by": "nemochonk",
+            }]
+        }),
+    };
     write_json_response(stream, 200, &body)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    if !lower.contains("multipart/form-data") {
+        return None;
+    }
+    for param in content_type.split(';').skip(1) {
+        let p = param.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let b = v.trim().trim_matches('"');
+                if !b.is_empty() {
+                    return Some(b.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_multipart_transcription(body: &[u8], boundary: &str) -> Result<(Vec<u8>, String), String> {
+    let delim = format!("--{boundary}").into_bytes();
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut response_format = "json".to_string();
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes(&body[pos..], &delim) {
+        let part_start = pos + rel + delim.len();
+        if body[part_start..].starts_with(b"--") {
+            break;
+        }
+        let content_start = if body[part_start..].starts_with(b"\r\n") {
+            part_start + 2
+        } else if body[part_start..].starts_with(b"\n") {
+            part_start + 1
+        } else {
+            pos = part_start;
+            continue;
+        };
+        let Some(next_rel) = find_bytes(&body[content_start..], &delim) else {
+            break;
+        };
+        let mut part = &body[content_start..content_start + next_rel];
+        if part.ends_with(b"\r\n") {
+            part = &part[..part.len() - 2];
+        } else if part.ends_with(b"\n") {
+            part = &part[..part.len() - 1];
+        }
+        pos = content_start + next_rel;
+        let (head_end, sep_len) = if let Some(p) = find_bytes(part, b"\r\n\r\n") {
+            (p, 4)
+        } else if let Some(p) = find_bytes(part, b"\n\n") {
+            (p, 2)
+        } else {
+            continue;
+        };
+        let head = std::str::from_utf8(&part[..head_end]).unwrap_or("");
+        let data = &part[head_end + sep_len..];
+        let mut name: Option<String> = None;
+        for line in head.lines() {
+            if line.to_ascii_lowercase().starts_with("content-disposition:") {
+                for seg in line.split(';') {
+                    let s = seg.trim();
+                    if let Some((k, v)) = s.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("name") {
+                            name = Some(v.trim().trim_matches('"').to_string());
+                        }
+                    }
+                }
+            }
+        }
+        match name.as_deref() {
+            Some("file") => audio_bytes = Some(data.to_vec()),
+            Some("response_format") => {
+                if let Ok(s) = std::str::from_utf8(data) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        response_format = trimmed.to_ascii_lowercase();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let audio = audio_bytes.ok_or_else(|| "missing multipart `file` field".to_string())?;
+    Ok((audio, response_format))
+}
+
+fn handle_audio_transcriptions(
+    state: &AppState,
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+) -> io::Result<()> {
+    let AppBackend::Audio(backend) = &state.backend else {
+        return write_error(
+            stream,
+            400,
+            "this server is running an LLM model, not an audio transcription model",
+            "invalid_request_error",
+            None,
+        );
+    };
+    let (wav_bytes, response_format) = if let Some(ct) = req.content_type.as_deref() {
+        if let Some(boundary) = extract_multipart_boundary(ct) {
+            match parse_multipart_transcription(&req.body, &boundary) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    return write_error(stream, 400, msg, "invalid_request_error", None);
+                }
+            }
+        } else {
+            (req.body.clone(), "json".to_string())
+        }
+    } else {
+        (req.body.clone(), "json".to_string())
+    };
+    if wav_bytes.len() < 12 {
+        return write_error(
+            stream,
+            400,
+            "expected multipart `file` WAV upload or raw RIFF/WAVE request body",
+            "invalid_request_error",
+            None,
+        );
+    }
+    let _guard = state.inference_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let res = match backend.transcribe_wav_bytes(&wav_bytes) {
+        Ok(r) => r,
+        Err(msg) => {
+            return write_error(stream, 400, msg, "invalid_request_error", None);
+        }
+    };
+    match response_format.as_str() {
+        "text" => crate::http::write_http_response(
+            stream,
+            200,
+            "text/plain; charset=utf-8",
+            res.text.as_bytes(),
+        ),
+        "verbose_json" => {
+            let words: Vec<Value> = res
+                .tokens
+                .iter()
+                .map(|t| {
+                    json!({
+                        "word": t.text,
+                        "start": t.timestamp_s,
+                        "token_id": t.id,
+                        "frame": t.frame,
+                        "duration_frames": t.duration_frames,
+                    })
+                })
+                .collect();
+            let body = json!({
+                "task": "transcribe",
+                "language": "en",
+                "duration": res.audio_duration_s,
+                "text": res.text,
+                "tokens": words,
+                "usage": {
+                    "type": "duration",
+                    "seconds": res.audio_duration_s,
+                },
+                "timings": {
+                    "total_ms": res.total_ms,
+                    "realtime_factor": res.realtime_factor,
+                },
+            });
+            write_json_response(stream, 200, &body)
+        }
+        _ => {
+            let body = json!({
+                "text": res.text,
+                "duration": res.audio_duration_s,
+                "usage": {
+                    "type": "duration",
+                    "seconds": res.audio_duration_s,
+                },
+                "timings": {
+                    "total_ms": res.total_ms,
+                    "realtime_factor": res.realtime_factor,
+                },
+            });
+            write_json_response(stream, 200, &body)
+        }
+    }
 }
 
 fn handle_tokenize(state: &AppState, stream: &mut TcpStream, req: &HttpRequest) -> io::Result<()> {
@@ -152,7 +357,16 @@ fn handle_tokenize(state: &AppState, stream: &mut TcpStream, req: &HttpRequest) 
             None,
         );
     };
-    let tokens = state.backend.tokenizer().encode_ordinary(text);
+    let Some(llm) = state.llm() else {
+        return write_error(
+            stream,
+            400,
+            "this server is running an audio transcription model; use POST /v1/audio/transcriptions",
+            "invalid_request_error",
+            None,
+        );
+    };
+    let tokens = llm.tokenizer().encode_ordinary(text);
     let n = tokens.len();
     let body = json!({
         "tokens": tokens,
@@ -1496,7 +1710,17 @@ fn build_completion_response(
 }
 
 fn handle_chat(state: &AppState, stream: TcpStream, req: &HttpRequest) -> io::Result<()> {
-    let backend = state.backend.as_ref();
+    let Some(backend_arc) = state.llm() else {
+        let mut stream = stream;
+        return write_error(
+            &mut stream,
+            400,
+            "this server is running an audio transcription model; use POST /v1/audio/transcriptions",
+            "invalid_request_error",
+            None,
+        );
+    };
+    let backend = backend_arc.as_ref();
     let parsed = match parse_chat_request(&req.body, backend.model_id()) {
         Ok(p) => p,
         Err(e) => {
@@ -2143,7 +2367,16 @@ fn build_anthropic_response(
 }
 
 fn handle_messages(state: &AppState, stream: TcpStream, req: &HttpRequest) -> io::Result<()> {
-    let backend = state.backend.as_ref();
+    let Some(backend_arc) = state.llm() else {
+        let mut stream = stream;
+        return write_anthropic_error(
+            &mut stream,
+            400,
+            "invalid_request_error",
+            "this server is running an audio transcription model; use POST /v1/audio/transcriptions",
+        );
+    };
+    let backend = backend_arc.as_ref();
     let parsed = match parse_anthropic_request(&req.body) {
         Ok(p) => p,
         Err(e) => {

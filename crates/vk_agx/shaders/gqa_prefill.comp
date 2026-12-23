@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S High-Reuse GQA Prefill Attention for Ternary-Bonsai (Hq=24, Hkv=4, D=256, FP32)!
+// - 6 subgroups (local_size_y = 6) handle ALL 6 Q-heads sharing 1 KV-head!
+// - Each subgroup processes 2 consecutive tokens (`t0, t0+1`), sharing EVERY 128-bit K/V load across
+//   6 Q-heads x 2 tokens = 12 Q-vectors (12x KV cache reuse, ZERO shmem, ZERO barriers!).
+// - Dispatch: gx = Hkv (4), gy = ceil_div(T, 2), gz = 1. Block: (32, 6, 1) = 192 threads.
+layout(local_size_x = 32, local_size_y = 6, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t q_addr;       // [T, Hq, 256] FP32
+    uint64_t k_cache_addr; // [cap, Hkv, 256] FP32
+    uint64_t v_cache_addr; // [cap, Hkv, 256] FP32
+    uint64_t gate_addr;    // [T, Hq, 256] FP32 (optional)
+    uint64_t out_addr;     // [T, Hq, 256] FP32
+    uint T;
+    uint Hq;
+    uint Hkv;
+    uint pos_base;
+    uint gate_stride;
+    float scale;
+    uint _pad0;
+    uint _pad1;
+} p;
+
+void main() {
+    const uint hkv  = gl_WorkGroupID.x;
+    const uint hq   = hkv * 6u + gl_LocalInvocationID.y;
+    const uint t0   = gl_WorkGroupID.y * 2u;
+    const uint lane = gl_LocalInvocationID.x;
+    if (hq >= p.Hq || t0 >= p.T) return;
+
+    const bool has_t1 = (t0 + 1u) < p.T;
+    const uint t1 = has_t1 ? (t0 + 1u) : t0;
+    const uint pos0 = p.pos_base + t0;
+    const uint pos1 = p.pos_base + t1;
+
+    Vec4Buf Q4 = Vec4Buf(p.q_addr);
+    Vec4Buf K4 = Vec4Buf(p.k_cache_addr);
+    Vec4Buf V4 = Vec4Buf(p.v_cache_addr);
+
+    const uint qb0 = (t0 * p.Hq + hq) * 64u + lane;
+    const uint qb1 = (t1 * p.Hq + hq) * 64u + lane;
+    vec4 q0_a = Q4.v[qb0];
+    vec4 q0_b = Q4.v[qb0 + 32u];
+    vec4 q1_a = Q4.v[qb1];
+    vec4 q1_b = Q4.v[qb1 + 32u];
+
+    float m0 = -3.402823466e+38, l0 = 0.0;
+    float m1 = -3.402823466e+38, l1 = 0.0;
+    vec4 o0_a = vec4(0.0), o0_b = vec4(0.0);
+    vec4 o1_a = vec4(0.0), o1_b = vec4(0.0);
+
+    const uint k_end = pos1 + 1u;
+    [[dont_unroll]] for (uint kpos = 0u; kpos < k_end; ++kpos) {
+        uint kvb = (kpos * p.Hkv + hkv) * 64u + lane;
+        vec4 ka = K4.v[kvb];
+        vec4 kb = K4.v[kvb + 32u];
+        vec4 va = V4.v[kvb];
+        vec4 vb = V4.v[kvb + 32u];
+
+        if (kpos <= pos0) {
+            float s0 = subgroupAdd(dot(q0_a, ka) + dot(q0_b, kb)) * p.scale;
+            float mn0 = max(m0, s0);
+            float a0 = exp(m0 - mn0);
+            float p0 = exp(s0 - mn0);
+            l0 = l0 * a0 + p0;
+            m0 = mn0;
+            o0_a = fma(o0_a, vec4(a0), p0 * va);
+            o0_b = fma(o0_b, vec4(a0), p0 * vb);
+        }
+        if (has_t1) {
+            float s1 = subgroupAdd(dot(q1_a, ka) + dot(q1_b, kb)) * p.scale;
+            float mn1 = max(m1, s1);
+            float a1 = exp(m1 - mn1);
+            float p1 = exp(s1 - mn1);
+            l1 = l1 * a1 + p1;
+            m1 = mn1;
+            o1_a = fma(o1_a, vec4(a1), p1 * va);
+            o1_b = fma(o1_b, vec4(a1), p1 * vb);
+        }
+    }
+
+    Vec4Buf O4 = Vec4Buf(p.out_addr);
+    bool has_gate = p.gate_addr != 0ul;
+    Vec4Buf G4 = Vec4Buf(p.gate_addr);
+
+    float inv_l0 = 1.0 / l0;
+    o0_a *= inv_l0; o0_b *= inv_l0;
+    if (has_gate) {
+        uint gb0 = ((t0 * p.gate_stride + hq * 256u) >> 2u) + lane;
+        o0_a *= vec4(1.0) / (vec4(1.0) + exp(-G4.v[gb0]));
+        o0_b *= vec4(1.0) / (vec4(1.0) + exp(-G4.v[gb0 + 32u]));
+    }
+    O4.v[qb0] = o0_a;
+    O4.v[qb0 + 32u] = o0_b;
+
+    if (has_t1) {
+        float inv_l1 = 1.0 / l1;
+        o1_a *= inv_l1; o1_b *= inv_l1;
+        if (has_gate) {
+            uint gb1 = ((t1 * p.gate_stride + hq * 256u) >> 2u) + lane;
+            o1_a *= vec4(1.0) / (vec4(1.0) + exp(-G4.v[gb1]));
+            o1_b *= vec4(1.0) / (vec4(1.0) + exp(-G4.v[gb1 + 32u]));
+        }
+        O4.v[qb1] = o1_a;
+        O4.v[qb1 + 32u] = o1_b;
+    }
+}

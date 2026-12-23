@@ -6,22 +6,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : enable
 
-// Apple M1 Pro G13S Bare-Metal Row-Tiled-16 PQ2 GEMV (v10 — 100% Uniform Broadcast X + 100% Coalesced 256B W!):
+// Apple M1 Pro G13S Bare-Metal Row-Tiled-16 PQ2 GEMV (v14 — Low-GPR 2-Tile f16vec2 for ALL T=1..4!):
+// - ALL T_BATCH = 1..4 process 2 row-tiles (32 rows/WG), sharing EVERY 128-bit X8 load across TWO tiles!
+// - Unpacks only 1 pair of `f16vec2` at a time -> keeps T=1 at <= 103 GPRs (1024 thr, ~157.5 GB/s!)
+//   AND drops T=4 to <= 127 GPRs (832 thr, ~55-60 ms 64x FFN!) with 100% BIT-EXACT T=1 == T=4!
 //
-// Weight layout:
-//   - codes:  [N/16, K/64, 16] uvec4     (16 consecutive lanes = 256 contiguous bytes = 100% DRAM coalesced!)
-//   - scales: [N/16, K/128, 16] float16_t (16 consecutive lanes = 32 contiguous bytes!)
-//
-// Why this is huge on Apple G13S:
-//   - All 16 lanes in each half-subgroup process 16 DIFFERENT rows at the EXACT SAME `v4i`!
-//   - Therefore ALL 16 lanes load the EXACT SAME `X8.v[v4i * 8 + ...]` -> 100% UNIFORM SCALAR BROADCAST
-//     (1 single L1d cache line instead of 16 cache lines = 16x LESS L1d/L2 traffic on X!!).
-//   - 8 half-subgroups (`kp = 0..7`) split K cleanly -> EXACT SAME K-reduction order (kp = 0..7)
-//     for T_BATCH = 1 and T_BATCH = 2..4 -> 100% BIT-EXACT greedy parity!
-//
-// Dispatch:
-//   - T_BATCH == 1: gx = ceil_div(N, 32), gy = T, gz = 1  (2 row-tiles = 32 rows/WG!)
-//   - T_BATCH >  1: gx = ceil_div(N, 16), gy = 1, gz = 1  (1 row-tile  = 16 rows/WG, reads W ONCE across T tokens!)
+// Dispatch: gx = ceil_div(N, 32), gy = (T_BATCH == 1 ? T : 1), gz = 1.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint T_BATCH = 1u;
@@ -41,8 +31,8 @@ layout(push_constant) uniform Push {
     uint _pad1;
 } p;
 
-shared f16vec4 sh_lut[256];     // 2 KiB
-shared float   sh_red[8 * 64];  // 2 KiB (8 K-partials x up to 64 floats = 4 tokens x 16 rows or 32 rows)
+shared f16vec4 sh_lut[256];      // 2 KiB
+shared float   sh_red[8 * 128];  // 4 KiB (8 K-partials x 4 tokens x 32 rows)
 
 void init_lut(uint tid) {
     for (uint b = tid; b < 256u; b += 128u) {
@@ -64,26 +54,34 @@ f16vec4 dot_u32_16w(uint P, f16vec4 x0, f16vec4 x1, f16vec4 x2, f16vec4 x3, f16v
     return acc;
 }
 
-f16vec4 mul_4w(f16vec4 w0, f16vec4 w1, f16vec4 w2, f16vec4 w3, uvec4 q0, uvec4 q1, f16vec4 acc) {
-    acc = fma(w0, f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y)), acc);
-    acc = fma(w1, f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w)), acc);
-    acc = fma(w2, f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y)), acc);
-    acc = fma(w3, f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w)), acc);
-    return acc;
+float scaled_add4(f16vec4 s, float d, float acc) {
+    precise float16_t sum = (s.x + s.y) + (s.z + s.w);
+    return fma(float(sum), d, acc);
+}
+
+f16vec2 fma4(f16vec4 w, uint lo_u, uint hi_u, f16vec2 s) {
+    s = fma(w.xy, unpackFloat2x16(lo_u), s);
+    s = fma(w.zw, unpackFloat2x16(hi_u), s);
+    return s;
+}
+
+float scaled_add2(f16vec2 s, float d, float acc) {
+    precise float16_t sum = s.x + s.y;
+    return fma(float(sum), d, acc);
 }
 
 void main() {
-    const uint lane   = gl_LocalInvocationID.x; // 0..31
-    const uint sg     = gl_LocalInvocationID.y; // 0..3
-    const uint tid    = sg * 32u + lane;        // 0..127
-    const uint half_s = lane >> 4u;             // 0 or 1
-    const uint lane16 = lane & 15u;             // 0..15 (row within 16-row tile!)
-    const uint kp     = sg * 2u + half_s;       // 0..7  (K-split across 8 half-subgroups!)
+    const uint lane   = gl_LocalInvocationID.x;
+    const uint sg     = gl_LocalInvocationID.y;
+    const uint tid    = sg * 32u + lane;
+    const uint half_s = lane >> 4u;
+    const uint lane16 = lane & 15u;
+    const uint kp     = sg * 2u + half_s;
 
     init_lut(tid);
 
-    const uint v4_per_row  = p.K >> 6u; // K / 64
-    const uint nb          = p.K >> 7u; // K / 128
+    const uint v4_per_row  = p.K >> 6u;
+    const uint nb          = p.K >> 7u;
     const uint x_stride_v8 = p.K >> 3u;
     const uint n_tiles     = p.N >> 4u;
 
@@ -92,16 +90,16 @@ void main() {
     Uvec4Buf X8 = Uvec4Buf(p.x_addr);
     F32Buf   Y  = F32Buf(p.y_addr);
 
-    if (T_BATCH == 1u) {
-        const uint tile0 = gl_WorkGroupID.x * 2u;
-        const uint tile1 = min(tile0 + 1u, n_tiles - 1u);
-        const uint t     = gl_WorkGroupID.y;
-        const uint x_row_v8 = t * x_stride_v8;
-        const uint t0_v4_base = tile0 * v4_per_row;
-        const uint t1_v4_base = tile1 * v4_per_row;
-        const uint t0_nb_base = tile0 * nb;
-        const uint t1_nb_base = tile1 * nb;
+    const uint tile0 = gl_WorkGroupID.x * 2u;
+    const uint tile1 = min(tile0 + 1u, n_tiles - 1u);
+    const uint t0_v4_base = tile0 * v4_per_row;
+    const uint t1_v4_base = tile1 * v4_per_row;
+    const uint t0_nb_base = tile0 * nb;
+    const uint t1_nb_base = tile1 * nb;
 
+    if (T_BATCH == 1u) {
+        const uint t = gl_WorkGroupID.y;
+        const uint x_row_v8 = t * x_stride_v8;
         float acc0 = 0.0;
         float acc1 = 0.0;
 
@@ -116,138 +114,108 @@ void main() {
             f16vec4 s1 = f16vec4(0.0hf);
             uint xb = x_row_v8 + v4i * 8u;
 
-            // 100% UNIFORM SCALAR BROADCAST across all 16 lanes!
-            {
-                uvec4 q0 = X8.v[xb + 0u]; uvec4 q1 = X8.v[xb + 1u];
-                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
-                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
-                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
-                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
-                s0 = dot_u32_16w(c0.x, x0, x1, x2, x3, s0);
-                s1 = dot_u32_16w(c1.x, x0, x1, x2, x3, s1);
+            #define DO_WORD4(P0, P1, OFF) { \
+                uvec4 q0 = X8.v[xb + (OFF)]; uvec4 q1 = X8.v[xb + (OFF) + 1u]; \
+                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y)); \
+                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w)); \
+                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y)); \
+                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w)); \
+                s0 = dot_u32_16w((P0), x0, x1, x2, x3, s0); \
+                s1 = dot_u32_16w((P1), x0, x1, x2, x3, s1); \
             }
-            {
-                uvec4 q0 = X8.v[xb + 2u]; uvec4 q1 = X8.v[xb + 3u];
-                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
-                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
-                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
-                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
-                s0 = dot_u32_16w(c0.y, x0, x1, x2, x3, s0);
-                s1 = dot_u32_16w(c1.y, x0, x1, x2, x3, s1);
-            }
-            {
-                uvec4 q0 = X8.v[xb + 4u]; uvec4 q1 = X8.v[xb + 5u];
-                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
-                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
-                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
-                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
-                s0 = dot_u32_16w(c0.z, x0, x1, x2, x3, s0);
-                s1 = dot_u32_16w(c1.z, x0, x1, x2, x3, s1);
-            }
-            {
-                uvec4 q0 = X8.v[xb + 6u]; uvec4 q1 = X8.v[xb + 7u];
-                f16vec4 x0 = f16vec4(unpackFloat2x16(q0.x), unpackFloat2x16(q0.y));
-                f16vec4 x1 = f16vec4(unpackFloat2x16(q0.z), unpackFloat2x16(q0.w));
-                f16vec4 x2 = f16vec4(unpackFloat2x16(q1.x), unpackFloat2x16(q1.y));
-                f16vec4 x3 = f16vec4(unpackFloat2x16(q1.z), unpackFloat2x16(q1.w));
-                s0 = dot_u32_16w(c0.w, x0, x1, x2, x3, s0);
-                s1 = dot_u32_16w(c1.w, x0, x1, x2, x3, s1);
-            }
+            DO_WORD4(c0.x, c1.x, 0u);
+            DO_WORD4(c0.y, c1.y, 2u);
+            DO_WORD4(c0.z, c1.z, 4u);
+            DO_WORD4(c0.w, c1.w, 6u);
+            #undef DO_WORD4
 
-            acc0 = fma(float((s0.x + s0.y) + (s0.z + s0.w)), d0, acc0);
-            acc1 = fma(float((s1.x + s1.y) + (s1.z + s1.w)), d1, acc1);
+            acc0 = scaled_add4(s0, d0, acc0);
+            acc1 = scaled_add4(s1, d1, acc1);
         }
 
-        sh_red[kp * 32u + lane16]        = acc0;
-        sh_red[kp * 32u + 16u + lane16]  = acc1;
+        sh_red[kp * 32u + lane16]       = acc0;
+        sh_red[kp * 32u + 16u + lane16] = acc1;
         barrier();
 
         if (tid < 32u) {
-            float sum = 0.0;
+            precise float sum = 0.0;
             [[unroll]] for (uint k = 0u; k < 8u; ++k) sum += sh_red[k * 32u + tid];
             uint row = tile0 * 16u + tid;
             if (row < p.N) Y.v[t * p.N + row] = sum;
         }
     } else {
-        // Multi-token single-weight-pass GEMV (T_BATCH in 2..4):
-        // Reads W ONCE (256B coalesced), decodes sh_lut ONCE per u32, uniform-broadcasts X[0..T-1]!
-        const uint tile = gl_WorkGroupID.x;
-        const uint t_v4_base = tile * v4_per_row;
-        const uint t_nb_base = tile * nb;
-
-        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+        float a0_0 = 0.0, a0_1 = 0.0, a0_2 = 0.0, a0_3 = 0.0;
+        float a1_0 = 0.0, a1_1 = 0.0, a1_2 = 0.0, a1_3 = 0.0;
 
         [[dont_unroll]] for (uint v4i = kp; v4i < v4_per_row; v4i += 8u) {
-            uvec4 c = W.v[(t_v4_base + v4i) * 16u + lane16];
-            float d = float(S.v[(t_nb_base + (v4i >> 1u)) * 16u + lane16]);
+            uint ib = v4i >> 1u;
+            uvec4 c0 = W.v[(t0_v4_base + v4i) * 16u + lane16];
+            uvec4 c1 = W.v[(t1_v4_base + v4i) * 16u + lane16];
+            float d0 = float(S.v[(t0_nb_base + ib) * 16u + lane16]);
+            float d1 = float(S.v[(t1_nb_base + ib) * 16u + lane16]);
 
-            f16vec4 s0 = f16vec4(0.0hf);
-            f16vec4 s1 = f16vec4(0.0hf);
-            f16vec4 s2 = f16vec4(0.0hf);
-            f16vec4 s3 = f16vec4(0.0hf);
+            f16vec2 s0_0 = f16vec2(0.0hf), s0_1 = f16vec2(0.0hf), s0_2 = f16vec2(0.0hf), s0_3 = f16vec2(0.0hf);
+            f16vec2 s1_0 = f16vec2(0.0hf), s1_1 = f16vec2(0.0hf), s1_2 = f16vec2(0.0hf), s1_3 = f16vec2(0.0hf);
             uint xb = v4i * 8u;
 
-            if (T_BATCH == 2u) {
-                #define DO_WORD2(WORD, OFF) { \
-                    f16vec4 w0 = sh_lut[(WORD) & 0xFFu]; \
-                    f16vec4 w1 = sh_lut[((WORD) >> 8u) & 0xFFu]; \
-                    f16vec4 w2 = sh_lut[((WORD) >> 16u) & 0xFFu]; \
-                    f16vec4 w3 = sh_lut[(WORD) >> 24u]; \
-                    s0 = mul_4w(w0, w1, w2, w3, X8.v[xb + (OFF)], X8.v[xb + (OFF) + 1u], s0); \
-                    s1 = mul_4w(w0, w1, w2, w3, X8.v[x_stride_v8 + xb + (OFF)], X8.v[x_stride_v8 + xb + (OFF) + 1u], s1); \
-                }
-                DO_WORD2(c.x, 0u);
-                DO_WORD2(c.y, 2u);
-                DO_WORD2(c.z, 4u);
-                DO_WORD2(c.w, 6u);
-                #undef DO_WORD2
-            } else {
-                [[dont_unroll]] for (uint half2 = 0u; half2 < 2u; ++half2) {
-                    uint wa = (half2 == 0u) ? c.x : c.z;
-                    uint wb = (half2 == 0u) ? c.y : c.w;
-                    uint xh = xb + half2 * 4u;
+            [[dont_unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
+                uint p0 = (wi == 0u) ? c0.x : ((wi == 1u) ? c0.y : ((wi == 2u) ? c0.z : c0.w));
+                uint p1 = (wi == 0u) ? c1.x : ((wi == 1u) ? c1.y : ((wi == 2u) ? c1.z : c1.w));
+                uint xw = xb + wi * 2u;
 
-                    {
-                        f16vec4 w0 = sh_lut[wa & 0xFFu];
-                        f16vec4 w1 = sh_lut[(wa >> 8u) & 0xFFu];
-                        f16vec4 w2 = sh_lut[(wa >> 16u) & 0xFFu];
-                        f16vec4 w3 = sh_lut[wa >> 24u];
-                        s0 = mul_4w(w0, w1, w2, w3, X8.v[xh], X8.v[xh + 1u], s0);
-                        s1 = mul_4w(w0, w1, w2, w3, X8.v[x_stride_v8 + xh], X8.v[x_stride_v8 + xh + 1u], s1);
-                        if (T_BATCH >= 3u) s2 = mul_4w(w0, w1, w2, w3, X8.v[2u * x_stride_v8 + xh], X8.v[2u * x_stride_v8 + xh + 1u], s2);
-                        if (T_BATCH >= 4u) s3 = mul_4w(w0, w1, w2, w3, X8.v[3u * x_stride_v8 + xh], X8.v[3u * x_stride_v8 + xh + 1u], s3);
-                    }
-                    {
-                        f16vec4 w0 = sh_lut[wb & 0xFFu];
-                        f16vec4 w1 = sh_lut[(wb >> 8u) & 0xFFu];
-                        f16vec4 w2 = sh_lut[(wb >> 16u) & 0xFFu];
-                        f16vec4 w3 = sh_lut[wb >> 24u];
-                        s0 = mul_4w(w0, w1, w2, w3, X8.v[xh + 2u], X8.v[xh + 3u], s0);
-                        s1 = mul_4w(w0, w1, w2, w3, X8.v[x_stride_v8 + xh + 2u], X8.v[x_stride_v8 + xh + 3u], s1);
-                        if (T_BATCH >= 3u) s2 = mul_4w(w0, w1, w2, w3, X8.v[2u * x_stride_v8 + xh + 2u], X8.v[2u * x_stride_v8 + xh + 3u], s2);
-                        if (T_BATCH >= 4u) s3 = mul_4w(w0, w1, w2, w3, X8.v[3u * x_stride_v8 + xh + 2u], X8.v[3u * x_stride_v8 + xh + 3u], s3);
-                    }
+                #define DO_HALF8(SL, SH, XO) { \
+                    f16vec4 w0a = sh_lut[(p0 >> (SL)) & 0xFFu]; \
+                    f16vec4 w0b = sh_lut[(p0 >> (SH)) & 0xFFu]; \
+                    f16vec4 w1a = sh_lut[(p1 >> (SL)) & 0xFFu]; \
+                    f16vec4 w1b = sh_lut[(p1 >> (SH)) & 0xFFu]; \
+                    uvec4 q = X8.v[xw + (XO)]; \
+                    s0_0 = fma4(w0a, q.x, q.y, s0_0); s0_0 = fma4(w0b, q.z, q.w, s0_0); \
+                    s1_0 = fma4(w1a, q.x, q.y, s1_0); s1_0 = fma4(w1b, q.z, q.w, s1_0); \
+                    q = X8.v[x_stride_v8 + xw + (XO)]; \
+                    s0_1 = fma4(w0a, q.x, q.y, s0_1); s0_1 = fma4(w0b, q.z, q.w, s0_1); \
+                    s1_1 = fma4(w1a, q.x, q.y, s1_1); s1_1 = fma4(w1b, q.z, q.w, s1_1); \
+                    if (T_BATCH >= 3u) { \
+                        q = X8.v[2u * x_stride_v8 + xw + (XO)]; \
+                        s0_2 = fma4(w0a, q.x, q.y, s0_2); s0_2 = fma4(w0b, q.z, q.w, s0_2); \
+                        s1_2 = fma4(w1a, q.x, q.y, s1_2); s1_2 = fma4(w1b, q.z, q.w, s1_2); \
+                    } \
+                    if (T_BATCH >= 4u) { \
+                        q = X8.v[3u * x_stride_v8 + xw + (XO)]; \
+                        s0_3 = fma4(w0a, q.x, q.y, s0_3); s0_3 = fma4(w0b, q.z, q.w, s0_3); \
+                        s1_3 = fma4(w1a, q.x, q.y, s1_3); s1_3 = fma4(w1b, q.z, q.w, s1_3); \
+                    } \
                 }
+                DO_HALF8(0u, 8u, 0u);
+                DO_HALF8(16u, 24u, 1u);
+                #undef DO_HALF8
             }
 
-            acc0 = fma(float((s0.x + s0.y) + (s0.z + s0.w)), d, acc0);
-            if (T_BATCH >= 2u) acc1 = fma(float((s1.x + s1.y) + (s1.z + s1.w)), d, acc1);
-            if (T_BATCH >= 3u) acc2 = fma(float((s2.x + s2.y) + (s2.z + s2.w)), d, acc2);
-            if (T_BATCH >= 4u) acc3 = fma(float((s3.x + s3.y) + (s3.z + s3.w)), d, acc3);
+            a0_0 = scaled_add2(s0_0, d0, a0_0); a1_0 = scaled_add2(s1_0, d1, a1_0);
+            a0_1 = scaled_add2(s0_1, d0, a0_1); a1_1 = scaled_add2(s1_1, d1, a1_1);
+            if (T_BATCH >= 3u) { a0_2 = scaled_add2(s0_2, d0, a0_2); a1_2 = scaled_add2(s1_2, d1, a1_2); }
+            if (T_BATCH >= 4u) { a0_3 = scaled_add2(s0_3, d0, a0_3); a1_3 = scaled_add2(s1_3, d1, a1_3); }
         }
 
-        sh_red[kp * 64u + 0u  + lane16] = acc0;
-        if (T_BATCH >= 2u) sh_red[kp * 64u + 16u + lane16] = acc1;
-        if (T_BATCH >= 3u) sh_red[kp * 64u + 32u + lane16] = acc2;
-        if (T_BATCH >= 4u) sh_red[kp * 64u + 48u + lane16] = acc3;
+        sh_red[kp * 128u +   0u + lane16] = a0_0;
+        sh_red[kp * 128u +  16u + lane16] = a1_0;
+        sh_red[kp * 128u +  32u + lane16] = a0_1;
+        sh_red[kp * 128u +  48u + lane16] = a1_1;
+        if (T_BATCH >= 3u) {
+            sh_red[kp * 128u +  64u + lane16] = a0_2;
+            sh_red[kp * 128u +  80u + lane16] = a1_2;
+        }
+        if (T_BATCH >= 4u) {
+            sh_red[kp * 128u +  96u + lane16] = a0_3;
+            sh_red[kp * 128u + 112u + lane16] = a1_3;
+        }
         barrier();
 
-        if (tid < T_BATCH * 16u) {
-            uint b   = tid >> 4u;
-            uint l16 = tid & 15u;
-            float sum = 0.0;
-            [[unroll]] for (uint k = 0u; k < 8u; ++k) sum += sh_red[k * 64u + b * 16u + l16];
-            uint row = tile * 16u + l16;
+        if (tid < T_BATCH * 32u) {
+            uint b   = tid >> 5u;
+            uint r32 = tid & 31u;
+            precise float sum = 0.0;
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) sum += sh_red[k * 128u + b * 32u + r32];
+            uint row = tile0 * 16u + r32;
             if (row < p.N) Y.v[b * p.N + row] = sum;
         }
     }

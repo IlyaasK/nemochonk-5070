@@ -3,18 +3,23 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : enable
 
 // Fused Inkling-2 MoE Middle Stage: `gu_out RHT (2304)` + `capped_swiglu (1152)` + `dn_in RHT (1152)`!
-// Direct vec4 write to `buf0` eliminates the intermediate copy loop & 1 barrier; 3x-unrolled Paley72
-// dot product keeps GPRs low (1024 thr, 0 spills) with minimal loop overhead!
+// - 9.0 KiB total shmem (f16vec4 buf0 + float16_t w13_sh <= 16 KiB -> 2-3 WGs/core instead of 1 WG/core!)
+// - Native G13S `f16vec4` `hfma` on `Paley_72` (±1.0 exact in FP16!) with FP32 FWHT butterfly!
 // Grid: (routes, 1, 1), Block: (256, 1, 1).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint OUT_F16 = 0u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4Buf { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Buf { int8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
 
@@ -37,8 +42,8 @@ layout(push_constant) uniform Push {
     uint64_t w13_addr;
     uint64_t gu_signs_out_addr;
     uint64_t dn_signs_in_addr;
-    uint64_t paley_72_addr;
-    uint64_t paley_72_t_addr;
+    uint64_t paley_72_addr;   // FP16 P_72 (±1.0hf exact!)
+    uint64_t paley_72_t_addr; // FP16 P_72^T (±1.0hf exact!)
     uint64_t expert_ids_addr;
     uint64_t gu_descs_addr;
     uint64_t dn_descs_addr;
@@ -51,11 +56,11 @@ layout(push_constant) uniform Push {
     uint _pad;
 } p;
 
-shared vec4 buf0[576];     // 9 KiB (2304 floats)
-shared float w13_sh[2304]; // 9 KiB
+shared f16vec4 buf0[576];     // 4.5 KiB (2304 FP16)
+shared float16_t w13_sh[2304]; // 4.5 KiB -> Total = 9.0 KiB <= 16 KiB (3 WGs/core!)
 
-const float INV_SQRT_2304 = 0.020833333333333332; // 1 / 48
-const float INV_SQRT_1152 = 0.02946278254943948;  // 1 / sqrt(1152)
+const float INV_SQRT_2304 = 0.020833333333333332;
+const float INV_SQRT_1152 = 0.02946278254943948;
 
 float swiglu_elem(float g, float u, float gamma) {
     float sig = 1.0 / (1.0 + exp(-g));
@@ -76,43 +81,44 @@ void main() {
     bool gu_is_rtr = (DescBuf(p.gu_descs_addr).v[eid].period_len != 0u);
     bool dn_is_rtr = (DescBuf(p.dn_descs_addr).v[eid].period_len != 0u);
 
-    // 1. Produce w13_sh[0..2303] (1-barrier RHT-out of moe_u OR direct load of NVFP4 w13_out)
+    // 1. Produce w13_sh[0..2303]
     if (gu_is_rtr) {
         Vec4Buf U4 = Vec4Buf(p.moe_u_addr);
         uint base4 = route * 576u;
         for (uint i4 = tid; i4 < 576u; i4 += 256u) {
-            buf0[i4] = U4.v[base4 + i4];
+            buf0[i4] = f16vec4(U4.v[base4 + i4]);
         }
         barrier();
 
-        Vec4Buf P72T = Vec4Buf(p.paley_72_t_addr);
+        F16Vec4Buf P72T = F16Vec4Buf(p.paley_72_t_addr);
         I8Buf SOUT = I8Buf(p.gu_signs_out_addr);
         uint xbase4 = lane * 18u;
         for (uint c = sg; c < 72u; c += 8u) {
             uint pw_base = c * 18u;
-            float acc = 0.0;
+            f16vec4 s = f16vec4(0.0hf);
             [[dont_unroll]] for (uint kw = 0u; kw < 18u; kw += 3u) {
-                acc += dot(buf0[xbase4 + kw + 0u], P72T.v[pw_base + kw + 0u]);
-                acc += dot(buf0[xbase4 + kw + 1u], P72T.v[pw_base + kw + 1u]);
-                acc += dot(buf0[xbase4 + kw + 2u], P72T.v[pw_base + kw + 2u]);
+                s = fma(buf0[xbase4 + kw + 0u], P72T.v[pw_base + kw + 0u], s);
+                s = fma(buf0[xbase4 + kw + 1u], P72T.v[pw_base + kw + 1u], s);
+                s = fma(buf0[xbase4 + kw + 2u], P72T.v[pw_base + kw + 2u], s);
             }
-            [[unroll]] for (uint s = 1u; s < 32u; s <<= 1u) {
-                float o = subgroupShuffleXor(acc, s);
-                acc = ((lane & s) == 0u) ? (acc + o) : (o - acc);
+            float acc = float((s.x + s.y) + (s.z + s.w));
+            [[unroll]] for (uint s_bit = 1u; s_bit < 32u; s_bit <<= 1u) {
+                float o = subgroupShuffleXor(acc, s_bit);
+                acc = ((lane & s_bit) == 0u) ? (acc + o) : (o - acc);
             }
             uint idx = lane * 72u + c;
-            w13_sh[idx] = (acc * INV_SQRT_2304) * float(SOUT.v[idx]);
+            w13_sh[idx] = float16_t((acc * INV_SQRT_2304) * float(SOUT.v[idx]));
         }
     } else {
         F32Buf W13 = F32Buf(p.w13_addr);
         uint base = route * 2304u;
         for (uint i = tid; i < 2304u; i += 256u) {
-            w13_sh[i] = W13.v[base + i];
+            w13_sh[i] = float16_t(W13.v[base + i]);
         }
     }
     barrier();
 
-    // 2. Capped SwiGLU * gamma directly into `buf0[0..287]` (vec4!) or global `mid_out` for NVFP4
+    // 2. Capped SwiGLU * gamma directly into `buf0[0..287]` (f16vec4!) or global `mid_out` for NVFP4
     float gamma = F32Buf(p.gammas_addr).v[route];
     F32Out MID_OUT = F32Out(p.mid_out_addr);
     I8Buf DN_SIN = I8Buf(p.dn_signs_in_addr);
@@ -120,23 +126,23 @@ void main() {
 
     if (!dn_is_rtr) {
         for (uint col = tid; col < 1152u; col += 256u) {
-            MID_OUT.v[mid_base + col] = swiglu_elem(w13_sh[col], w13_sh[col + 1152u], gamma);
+            MID_OUT.v[mid_base + col] = swiglu_elem(float(w13_sh[col]), float(w13_sh[col + 1152u]), gamma);
         }
         return;
     }
 
     for (uint i4 = tid; i4 < 288u; i4 += 256u) {
         uint k = i4 << 2u;
-        float v0 = swiglu_elem(w13_sh[k + 0u], w13_sh[k + 1152u], gamma) * float(DN_SIN.v[k + 0u]);
-        float v1 = swiglu_elem(w13_sh[k + 1u], w13_sh[k + 1153u], gamma) * float(DN_SIN.v[k + 1u]);
-        float v2 = swiglu_elem(w13_sh[k + 2u], w13_sh[k + 1154u], gamma) * float(DN_SIN.v[k + 2u]);
-        float v3 = swiglu_elem(w13_sh[k + 3u], w13_sh[k + 1155u], gamma) * float(DN_SIN.v[k + 3u]);
-        buf0[i4] = vec4(v0, v1, v2, v3);
+        float v0 = swiglu_elem(float(w13_sh[k + 0u]), float(w13_sh[k + 1152u]), gamma) * float(DN_SIN.v[k + 0u]);
+        float v1 = swiglu_elem(float(w13_sh[k + 1u]), float(w13_sh[k + 1153u]), gamma) * float(DN_SIN.v[k + 1u]);
+        float v2 = swiglu_elem(float(w13_sh[k + 2u]), float(w13_sh[k + 1154u]), gamma) * float(DN_SIN.v[k + 2u]);
+        float v3 = swiglu_elem(float(w13_sh[k + 3u]), float(w13_sh[k + 1155u]), gamma) * float(DN_SIN.v[k + 3u]);
+        buf0[i4] = f16vec4(float16_t(v0), float16_t(v1), float16_t(v2), float16_t(v3));
     }
     barrier();
 
     // 3. 1-barrier a=16, b=72 RHT-in -> rht_out!
-    Vec4Buf P72 = Vec4Buf(p.paley_72_addr);
+    F16Vec4Buf P72 = F16Vec4Buf(p.paley_72_addr);
     F32Out RHT_OUT = F32Out(p.rht_out_addr);
     uint r = lane & 15u;
     uint half_sg = lane >> 4u;
@@ -146,18 +152,25 @@ void main() {
         float acc = 0.0;
         if (c < 72u) {
             uint pw_base = c * 18u;
+            f16vec4 s = f16vec4(0.0hf);
             [[dont_unroll]] for (uint kw = 0u; kw < 18u; kw += 3u) {
-                acc += dot(buf0[xbase4 + kw + 0u], P72.v[pw_base + kw + 0u]);
-                acc += dot(buf0[xbase4 + kw + 1u], P72.v[pw_base + kw + 1u]);
-                acc += dot(buf0[xbase4 + kw + 2u], P72.v[pw_base + kw + 2u]);
+                s = fma(buf0[xbase4 + kw + 0u], P72.v[pw_base + kw + 0u], s);
+                s = fma(buf0[xbase4 + kw + 1u], P72.v[pw_base + kw + 1u], s);
+                s = fma(buf0[xbase4 + kw + 2u], P72.v[pw_base + kw + 2u], s);
             }
+            acc = float((s.x + s.y) + (s.z + s.w));
         }
-        [[unroll]] for (uint s = 1u; s < 16u; s <<= 1u) {
-            float o = subgroupShuffleXor(acc, s);
-            acc = ((r & s) == 0u) ? (acc + o) : (o - acc);
+        [[unroll]] for (uint s_bit = 1u; s_bit < 16u; s_bit <<= 1u) {
+            float o = subgroupShuffleXor(acc, s_bit);
+            acc = ((r & s_bit) == 0u) ? (acc + o) : (o - acc);
         }
         if (c < 72u) {
-            RHT_OUT.v[mid_base + r * 72u + c] = acc * INV_SQRT_1152;
+            float v = acc * INV_SQRT_1152;
+            if (OUT_F16 == 1u) {
+                F16Out(p.rht_out_addr).v[mid_base + r * 72u + c] = float16_t(v);
+            } else {
+                RHT_OUT.v[mid_base + r * 72u + c] = v;
+            }
         }
     }
 }

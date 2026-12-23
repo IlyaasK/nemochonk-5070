@@ -534,11 +534,19 @@ extern "C" __global__ void dsa_pack_queries_fp8_kernel(
     qp[i] = fp8_pair(a.x*inv,a.y*inv) | ((unsigned)fp8_pair(b.x*inv,b.y*inv)<<16);
     if (!lane) wp[h] = sc*bf16_to_f32_dev(w[h]);
 }
+// GeForce SM120 2x full-rate unit-scale QMMA.SF (254-286 TF vs 102-144 TF plain QMMA,
+// 100% bit-identical: UE8M0 = 127 = 2^0 exactly, FlashInfer #5963).
 __device__ __forceinline__ void index_qmma32(float4& c, uint4 a, uint2 b) {
-    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+    const uint32_t one = 0x7f7f7f7fu;
+    const uint16_t z = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col"
+        ".f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
+        "{%10}, {%11,%12}, {%13}, {%14,%15};"
         : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
-        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
+          "r"(one), "h"(z), "h"(z), "r"(one), "h"(z), "h"(z));
 }
 extern "C" __global__ void dsa_indexer_qmma_kernel(
     const uint32_t* __restrict__ q_idx, const float* __restrict__ w_h,
@@ -2431,7 +2439,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void dsa_mqa_top2048_qmma_kernel
             mx = max(mx, x & 32767u);
         }
         float unit = fmaxf(bf16_to_f32_dev(__reduce_max_sync(0xffffffffu, mx)) / 448.f, 1e-20f);
-        if (!lane) qscale[h] = unit * 0.0625f;
+        if (!lane) qscale[h] = unit * 0.09016844005556021f; // 0.0625 * LOG2E
         float inv;
         asm("rcp.approx.ftz.f32 %0,%1;" : "=f"(inv) : "f"(unit));
         #pragma unroll
@@ -2497,12 +2505,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void dsa_mqa_top2048_qmma_kernel
             for (int j = 0; j < 8; ++j) m = fmaxf(m, s[j]);
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-            alpha[h] = __expf(maximum[h] - m);
+            asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(alpha[h]) : "f"(maximum[h] - m));
             maximum[h] = m;
             float z = 0;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                s[j] = __expf(s[j] - m);
+                asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(s[j]) : "f"(s[j] - m));
                 z += s[j];
             }
             z += __shfl_xor_sync(0xffffffffu, z, 2);

@@ -341,6 +341,70 @@ pub fn route_latent_moe_cpu(
     (out_ids, out_w, active)
 }
 
+/// Reusable scratch buffers for zero-allocation VEX-AVX2 CPU LatentMoE execution.
+#[derive(Default)]
+pub struct CpuExpertScratch {
+    pub inter: Vec<f32>,
+    pub out: Vec<f32>,
+}
+
+/// Zero-allocation VEX-AVX2 CPU execution of one NVFP4 LatentMoE expert (`relu2` non-gated).
+pub fn execute_latent_expert_cpu_f32_with_scratch(
+    x_latent_f32: &[f32],
+    record: &[u8],
+    scalars: ExpertScalars,
+    route_weights: &[f32],
+    m_rows: usize,
+    accum_f32: &mut [f32],
+    scratch: &mut CpuExpertScratch,
+) {
+    assert_eq!(record.len(), EXPERT_RECORD_BYTES);
+    assert_eq!(x_latent_f32.len(), m_rows * LATENT_DIM);
+    assert_eq!(route_weights.len(), m_rows);
+    assert_eq!(accum_f32.len(), m_rows * LATENT_DIM);
+
+    let up_codes = &record[UP_CODES_OFFSET..UP_CODES_OFFSET + UP_CODES_BYTES];
+    let up_scales = &record[UP_SCALES_OFFSET..UP_SCALES_OFFSET + UP_SCALES_BYTES];
+    let down_codes = &record[DOWN_CODES_OFFSET..DOWN_CODES_OFFSET + DOWN_CODES_BYTES];
+    let down_scales = &record[DOWN_SCALES_OFFSET..DOWN_SCALES_OFFSET + DOWN_SCALES_BYTES];
+
+    scratch.inter.resize(m_rows * MOE_INTERMEDIATE, 0.0);
+    nvfp4_matmul_f32(
+        x_latent_f32,
+        up_codes,
+        up_scales,
+        scalars.up_weight_scale_2,
+        m_rows,
+        MOE_INTERMEDIATE,
+        LATENT_DIM,
+        &mut scratch.inter,
+    );
+    for v in &mut scratch.inter[..m_rows * MOE_INTERMEDIATE] {
+        *v = if *v > 0.0 { *v * *v } else { 0.0 };
+    }
+
+    scratch.out.resize(m_rows * LATENT_DIM, 0.0);
+    nvfp4_matmul_f32(
+        &scratch.inter[..m_rows * MOE_INTERMEDIATE],
+        down_codes,
+        down_scales,
+        scalars.down_weight_scale_2,
+        m_rows,
+        LATENT_DIM,
+        MOE_INTERMEDIATE,
+        &mut scratch.out,
+    );
+
+    for m in 0..m_rows {
+        let w = route_weights[m];
+        let src = &scratch.out[m * LATENT_DIM..(m + 1) * LATENT_DIM];
+        let dst = &mut accum_f32[m * LATENT_DIM..(m + 1) * LATENT_DIM];
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d += w * s;
+        }
+    }
+}
+
 /// Strictly VEX AVX2+FMA CPU execution of one NVFP4 LatentMoE expert (`relu2` non-gated)
 /// using `nemochonk_store::nvfp4_cpu::nvfp4_matmul_f32`.
 ///
@@ -355,51 +419,143 @@ pub fn execute_latent_expert_cpu_f32(
     m_rows: usize,
     accum_f32: &mut [f32],
 ) {
-    assert_eq!(record.len(), EXPERT_RECORD_BYTES);
-    assert_eq!(x_latent_f32.len(), m_rows * LATENT_DIM);
-    assert_eq!(route_weights.len(), m_rows);
-    assert_eq!(accum_f32.len(), m_rows * LATENT_DIM);
-
-    let up_codes = &record[UP_CODES_OFFSET..UP_CODES_OFFSET + UP_CODES_BYTES];
-    let up_scales = &record[UP_SCALES_OFFSET..UP_SCALES_OFFSET + UP_SCALES_BYTES];
-    let down_codes = &record[DOWN_CODES_OFFSET..DOWN_CODES_OFFSET + DOWN_CODES_BYTES];
-    let down_scales = &record[DOWN_SCALES_OFFSET..DOWN_SCALES_OFFSET + DOWN_SCALES_BYTES];
-
-    let mut inter = vec![0.0f32; m_rows * MOE_INTERMEDIATE];
-    nvfp4_matmul_f32(
+    let mut scratch = CpuExpertScratch::default();
+    execute_latent_expert_cpu_f32_with_scratch(
         x_latent_f32,
-        up_codes,
-        up_scales,
-        scalars.up_weight_scale_2,
+        record,
+        scalars,
+        route_weights,
         m_rows,
-        MOE_INTERMEDIATE,
-        LATENT_DIM,
-        &mut inter,
+        accum_f32,
+        &mut scratch,
     );
-    for v in &mut inter {
-        *v = if *v > 0.0 { *v * *v } else { 0.0 };
+}
+
+/// NVMe-miss-aware `--dynamic-topk` routing filter for decode / speculative verify!
+///
+/// 1. Keeps **100%** of VRAM-resident and RAM-resident experts (fast/free cache hits).
+/// 2. Unconditionally protects top `min_rank` (at least top-2) experts per token.
+/// 3. Prunes ONLY low-weight `NvmeOnly` tail experts in ascending weight order while
+///    `kept > min_k` and cumulative kept mass stays `>= mass_threshold * orig_sum`.
+/// 4. Free batch piggyback: if ANY token in the `m_rows` verify batch still fetches an
+///    `NvmeOnly` expert, un-drop it for ALL other tokens in the batch (0 extra NVMe bytes!).
+/// 5. Exact mass-preserving renormalization so each token's kept weights still sum to
+///    `routed_scaling_factor` (5.0).
+pub fn apply_nvme_aware_dynamic_topk<F>(
+    m_rows: usize,
+    top_k: usize,
+    ids: &mut [i32],
+    weights: &mut [f32],
+    cfg: DynamicTopKConfig,
+    routed_scaling_factor: f32,
+    is_resident: F,
+) -> usize
+where
+    F: Fn(usize) -> bool,
+{
+    if !cfg.enabled || m_rows == 0 {
+        return 0;
     }
-
-    let mut out = vec![0.0f32; m_rows * LATENT_DIM];
-    nvfp4_matmul_f32(
-        &inter,
-        down_codes,
-        down_scales,
-        scalars.down_weight_scale_2,
-        m_rows,
-        LATENT_DIM,
-        MOE_INTERMEDIATE,
-        &mut out,
-    );
-
-    for m in 0..m_rows {
-        let w = route_weights[m];
-        let src = &out[m * LATENT_DIM..(m + 1) * LATENT_DIM];
-        let dst = &mut accum_f32[m * LATENT_DIM..(m + 1) * LATENT_DIM];
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d += w * s;
+    let min_k = cfg.effective_min_k(top_k);
+    let thresh = cfg.effective_threshold();
+    if min_k >= top_k || thresh >= 1.0 {
+        return 0;
+    }
+    let min_rank = 2usize.min(min_k);
+    let n = m_rows * top_k;
+    let mut keep = vec![true; n];
+    let mut resident = vec![false; n];
+    for idx in 0..n {
+        let e = ids[idx];
+        if e >= 0 {
+            resident[idx] = is_resident(e as usize);
+        } else {
+            keep[idx] = false;
         }
     }
+
+    // Pass 1: per-token prune of smallest-weight cold NVMe tail slots.
+    for tok in 0..m_rows {
+        let base = tok * top_k;
+        let orig_sum: f32 = weights[base..base + top_k].iter().sum();
+        if orig_sum <= 0.0 {
+            continue;
+        }
+        let mut cold_cands = SmallVec::<[(usize, f32); 22]>::new();
+        let mut kept = 0usize;
+        for r in 0..top_k {
+            let idx = base + r;
+            if keep[idx] {
+                kept += 1;
+                if r >= min_rank && !resident[idx] {
+                    cold_cands.push((idx, weights[idx]));
+                }
+            }
+        }
+        cold_cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let max_drop_mass = orig_sum * (1.0 - thresh).clamp(0.0, 0.55);
+        let mut dropped_mass = 0.0f32;
+        for (idx, w) in cold_cands {
+            if kept <= min_k {
+                break;
+            }
+            if dropped_mass + w <= max_drop_mass {
+                keep[idx] = false;
+                kept -= 1;
+                dropped_mass += w;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Pass 2: free batch piggyback — restore any cold expert fetched by another token.
+    let mut fetched_cold = [0u64; 8]; // 512 experts
+    for idx in 0..n {
+        if keep[idx] && !resident[idx] && ids[idx] >= 0 {
+            let e = ids[idx] as usize;
+            if e < NUM_ROUTED_EXPERTS {
+                fetched_cold[e >> 6] |= 1u64 << (e & 63);
+            }
+        }
+    }
+    for idx in 0..n {
+        if !keep[idx] && ids[idx] >= 0 {
+            let e = ids[idx] as usize;
+            if e < NUM_ROUTED_EXPERTS && ((fetched_cold[e >> 6] >> (e & 63)) & 1) != 0 {
+                keep[idx] = true;
+            }
+        }
+    }
+
+    // Pass 3: exact renormalization to routed_scaling_factor.
+    let mut total_dropped = 0usize;
+    for tok in 0..m_rows {
+        let base = tok * top_k;
+        let mut kept_sum = 0.0f32;
+        let mut dropped_tok = 0usize;
+        for r in 0..top_k {
+            let idx = base + r;
+            if keep[idx] {
+                kept_sum += weights[idx];
+            } else if ids[idx] >= 0 {
+                dropped_tok += 1;
+                ids[idx] = -1;
+                weights[idx] = 0.0;
+            }
+        }
+        if dropped_tok > 0 && kept_sum > 0.0 {
+            let scale = routed_scaling_factor / kept_sum;
+            for r in 0..top_k {
+                let idx = base + r;
+                if keep[idx] {
+                    weights[idx] *= scale;
+                }
+            }
+            total_dropped += dropped_tok;
+        }
+    }
+    total_dropped
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,14 +580,15 @@ impl LatentMoeStoreConfig {
     pub fn safe_defaults(rpk_path: impl Into<PathBuf>) -> Result<Self> {
         let avail = cuda::mem_available_bytes()
             .map_err(|e| ModelError::Invalid(format!("mem_available_bytes failed: {e}")))?;
-        // Reserve MIN_AVAILABLE_RAM (4 GiB) + 2.5 GiB headroom so even after 100% of
+        // Reserve MIN_AVAILABLE_RAM (4 GiB) + 2.0 GiB headroom so even after 100% of
         // demand-faulted cuMemHostAlloc pinned pages are touched during prefill/decode,
-        // MemAvailable stays safely >= 5.0 GiB on 32 GiB desktop hosts.
+        // MemAvailable stays safely >= 5.0 GiB on 32 GiB desktop hosts while unlocking
+        // ~12-14 GiB (~4,200-4,600 expert slots = 22% of all 20,480 experts!).
         let ram_room = avail
             .saturating_sub(cuda::MIN_AVAILABLE_RAM as u64)
-            .saturating_sub(2560 << 20);
+            .saturating_sub(2048 << 20);
         let ram_cap = if avail <= (24u64 << 30) {
-            7u64 << 30
+            13u64 << 30
         } else {
             48u64 << 30
         };
@@ -439,19 +596,28 @@ impl LatentMoeStoreConfig {
         let vram_budget = match cuda::mem_get_info() {
             Ok((free, _)) => (free as u64)
                 .saturating_sub(cuda::MIN_FREE_VRAM as u64)
-                .saturating_sub(256 << 20),
+                // Reserve 304 MiB above MIN_FREE_VRAM so 32K layer-major super-chunked prefill
+                // fits in ONE single sequential NVMe pass while keeping VRAM free >= 1.0 GiB!
+                .saturating_sub(304 << 20),
             Err(_) => 0,
         };
         Ok(LatentMoeStoreConfig {
             rpk_path: rpk_path.into(),
             ram_budget_bytes: ram_budget,
             vram_budget_bytes: vram_budget,
-            io_queue_depth: 32,
+            io_queue_depth: 64,
         })
     }
 }
 
-/// 3-tier VRAM + Pinned DDR5 + `io_uring` `O_DIRECT` NVMe store for Nemotron-3.5 LatentMoE.
+/// Number of pinned RAM slots reserved as a dedicated prefill streaming ring
+/// (when `ram_slots >= 240`) so `io_uring` stays saturated at QD=64 even while
+/// 16 slots sit in double-buffered PCIe H2D, and bulk prefill never thrashes
+/// the Zipfian decode RAM cache!
+pub const PREFILL_RING_SLOTS: usize = 80;
+
+/// 3-tier Zipfian LFU-LRU VRAM + Pinned DDR5 + `io_uring` `O_DIRECT` NVMe store
+/// for Nemotron-3.5 LatentMoE.
 pub struct LatentMoeStore {
     // Drop `uring` BEFORE `ram_arena` so registered buffers are released first!
     uring: IoUringFile,
@@ -460,20 +626,33 @@ pub struct LatentMoeStore {
     scalars: Vec<ExpertScalars>,
     ram_arena: PinnedBuf,
     ram_slots: usize,
+    /// Persistent Zipfian cache RAM slots `[0 .. cache_ram_slots)`.
+    /// Dedicated prefill streaming ring occupies `[cache_ram_slots .. ram_slots)`.
+    cache_ram_slots: usize,
     vram_pool: Option<DeviceBuf>,
     vram_slots: usize,
     /// Per-expert residence indexed by `pack_layer * 512 + expert_id`.
     locs: Vec<ExpertLoc>,
+    /// Per-expert Zipfian frequency counter (decayed periodically).
+    freq: Vec<u16>,
     /// Owner eid (`Some(eid)`) occupying each RAM slot.
     ram_owner: Vec<Option<usize>>,
+    /// Per-layer count of resident RAM slots (for balanced Zipfian admission across all 40 layers).
+    layer_ram_count: Vec<u16>,
+    /// True iff `ram_arena[s]` currently belongs to the `PREFILL_RING_SLOTS` streaming ring
+    /// (invariant: `sum(is_ring) == ram_slots - cache_ram_slots`, and `ram_owner[s].is_none()`
+    /// for every ring slot). Enables **0-byte `O(1)` ring <-> cache swap** during prefill!
+    is_ring: Vec<bool>,
     /// Owner eid (`Some(eid)`) occupying each VRAM slot.
     vram_owner: Vec<Option<usize>>,
-    /// Last access tick per RAM/VRAM slot for O(N) clock/LRU eviction.
+    /// Last access tick per RAM/VRAM slot for LFU-LRU eviction.
     ram_last_use: Vec<u64>,
     vram_last_use: Vec<u64>,
     tick: u64,
     ram_clock: usize,
     vram_clock: usize,
+    /// Number of currently in-flight `io_uring` reads.
+    in_flight_nvme: usize,
 }
 
 impl LatentMoeStore {
@@ -509,6 +688,11 @@ impl LatentMoeStore {
 
         let ram_slots = ((cfg.ram_budget_bytes as usize) / EXPERT_RECORD_BYTES)
             .clamp(1, total_experts);
+        let cache_ram_slots = if ram_slots >= PREFILL_RING_SLOTS * 3 {
+            ram_slots - PREFILL_RING_SLOTS
+        } else {
+            ram_slots
+        };
         let ram_bytes = ram_slots * EXPERT_RECORD_BYTES;
         cuda::check_ram_floor(ram_bytes)
             .map_err(|e| ModelError::Invalid(format!("RAM floor check failed: {e}")))?;
@@ -540,6 +724,13 @@ impl LatentMoeStore {
             .register_buffers_or_fallback(&addrs, &lens)
             .map_err(|e| ModelError::Invalid(format!("io_uring register failed: {e}")))?;
 
+        let n_layers = header.layers.len();
+        let mut is_ring = vec![false; ram_slots];
+        if cache_ram_slots < ram_slots {
+            for flag in &mut is_ring[cache_ram_slots..ram_slots] {
+                *flag = true;
+            }
+        }
         Ok(LatentMoeStore {
             uring,
             header,
@@ -547,16 +738,21 @@ impl LatentMoeStore {
             scalars,
             ram_arena,
             ram_slots,
+            cache_ram_slots,
             vram_pool,
             vram_slots,
             locs: vec![ExpertLoc::NvmeOnly; total_experts],
+            freq: vec![0u16; total_experts],
             ram_owner: vec![None; ram_slots],
+            layer_ram_count: vec![0u16; n_layers],
+            is_ring,
             vram_owner: vec![None; vram_slots],
             ram_last_use: vec![0; ram_slots],
             vram_last_use: vec![0; vram_slots],
             tick: 1,
             ram_clock: 0,
             vram_clock: 0,
+            in_flight_nvme: 0,
         })
     }
 
@@ -580,6 +776,30 @@ impl LatentMoeStore {
         self.ram_slots
     }
 
+    pub fn cache_ram_slots(&self) -> usize {
+        self.cache_ram_slots
+    }
+
+    pub fn prefill_ring_slots(&self) -> Vec<u32> {
+        if self.cache_ram_slots < self.ram_slots {
+            self.is_ring
+                .iter()
+                .enumerate()
+                .filter_map(|(s, &r)| r.then_some(s as u32))
+                .collect()
+        } else {
+            (0..self.ram_slots as u32).collect()
+        }
+    }
+
+    pub fn io_queue_depth(&self) -> usize {
+        self.uring.entries() as usize
+    }
+
+    pub fn in_flight_nvme(&self) -> usize {
+        self.in_flight_nvme
+    }
+
     #[inline]
     pub fn eid(pack_layer: usize, expert: usize) -> usize {
         pack_layer * NUM_ROUTED_EXPERTS + expert
@@ -593,6 +813,26 @@ impl LatentMoeStore {
     #[inline]
     pub fn location(&self, pack_layer: usize, expert: usize) -> ExpertLoc {
         self.locs[Self::eid(pack_layer, expert)]
+    }
+
+    #[inline]
+    pub fn is_resident(&self, pack_layer: usize, expert: usize) -> bool {
+        !matches!(self.locs[Self::eid(pack_layer, expert)], ExpertLoc::NvmeOnly)
+    }
+
+    #[inline]
+    pub fn bump_freq(&mut self, pack_layer: usize, expert: usize, delta: u16) -> u16 {
+        let eid = Self::eid(pack_layer, expert);
+        let nf = self.freq[eid].saturating_add(delta);
+        self.freq[eid] = nf;
+        if nf >= 16_384 {
+            for f in &mut self.freq {
+                *f >>= 1;
+            }
+            self.freq[eid]
+        } else {
+            nf
+        }
     }
 
     pub fn expert_file_offset(&self, pack_layer: usize, expert: usize) -> u64 {
@@ -616,28 +856,36 @@ impl LatentMoeStore {
         &self.scalars
     }
 
+    /// Allocate a persistent Zipfian LFU-LRU cache slot (never picks a streaming ring slot).
     fn alloc_ram_slot(&mut self, protect: &[u32]) -> u32 {
-        // First try an empty slot via clock hand.
-        for _ in 0..self.ram_slots {
-            let s = self.ram_clock;
-            self.ram_clock = (self.ram_clock + 1) % self.ram_slots;
-            if self.ram_owner[s].is_none() {
+        let total = self.ram_slots.max(1);
+        for _ in 0..total {
+            let s = self.ram_clock % total;
+            self.ram_clock = (s + 1) % total;
+            if !self.is_ring[s] && self.ram_owner[s].is_none() {
                 return s as u32;
             }
         }
-        // Evict LRU non-protected slot.
-        let mut best_s = 0usize;
-        let mut best_t = u64::MAX;
-        for (s, &last) in self.ram_last_use.iter().enumerate() {
-            if protect.contains(&(s as u32)) {
+        // Zipfian LFU-LRU eviction: pick minimum (freq, last_use) unprotected non-ring slot.
+        let mut best_s = usize::MAX;
+        let mut best_key = (u16::MAX, u64::MAX);
+        for s in 0..total {
+            if self.is_ring[s] || protect.contains(&(s as u32)) {
                 continue;
             }
-            if last < best_t {
-                best_t = last;
+            let f = self.ram_owner[s].map_or(0u16, |eid| self.freq[eid]);
+            let key = (f, self.ram_last_use[s]);
+            if key < best_key {
+                best_key = key;
                 best_s = s;
             }
         }
+        if best_s == usize::MAX {
+            best_s = (0..total).find(|&s| !self.is_ring[s]).unwrap_or(0);
+        }
         if let Some(old_eid) = self.ram_owner[best_s].take() {
+            let old_layer = old_eid / NUM_ROUTED_EXPERTS;
+            self.layer_ram_count[old_layer] = self.layer_ram_count[old_layer].saturating_sub(1);
             self.locs[old_eid] = match self.locs[old_eid] {
                 ExpertLoc::Vram { vram_slot, .. } => ExpertLoc::Vram {
                     vram_slot,
@@ -649,27 +897,38 @@ impl LatentMoeStore {
         best_s as u32
     }
 
-    fn alloc_vram_slot(&mut self, protect: &[u32]) -> Option<u32> {
+    /// Allocate a VRAM slot using frequency-gated Zipfian LFU-LRU with 2× hysteresis.
+    /// Returns `None` if `incoming_freq` does not beat the coldest unprotected victim.
+    fn alloc_vram_slot_lfu(&mut self, incoming_freq: u16, protect: &[u32]) -> Option<u32> {
         if self.vram_slots == 0 {
             return None;
         }
         for _ in 0..self.vram_slots {
-            let s = self.vram_clock;
-            self.vram_clock = (self.vram_clock + 1) % self.vram_slots;
+            let s = self.vram_clock % self.vram_slots;
+            self.vram_clock = (s + 1) % self.vram_slots;
             if self.vram_owner[s].is_none() {
                 return Some(s as u32);
             }
         }
-        let mut best_s = 0usize;
-        let mut best_t = u64::MAX;
-        for (s, &last) in self.vram_last_use.iter().enumerate() {
+        let mut best_s = usize::MAX;
+        let mut best_key = (u16::MAX, u64::MAX);
+        for s in 0..self.vram_slots {
             if protect.contains(&(s as u32)) {
                 continue;
             }
-            if last < best_t {
-                best_t = last;
+            let f = self.vram_owner[s].map_or(0u16, |eid| self.freq[eid]);
+            let key = (f, self.vram_last_use[s]);
+            if key < best_key {
+                best_key = key;
                 best_s = s;
             }
+        }
+        if best_s == usize::MAX {
+            return None;
+        }
+        // Require 2x frequency hysteresis before evicting an existing hot VRAM expert!
+        if incoming_freq < best_key.0.saturating_mul(2).max(2) {
+            return None;
         }
         if let Some(old_eid) = self.vram_owner[best_s].take() {
             self.locs[old_eid] = match self.locs[old_eid] {
@@ -682,21 +941,103 @@ impl LatentMoeStore {
         Some(best_s as u32)
     }
 
-    /// Ensure all `experts` in `pack_layer` that are not already VRAM-resident are
-    /// loaded into pinned DDR5 RAM via batched `io_uring` `O_DIRECT` reads.
-    /// Returns the list of `(expert_id, ExpertLoc)` after completion.
-    pub fn ensure_resident_batch(
+    /// Submit one async `io_uring` `O_DIRECT` read into an explicit pinned `slot`
+    /// (used by overlapped prefill streaming ring and overlapped decode).
+    /// Encodes `user_data = ((pack_layer as u64) << 48) | ((expert as u64) << 32) | (slot as u64)`.
+    pub fn submit_nvme_read_into_slot(
+        &mut self,
+        pack_layer: usize,
+        expert: usize,
+        slot: u32,
+        publish_to_cache: bool,
+    ) -> Result<()> {
+        let off = self.expert_file_offset(pack_layer, expert);
+        let flag = u64::from(publish_to_cache) << 63;
+        let ud = flag
+            | ((pack_layer as u64 & 0x7fff) << 48)
+            | ((expert as u64 & 0xffff) << 32)
+            | (slot as u64);
+        let req = ReadReq {
+            offset: off,
+            len: EXPERT_RECORD_BYTES as u32,
+            dst_buf_idx: slot,
+            user_data: ud,
+        };
+        loop {
+            let n = self
+                .uring
+                .submit_reads(std::slice::from_ref(&req))
+                .map_err(|e| ModelError::Invalid(format!("io_uring submit failed: {e}")))?;
+            if n == 1 {
+                self.in_flight_nvme += 1;
+                return Ok(());
+            }
+            // SQ full -> drain one completion first.
+            let _ = self.wait_nvme_one()?;
+        }
+    }
+
+    /// Wait for one in-flight `io_uring` CQE, updating residency if `publish_to_cache` was set.
+    /// Returns `(pack_layer, expert, ram_slot)`.
+    pub fn wait_nvme_one(&mut self) -> Result<(usize, usize, u32)> {
+        let (ud, res) = self
+            .uring
+            .wait_cqe()
+            .map_err(|e| ModelError::Invalid(format!("io_uring wait failed: {e}")))?;
+        self.in_flight_nvme = self.in_flight_nvme.saturating_sub(1);
+        if res != EXPERT_RECORD_BYTES as i32 {
+            return Err(ModelError::Invalid(format!(
+                "io_uring short/err read {res} for ud={ud:#x}"
+            )));
+        }
+        let publish = (ud >> 63) != 0;
+        let pack_layer = ((ud >> 48) & 0x7fff) as usize;
+        let expert = ((ud >> 32) & 0xffff) as usize;
+        let slot = (ud & 0xffff_ffff) as u32;
+        if publish {
+            let eid = Self::eid(pack_layer, expert);
+            if let Some(prev_eid) = self.ram_owner[slot as usize].replace(eid) {
+                let pl = prev_eid / NUM_ROUTED_EXPERTS;
+                self.layer_ram_count[pl] = self.layer_ram_count[pl].saturating_sub(1);
+            }
+            self.layer_ram_count[pack_layer] = self.layer_ram_count[pack_layer].saturating_add(1);
+            self.ram_last_use[slot as usize] = self.tick;
+            self.locs[eid] = match self.locs[eid] {
+                ExpertLoc::Vram { vram_slot, .. } => ExpertLoc::Vram {
+                    vram_slot,
+                    ram_slot: Some(slot),
+                },
+                _ => ExpertLoc::Ram(slot),
+            };
+        }
+        Ok((pack_layer, expert, slot))
+    }
+
+    /// Drain all currently in-flight `io_uring` completions cleanly.
+    pub fn drain_all_nvme(&mut self) -> Result<()> {
+        while self.in_flight_nvme > 0 {
+            let _ = self.wait_nvme_one()?;
+        }
+        Ok(())
+    }
+
+    /// Reserve persistent Zipfian RAM slots for a decode batch of `NvmeOnly` experts and
+    /// immediately submit async `io_uring` reads WITHOUT waiting (allowing GPU VRAM hits +
+    /// GPU PCIe RAM hits + CPU workers to run concurrently while NVMe fetches!).
+    /// Returns `(expert_id, reserved_ram_slot)` for every submitted NVMe read.
+    pub fn start_decode_nvme_reads(
         &mut self,
         pack_layer: usize,
         experts: &[usize],
-    ) -> Result<SmallVec<[(usize, ExpertLoc); 32]>> {
+    ) -> Result<SmallVec<[(usize, u32); 32]>> {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
 
-        let mut protect_ram = SmallVec::<[u32; 64]>::new();
-        let mut to_read = SmallVec::<[(usize, u32); 32]>::new();
+        let mut protect_ram = SmallVec::<[u32; 96]>::new();
+        let mut submitted = SmallVec::<[(usize, u32); 32]>::new();
 
         for &e in experts {
+            let _ = self.bump_freq(pack_layer, e, 1);
             let eid = Self::eid(pack_layer, e);
             match self.locs[eid] {
                 ExpertLoc::Vram {
@@ -714,79 +1055,127 @@ impl LatentMoeStore {
                     protect_ram.push(rs);
                 }
                 ExpertLoc::NvmeOnly => {
-                    if to_read.iter().any(|&(ee, _)| ee == e) {
+                    if submitted.iter().any(|&(ee, _)| ee == e) {
                         continue;
                     }
                     let slot = self.alloc_ram_slot(&protect_ram);
                     protect_ram.push(slot);
                     self.ram_owner[slot as usize] = Some(eid);
+                    self.layer_ram_count[pack_layer] =
+                        self.layer_ram_count[pack_layer].saturating_add(1);
                     self.ram_last_use[slot as usize] = now;
-                    to_read.push((e, slot));
+                    self.submit_nvme_read_into_slot(pack_layer, e, slot, true)?;
+                    submitted.push((e, slot));
                 }
             }
         }
+        Ok(submitted)
+    }
 
-        // Submit io_uring O_DIRECT reads in chunks up to queue depth.
-        let qd = self.uring.entries() as usize;
-        let mut idx = 0usize;
-        while idx < to_read.len() {
-            let end = (idx + qd).min(to_read.len());
-            let mut reqs = SmallVec::<[ReadReq; 64]>::new();
-            for &(e, slot) in &to_read[idx..end] {
-                let off = self.expert_file_offset(pack_layer, e);
-                reqs.push(ReadReq {
-                    offset: off,
-                    len: EXPERT_RECORD_BYTES as u32,
-                    dst_buf_idx: slot,
-                    user_data: ((e as u64) << 32) | (slot as u64),
-                });
+    /// Zero-copy `O(1)` admission of a prefill-streamed expert into the persistent
+    /// Zipfian RAM cache by swapping slot indices — **0 bytes copied!**
+    /// Enforces a balanced per-layer quota (`cache_ram_slots / n_layers`) so ALL 40
+    /// MoE layers keep hot experts resident uniformly instead of L0..L8 starving L9..L39.
+    ///
+    /// Returns `Some(freed_victim_slot)` if `ring_slot` was promoted into the cache
+    /// (`freed_victim_slot` is safe to push straight back into `free_ring` immediately!),
+    /// or `None` if `ring_slot` stays in the ring (return `ring_slot` after H2D finishes).
+    pub fn admit_prefill_zero_copy(
+        &mut self,
+        pack_layer: usize,
+        expert: usize,
+        ring_slot: u32,
+        hit_count: u16,
+        min_hits_to_admit: u16,
+    ) -> Option<u32> {
+        let eid = Self::eid(pack_layer, expert);
+        let f = self.bump_freq(pack_layer, expert, hit_count.min(64));
+        if self.cache_ram_slots == self.ram_slots || !self.is_ring[ring_slot as usize] {
+            return None;
+        }
+        if !matches!(self.locs[eid], ExpertLoc::NvmeOnly) || hit_count < min_hits_to_admit {
+            return None;
+        }
+        let n_layers = self.header.layers.len().max(1);
+        let layer_quota = (self.cache_ram_slots / n_layers).max(8) as u16;
+        if self.layer_ram_count[pack_layer] >= layer_quota {
+            return None;
+        }
+
+        let total = self.ram_slots;
+        let mut victim: Option<usize> = None;
+        for _ in 0..total.min(128) {
+            let s = self.ram_clock % total;
+            self.ram_clock = (s + 1) % total;
+            if !self.is_ring[s] && self.ram_owner[s].is_none() {
+                victim = Some(s);
+                break;
             }
-            let mut submitted = 0usize;
-            let mut completed = 0usize;
-            while submitted < reqs.len() {
-                let n = self
-                    .uring
-                    .submit_reads(&reqs[submitted..])
-                    .map_err(|e| ModelError::Invalid(format!("io_uring submit failed: {e}")))?;
-                if n == 0 {
-                    let (ud, res) = self
-                        .uring
-                        .wait_cqe()
-                        .map_err(|e| ModelError::Invalid(format!("io_uring wait failed: {e}")))?;
-                    if res != EXPERT_RECORD_BYTES as i32 {
-                        return Err(ModelError::Invalid(format!(
-                            "io_uring short/err read {res} for ud={ud:#x}"
-                        )));
+        }
+        if victim.is_none() && f >= 4 {
+            let mut best_s = usize::MAX;
+            let mut best_f = f;
+            for step in 0..64 {
+                let s = (self.ram_clock + step * 131) % total;
+                if self.is_ring[s] {
+                    continue;
+                }
+                let vf = self.ram_owner[s].map_or(0, |oe| self.freq[oe]);
+                let vl = self.ram_owner[s].map_or(0, |oe| oe / NUM_ROUTED_EXPERTS);
+                // Prefer evicting an over-quota layer or a strictly colder slot.
+                let over_quota = self.layer_ram_count[vl] > layer_quota;
+                if over_quota || vf < best_f {
+                    best_f = vf;
+                    best_s = s;
+                    if over_quota && vf <= f {
+                        break;
                     }
-                    let e = (ud >> 32) as usize;
-                    let slot = (ud & 0xffff_ffff) as u32;
-                    self.locs[Self::eid(pack_layer, e)] = ExpertLoc::Ram(slot);
-                    completed += 1;
-                } else {
-                    submitted += n;
                 }
             }
-            // Wait ONLY for the remaining un-drained completions in this chunk!
-            let mut remaining = (end - idx).saturating_sub(completed);
-            while remaining > 0 {
-                let (ud, res) = self
-                    .uring
-                    .wait_cqe()
-                    .map_err(|e| ModelError::Invalid(format!("io_uring wait failed: {e}")))?;
-                if res != EXPERT_RECORD_BYTES as i32 {
-                    return Err(ModelError::Invalid(format!(
-                        "io_uring short/err read {res} for ud={ud:#x}"
-                    )));
-                }
-                let e = (ud >> 32) as usize;
-                let slot = (ud & 0xffff_ffff) as u32;
-                let eid = Self::eid(pack_layer, e);
-                self.locs[eid] = ExpertLoc::Ram(slot);
-                remaining -= 1;
+            if best_s != usize::MAX {
+                victim = Some(best_s);
             }
-            idx = end;
         }
+        let vs = victim?;
+        if let Some(old_eid) = self.ram_owner[vs].take() {
+            let old_l = old_eid / NUM_ROUTED_EXPERTS;
+            self.layer_ram_count[old_l] = self.layer_ram_count[old_l].saturating_sub(1);
+            self.locs[old_eid] = match self.locs[old_eid] {
+                ExpertLoc::Vram { vram_slot, .. } => ExpertLoc::Vram {
+                    vram_slot,
+                    ram_slot: None,
+                },
+                _ => ExpertLoc::NvmeOnly,
+            };
+        }
+        // O(1) ownership swap: ring_slot becomes a persistent cache slot (stays untouched until H2D ends),
+        // and victim becomes a free ring slot (not currently in DMA -> immediately reusable by io_uring!).
+        let rs = ring_slot as usize;
+        self.is_ring[rs] = false;
+        self.ram_owner[rs] = Some(eid);
+        self.ram_last_use[rs] = self.tick;
+        self.layer_ram_count[pack_layer] = self.layer_ram_count[pack_layer].saturating_add(1);
+        self.locs[eid] = match self.locs[eid] {
+            ExpertLoc::Vram { vram_slot, .. } => ExpertLoc::Vram {
+                vram_slot,
+                ram_slot: Some(ring_slot),
+            },
+            _ => ExpertLoc::Ram(ring_slot),
+        };
+        self.is_ring[vs] = true;
+        Some(vs as u32)
+    }
 
+    /// Ensure all `experts` in `pack_layer` that are not already VRAM-resident are
+    /// loaded into pinned DDR5 RAM via batched `io_uring` `O_DIRECT` reads.
+    /// Returns the list of `(expert_id, ExpertLoc)` after completion.
+    pub fn ensure_resident_batch(
+        &mut self,
+        pack_layer: usize,
+        experts: &[usize],
+    ) -> Result<SmallVec<[(usize, ExpertLoc); 32]>> {
+        let _ = self.start_decode_nvme_reads(pack_layer, experts)?;
+        self.drain_all_nvme()?;
         let mut out = SmallVec::with_capacity(experts.len());
         for &e in experts {
             out.push((e, self.locs[Self::eid(pack_layer, e)]));
@@ -794,7 +1183,8 @@ impl LatentMoeStore {
         Ok(out)
     }
 
-    /// Promote a RAM-resident expert into a VRAM pool slot via async H2D DMA.
+    /// Frequency-gated Zipfian promotion of a hot RAM-resident expert into a VRAM pool slot
+    /// via async H2D DMA on `dma_stream`.
     pub fn promote_ram_to_vram(
         &mut self,
         pack_layer: usize,
@@ -803,10 +1193,11 @@ impl LatentMoeStore {
         dma_stream: &Stream,
     ) -> Result<Option<u32>> {
         let eid = Self::eid(pack_layer, expert);
+        let inc_freq = self.freq[eid];
         match self.locs[eid] {
             ExpertLoc::Vram { vram_slot, .. } => Ok(Some(vram_slot)),
             ExpertLoc::Ram(ram_slot) => {
-                let Some(vslot) = self.alloc_vram_slot(protect_vram) else {
+                let Some(vslot) = self.alloc_vram_slot_lfu(inc_freq, protect_vram) else {
                     return Ok(None);
                 };
                 let vbase = self.vram_pool_ptr();
@@ -1037,5 +1428,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nvme_aware_dynamic_topk_keeps_resident_and_piggybacks_cold() {
+        let mut ids = vec![
+            0, 1, 2, 3, 4, 5, 6, 7,
+            10, 11, 7, 12, 13, 14, 15, 16,
+        ];
+        let mut weights = vec![
+            1.2, 1.0, 0.8, 0.7, 0.5, 0.4, 0.25, 0.15,
+            1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.3, 0.2,
+        ];
+        let cfg = DynamicTopKConfig::enabled(4, 0.85);
+        let dropped = apply_nvme_aware_dynamic_topk(2, 8, &mut ids, &mut weights, cfg, 5.0, |e| {
+            e == 5 || e == 6
+        });
+        assert!(dropped > 0);
+        assert_eq!(ids[5], 5);
+        assert_eq!(ids[6], 6);
+        assert_eq!(ids[7], 7);
+        assert_eq!(ids[0], 0);
+        assert_eq!(ids[1], 1);
+        assert_eq!(ids[8], 10);
+        assert_eq!(ids[9], 11);
+        assert_eq!(ids[14], -1);
+        assert_eq!(ids[15], -1);
+        let sum0: f32 = weights[0..8].iter().sum();
+        let sum1: f32 = weights[8..16].iter().sum();
+        assert!((sum0 - 5.0).abs() < 1e-4, "tok0 sum={sum0}");
+        assert!((sum1 - 5.0).abs() < 1e-4, "tok1 sum={sum1}");
     }
 }

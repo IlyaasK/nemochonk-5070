@@ -10,21 +10,22 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : enable
 
-// Apple M1 Pro G13S Cooperative-Matrix (BM=32, BN=64, BK=32) GPU-Grouped NVFP4 MoE Prefill GEMM!
-// - Aliases epilogue into dead `shW` -> ONLY 7.625 KiB shmem -> 4 WGs/core (1024 full threads/core)!
-// - 32-bit `U32Buf` 8-nibble loads (2x fewer code + scale loads), `acc[2][2]` -> <= 79 GPRs!
+// Apple M1 Pro G13S Cooperative-Matrix (BM=32/64, BN=64, BK=32) GPU-Grouped NVFP4 MoE Prefill GEMM!
+// - Aliases epilogue into dead `shW` -> 7.625 KiB (BM=32) / 10.25 KiB (BM=64) shmem -> >= 2 WGs/core!
+// - 32-bit `U32Buf` 8-nibble loads (2x fewer code + scale loads)!
 // Grid: (ceil_div(M, 64), max_tiles, 1), Block: (256, 1, 1).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-const uint BM = 32u;
+layout(constant_id = 0) const uint BM_64 = 0u;
+
 const uint BN = 64u;
 const uint BK = 32u;
 const uint STRIDE_X_V4 = 5u;
 const uint STRIDE_W_V2 = 10u;
 
-shared uvec4 shX[BM * STRIDE_X_V4]; // 2560 B
-shared uvec2 shW[BN * STRIDE_W_V2]; // 5120 B (reused as 2048 B epilogue shOut!)
-shared int   sh_routes[32];         //  128 B -> Total = 7808 B (7.625 KiB -> 4 WGs/core!)
+shared uvec4 shX[64u * STRIDE_X_V4]; // 5120 B
+shared uvec2 shW[BN * STRIDE_W_V2];  // 5120 B (reused as 2048 B epilogue shOut!)
+shared int   sh_routes[64];          //  256 B -> Total = 10.25 KiB (< 16 KiB -> 2 WGs/core!)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
@@ -103,22 +104,13 @@ void main() {
     ExpertDesc d = DescBuf(p.desc_addr).v[eid];
     if (d.period_len != 0u) return;
 
-    if (tid < 32u) {
+    const uint bm_lim = (BM_64 != 0u) ? 64u : 32u;
+    if (tid < bm_lim) {
         sh_routes[tid] = T_I32.v[t_i32_base + 4u + tid];
     }
     barrier();
 
-    const uint sg_m = (sg >> 2u) * 16u;
-    const uint sg_n = (sg & 3u)  * 16u;
-    const uint cnt  = uint(cnt_i);
-
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][2];
-    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
-        }
-    }
-
+    const uint cnt = uint(cnt_i);
     Vec4Buf X4     = Vec4Buf(p.x_raw_addr);
     U32Buf  C32    = U32Buf(d.codes_addr);
     U8Buf   SCALES = U8Buf(d.scales_addr);
@@ -131,18 +123,99 @@ void main() {
     const uint xr  = tid >> 2u;
     const uint xc8 = tid & 3u;
     uint x_row_base = 0u;
-    if (tid < 128u && xr < cnt) {
+    if (xr < bm_lim && xr < cnt) {
         uint r = uint(sh_routes[xr]);
         uint x_row = (p.x_is_per_route != 0u) ? r : (r >> 3u);
         x_row_base = x_row * n4;
     }
     const uint dstX = xr * STRIDE_X_V4 + xc8;
 
-    // 256 threads = 4 x 8-col chunks x 64 rows -> 1 u32 load (8 nibbles) + 1 scale load per thread!
     const uint wc8  = tid >> 6u; // 0..3
     const uint wr   = tid & 63u; // 0..63
     const uint grW  = bn + wr;
     const uint dstW = wr * STRIDE_W_V2 + wc8 * 2u;
+
+    if (BM_64 != 0u) {
+        const uint sg_m = (sg >> 1u) * 16u;
+        const uint sg_n = (sg & 1u)  * 32u;
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][4];
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+            }
+        }
+        [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
+            if (xr < cnt) {
+                uint x_off4 = x_row_base + (k0 >> 2u) + xc8 * 2u;
+                vec4 a = X4.v[x_off4 + 0u];
+                vec4 b = X4.v[x_off4 + 1u];
+                shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+            } else {
+                shX[dstX] = uvec4(0u);
+            }
+            if (grW < p.M) {
+                uint grp = (k0 >> 4u) + (wc8 >> 1u);
+                float16_t sc = decode_e4m3fn_f16(uint(SCALES.v[grW * n_grp + grp]));
+                uint pk32 = C32.v[grW * n8 + (k0 >> 3u) + wc8];
+                shW[dstW + 0u] = unpack_4_nibbles(pk32 & 0xFFFFu, sc);
+                shW[dstW + 1u] = unpack_4_nibbles(pk32 >> 16u, sc);
+            } else {
+                shW[dstW + 0u] = uvec2(0u);
+                shW[dstW + 1u] = uvec2(0u);
+            }
+            barrier();
+            [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma[2];
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb[4];
+                [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                    coopMatLoad(ma[i], shX, (sg_m + i * 8u) * STRIDE_X_V4 + kk, STRIDE_X_V4, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    coopMatLoad(mb[j], shW, (sg_n + j * 8u) * STRIDE_W_V2 + kk * 2u, STRIDE_W_V2, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                    }
+                }
+            }
+            barrier();
+        }
+        if (sg_m >= cnt) return;
+        const uint lane = gl_SubgroupInvocationID;
+        const uint sbase_v2 = sg * 32u;
+        const uint lr_off = lane >> 2u;
+        const uint lc_pair = (lane & 3u) << 1u;
+        const float outer = d.outer_scale;
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                coopMatStore(acc[i][j], shW, sbase_v2, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                memoryBarrierShared();
+                subgroupBarrier();
+                uint lr = sg_m + i * 8u + lr_off;
+                uint col = bn + sg_n + j * 8u + lc_pair;
+                if (lr < cnt) {
+                    uint r = uint(sh_routes[lr]);
+                    uvec2 bits = shW[sbase_v2 + lane];
+                    if (col < p.M) Y.v[r * p.M + col] = uintBitsToFloat(bits.x) * outer;
+                    if (col + 1u < p.M) Y.v[r * p.M + col + 1u] = uintBitsToFloat(bits.y) * outer;
+                }
+                memoryBarrierShared();
+                subgroupBarrier();
+            }
+        }
+        return;
+    }
+
+    const uint sg_m = (sg >> 2u) * 16u;
+    const uint sg_n = (sg & 3u)  * 16u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
 
     [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
         if (tid < 128u) {

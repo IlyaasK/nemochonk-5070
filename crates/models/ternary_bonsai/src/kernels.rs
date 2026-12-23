@@ -1,8 +1,12 @@
 //! Safe Blackwell `sm_120a` kernel bindings for Ternary-Bonsai-2.5-27B
 //! + exact CPU reference implementations for unit tests.
 
-use nemochonk_cuda::{Function, Module, Stream};
+use nemochonk_cuda::{
+    encode_tensor_map_2d_u8, CUtensorMap, Function, Module, Stream, CU_TENSOR_MAP_SWIZZLE_128B,
+    CU_TENSOR_MAP_SWIZZLE_NONE,
+};
 use nemochonk_kernels::{EResult, KernelArgs};
+use std::ffi::c_void;
 
 pub const TERNARY_SM120_CUBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ternary_sm120.cubin"));
@@ -15,39 +19,69 @@ pub const Q8_BLOCK_ELEMS: usize = 32;
 pub const ARGMAX_PROB_PARTS: usize = 64;
 pub const ARGMAX_PROB_PART_BYTES: usize = 16;
 
+/// Dynamic SMEM size for `bonsai_ptq1_0_prefill_ommasf_v2_kernel` (`sizeof(bonsai_ptq_pre::Pipe)`).
+pub const PTQ_PREFILL_V2_SMEM_BYTES: u32 = 87_168;
+/// Dynamic SMEM size for `bonsai_ptq1_0_prefill_tma_kernel` (`sizeof(bonsai_ptq_tma::Pipe)`).
+pub const PTQ_PREFILL_TMA_SMEM_BYTES: u32 = 100_480;
+/// Byte size of one `bonsai_gqa_imma::Tile` (`64` KV tokens: `16384 K + 16384 V + 768 meta`).
+pub const GQA_IMMA_TILE_BYTES: usize = 33_536;
+/// Dynamic SMEM size for `bonsai_gqa_prefill_imma_d256_kernel` (`3 * 33536 + 512 + 24`).
+pub const GQA_IMMA_SMEM_BYTES: u32 = 101_144;
+/// Number of GDN state ring slots for zero-copy speculative rollback (`1` current + `5` max drafts).
+pub const GDN_RING_SLOTS: usize = 6;
+
 #[inline]
 fn ceil_div(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
-/// All 31 `sm_120a` kernels from `csrc/ternary_sm120.cu` (verified `STACK:0`, 0 spills).
+/// All `sm_120a` kernels from `csrc/ternary_sm120.cu` (verified `STACK:0`, 0 spills).
 pub struct TernarySm120Kernels {
     _module: Module,
     embed_ptq1_0: Function,
     fwht1024_nvfp4: Function,
     swiglu_fwht1024_nvfp4: Function,
     add_rmsnorm_fwht1024_nvfp4: Function,
+    gdn_silu_norm_fwht1024_nvfp4: Function,
     fwht1024_q8_1: Function,
     quantize_bf16_to_q8_1: Function,
-    ptq1_0_decode_ommasf: Function,
+    quantize_bf16_to_mxfp8: Function,
+    ptq1_0_decode_k40: Function,
+    ptq1_0_decode_k40_short: Function,
+    ptq1_0_decode_dual_k40: Function,
+    ptq1_0_decode_k48: Function,
+    ptq1_0_decode_k136: Function,
+    ptq1_0_decode_k136_wide: Function,
+    ptq1_0_decode_tail: Function,
     ptq1_0_gemv_m1: Function,
     ptq1_0_lm_head_m1: Function,
     ptq1_0_prefill_ommasf: Function,
+    ptq1_0_prefill_ommasf_v2: Function,
+    ptq1_0_prefill_tma: Function,
     q4_0_gemv: [Function; 6],
     q4_0_prefill_mma: Function,
+    q4_0_prefill_qmmasf: Function,
     f32_linear_dual: Function,
+    f32_linear_dual_decode: Function,
+    f32_linear_dual_prefill_tc: Function,
     rmsnorm_f32w: Function,
     mtp_concat_norm: Function,
     swiglu_sep_bf16: Function,
     add_inplace_bf16: Function,
     gdn_conv1d_silu: Function,
+    gdn_conv1d_silu_prefill: Function,
+    gdn_conv1d_update_state: Function,
     gdn_prep_qkd: Function,
     gdn_recurrence: Function,
+    gdn_fused_decode: Function,
+    gdn_wy_prefill: Function,
     gdn_silu_norm: Function,
     qk_prep_kv_store_d256: Function,
     gqa_decode_split_d256: Function,
     gqa_decode_merge_gate_d256: Function,
     gqa_prefill_d256: Function,
+    gqa_pack_int8: Function,
+    gqa_prefill_imma_d256: Function,
     argmax_prob_part: Function,
     argmax_prob_merge: Function,
 }
@@ -55,18 +89,35 @@ pub struct TernarySm120Kernels {
 impl TernarySm120Kernels {
     pub fn load() -> EResult<Self> {
         let module = Module::load_data(TERNARY_SM120_CUBIN)?;
+        let ptq1_0_prefill_ommasf_v2 = module.function("bonsai_ptq1_0_prefill_ommasf_v2_kernel")?;
+        ptq1_0_prefill_ommasf_v2.set_max_dynamic_shared(PTQ_PREFILL_V2_SMEM_BYTES as i32)?;
+        let ptq1_0_prefill_tma = module.function("bonsai_ptq1_0_prefill_tma_kernel")?;
+        ptq1_0_prefill_tma.set_max_dynamic_shared(PTQ_PREFILL_TMA_SMEM_BYTES as i32)?;
+        let gqa_prefill_imma_d256 = module.function("bonsai_gqa_prefill_imma_d256_kernel")?;
+        gqa_prefill_imma_d256.set_max_dynamic_shared(GQA_IMMA_SMEM_BYTES as i32)?;
         Ok(TernarySm120Kernels {
             embed_ptq1_0: module.function("bonsai_embed_ptq1_0_kernel")?,
             fwht1024_nvfp4: module.function("bonsai_fwht1024_nvfp4_kernel")?,
             swiglu_fwht1024_nvfp4: module.function("bonsai_swiglu_fwht1024_nvfp4_kernel")?,
             add_rmsnorm_fwht1024_nvfp4: module
                 .function("bonsai_add_rmsnorm_fwht1024_nvfp4_kernel")?,
+            gdn_silu_norm_fwht1024_nvfp4: module
+                .function("bonsai_gdn_silu_norm_fwht1024_nvfp4_kernel")?,
             fwht1024_q8_1: module.function("bonsai_fwht1024_q8_1_kernel")?,
             quantize_bf16_to_q8_1: module.function("bonsai_quantize_bf16_to_q8_1_kernel")?,
-            ptq1_0_decode_ommasf: module.function("bonsai_ptq1_0_decode_ommasf_kernel")?,
+            quantize_bf16_to_mxfp8: module.function("bonsai_quantize_bf16_to_mxfp8_kernel")?,
+            ptq1_0_decode_k40: module.function("bonsai_ptq1_0_decode_k40_kernel")?,
+            ptq1_0_decode_k40_short: module.function("bonsai_ptq1_0_decode_k40_short_kernel")?,
+            ptq1_0_decode_dual_k40: module.function("bonsai_ptq1_0_decode_dual_k40_kernel")?,
+            ptq1_0_decode_k48: module.function("bonsai_ptq1_0_decode_k48_kernel")?,
+            ptq1_0_decode_k136: module.function("bonsai_ptq1_0_decode_k136_kernel")?,
+            ptq1_0_decode_k136_wide: module.function("bonsai_ptq1_0_decode_k136_wide_kernel")?,
+            ptq1_0_decode_tail: module.function("bonsai_ptq1_0_decode_tail_kernel")?,
             ptq1_0_gemv_m1: module.function("bonsai_ptq1_0_gemv_m1_bf16_kernel")?,
             ptq1_0_lm_head_m1: module.function("bonsai_ptq1_0_lm_head_m1_f32_kernel")?,
             ptq1_0_prefill_ommasf: module.function("bonsai_ptq1_0_prefill_ommasf_kernel")?,
+            ptq1_0_prefill_ommasf_v2,
+            ptq1_0_prefill_tma,
             q4_0_gemv: [
                 module.function("bonsai_q4_0_gemv_m1_bf16_kernel")?,
                 module.function("bonsai_q4_0_gemv_m2_bf16_kernel")?,
@@ -76,20 +127,30 @@ impl TernarySm120Kernels {
                 module.function("bonsai_q4_0_gemv_m6_bf16_kernel")?,
             ],
             q4_0_prefill_mma: module.function("bonsai_q4_0_prefill_mma_bf16_kernel")?,
+            q4_0_prefill_qmmasf: module.function("bonsai_q4_0_prefill_qmmasf_kernel")?,
             f32_linear_dual: module.function("bonsai_f32_linear_dual_kernel")?,
+            f32_linear_dual_decode: module.function("bonsai_f32_linear_dual_decode_kernel")?,
+            f32_linear_dual_prefill_tc: module
+                .function("bonsai_f32_linear_dual_prefill_tc_kernel")?,
             rmsnorm_f32w: module.function("bonsai_rmsnorm_f32w_kernel")?,
             mtp_concat_norm: module.function("bonsai_mtp_concat_norm_kernel")?,
             swiglu_sep_bf16: module.function("bonsai_swiglu_sep_bf16_kernel")?,
             add_inplace_bf16: module.function("bonsai_add_inplace_bf16_kernel")?,
             gdn_conv1d_silu: module.function("bonsai_gdn_conv1d_silu_kernel")?,
+            gdn_conv1d_silu_prefill: module.function("bonsai_gdn_conv1d_silu_prefill_kernel")?,
+            gdn_conv1d_update_state: module.function("bonsai_gdn_conv1d_update_state_kernel")?,
             gdn_prep_qkd: module.function("bonsai_gdn_prep_qkd_kernel")?,
             gdn_recurrence: module.function("bonsai_gdn_recurrence_kernel")?,
+            gdn_fused_decode: module.function("bonsai_gdn_fused_decode_kernel")?,
+            gdn_wy_prefill: module.function("bonsai_gdn_wy_prefill_kernel")?,
             gdn_silu_norm: module.function("bonsai_gdn_silu_norm_kernel")?,
             qk_prep_kv_store_d256: module.function("bonsai_qk_prep_kv_store_d256_kernel")?,
             gqa_decode_split_d256: module.function("bonsai_gqa_decode_split_d256_kernel")?,
             gqa_decode_merge_gate_d256: module
                 .function("bonsai_gqa_decode_merge_gate_d256_kernel")?,
             gqa_prefill_d256: module.function("bonsai_gqa_prefill_d256_kernel")?,
+            gqa_pack_int8: module.function("bonsai_gqa_pack_int8_kernel")?,
+            gqa_prefill_imma_d256,
             argmax_prob_part: module.function("bonsai_argmax_prob_part_kernel")?,
             argmax_prob_merge: module.function("bonsai_argmax_prob_merge_kernel")?,
             _module: module,
@@ -170,6 +231,30 @@ impl TernarySm120Kernels {
             )
     }
 
+    pub fn quantize_bf16_to_mxfp8(
+        &self,
+        stream: &Stream,
+        x_bf16: u64,
+        out_e4m3: u64,
+        out_ue8m0: u64,
+        m: usize,
+        k: usize,
+    ) -> EResult<()> {
+        debug_assert_eq!(k % 32, 0);
+        KernelArgs::new()
+            .p(x_bf16)
+            .p(out_e4m3)
+            .p(out_ue8m0)
+            .i(k as i32)
+            .launch(
+                &self.quantize_bf16_to_mxfp8,
+                (ceil_div(k, 1024), m as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
     /// Fused 1-pass: BF16 -> (optional gdn_v_perm) -> *signs -> FWHT_1024 -> NVFP4.
     pub fn fwht1024_nvfp4(
         &self,
@@ -228,7 +313,7 @@ impl TernarySm120Kernels {
             )
     }
 
-    /// Fused 1-pass: (optional h += sub_in) -> RMSNorm -> *signs -> FWHT_1024 -> NVFP4!
+    /// Fused 1-pass: (optional h += sub_in) -> RMSNorm -> (optional x_norm_out) + *signs -> FWHT_1024 -> NVFP4!
     #[allow(clippy::too_many_arguments)]
     pub fn add_rmsnorm_fwht1024_nvfp4(
         &self,
@@ -237,6 +322,7 @@ impl TernarySm120Kernels {
         sub_in: u64,
         w_f32: u64,
         signs: u64,
+        x_norm_out: u64,
         out_codes: u64,
         out_scales: u64,
         m: usize,
@@ -249,6 +335,7 @@ impl TernarySm120Kernels {
             .p(sub_in)
             .p(w_f32)
             .p(signs)
+            .p(x_norm_out)
             .p(out_codes)
             .p(out_scales)
             .i(d as i32)
@@ -262,7 +349,41 @@ impl TernarySm120Kernels {
             )
     }
 
-    /// Unified Split-K `OMMA.SF` decode/verify `PTQ1_0` GEMV for `m in 1..=8` (both BF16 hidden & F32 LM head!).
+    /// Fused 1-pass: GDN SiLU-gated RMSNorm + gdn_v_perm + *signs -> FWHT_1024 -> NVFP4!
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_silu_norm_fwht1024_nvfp4(
+        &self,
+        stream: &Stream,
+        o: u64,
+        z: u64,
+        w_f32: u64,
+        signs: u64,
+        out_codes: u64,
+        out_scales: u64,
+        m: usize,
+        gdn_v_perm: bool,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(o)
+            .p(z)
+            .p(w_f32)
+            .p(signs)
+            .p(out_codes)
+            .p(out_scales)
+            .i(i32::from(gdn_v_perm))
+            .f(eps)
+            .launch(
+                &self.gdn_silu_norm_fwht1024_nvfp4,
+                (6, m as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// 588 GB/s Pipelined Async `OMMA.SF` decode/verify `PTQ1_0` GEMV for `m in 1..=8`.
+    #[allow(clippy::too_many_arguments)]
     pub fn ptq1_0_decode_ommasf(
         &self,
         stream: &Stream,
@@ -278,18 +399,102 @@ impl TernarySm120Kernels {
         if !(1..=8).contains(&m) {
             return Err(format!("ptq1_0_decode_ommasf supports m in 1..=8, got {m}").into());
         }
+        let fp = i32::from(out_f32);
+        if k == 5120 && n.is_multiple_of(16) && (n <= 1024 || n == 10240) {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(fp)
+                .launch(&self.ptq1_0_decode_k40_short, ((n / 16) as u32, 1, 1), (128, 1, 1), 0, stream)
+        } else if k == 5120 && n.is_multiple_of(16) {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(fp)
+                .launch(&self.ptq1_0_decode_k40, ((n / 16) as u32, 1, 1), (128, 1, 1), 0, stream)
+        } else if k == 6144 && n.is_multiple_of(16) {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(fp)
+                .launch(&self.ptq1_0_decode_k48, ((n / 16) as u32, 1, 1), (128, 1, 1), 0, stream)
+        } else if k == 17408 && n.is_multiple_of(16) && m == 8 {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(fp)
+                .launch(&self.ptq1_0_decode_k136_wide, ((n / 16) as u32, 1, 1), (320, 1, 1), 0, stream)
+        } else if k == 17408 && n.is_multiple_of(16) {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(fp)
+                .launch(&self.ptq1_0_decode_k136, ((n / 16) as u32, 1, 1), (128, 1, 1), 0, stream)
+        } else {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i((k / 128) as i32)
+                .i(fp)
+                .launch(&self.ptq1_0_decode_tail, (ceil_div(n, 16), 1, 1), (32, 1, 1), 0, stream)
+        }
+    }
+
+    /// Dual-matrix `K=5120` `PTQ1_0` decode GEMV (`ffn_gate+ffn_up`, `attn_k+attn_v`, or `attn_qkv+attn_gate` in 1 launch!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ptq1_0_decode_dual_k40(
+        &self,
+        stream: &Stream,
+        w_a: u64,
+        w_b: u64,
+        x_codes: u64,
+        x_scales: u64,
+        y_a: u64,
+        y_b: u64,
+        m: usize,
+        n_a: usize,
+        n_b: usize,
+    ) -> EResult<()> {
+        debug_assert!((1..=8).contains(&m));
+        debug_assert_eq!(n_a % 16, 0);
+        debug_assert_eq!(n_b % 16, 0);
         KernelArgs::new()
-            .p(w_ptq)
+            .p(w_a)
+            .p(w_b)
             .p(x_codes)
             .p(x_scales)
-            .p(y_out)
+            .p(y_a)
+            .p(y_b)
             .i(m as i32)
-            .i(n as i32)
-            .i(k as i32)
-            .i(i32::from(out_f32))
+            .i(n_a as i32)
+            .i(n_b as i32)
             .launch(
-                &self.ptq1_0_decode_ommasf,
-                (ceil_div(n, 16), 1, 1),
+                &self.ptq1_0_decode_dual_k40,
+                (((n_a + n_b) / 16) as u32, 1, 1),
                 (128, 1, 1),
                 0,
                 stream,
@@ -346,7 +551,8 @@ impl TernarySm120Kernels {
             )
     }
 
-    /// High-intensity double-buffered `64 N x 128 M` `PTQ1_0` GEMM feeding Blackwell 572.4 TF `OMMA.SF`.
+    /// Hardware TMA (`cp.async.bulk.tensor.2d`) + `setmaxnreg(24/72/208)` `PTQ1_0 -> OMMA.SF` Prefill GEMM (~366-383 TF!).
+    #[allow(clippy::too_many_arguments)]
     pub fn ptq1_0_prefill_ommasf(
         &self,
         stream: &Stream,
@@ -359,22 +565,93 @@ impl TernarySm120Kernels {
         k: usize,
         out_f32: bool,
     ) -> EResult<()> {
-        KernelArgs::new()
-            .p(w_ptq)
-            .p(x_codes)
-            .p(x_scales)
-            .p(y_out)
-            .i(m as i32)
-            .i(n as i32)
-            .i(k as i32)
-            .i(i32::from(out_f32))
-            .launch(
-                &self.ptq1_0_prefill_ommasf,
-                (ceil_div(n, 128), ceil_div(m, 128), 1),
-                (256, 1, 1),
-                0,
-                stream,
-            )
+        if m >= 64
+            && n.is_multiple_of(128)
+            && k.is_multiple_of(512)
+            && (w_ptq | x_codes | x_scales).is_multiple_of(16)
+        {
+            let mut tw = encode_tensor_map_2d_u8(
+                w_ptq,
+                n,
+                (k / 128) * 28,
+                128,
+                112,
+                CU_TENSOR_MAP_SWIZZLE_NONE,
+            )?;
+            let mut tx = encode_tensor_map_2d_u8(
+                x_codes,
+                m,
+                k / 2,
+                128,
+                128,
+                CU_TENSOR_MAP_SWIZZLE_128B,
+            )?;
+            let mut ts = encode_tensor_map_2d_u8(
+                x_scales,
+                m,
+                k / 16,
+                128,
+                16,
+                CU_TENSOR_MAP_SWIZZLE_NONE,
+            )?;
+            let mut dst = y_out;
+            let mut m_i = m as i32;
+            let mut n_i = n as i32;
+            let mut k_i = k as i32;
+            let mut fp_i = i32::from(out_f32);
+            let mut params: [*mut c_void; 8] = [
+                (&mut tw as *mut CUtensorMap).cast(),
+                (&mut tx as *mut CUtensorMap).cast(),
+                (&mut ts as *mut CUtensorMap).cast(),
+                (&mut dst as *mut u64).cast(),
+                (&mut m_i as *mut i32).cast(),
+                (&mut n_i as *mut i32).cast(),
+                (&mut k_i as *mut i32).cast(),
+                (&mut fp_i as *mut i32).cast(),
+            ];
+            self.ptq1_0_prefill_tma.launch(
+                (ceil_div(m, 128), (n / 128) as u32, 1),
+                (512, 1, 1),
+                PTQ_PREFILL_TMA_SMEM_BYTES,
+                Some(stream),
+                &mut params,
+            )?;
+            Ok(())
+        } else if m >= 64 && n.is_multiple_of(128) && k.is_multiple_of(256) {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .i(i32::from(out_f32))
+                .launch(
+                    &self.ptq1_0_prefill_ommasf_v2,
+                    (ceil_div(m, 128), (n / 128) as u32, 1),
+                    (512, 1, 1),
+                    PTQ_PREFILL_V2_SMEM_BYTES,
+                    stream,
+                )
+        } else {
+            KernelArgs::new()
+                .p(w_ptq)
+                .p(x_codes)
+                .p(x_scales)
+                .p(y_out)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .i(i32::from(out_f32))
+                .launch(
+                    &self.ptq1_0_prefill_ommasf,
+                    (ceil_div(n, 128), ceil_div(m, 128), 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                )
+        }
     }
 
     /// Vectorized `dp4a.u32.s32` `Q4_0` decode GEMV (`m in 1..=6`, MTP `blk.64.*`).
@@ -406,7 +683,39 @@ impl TernarySm120Kernels {
             )
     }
 
-    /// Tiled BF16 Tensor Core MMA (`64 N x 64 M`) `Q4_0` prefill GEMM (MTP `blk.64.*`).
+    /// Coalesced `128 N x 64 M x 128 K` Unit-Scale `QMMA.SF` FP8 `Q4_0` prefill GEMM (MTP `blk.64.*`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_0_prefill_qmmasf(
+        &self,
+        stream: &Stream,
+        w_q4: u64,
+        x_e4m3: u64,
+        x_ue8m0: u64,
+        y_bf16: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        debug_assert_eq!(k % 128, 0);
+        KernelArgs::new()
+            .p(w_q4)
+            .p(x_e4m3)
+            .p(x_ue8m0)
+            .p(y_bf16)
+            .i(m as i32)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(
+                &self.q4_0_prefill_qmmasf,
+                (ceil_div(n, 64), ceil_div(m, 64), 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Tiled BF16 Tensor Core MMA `Q4_0` prefill GEMM (`64 N x 64 M`, small-M fallback `7..31`).
+    #[allow(clippy::too_many_arguments)]
     pub fn q4_0_prefill_mma_bf16(
         &self,
         stream: &Stream,
@@ -433,7 +742,10 @@ impl TernarySm120Kernels {
             )
     }
 
-    /// Tiled dual F32 linear projection for GDN `ssm_alpha` and `ssm_beta` in 1 launch (16 toks/CTA!).
+    /// Dual F32 linear projection (`ssm_alpha` + `ssm_beta` in 1 launch):
+    /// - `M <= 8`: 256-bit `L2::evict_first` streaming decode (~600 GB/s)
+    /// - `M >= 16, N == 48`: TF32 Tensor Core prefill (~15x faster)
+    #[allow(clippy::too_many_arguments)]
     pub fn f32_linear_dual(
         &self,
         stream: &Stream,
@@ -446,28 +758,66 @@ impl TernarySm120Kernels {
         n: usize,
         k: usize,
     ) -> EResult<()> {
-        KernelArgs::new()
-            .p(w_a)
-            .p(w_b)
-            .p(x_bf16)
-            .p(y_a)
-            .p(y_b)
-            .i(m as i32)
-            .i(n as i32)
-            .i(k as i32)
-            .launch(
-                &self.f32_linear_dual,
-                (n as u32, ceil_div(m, 32), 2),
-                (128, 1, 1),
-                0,
-                stream,
-            )
+        if m <= 8 && k.is_multiple_of(8) {
+            KernelArgs::new()
+                .p(w_a)
+                .p(w_b)
+                .p(x_bf16)
+                .p(y_a)
+                .p(y_b)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .launch(
+                    &self.f32_linear_dual_decode,
+                    (n as u32, 2, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                )
+        } else if m >= 16 && n == 48 && k.is_multiple_of(64) {
+            KernelArgs::new()
+                .p(w_a)
+                .p(w_b)
+                .p(x_bf16)
+                .p(y_a)
+                .p(y_b)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .launch(
+                    &self.f32_linear_dual_prefill_tc,
+                    (ceil_div(m, 64), 2, 3),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                )
+        } else {
+            KernelArgs::new()
+                .p(w_a)
+                .p(w_b)
+                .p(x_bf16)
+                .p(y_a)
+                .p(y_b)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .launch(
+                    &self.f32_linear_dual,
+                    (n as u32, ceil_div(m, 32), 2),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                )
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_f32w(
         &self,
         stream: &Stream,
         x: u64,
+        sub_in: u64,
         w_f32: u64,
         out: u64,
         m: usize,
@@ -476,6 +826,7 @@ impl TernarySm120Kernels {
     ) -> EResult<()> {
         KernelArgs::new()
             .p(x)
+            .p(sub_in)
             .p(w_f32)
             .p(out)
             .i(d as i32)
@@ -554,38 +905,70 @@ impl TernarySm120Kernels {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn gdn_conv1d_silu(
         &self,
         stream: &Stream,
         qkv_in: u64,
         weight_f32: u64,
-        conv_state: u64,
-        snap_conv: u64,
+        conv_ring: u64,
+        slot_ptr: u64,
         out_bf16: u64,
         t_rows: usize,
         conv_dim: usize,
         save_snaps: bool,
-        snap_stride_elems: u64,
+        ring_slots: usize,
+        ring_stride_elems: u64,
     ) -> EResult<()> {
-        KernelArgs::new()
-            .p(qkv_in)
-            .p(weight_f32)
-            .p(conv_state)
-            .p(snap_conv)
-            .p(out_bf16)
-            .i(t_rows as i32)
-            .i(conv_dim as i32)
-            .i(i32::from(save_snaps))
-            .p(snap_stride_elems)
-            .launch(
-                &self.gdn_conv1d_silu,
-                (ceil_div(conv_dim, 256), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-            )
+        if t_rows > 16 && !save_snaps && conv_dim.is_multiple_of(512) {
+            let cx = (conv_dim / 512) as u32;
+            KernelArgs::new()
+                .p(qkv_in)
+                .p(weight_f32)
+                .p(conv_ring)
+                .p(slot_ptr)
+                .p(out_bf16)
+                .i(t_rows as i32)
+                .i(conv_dim as i32)
+                .p(ring_stride_elems)
+                .launch(
+                    &self.gdn_conv1d_silu_prefill,
+                    (cx, ceil_div(t_rows, 16), 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                )?;
+            KernelArgs::new()
+                .p(qkv_in)
+                .p(conv_ring)
+                .p(slot_ptr)
+                .i(t_rows as i32)
+                .i(conv_dim as i32)
+                .p(ring_stride_elems)
+                .launch(&self.gdn_conv1d_update_state, (cx, 1, 1), (128, 1, 1), 0, stream)
+        } else {
+            KernelArgs::new()
+                .p(qkv_in)
+                .p(weight_f32)
+                .p(conv_ring)
+                .p(slot_ptr)
+                .p(out_bf16)
+                .i(t_rows as i32)
+                .i(conv_dim as i32)
+                .i(i32::from(save_snaps))
+                .i(ring_slots as i32)
+                .p(ring_stride_elems)
+                .launch(
+                    &self.gdn_conv1d_silu,
+                    (ceil_div(conv_dim, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                )
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn gdn_prep_qkd(
         &self,
         stream: &Stream,
@@ -595,6 +978,7 @@ impl TernarySm120Kernels {
         ssm_a: u64,
         dt_bias: u64,
         qk_norm: u64,
+        log_decay_out: u64,
         decay_out: u64,
         beta_out: u64,
         t_rows: usize,
@@ -606,11 +990,13 @@ impl TernarySm120Kernels {
             .p(ssm_a)
             .p(dt_bias)
             .p(qk_norm)
+            .p(log_decay_out)
             .p(decay_out)
             .p(beta_out)
             .launch(&self.gdn_prep_qkd, (33, t_rows as u32, 1), (32, 1, 1), 0, stream)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn gdn_recurrence(
         &self,
         stream: &Stream,
@@ -618,25 +1004,89 @@ impl TernarySm120Kernels {
         qk_norm: u64,
         decay_in: u64,
         beta_in: u64,
-        state: u64,
-        snap_st: u64,
+        state_ring: u64,
+        slot_ptr: u64,
         out_bf16: u64,
         t_rows: usize,
         save_snaps: bool,
-        snap_stride_elems: u64,
+        ring_slots: usize,
+        ring_stride_elems: u64,
     ) -> EResult<()> {
         KernelArgs::new()
             .p(qkv_conv)
             .p(qk_norm)
             .p(decay_in)
             .p(beta_in)
-            .p(state)
-            .p(snap_st)
+            .p(state_ring)
+            .p(slot_ptr)
             .p(out_bf16)
             .i(t_rows as i32)
             .i(i32::from(save_snaps))
-            .p(snap_stride_elems)
+            .i(ring_slots as i32)
+            .p(ring_stride_elems)
             .launch(&self.gdn_recurrence, (48, 8, 1), (128, 1, 1), 0, stream)
+    }
+
+    /// 1-CTA-per-head fused GDN decode (`prep_qkd` + single-pass algebraic `uo + cc*delta` + 256-bit `evict_first` + 6-slot ring).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_fused_decode(
+        &self,
+        stream: &Stream,
+        qkv_conv: u64,
+        alpha_in: u64,
+        beta_in: u64,
+        ssm_a: u64,
+        dt_bias: u64,
+        state_ring: u64,
+        slot_ptr: u64,
+        out_bf16: u64,
+        t_rows: usize,
+        save_snaps: bool,
+        ring_slots: usize,
+        ring_stride_elems: u64,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(qkv_conv)
+            .p(alpha_in)
+            .p(beta_in)
+            .p(ssm_a)
+            .p(dt_bias)
+            .p(state_ring)
+            .p(slot_ptr)
+            .p(out_bf16)
+            .i(t_rows as i32)
+            .i(i32::from(save_snaps))
+            .i(ring_slots as i32)
+            .p(ring_stride_elems)
+            .launch(&self.gdn_fused_decode, (48, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    /// Single-launch fused Chunkwise Parallel WY GDN prefill (`48` CTAs x `384` threads, `0` workspace, `11x` faster!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_wy_prefill(
+        &self,
+        stream: &Stream,
+        qkv_conv: u64,
+        qk_norm: u64,
+        log_decay: u64,
+        beta_in: u64,
+        state_ring: u64,
+        slot_ptr: u64,
+        out_bf16: u64,
+        t_rows: usize,
+        ring_stride_elems: u64,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(qkv_conv)
+            .p(qk_norm)
+            .p(log_decay)
+            .p(beta_in)
+            .p(state_ring)
+            .p(slot_ptr)
+            .p(out_bf16)
+            .i(t_rows as i32)
+            .p(ring_stride_elems)
+            .launch(&self.gdn_wy_prefill, (48, 1, 1), (384, 1, 1), 0, stream)
     }
 
     pub fn gdn_silu_norm(
@@ -752,7 +1202,8 @@ impl TernarySm120Kernels {
             )
     }
 
-    /// BF16 Tensor Core MMA FlashAttention-2 Prefill (`D = 256`, `24 Q / 4 KV`).
+    /// 171 TF Per-Token INT8 `IMMA` + Adaptive Residual FlashAttention-2 Prefill (`D = 256`, `24 Q / 4 KV`).
+    #[allow(clippy::too_many_arguments)]
     pub fn gqa_prefill_d256(
         &self,
         stream: &Stream,
@@ -760,25 +1211,65 @@ impl TernarySm120Kernels {
         k_cache: u64,
         v_cache: u64,
         qg: u64,
+        kv_ws: u64,
         out_bf16: u64,
         rows: usize,
         start_pos: usize,
+        max_tiles_per_head: usize,
     ) -> EResult<()> {
-        KernelArgs::new()
-            .p(q)
-            .p(k_cache)
-            .p(v_cache)
-            .p(qg)
-            .p(out_bf16)
-            .i(rows as i32)
-            .i(start_pos as i32)
-            .launch(
-                &self.gqa_prefill_d256,
-                (ceil_div(rows, 16), 4, 1),
-                (384, 1, 1),
-                0,
-                stream,
-            )
+        if rows >= 32 {
+            let total_kv = start_pos + rows;
+            let limit = max_tiles_per_head * 64;
+            if kv_ws != 0 && total_kv <= limit {
+                KernelArgs::new()
+                    .p(k_cache)
+                    .p(v_cache)
+                    .p(kv_ws)
+                    .i(total_kv as i32)
+                    .i(max_tiles_per_head as i32)
+                    .launch(
+                        &self.gqa_pack_int8,
+                        (ceil_div(total_kv, 64), 8, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                    )?;
+            }
+            let grid_x = ceil_div(rows, 128) * 24;
+            KernelArgs::new()
+                .p(q)
+                .p(k_cache)
+                .p(v_cache)
+                .p(qg)
+                .p(kv_ws)
+                .p(out_bf16)
+                .i(rows as i32)
+                .i(start_pos as i32)
+                .i(max_tiles_per_head as i32)
+                .launch(
+                    &self.gqa_prefill_imma_d256,
+                    (grid_x, 1, 1),
+                    (256, 1, 1),
+                    GQA_IMMA_SMEM_BYTES,
+                    stream,
+                )
+        } else {
+            KernelArgs::new()
+                .p(q)
+                .p(k_cache)
+                .p(v_cache)
+                .p(qg)
+                .p(out_bf16)
+                .i(rows as i32)
+                .i(start_pos as i32)
+                .launch(
+                    &self.gqa_prefill_d256,
+                    (ceil_div(rows, 16), 4, 1),
+                    (384, 1, 1),
+                    0,
+                    stream,
+                )
+        }
     }
 
     pub fn argmax_prob_f32(

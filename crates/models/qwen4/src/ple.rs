@@ -11,6 +11,8 @@ use crate::config::{
     DEFAULT_PLE_WEIGHT_SCALE,
 };
 use nemochonk_model::{ModelError, Result};
+use nemochonk_quant_lowbit::exl3::{decode_exl3_ngram_row_f32, EXL3_NGRAM_ROW_DIM_QWEN4};
+use nemochonk_quant_lowbit::lamq::f16_bits_to_f32;
 use nemochonk_store::nvfp4_cpu::E4M3_TO_F32;
 use serde_json::Value;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -250,52 +252,43 @@ fn f32_to_bf16_rn(v: f32) -> u16 {
 struct DirectPleFd {
     fd: libc::c_int,
     direct: bool,
-    bounce: AlignedBounce,
 }
 
 impl DirectPleFd {
     fn open(path: &Path) -> std::io::Result<Self> {
         let cpath = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let mut fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECT | libc::O_CLOEXEC,
-            )
-        };
-        let mut direct = true;
-        if fd < 0 {
-            // Fall back cleanly on tmpfs or filesystems that reject O_DIRECT.
-            fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            direct = false;
-        }
+        // Buffered pread + POSIX_FADV_RANDOM: disables 128 KiB sequential readahead while
+        // caching hot 4 KiB n-gram pages in reclaimable OS page cache (0 MemAvailable loss!).
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(DirectPleFd {
-            fd,
-            direct,
-            bounce: AlignedBounce::new(8192),
-        })
+        unsafe {
+            let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+        Ok(DirectPleFd { fd, direct: false })
     }
 
-    /// Read 128 FP8 E4M3 bytes at `abs_offset`, dequantize * `scale` into `dst_bf16[..128]`.
-    fn read_head_bf16(
-        &self,
+    /// Thread-safe helper reading 128 FP8 E4M3 bytes at `abs_offset` using caller-owned bounce buffer.
+    fn read_head_bf16_with_bounce(
+        fd: libc::c_int,
+        direct: bool,
+        bounce: &mut AlignedBounce,
         abs_offset: u64,
         scale: f32,
         dst_bf16: &mut [u16],
     ) -> std::io::Result<()> {
         debug_assert_eq!(dst_bf16.len(), PLE_HEAD_DIM);
         let e4m3 = &*E4M3_TO_F32;
-        if self.direct {
+        if direct {
             let aligned_off = abs_offset & !4095u64;
             let delta = (abs_offset - aligned_off) as usize;
             let read_len = if delta + PLE_HEAD_DIM <= 4096 { 4096 } else { 8192 };
             let n = unsafe {
                 libc::pread(
-                    self.fd,
-                    self.bounce.ptr.cast(),
+                    fd,
+                    bounce.ptr.cast(),
                     read_len,
                     aligned_off as libc::off_t,
                 )
@@ -303,7 +296,7 @@ impl DirectPleFd {
             if n < (delta + PLE_HEAD_DIM) as isize {
                 return Err(std::io::Error::last_os_error());
             }
-            let raw = &self.bounce.as_slice()[delta..delta + PLE_HEAD_DIM];
+            let raw = &bounce.as_slice()[delta..delta + PLE_HEAD_DIM];
             for (o, &b) in dst_bf16.iter_mut().zip(raw.iter()) {
                 *o = f32_to_bf16_rn(e4m3[b as usize] * scale);
             }
@@ -312,7 +305,7 @@ impl DirectPleFd {
             let mut raw = [0u8; PLE_HEAD_DIM];
             let n = unsafe {
                 libc::pread(
-                    self.fd,
+                    fd,
                     raw.as_mut_ptr().cast(),
                     PLE_HEAD_DIM,
                     abs_offset as libc::off_t,
@@ -326,6 +319,128 @@ impl DirectPleFd {
             }
             Ok(())
         }
+    }
+
+    /// Thread-safe helper reading EXL3 ngram trellis row at `abs_offset` using caller-owned bounce buffer.
+    fn read_exl3_head_bf16_with_bounce(
+        fd: libc::c_int,
+        direct: bool,
+        bounce: &mut AlignedBounce,
+        abs_offset: u64,
+        k_bits: usize,
+        head_bias: &[f32],
+        dst_bf16: &mut [u16],
+    ) -> std::io::Result<()> {
+        debug_assert_eq!(dst_bf16.len(), PLE_HEAD_DIM);
+        let row_u16s = 1 + (PLE_HEAD_DIM * k_bits) / 16;
+        let row_bytes = row_u16s * 2;
+        let mut packed = [0u16; 65];
+        if direct {
+            let aligned_off = abs_offset & !4095u64;
+            let delta = (abs_offset - aligned_off) as usize;
+            let read_len = if delta + row_bytes <= 4096 { 4096 } else { 8192 };
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    bounce.ptr.cast(),
+                    read_len,
+                    aligned_off as libc::off_t,
+                )
+            };
+            if n < (delta + row_bytes) as isize {
+                return Err(std::io::Error::last_os_error());
+            }
+            let raw = &bounce.as_slice()[delta..delta + row_bytes];
+            for (dst, c) in packed[..row_u16s].iter_mut().zip(raw.chunks_exact(2)) {
+                *dst = u16::from_le_bytes([c[0], c[1]]);
+            }
+        } else {
+            let mut raw = [0u8; 130];
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    raw.as_mut_ptr().cast(),
+                    row_bytes,
+                    abs_offset as libc::off_t,
+                )
+            };
+            if n != row_bytes as isize {
+                return Err(std::io::Error::last_os_error());
+            }
+            for (dst, c) in packed[..row_u16s].iter_mut().zip(raw[..row_bytes].chunks_exact(2)) {
+                *dst = u16::from_le_bytes([c[0], c[1]]);
+            }
+        }
+        let decoded = decode_exl3_ngram_row_f32(
+            &packed[..row_u16s],
+            EXL3_NGRAM_ROW_DIM_QWEN4,
+            k_bits,
+            Some(head_bias),
+        );
+        for (o, &v) in dst_bf16.iter_mut().zip(decoded.iter()) {
+            *o = f32_to_bf16_rn(v);
+        }
+        Ok(())
+    }
+
+    /// Thread-safe helper reading one Pack-of-Pups ternary lookup row (`128` trits across `26–27` bytes
+    /// + `2 B` FP16 scale = `464 B/tok` across all 16 heads!).
+    fn read_pups_head_bf16(
+        fd: libc::c_int,
+        codes_bytes: u64,
+        row: usize,
+        dst_bf16: &mut [u16],
+    ) -> std::io::Result<()> {
+        debug_assert_eq!(dst_bf16.len(), PLE_HEAD_DIM);
+        let trit_start = (row as u64) * (PLE_HEAD_DIM as u64);
+        let trit_end = trit_start + (PLE_HEAD_DIM as u64);
+        let byte_start = trit_start / 5;
+        let rem = (trit_start % 5) as usize;
+        let byte_end = trit_end.div_ceil(5);
+        let read_len = (byte_end - byte_start) as usize;
+        debug_assert!(read_len <= 28);
+
+        let mut raw = [0u8; 28];
+        let n = unsafe {
+            libc::pread(
+                fd,
+                raw.as_mut_ptr().cast(),
+                read_len,
+                byte_start as libc::off_t,
+            )
+        };
+        if n != read_len as isize {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut sc_raw = [0u8; 2];
+        let scale_off = codes_bytes + (row as u64) * 2;
+        let ns = unsafe {
+            libc::pread(
+                fd,
+                sc_raw.as_mut_ptr().cast(),
+                2,
+                scale_off as libc::off_t,
+            )
+        };
+        if ns != 2 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let scale = f16_bits_to_f32(u16::from_le_bytes(sc_raw)).max(1e-8);
+        let mut out_idx = 0usize;
+        for (bi, &b) in raw[..read_len].iter().enumerate() {
+            let mut v = b;
+            for d in 0..5 {
+                let digit = (v % 3) as i8 - 1;
+                v /= 3;
+                let flat_idx = bi * 5 + d;
+                if flat_idx >= rem && out_idx < PLE_HEAD_DIM {
+                    dst_bf16[out_idx] = f32_to_bf16_rn((digit as f32) * scale);
+                    out_idx += 1;
+                }
+            }
+        }
+        debug_assert_eq!(out_idx, PLE_HEAD_DIM);
+        Ok(())
     }
 }
 
@@ -378,21 +493,86 @@ impl AsyncPleReader {
         let worker = thread::Builder::new()
             .name("qwen4-ple-nvme".into())
             .spawn(move || {
+                // Bounded 32 MiB direct-mapped hot-row cache (131,072 entries x 256 B) + 32-thread parallel O_DIRECT pread!
+                const CACHE_SLOTS: usize = 1 << 17;
+                const CACHE_MASK: usize = CACHE_SLOTS - 1;
+                let mut cache_tags = vec![u64::MAX; CACHE_SLOTS];
+                let mut cache_vals = vec![[0u16; PLE_HEAD_DIM]; CACHE_SLOTS];
+                let raw_fd = fd.fd;
+                let is_direct = fd.direct;
+
                 while let Ok(req) = rx.recv() {
                     let t_len = req.rows.len();
                     let mut out = vec![0u16; t_len * PLE_EMBED_DIM];
-                    let mut err: Option<std::io::Error> = None;
-                    'outer: for (t, head_rows) in req.rows.iter().enumerate() {
+                    let mut misses: Vec<(u64, u64, usize)> = Vec::new(); // (key, abs_off, dst_off)
+                    let mut uniq_idx: std::collections::HashMap<u64, usize> =
+                        std::collections::HashMap::new();
+                    let mut uniq_jobs: Vec<(u64, u64)> = Vec::new(); // (key, abs_off)
+
+                    for (t, head_rows) in req.rows.iter().enumerate() {
                         for (h, &(shard, row)) in head_rows.iter().enumerate() {
-                            let abs_off = layout.row_byte_offset(shard, row);
+                            let key = ((shard as u64) << 40) | (row as u64);
+                            let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize & CACHE_MASK;
                             let dst_off = t * PLE_EMBED_DIM + h * PLE_HEAD_DIM;
-                            if let Err(e) = fd.read_head_bf16(
-                                abs_off,
-                                scale,
-                                &mut out[dst_off..dst_off + PLE_HEAD_DIM],
-                            ) {
+                            if cache_tags[slot] == key {
+                                out[dst_off..dst_off + PLE_HEAD_DIM]
+                                    .copy_from_slice(&cache_vals[slot]);
+                            } else {
+                                let abs_off = layout.row_byte_offset(shard, row);
+                                let uid = *uniq_idx.entry(key).or_insert_with(|| {
+                                    let id = uniq_jobs.len();
+                                    uniq_jobs.push((key, abs_off));
+                                    id
+                                });
+                                misses.push((key, uid as u64, dst_off));
+                            }
+                        }
+                    }
+
+                    let mut err: Option<std::io::Error> = None;
+                    if !uniq_jobs.is_empty() {
+                        let mut fetched = vec![[0u16; PLE_HEAD_DIM]; uniq_jobs.len()];
+                        let n_threads = uniq_jobs.len().min(32);
+                        let chunk = uniq_jobs.len().div_ceil(n_threads);
+                        let job_res: Vec<std::io::Result<()>> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for (jchunk, fchunk) in
+                                uniq_jobs.chunks(chunk).zip(fetched.chunks_mut(chunk))
+                            {
+                                handles.push(s.spawn(move || -> std::io::Result<()> {
+                                    let mut bounce = AlignedBounce::new(8192);
+                                    for (&(_, abs_off), dst) in jchunk.iter().zip(fchunk.iter_mut())
+                                    {
+                                        DirectPleFd::read_head_bf16_with_bounce(
+                                            raw_fd,
+                                            is_direct,
+                                            &mut bounce,
+                                            abs_off,
+                                            scale,
+                                            dst,
+                                        )?;
+                                    }
+                                    Ok(())
+                                }));
+                            }
+                            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        for r in job_res {
+                            if let Err(e) = r {
                                 err = Some(e);
-                                break 'outer;
+                                break;
+                            }
+                        }
+                        if err.is_none() {
+                            for (&(key, _), vals) in uniq_jobs.iter().zip(fetched.iter()) {
+                                let slot =
+                                    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize & CACHE_MASK;
+                                cache_tags[slot] = key;
+                                cache_vals[slot] = *vals;
+                            }
+                            for &(_, uid, dst_off) in &misses {
+                                out[dst_off..dst_off + PLE_HEAD_DIM]
+                                    .copy_from_slice(&fetched[uid as usize]);
                             }
                         }
                     }
@@ -401,6 +581,354 @@ impl AsyncPleReader {
                         None => req.reply.send(Ok(out)),
                     };
                 }
+                drop(fd);
+            })
+            .map_err(ModelError::Io)?;
+
+        Ok(AsyncPleReader {
+            params,
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    /// Open `Qwen4-35B-A3B-EXL3-v3-12GB/ngram_embedding.safetensors` (`exl3_ngram_trellis`,
+    /// `row_dim=128, K=4`, `66 B/head = 1,056 B/tok` via async `O_DIRECT`/`pread`!).
+    pub fn open_exl3(ngram_path: impl AsRef<Path>, mut params: PleHashParams) -> Result<Self> {
+        let path = ngram_path.as_ref().to_path_buf();
+        let mut f = File::open(&path)?;
+        let mut len_buf = [0u8; 8];
+        f.read_exact(&mut len_buf)?;
+        let header_len = u64::from_le_bytes(len_buf) as usize;
+        let mut hdr_bytes = vec![0u8; header_len];
+        f.read_exact(&mut hdr_bytes)?;
+        let data_base = 8u64 + header_len as u64;
+
+        let map: BTreeMap<String, Value> = serde_json::from_slice(&hdr_bytes)?;
+        let k_bits: usize = map
+            .get("__metadata__")
+            .and_then(|m| m.get("K"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let row_bytes = (1 + (PLE_HEAD_DIM * k_bits) / 16) * 2;
+
+        let read_i64_arr = |f: &mut File, key: &str| -> Result<Vec<i64>> {
+            let entry = map
+                .get(key)
+                .ok_or_else(|| ModelError::NotFound(format!("EXL3 PLE tensor {key}")))?;
+            let offs = entry
+                .get("data_offsets")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| ModelError::Invalid(format!("bad offsets for {key}")))?;
+            let s = offs[0].as_u64().unwrap();
+            let e = offs[1].as_u64().unwrap();
+            f.seek(SeekFrom::Start(data_base + s))?;
+            let mut buf = vec![0u8; (e - s) as usize];
+            f.read_exact(&mut buf)?;
+            Ok(buf
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect())
+        };
+        let pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        if let Ok(m) = read_i64_arr(&mut f, &format!("{pfx}.layer_multipliers")) {
+            if m.len() == 3 {
+                params.multipliers.copy_from_slice(&m);
+            }
+        }
+        if let Ok(o) = read_i64_arr(&mut f, &format!("{pfx}.head_offsets")) {
+            if o.len() == PLE_NUM_HEADS {
+                params.head_offsets.copy_from_slice(&o);
+            }
+        }
+        if let Ok(sz) = read_i64_arr(&mut f, &format!("{pfx}.head_vocab_sizes")) {
+            if sz.len() == PLE_NUM_HEADS {
+                params.head_vocab_sizes.copy_from_slice(&sz);
+            }
+        }
+
+        let bias_key = format!("{pfx}.head_bias");
+        let bias_entry = map
+            .get(&bias_key)
+            .ok_or_else(|| ModelError::NotFound(format!("EXL3 PLE {bias_key}")))?;
+        let boffs = bias_entry["data_offsets"].as_array().unwrap();
+        let bs = boffs[0].as_u64().unwrap();
+        let be = boffs[1].as_u64().unwrap();
+        f.seek(SeekFrom::Start(data_base + bs))?;
+        let mut braw = vec![0u8; (be - bs) as usize];
+        f.read_exact(&mut braw)?;
+        let head_bias: Vec<f32> = braw
+            .chunks_exact(2)
+            .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+
+        let mut shard_offsets = [0u64; PLE_NUM_SHARDS];
+        for (i, slot) in shard_offsets.iter_mut().enumerate() {
+            let key = format!("{pfx}.shard_{i}.trellis");
+            let entry = map
+                .get(&key)
+                .ok_or_else(|| ModelError::NotFound(format!("EXL3 PLE {key}")))?;
+            let start = entry["data_offsets"][0]
+                .as_u64()
+                .ok_or_else(|| ModelError::Invalid(format!("bad data_offsets for {key}")))?;
+            *slot = data_base + start;
+        }
+
+        let fd = DirectPleFd::open(&path)?;
+        let (tx, rx) = mpsc::channel::<PleRequest>();
+        let worker = thread::Builder::new()
+            .name("qwen4-exl3-ple-nvme".into())
+            .spawn(move || {
+                const CACHE_SLOTS: usize = 1 << 17;
+                const CACHE_MASK: usize = CACHE_SLOTS - 1;
+                let mut cache_tags = vec![u64::MAX; CACHE_SLOTS];
+                let mut cache_vals = vec![[0u16; PLE_HEAD_DIM]; CACHE_SLOTS];
+                let raw_fd = fd.fd;
+                let is_direct = fd.direct;
+
+                while let Ok(req) = rx.recv() {
+                    let t_len = req.rows.len();
+                    let mut out = vec![0u16; t_len * PLE_EMBED_DIM];
+                    let mut misses: Vec<(usize, usize)> = Vec::new(); // (uid, dst_off)
+                    let mut uniq_idx: std::collections::HashMap<u64, usize> =
+                        std::collections::HashMap::new();
+                    let mut uniq_jobs: Vec<(u64, u64, usize)> = Vec::new(); // (key, abs_off, head_idx)
+
+                    for (t, head_rows) in req.rows.iter().enumerate() {
+                        for (h, &(shard, row)) in head_rows.iter().enumerate() {
+                            // Include head index h in key because EXL3 adds per-head `head_bias[h]`!
+                            let key = ((h as u64) << 48) | ((shard as u64) << 40) | (row as u64);
+                            let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize & CACHE_MASK;
+                            let dst_off = t * PLE_EMBED_DIM + h * PLE_HEAD_DIM;
+                            if cache_tags[slot] == key {
+                                out[dst_off..dst_off + PLE_HEAD_DIM]
+                                    .copy_from_slice(&cache_vals[slot]);
+                            } else {
+                                let abs_off = shard_offsets[shard] + (row as u64) * (row_bytes as u64);
+                                let uid = *uniq_idx.entry(key).or_insert_with(|| {
+                                    let id = uniq_jobs.len();
+                                    uniq_jobs.push((key, abs_off, h));
+                                    id
+                                });
+                                misses.push((uid, dst_off));
+                            }
+                        }
+                    }
+
+                    let mut err: Option<std::io::Error> = None;
+                    if !uniq_jobs.is_empty() {
+                        let mut fetched = vec![[0u16; PLE_HEAD_DIM]; uniq_jobs.len()];
+                        let n_threads = uniq_jobs.len().min(32);
+                        let chunk = uniq_jobs.len().div_ceil(n_threads);
+                        let hb_ref = &head_bias;
+                        let job_res: Vec<std::io::Result<()>> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for (jchunk, fchunk) in
+                                uniq_jobs.chunks(chunk).zip(fetched.chunks_mut(chunk))
+                            {
+                                handles.push(s.spawn(move || -> std::io::Result<()> {
+                                    let mut bounce = AlignedBounce::new(8192);
+                                    for (&(_, abs_off, h), dst) in
+                                        jchunk.iter().zip(fchunk.iter_mut())
+                                    {
+                                        let hb = &hb_ref[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM];
+                                        DirectPleFd::read_exl3_head_bf16_with_bounce(
+                                            raw_fd,
+                                            is_direct,
+                                            &mut bounce,
+                                            abs_off,
+                                            k_bits,
+                                            hb,
+                                            dst,
+                                        )?;
+                                    }
+                                    Ok(())
+                                }));
+                            }
+                            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        for r in job_res {
+                            if let Err(e) = r {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                        if err.is_none() {
+                            for (&(key, _, _), vals) in uniq_jobs.iter().zip(fetched.iter()) {
+                                let slot =
+                                    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize & CACHE_MASK;
+                                cache_tags[slot] = key;
+                                cache_vals[slot] = *vals;
+                            }
+                            for &(uid, dst_off) in &misses {
+                                out[dst_off..dst_off + PLE_HEAD_DIM]
+                                    .copy_from_slice(&fetched[uid]);
+                            }
+                        }
+                    }
+                    let _ = match err {
+                        Some(e) => req.reply.send(Err(e)),
+                        None => req.reply.send(Ok(out)),
+                    };
+                }
+                drop(fd);
+            })
+            .map_err(ModelError::Io)?;
+
+        Ok(AsyncPleReader {
+            params,
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    /// Open `LoyalAI/Pack-of-Pups/lookup/{000..127}.tern` (`4.42 GB` ternary Engram,
+    /// `16 * (27 + 2) = 464 B/tok` via async `pread` + `POSIX_FADV_RANDOM`!).
+    pub fn open_pups(model_dir: impl AsRef<Path>, mut params: PleHashParams) -> Result<Self> {
+        let dir = model_dir.as_ref();
+        let pack_text = std::fs::read_to_string(dir.join("pack.json"))?;
+        let pack: Value = serde_json::from_str(&pack_text)?;
+        let ls = pack
+            .get("lookup_shape")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ModelError::Invalid("missing lookup_shape in pack.json".into()))?;
+        let rows = ls[0].as_u64().unwrap_or(PLE_SHARD_ROWS as u64) as usize;
+        let width = ls[1].as_u64().unwrap_or(PLE_HEAD_DIM as u64) as usize;
+        if width != PLE_HEAD_DIM {
+            return Err(ModelError::Invalid(format!(
+                "Pack-of-Pups lookup width {width} != {PLE_HEAD_DIM}"
+            )));
+        }
+        params.shard_rows = rows;
+        let codes_bytes = ((rows as u64) * (width as u64)).div_ceil(5);
+
+        let lookup_map = pack
+            .get("lookup")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| ModelError::Invalid("missing lookup map in pack.json".into()))?;
+
+        struct PupsFds([libc::c_int; PLE_NUM_SHARDS]);
+        impl Drop for PupsFds {
+            fn drop(&mut self) {
+                for &fd in &self.0 {
+                    if fd >= 0 {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+            }
+        }
+        let mut fds = [-1 as libc::c_int; PLE_NUM_SHARDS];
+        for (i, slot) in fds.iter_mut().enumerate() {
+            let key = format!(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
+            );
+            let rel = lookup_map
+                .get(&key)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ModelError::NotFound(format!("pack.json lookup {key}")))?;
+            let p = dir.join(rel);
+            let cpath = CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| ModelError::Invalid("NUL in lookup path".into()))?;
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                // Close already opened fds before returning error
+                let _guard = PupsFds(fds);
+                return Err(ModelError::Io(std::io::Error::last_os_error()));
+            }
+            unsafe {
+                let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM);
+            }
+            *slot = fd;
+        }
+        let pups_fds = PupsFds(fds);
+
+        let (tx, rx) = mpsc::channel::<PleRequest>();
+        let worker = thread::Builder::new()
+            .name("qwen4-pups-ple-nvme".into())
+            .spawn(move || {
+                const CACHE_SLOTS: usize = 1 << 17;
+                const CACHE_MASK: usize = CACHE_SLOTS - 1;
+                let mut cache_tags = vec![u64::MAX; CACHE_SLOTS];
+                let mut cache_vals = vec![[0u16; PLE_HEAD_DIM]; CACHE_SLOTS];
+                let raw_fds = pups_fds.0;
+
+                while let Ok(req) = rx.recv() {
+                    let t_len = req.rows.len();
+                    let mut out = vec![0u16; t_len * PLE_EMBED_DIM];
+                    let mut misses: Vec<(usize, usize)> = Vec::new();
+                    let mut uniq_idx: std::collections::HashMap<u64, usize> =
+                        std::collections::HashMap::new();
+                    let mut uniq_jobs: Vec<(u64, usize, usize)> = Vec::new(); // (key, shard, row)
+
+                    for (t, head_rows) in req.rows.iter().enumerate() {
+                        for (h, &(shard, row)) in head_rows.iter().enumerate() {
+                            let key = ((shard as u64) << 40) | (row as u64);
+                            let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize & CACHE_MASK;
+                            let dst_off = t * PLE_EMBED_DIM + h * PLE_HEAD_DIM;
+                            if cache_tags[slot] == key {
+                                out[dst_off..dst_off + PLE_HEAD_DIM]
+                                    .copy_from_slice(&cache_vals[slot]);
+                            } else {
+                                let uid = *uniq_idx.entry(key).or_insert_with(|| {
+                                    let id = uniq_jobs.len();
+                                    uniq_jobs.push((key, shard, row));
+                                    id
+                                });
+                                misses.push((uid, dst_off));
+                            }
+                        }
+                    }
+
+                    let mut err: Option<std::io::Error> = None;
+                    if !uniq_jobs.is_empty() {
+                        let mut fetched = vec![[0u16; PLE_HEAD_DIM]; uniq_jobs.len()];
+                        let n_threads = uniq_jobs.len().min(32);
+                        let chunk = uniq_jobs.len().div_ceil(n_threads);
+                        let job_res: Vec<std::io::Result<()>> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for (jchunk, fchunk) in
+                                uniq_jobs.chunks(chunk).zip(fetched.chunks_mut(chunk))
+                            {
+                                handles.push(s.spawn(move || -> std::io::Result<()> {
+                                    for (&(_, shard, row), dst) in jchunk.iter().zip(fchunk.iter_mut()) {
+                                        DirectPleFd::read_pups_head_bf16(
+                                            raw_fds[shard],
+                                            codes_bytes,
+                                            row,
+                                            dst,
+                                        )?;
+                                    }
+                                    Ok(())
+                                }));
+                            }
+                            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        for r in job_res {
+                            if let Err(e) = r {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                        if err.is_none() {
+                            for (&(key, _, _), vals) in uniq_jobs.iter().zip(fetched.iter()) {
+                                let slot =
+                                    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize & CACHE_MASK;
+                                cache_tags[slot] = key;
+                                cache_vals[slot] = *vals;
+                            }
+                            for &(uid, dst_off) in &misses {
+                                out[dst_off..dst_off + PLE_HEAD_DIM]
+                                    .copy_from_slice(&fetched[uid]);
+                            }
+                        }
+                    }
+                    let _ = match err {
+                        Some(e) => req.reply.send(Err(e)),
+                        None => req.reply.send(Ok(out)),
+                    };
+                }
+                drop(pups_fds);
             })
             .map_err(ModelError::Io)?;
 
@@ -565,6 +1093,52 @@ mod tests {
         let expected_bf16 = f32_to_bf16_rn(1.0 * 0.25);
         assert!(bf16.iter().all(|&v| v == expected_bf16));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pups_ternary_lookup_row_decode_matches_unpack_py_exact() {
+        // Construct a 7-row x 128-col synthetic `.tern` file covering ALL 5 mod-5 row remainders!
+        let rows = 7usize;
+        let width = PLE_HEAD_DIM;
+        let total_trits = rows * width;
+        let codes_bytes = total_trits.div_ceil(5);
+        let mut trits = vec![0i8; total_trits];
+        for (i, t) in trits.iter_mut().enumerate() {
+            *t = ((i * 7 + 3) % 3) as i8 - 1; // deterministic {-1, 0, +1}
+        }
+        let mut buf = vec![0u8; codes_bytes + rows * 2];
+        for (b, slot) in buf.iter_mut().enumerate().take(codes_bytes) {
+            let mut val = 0u8;
+            let mut mul = 1u8;
+            for d in 0..5 {
+                let idx = b * 5 + d;
+                let digit = if idx < total_trits { (trits[idx] + 1) as u8 } else { 0u8 };
+                val += digit * mul;
+                mul *= 3;
+            }
+            *slot = val;
+        }
+        // Row scales in IEEE FP16: include 0.0 (to test clamp_min(1e-8)), 0.5, 0.25, 1.0, etc.
+        let scales_f16: [u16; 7] = [0x0000, 0x3800, 0x3400, 0x3C00, 0x3000, 0x3A00, 0x2C00];
+        for (r, &s) in scales_f16.iter().enumerate() {
+            buf[codes_bytes + r * 2..codes_bytes + r * 2 + 2].copy_from_slice(&s.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("qwen4_pups_ple_test_{}.tern", std::process::id()));
+        std::fs::write(&path, &buf).unwrap();
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+        assert!(fd >= 0);
+        for r in 0..rows {
+            let mut dst = [0u16; PLE_HEAD_DIM];
+            DirectPleFd::read_pups_head_bf16(fd, codes_bytes as u64, r, &mut dst).unwrap();
+            let sc = f16_bits_to_f32(scales_f16[r]).max(1e-8);
+            for c in 0..width {
+                let exp = f32_to_bf16_rn((trits[r * width + c] as f32) * sc);
+                assert_eq!(dst[c], exp, "mismatch at row={r} col={c}");
+            }
+        }
+        unsafe { libc::close(fd) };
         let _ = std::fs::remove_file(&path);
     }
 }

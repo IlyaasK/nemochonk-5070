@@ -14,6 +14,8 @@
 // Grid: (ceil_div(T, 64), ceil_div(M, 64), 1), Block: (256, 1, 1).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint X_IS_F16 = 0u;
+
 const uint BM = 64u;
 const uint BN = 64u;
 const uint BK = 32u;
@@ -27,6 +29,7 @@ shared float     shOut[8 * 64];
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
@@ -71,12 +74,14 @@ void main() {
         }
     }
 
+    Uvec4Buf X8    = Uvec4Buf(p.x_addr);
     Vec4Buf X4     = Vec4Buf(p.x_addr);
     U32Buf  C32    = U32Buf(p.codes_addr);
     F16Buf  SCALES = F16Buf(p.scales_addr);
     F32Out  Y      = F32Out(p.y_addr);
 
     const uint n4 = p.N >> 2u;
+    const uint n8 = p.N >> 3u;
     const uint xr = tid >> 2u;
     const uint xc8 = tid & 3u;
     const uint grX = bm + xr;
@@ -89,10 +94,14 @@ void main() {
 
     [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
         if (grX < p.T) {
-            uint x_off4 = grX * n4 + (k0 >> 2u) + xc8 * 2u;
-            vec4 a = X4.v[x_off4 + 0u];
-            vec4 b = X4.v[x_off4 + 1u];
-            shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+            if (X_IS_F16 == 1u) {
+                shX[dstX] = X8.v[grX * n8 + (k0 >> 3u) + xc8];
+            } else {
+                uint x_off4 = grX * n4 + (k0 >> 2u) + xc8 * 2u;
+                vec4 a = X4.v[x_off4 + 0u];
+                vec4 b = X4.v[x_off4 + 1u];
+                shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+            }
         } else {
             shX[dstX] = uvec4(0u);
         }

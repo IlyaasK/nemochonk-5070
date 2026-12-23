@@ -40,6 +40,7 @@ impl HttpError {
 pub(crate) struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub content_type: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -205,8 +206,9 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         }
         buf[head_end..needed].to_vec()
     };
+    let content_type = get_header("content-type").map(|s| s.to_string());
     let _ = headers;
-    Ok(Some(HttpRequest { method, path, body }))
+    Ok(Some(HttpRequest { method, path, content_type, body }))
 }
 
 pub(crate) fn status_reason(status: u16) -> &'static str {

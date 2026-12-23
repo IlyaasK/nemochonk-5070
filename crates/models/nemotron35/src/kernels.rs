@@ -11,18 +11,45 @@ fn ceil_div(a: usize, b: usize) -> u32 {
 pub const NEMOTRON35_SM120_CUBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/nemotron35_sm120.cubin"));
 
+/// 16-byte POD tile descriptor matching `struct GroupedTileDesc` in `nemotron35_sm120.cu`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GroupedTileDesc {
+    pub slot: i32,
+    pub tok_off: i32,
+    pub tok_cnt: i32,
+    pub s2: f32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<GroupedTileDesc>() == 16);
+};
+
 pub struct Nemotron35Kernels {
     _module: Module,
     fp8_linear_bf16: Function,
     fp8_qkv_bf16: Function,
     fp8_lm_head_f32: Function,
+    quant_bf16_to_fp8_row: Function,
+    fp8_qmma_gemm_bf16: Function,
+    fp8_qmma_qkv_bf16: Function,
+    bf16_gemm_hmma_bf16: Function,
+    bf16_gemm_hmma_f32: Function,
     nope_fp8_kv_store: Function,
     fp8_gqa_split: Function,
     fp8_gqa_merge: Function,
     fp8_gqa_prefill: Function,
+    fp8_gqa_prefill_qmma: Function,
     router_topk: Function,
     latent_moe_up_relu2: Function,
     latent_moe_down_accum: Function,
+    quant_bf16_to_nvfp4_rowmajor: Function,
+    latent_moe_grouped_up_omma: Function,
+    latent_moe_grouped_down_omma: Function,
+    latent_moe_grouped_up_w4a16: Function,
+    latent_moe_grouped_down_w4a16: Function,
+    latent_moe_decode_up: Function,
+    latent_moe_decode_down: Function,
     shared_relu2_bf16: Function,
     f32_merge_to_bf16: Function,
     resid_add_norm_bf16: Function,
@@ -32,6 +59,9 @@ pub struct Nemotron35Kernels {
     zero_u32: Function,
     lilicorr_build_lattice: Function,
     lilicorr_walk: Function,
+    mamba2_ssm_recurrence_fast: Function,
+    mamba2_ssm_ssd32: Function,
+    mamba2_conv1d_silu_fast: Function,
 }
 
 impl Nemotron35Kernels {
@@ -41,13 +71,31 @@ impl Nemotron35Kernels {
             fp8_linear_bf16: module.function("nemotron35_fp8_linear_bf16_kernel")?,
             fp8_qkv_bf16: module.function("nemotron35_fp8_qkv_bf16_kernel")?,
             fp8_lm_head_f32: module.function("nemotron35_fp8_lm_head_f32_kernel")?,
+            quant_bf16_to_fp8_row: module.function("nemotron35_quant_bf16_to_fp8_row_kernel")?,
+            fp8_qmma_gemm_bf16: module.function("nemotron35_fp8_qmma_gemm_bf16_kernel")?,
+            fp8_qmma_qkv_bf16: module.function("nemotron35_fp8_qmma_qkv_bf16_kernel")?,
+            bf16_gemm_hmma_bf16: module.function("nemotron35_bf16_gemm_hmma_bf16_kernel")?,
+            bf16_gemm_hmma_f32: module.function("nemotron35_bf16_gemm_hmma_f32_kernel")?,
             nope_fp8_kv_store: module.function("nemotron35_nope_fp8_kv_store_kernel")?,
             fp8_gqa_split: module.function("nemotron35_fp8_gqa_split_kernel")?,
             fp8_gqa_merge: module.function("nemotron35_fp8_gqa_merge_kernel")?,
             fp8_gqa_prefill: module.function("nemotron35_fp8_gqa_prefill_kernel")?,
+            fp8_gqa_prefill_qmma: module.function("nemotron35_fp8_gqa_prefill_qmma_kernel")?,
             router_topk: module.function("nemotron35_router_topk_kernel")?,
             latent_moe_up_relu2: module.function("nemotron35_latent_moe_up_relu2_kernel")?,
             latent_moe_down_accum: module.function("nemotron35_latent_moe_down_accum_kernel")?,
+            quant_bf16_to_nvfp4_rowmajor: module
+                .function("nemotron35_quant_bf16_to_nvfp4_rowmajor_kernel")?,
+            latent_moe_grouped_up_omma: module
+                .function("nemotron35_latent_moe_grouped_up_omma_kernel")?,
+            latent_moe_grouped_down_omma: module
+                .function("nemotron35_latent_moe_grouped_down_omma_kernel")?,
+            latent_moe_grouped_up_w4a16: module
+                .function("nemotron35_latent_moe_grouped_up_w4a16_kernel")?,
+            latent_moe_grouped_down_w4a16: module
+                .function("nemotron35_latent_moe_grouped_down_w4a16_kernel")?,
+            latent_moe_decode_up: module.function("nemotron35_latent_moe_decode_up_kernel")?,
+            latent_moe_decode_down: module.function("nemotron35_latent_moe_decode_down_kernel")?,
             shared_relu2_bf16: module.function("nemotron35_shared_relu2_bf16_kernel")?,
             f32_merge_to_bf16: module.function("nemotron35_f32_merge_to_bf16_kernel")?,
             resid_add_norm_bf16: module.function("nemotron35_resid_add_norm_bf16_kernel")?,
@@ -57,6 +105,11 @@ impl Nemotron35Kernels {
             zero_u32: module.function("nemotron35_zero_u32_kernel")?,
             lilicorr_build_lattice: module.function("nemotron35_lilicorr_build_lattice_kernel")?,
             lilicorr_walk: module.function("nemotron35_lilicorr_walk_kernel")?,
+            mamba2_ssm_recurrence_fast: module
+                .function("nemotron35_mamba2_ssm_recurrence_fast_kernel")?,
+            mamba2_ssm_ssd32: module.function("nemotron35_mamba2_ssm_ssd32_kernel")?,
+            mamba2_conv1d_silu_fast: module
+                .function("nemotron35_mamba2_conv1d_silu_fast_kernel")?,
             _module: module,
         })
     }
@@ -617,5 +670,496 @@ impl Nemotron35Kernels {
             .f(temperature)
             .p(seed)
             .launch(&self.lilicorr_walk, (1, 1, 1), (32, 1, 1), 0, stream)
+    }
+
+    /// Dynamic per-row BF16 -> FP8 E4M3FN quantizer (`x_fp8 [m, k]`, `x_scale [m]`).
+    pub fn quant_bf16_to_fp8_row(
+        &self,
+        stream: &Stream,
+        x_bf16: u64,
+        out_fp8: u64,
+        out_scale: u64,
+        m: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x_bf16)
+            .p(out_fp8)
+            .p(out_scale)
+            .i(m as i32)
+            .i(k as i32)
+            .launch(&self.quant_bf16_to_fp8_row, (m as u32, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    /// SM120 FP8 `QMMA` (`m16n8k32`, 144-247 TF) dense linear (`N % 128 == 0`, `K % 64 == 0`).
+    pub fn fp8_qmma_gemm_bf16(
+        &self,
+        stream: &Stream,
+        x_fp8: u64,
+        x_scale: u64,
+        w_fp8: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_scale: f32,
+    ) -> EResult<()> {
+        debug_assert!(n.is_multiple_of(128) && k.is_multiple_of(64));
+        KernelArgs::new()
+            .p(x_fp8)
+            .p(x_scale)
+            .p(w_fp8)
+            .p(y)
+            .i(m as i32)
+            .i(n as i32)
+            .i(k as i32)
+            .f(w_scale)
+            .launch(
+                &self.fp8_qmma_gemm_bf16,
+                (ceil_div(m, 128), (n / 128) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// SM120 BF16 HMMA (`m16n8k16`, 64x64x32 4-stage `cp.async`, 3 CTAs/SM).
+    /// Requires `n % 64 == 0`, `k % 32 == 0`, and 16B-aligned pointers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemm_hmma(
+        &self,
+        stream: &Stream,
+        w: u64,
+        x: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> EResult<()> {
+        debug_assert!(n.is_multiple_of(64) && k.is_multiple_of(32));
+        debug_assert!((w | x | y) & 15 == 0);
+        let func = if out_f32 {
+            &self.bf16_gemm_hmma_f32
+        } else {
+            &self.bf16_gemm_hmma_bf16
+        };
+        KernelArgs::new()
+            .p(w)
+            .p(x)
+            .p(y)
+            .i(m as i32)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(
+                func,
+                (ceil_div(m, 64), (n / 64) as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// SM120 FP8 `QMMA` fused QKV projection (`q_dim, kv_dim % 128 == 0`, `K % 64 == 0`).
+    pub fn fp8_qmma_qkv_bf16(
+        &self,
+        stream: &Stream,
+        x_fp8: u64,
+        x_scale: u64,
+        w_fp8: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        q_scale: f32,
+        k_scale: f32,
+        v_scale: f32,
+    ) -> EResult<()> {
+        debug_assert!(n.is_multiple_of(128) && k.is_multiple_of(64));
+        KernelArgs::new()
+            .p(x_fp8)
+            .p(x_scale)
+            .p(w_fp8)
+            .p(y)
+            .i(m as i32)
+            .i(n as i32)
+            .i(k as i32)
+            .i(q_dim as i32)
+            .i(kv_dim as i32)
+            .f(q_scale)
+            .f(k_scale)
+            .f(v_scale)
+            .launch(
+                &self.fp8_qmma_qkv_bf16,
+                (ceil_div(m, 128), (n / 128) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// SM120 FP8 `QMMA` FlashAttention-2 NoPE GQA prefill (`D = 128`, `Br = Bc = 64`).
+    pub fn fp8_gqa_prefill_qmma(
+        &self,
+        stream: &Stream,
+        qkv: u64,
+        k_cache: u64,
+        v_cache: u64,
+        out: u64,
+        t_rows: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        qkv_stride: usize,
+        k_scale: f32,
+        v_scale: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(qkv)
+            .p(k_cache)
+            .p(v_cache)
+            .p(out)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(qkv_stride as i32)
+            .f(k_scale)
+            .f(v_scale)
+            .launch(
+                &self.fp8_gqa_prefill_qmma,
+                (ceil_div(t_rows, 64), n_q as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Per-row dynamic BF16 -> Row-Major NVFP4 (block-16 E2M1 + UE4M3 scales + `inv_dx`).
+    pub fn quant_bf16_to_nvfp4_rowmajor(
+        &self,
+        stream: &Stream,
+        x_bf16: u64,
+        out_codes: u64,
+        out_scales: u64,
+        out_inv_dx: u64,
+        m: usize,
+        k: usize,
+    ) -> EResult<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_bf16)
+            .p(out_codes)
+            .p(out_scales)
+            .p(out_inv_dx)
+            .i(m as i32)
+            .i(k as i32)
+            .launch(
+                &self.quant_bf16_to_nvfp4_rowmajor,
+                (m as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Grouped NVFP4 `OMMA.SF` (`m16n8k64`, 472-572 TF) LatentMoE Up-Proj + ReLU^2.
+    pub fn latent_moe_grouped_up_omma(
+        &self,
+        stream: &Stream,
+        x_fp4: u64,
+        x_scales: u64,
+        x_inv_dx: u64,
+        pool: u64,
+        tiles: u64,
+        flat_tok_ids: u64,
+        inter_out: u64,
+        num_tiles: usize,
+        i_moe: usize,
+        latent_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_fp4)
+            .p(x_scales)
+            .p(x_inv_dx)
+            .p(pool)
+            .p(tiles)
+            .p(flat_tok_ids)
+            .p(inter_out)
+            .i(num_tiles as i32)
+            .i(i_moe as i32)
+            .i(latent_dim as i32)
+            .launch(
+                &self.latent_moe_grouped_up_omma,
+                ((i_moe / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Grouped NVFP4 `OMMA.SF` (`m16n8k64`, 472-572 TF) LatentMoE Down-Proj + Weighted FP32 accum.
+    pub fn latent_moe_grouped_down_omma(
+        &self,
+        stream: &Stream,
+        inter_fp4: u64,
+        inter_scales: u64,
+        inter_inv_dx: u64,
+        pool: u64,
+        tiles: u64,
+        flat_tok_ids: u64,
+        flat_weights: u64,
+        accum_f32: u64,
+        num_tiles: usize,
+        i_moe: usize,
+        latent_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(inter_fp4)
+            .p(inter_scales)
+            .p(inter_inv_dx)
+            .p(pool)
+            .p(tiles)
+            .p(flat_tok_ids)
+            .p(flat_weights)
+            .p(accum_f32)
+            .i(num_tiles as i32)
+            .i(i_moe as i32)
+            .i(latent_dim as i32)
+            .launch(
+                &self.latent_moe_grouped_down_omma,
+                ((latent_dim / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Grouped Exact W4A16 (`m16n8k16`) LatentMoE Up-Proj + ReLU^2 (zero A4 quant loss).
+    pub fn latent_moe_grouped_up_w4a16(
+        &self,
+        stream: &Stream,
+        x_latent: u64,
+        pool: u64,
+        tiles: u64,
+        flat_tok_ids: u64,
+        inter_out: u64,
+        num_tiles: usize,
+        i_moe: usize,
+        latent_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_latent)
+            .p(pool)
+            .p(tiles)
+            .p(flat_tok_ids)
+            .p(inter_out)
+            .i(num_tiles as i32)
+            .i(i_moe as i32)
+            .i(latent_dim as i32)
+            .launch(
+                &self.latent_moe_grouped_up_w4a16,
+                ((i_moe / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Grouped Exact W4A16 (`m16n8k16`) LatentMoE Down-Proj + Weighted FP32 accum.
+    pub fn latent_moe_grouped_down_w4a16(
+        &self,
+        stream: &Stream,
+        inter_in: u64,
+        pool: u64,
+        tiles: u64,
+        flat_tok_ids: u64,
+        flat_weights: u64,
+        accum_f32: u64,
+        num_tiles: usize,
+        i_moe: usize,
+        latent_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(inter_in)
+            .p(pool)
+            .p(tiles)
+            .p(flat_tok_ids)
+            .p(flat_weights)
+            .p(accum_f32)
+            .i(num_tiles as i32)
+            .i(i_moe as i32)
+            .i(latent_dim as i32)
+            .launch(
+                &self.latent_moe_grouped_down_w4a16,
+                ((latent_dim / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Multi-token (`1..=4` tokens/tile) Grouped Decode/Verify NVFP4 Up-Proj + ReLU^2.
+    pub fn latent_moe_decode_up(
+        &self,
+        stream: &Stream,
+        x_latent: u64,
+        pool: u64,
+        tiles: u64,
+        flat_tok_ids: u64,
+        inter_out: u64,
+        num_tiles: usize,
+        i_moe: usize,
+        latent_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_latent)
+            .p(pool)
+            .p(tiles)
+            .p(flat_tok_ids)
+            .p(inter_out)
+            .i(num_tiles as i32)
+            .i(i_moe as i32)
+            .i(latent_dim as i32)
+            .launch(
+                &self.latent_moe_decode_up,
+                (ceil_div(i_moe, 8), num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Multi-token (`1..=4` tokens/tile) Grouped Decode/Verify NVFP4 Down-Proj + Weighted FP32 accum.
+    pub fn latent_moe_decode_down(
+        &self,
+        stream: &Stream,
+        inter_in: u64,
+        pool: u64,
+        tiles: u64,
+        flat_tok_ids: u64,
+        flat_weights: u64,
+        accum_f32: u64,
+        num_tiles: usize,
+        i_moe: usize,
+        latent_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(inter_in)
+            .p(pool)
+            .p(tiles)
+            .p(flat_tok_ids)
+            .p(flat_weights)
+            .p(accum_f32)
+            .i(num_tiles as i32)
+            .i(i_moe as i32)
+            .i(latent_dim as i32)
+            .launch(
+                &self.latent_moe_decode_down,
+                (ceil_div(latent_dim, 8), num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// SM120 streaming Mamba-2 SSM recurrence (`Grid=(128,2)`, 8-lane sub-warps,
+    /// inline 256-bit `L1::no_allocate.L2::evict_first.v8.b32`, 8-token SMEM B/C/dt/dA
+    /// staging, single-pass algebraic readout `y = dA*(s.C) + dtx*(B.C) + D*x`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_ssm_recurrence_fast(
+        &self,
+        stream: &Stream,
+        xbc: u64,
+        in_proj: u64,
+        a_log: u64,
+        d_skip: u64,
+        dt_bias: u64,
+        state: u64,
+        out: u64,
+        t: usize,
+    ) -> EResult<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        static SCALAR_SSM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_scalar = *SCALAR_SSM.get_or_init(|| {
+            std::env::var("NEMOTRON35_SSM_SCALAR").ok().as_deref() == Some("1")
+        });
+        let func = if t >= 32 && !use_scalar {
+            &self.mamba2_ssm_ssd32
+        } else {
+            &self.mamba2_ssm_recurrence_fast
+        };
+        KernelArgs::new()
+            .p(xbc)
+            .p(in_proj)
+            .p(a_log)
+            .p(d_skip)
+            .p(dt_bias)
+            .p(state)
+            .p(out)
+            .i(t as i32)
+            .launch(func, (128, 2, 1), (256, 1, 1), 0, stream)
+    }
+
+    /// Vectorized 4x-BF16 causal depthwise Conv1d (K=4, WITH bias) + SiLU (`ex2.approx.ftz`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_conv1d_silu_fast(
+        &self,
+        stream: &Stream,
+        in_proj: u64,
+        weight: u64,
+        bias: u64,
+        conv_state: u64,
+        xbc_out: u64,
+        t: usize,
+        conv_dim: usize,
+        in_proj_stride: usize,
+        xbc_offset: usize,
+    ) -> EResult<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        debug_assert!(conv_dim.is_multiple_of(4));
+        KernelArgs::new()
+            .p(in_proj)
+            .p(weight)
+            .p(bias)
+            .p(conv_state)
+            .p(xbc_out)
+            .i(t as i32)
+            .i(conv_dim as i32)
+            .i(in_proj_stride as i32)
+            .i(xbc_offset as i32)
+            .launch(
+                &self.mamba2_conv1d_silu_fast,
+                (ceil_div(conv_dim / 4, 256), ceil_div(t, 64), 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
     }
 }

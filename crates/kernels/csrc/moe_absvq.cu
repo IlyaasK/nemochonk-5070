@@ -1072,13 +1072,13 @@ __device__ __forceinline__ void up_panel(
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 256 + warp * 16 + q;
-    __shared__ float norm[Tiles == 8 ? 64 : 32], correction[32];
+    __shared__ float norm[Tiles > 4 ? 64 : 32], correction[32];
     // Packed panels have room for both token indices in registers. Keep
     // shared staging for the inline quantizer's higher register pressure.
     constexpr bool A8 = std::is_same_v<Input, A8Block>;
     constexpr bool Packed = std::is_same_v<Input, PackedW1> || A8;
     auto bytes8 = reinterpret_cast<uint2 (*)[32]>(stage);
-    __shared__ int dest[Tiles == 8 ? 64 : 32], input_id[32];
+    __shared__ int dest[Tiles > 4 ? 64 : 32], input_id[32];
     if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
     int id0, id1;
     if constexpr (Packed && Tiles <= 4) {
@@ -1096,7 +1096,7 @@ __device__ __forceinline__ void up_panel(
             float2 scale;
             uint4 digits;
             if constexpr (A8) {
-                int id = Tiles == 8 ? ids[min(t, count - 1)] : (t < 16 ? id0 : id1);
+                int id = Tiles > 4 ? ids[min(t, count - 1)] : (t < 16 ? id0 : id1);
                 const A8Block& block = x[3 * id + c];
                 if (!lane) norm[t] = block.scale;
                 bytes8[t][lane ^ (lane >> 3) ^ ((t & 3) << 2)] = make_uint2(block.lo[lane], block.hi[lane]);
@@ -1211,8 +1211,12 @@ __device__ __forceinline__ void up_batch(
     for (int t = blockIdx.z * Width; t < lengths[g]; t += gridDim.z * Width) {
         int off = offsets[g] + t, count = min(Width, lengths[g] - t);
         if constexpr (Width == 64) {
-            // Each expanded weight fragment feeds eight IMMA instructions.
-            if (count > 32) {
+            // Each expanded weight fragment feeds 6 or 8 IMMA instructions.
+            if (count > 32 && count <= 48) {
+                up_panel<6>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
+                continue;
+            }
+            if (count > 48) {
                 up_panel<8>(x, ids + off, slots + off, rec, rec + so, table, stage, count, out);
                 continue;
             }
@@ -1518,15 +1522,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d16_batched_sl
 template<int Tiles, class Input, class Output>
 __device__ __forceinline__ void up_panel_8d256(
     const Input* x, const int* ids, const int* slots, const uint8_t* bytes, const uint8_t* scales,
-    const uint2* table_a8, const uint2 (*table_ex)[2], uint4 (*stage)[32], int count, Output* out) {
+    const uint32_t* table_a8_lo, const uint32_t* table_a8_hi,
+    const uint2 (*table_ex)[2], uint4 (*stage)[32], int count, Output* out) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 256 + warp * 16 + q;
-    __shared__ float norm[Tiles == 8 ? 64 : 32], correction[32];
+    __shared__ float norm[Tiles > 4 ? 64 : 32], correction[32];
     constexpr bool A8 = std::is_same_v<Input, A8Block>;
     constexpr bool Packed = std::is_same_v<Input, PackedW1> || A8;
     auto bytes8 = reinterpret_cast<uint2 (*)[32]>(stage);
-    __shared__ int dest[Tiles == 8 ? 64 : 32], input_id[32];
+    __shared__ int dest[Tiles > 4 ? 64 : 32], input_id[32];
     if (threadIdx.x < count) dest[threadIdx.x] = slots[threadIdx.x];
     int id0, id1;
     if constexpr (Packed && Tiles <= 4) {
@@ -1544,7 +1549,7 @@ __device__ __forceinline__ void up_panel_8d256(
             float2 scale;
             uint4 digits;
             if constexpr (A8) {
-                int id = Tiles == 8 ? ids[min(t, count - 1)] : (t < 16 ? id0 : id1);
+                int id = Tiles > 4 ? ids[min(t, count - 1)] : (t < 16 ? id0 : id1);
                 const A8Block& block = x[3 * id + c];
                 if (!lane) norm[t] = block.scale;
                 bytes8[t][lane ^ (lane >> 3) ^ ((t & 3) << 2)] = make_uint2(block.lo[lane], block.hi[lane]);
@@ -1588,8 +1593,7 @@ __device__ __forceinline__ void up_panel_8d256(
                 for (int j = 0; j < 2; ++j) {
                     unsigned sign = (s >> (4 * j)) & 15u;
                     if constexpr (A8) {
-                        uint2 mag2 = table_a8[code];
-                        unsigned mag = j == 0 ? mag2.x : mag2.y;
+                        unsigned mag = j == 0 ? table_a8_lo[code] : table_a8_hi[code];
                         unsigned mask;
                         asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(sign * 0x10204080u));
                         unsigned w = (mag ^ mask) + (mask & 0x01010101u);
@@ -1639,13 +1643,15 @@ __device__ __forceinline__ void up_batch_8d256(
     constexpr bool A8 = std::is_same_v<Input, A8Block>;
     static_assert(Width == 32 || (A8 && Width == 64));
     if (g >= groups || lengths[g] <= blockIdx.z * Width) return;
-    __shared__ uint2 table_a8[A8 ? 256 : 1];
+    __shared__ uint32_t table_a8_lo[A8 ? 256 : 1];
+    __shared__ uint32_t table_a8_hi[A8 ? 256 : 1];
     __shared__ uint2 table_ex[A8 ? 1 : 256][2];
     __shared__ uint4 stage[Width][32];
     if (threadIdx.x < 256) {
         const uint8_t* p = cb8d256 + threadIdx.x * 8;
         if constexpr (A8) {
-            table_a8[threadIdx.x] = make_uint2(signed_centroid<203>(p).x, signed_centroid<203>(p + 4).x);
+            table_a8_lo[threadIdx.x] = signed_centroid<203>(p).x;
+            table_a8_hi[threadIdx.x] = signed_centroid<203>(p + 4).x;
         } else {
             table_ex[threadIdx.x][0] = vq_halves(p);
             table_ex[threadIdx.x][1] = vq_halves(p + 4);
@@ -1655,17 +1661,21 @@ __device__ __forceinline__ void up_batch_8d256(
     for (int t = blockIdx.z * Width; t < lengths[g]; t += gridDim.z * Width) {
         int off = offsets[g] + t, count = min(Width, lengths[g] - t);
         if constexpr (Width == 64) {
-            if (count > 32) {
-                up_panel_8d256<8>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+            if (count > 32 && count <= 48) {
+                up_panel_8d256<6>(x, ids + off, slots + off, rec, rec + so, table_a8_lo, table_a8_hi, table_ex, stage, count, out);
+                continue;
+            }
+            if (count > 48) {
+                up_panel_8d256<8>(x, ids + off, slots + off, rec, rec + so, table_a8_lo, table_a8_hi, table_ex, stage, count, out);
                 continue;
             }
         }
         if (count <= 8)
-            up_panel_8d256<1>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+            up_panel_8d256<1>(x, ids + off, slots + off, rec, rec + so, table_a8_lo, table_a8_hi, table_ex, stage, count, out);
         else if (count <= 16)
-            up_panel_8d256<2>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+            up_panel_8d256<2>(x, ids + off, slots + off, rec, rec + so, table_a8_lo, table_a8_hi, table_ex, stage, count, out);
         else
-            up_panel_8d256<4>(x, ids + off, slots + off, rec, rec + so, table_a8, table_ex, stage, count, out);
+            up_panel_8d256<4>(x, ids + off, slots + off, rec, rec + so, table_a8_lo, table_a8_hi, table_ex, stage, count, out);
     }
 }
 
@@ -1815,6 +1825,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_absvq8d256_batched_s
                      w2_weight_off, w2_scale_off, cb8d256, num_groups, DownSlots{z_slots_out});
 }
 
+template<int N>
+struct VqN {
+    static constexpr int value = N;
+};
+
 extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_8d256_s8_kernel(
     const HiddenS8* h, const int* slots, const float* weights, const uint64_t* recs,
     const int* offs, const int* lens, uint64_t wo, uint64_t so, int groups,
@@ -1824,85 +1839,113 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w2_8d256_s8_kernel(
     int q = lane / 4, pair = lane % 4;
     int row = blockIdx.x * 128 + warp * 16 + q;
     const uint8_t* rec = reinterpret_cast<const uint8_t*>(recs[g]);
-    __shared__ uint2 table[256];
+    __shared__ uint32_t table_lo[256];
+    __shared__ uint32_t table_hi[256];
     __shared__ uint2 stage[2][64][32];
     __shared__ float norm[16][66], router[64];
     __shared__ int token[64];
     const uint8_t* cb = cb8d256 + tid * 8;
-    table[tid] = make_uint2(signed_centroid<203>(cb).x, signed_centroid<203>(cb + 4).x);
+    table_lo[tid] = signed_centroid<203>(cb).x;
+    table_hi[tid] = signed_centroid<203>(cb + 4).x;
     for (int t = blockIdx.z * 64; t < lens[g]; t += gridDim.z * 64) {
         int off = offs[g] + t, count = min(64, lens[g] - t);
         if (tid < count) {
             token[tid] = tokens[slots[off + tid]];
             router[tid] = weights[off + tid];
         }
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int n = i * 16 + tid / 16;
-            norm[tid % 16][n] = h[slots[off + min(n, count - 1)]].scale[tid % 16];
-        }
-        int src[8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) src[i] = slots[off + min(8 * i + warp, count - 1)];
-        float acc[8][4] = {};
-        #pragma unroll 1
-        for (int c = 0; c < 16; ++c) {
-            uint4 raw[2];
-            float sc[2];
+        auto panel = [&](auto tag) {
+            constexpr int T = decltype(tag)::value;
             #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                int index = (row + 8 * r) * 16 + c;
-                raw[r] = reinterpret_cast<const uint4*>(rec + wo + index * 64)[pair];
-                // HiddenS8::scale folds 141 (8D-16 max); rescale cleanly to 203 (8D-256 max).
-                sc[r] = half_scale(rec + so + index * 2) * (203.f / 141.f);
+            for (int i = 0; i < (T + 1) / 2; ++i) {
+                int n = i * 16 + tid / 16;
+                if (n < T * 8) {
+                    norm[tid % 16][n] = h[slots[off + min(n, count - 1)]].scale[tid % 16];
+                }
             }
+            int src[T];
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                int n = 8 * i + warp;
-                stage[c & 1][n][lane ^ (lane >> 3) ^ ((warp & 3) << 2)] = h[src[i]].digits[c][lane];
-            }
-            __syncthreads();
-            int dot[8][4] = {};
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                uint4 a;
+            for (int i = 0; i < T; ++i) src[i] = slots[off + min(8 * i + warp, count - 1)];
+            auto issue_h = [&](int col_c) {
+                #pragma unroll
+                for (int i = 0; i < T; ++i) {
+                    int n = 8 * i + warp;
+                    unsigned dst = __cvta_generic_to_shared(&stage[col_c & 1][n][lane ^ (lane >> 3) ^ ((warp & 3) << 2)]);
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
+                                 :: "r"(dst), "l"(&h[src[i]].digits[col_c][lane]) : "memory");
+                }
+                asm volatile("cp.async.commit_group;" ::: "memory");
+            };
+            float acc[T][4] = {};
+            issue_h(0);
+            #pragma unroll 1
+            for (int c = 0; c < 16; ++c) {
+                uint4 raw[2];
+                float sc[2];
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    unsigned word = (reinterpret_cast<const uint32_t*>(&raw[r])[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
-                    unsigned idx = word & 255u, s = word >> 8;
-                    uint2 mag = table[idx];
-                    unsigned m0, m1;
-                    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m0) : "r"((s & 15u) * 0x10204080u));
-                    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m1) : "r"((s >> 4) * 0x10204080u));
-                    reinterpret_cast<unsigned*>(&a)[r] = (mag.x ^ m0) + (m0 & 0x01010101u);
-                    reinterpret_cast<unsigned*>(&a)[r + 2] = (mag.y ^ m1) + (m1 & 0x01010101u);
+                    int index = (row + 8 * r) * 16 + c;
+                    asm("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(raw[r].x), "=r"(raw[r].y), "=r"(raw[r].z), "=r"(raw[r].w)
+                        : "l"(reinterpret_cast<const uint4*>(rec + wo + index * 64) + pair));
+                    // HiddenS8::scale folds 141 (8D-16 max); rescale cleanly to 203 (8D-256 max).
+                    sc[r] = half_scale(rec + so + index * 2) * (203.f / 141.f);
+                }
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                __syncthreads();
+                if (c + 1 < 16) issue_h(c + 1);
+                int dot[T][4] = {};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uint4 a;
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        unsigned word = (reinterpret_cast<const uint32_t*>(&raw[r])[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
+                        unsigned idx = word & 255u, s = word >> 8;
+                        unsigned mag_lo = table_lo[idx];
+                        unsigned mag_hi = table_hi[idx];
+                        unsigned m0, m1;
+                        asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m0) : "r"((s & 15u) * 0x10204080u));
+                        asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m1) : "r"((s >> 4) * 0x10204080u));
+                        reinterpret_cast<unsigned*>(&a)[r] = (mag_lo ^ m0) + (m0 & 0x01010101u);
+                        reinterpret_cast<unsigned*>(&a)[r + 2] = (mag_hi ^ m1) + (m1 & 0x01010101u);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < T; ++i) {
+                        uint2 b = stage[c & 1][i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
+                        vq_imma(dot[i], a, b.x, b.y);
+                    }
                 }
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    uint2 b = stage[c & 1][i * 8 + q][(pair * 8 + k) ^ pair ^ ((q & 3) << 2)];
-                    vq_imma(dot[i], a, b.x, b.y);
+                for (int i = 0; i < T; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float scale = sc[j / 2] * norm[c][8 * i + 2 * pair + j % 2];
+                        acc[i][j] = fmaf(float(dot[i][j]), scale, acc[i][j]);
+                    }
                 }
             }
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < T; ++i) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float scale = sc[j / 2] * norm[c][8 * i + 2 * pair + j % 2];
-                    acc[i][j] = fmaf(float(dot[i][j]), scale, acc[i][j]);
+                for (int j = 0; j < 2; ++j) {
+                    int n = 8 * i + 2 * pair + j;
+                    if (n < count) {
+                        float w = router[n];
+                        DownQ39{token, z}.store(n, row, w * acc[i][j], w * acc[i][j + 2]);
+                    }
                 }
             }
-        }
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                int n = 8 * i + 2 * pair + j;
-                if (n < count) {
-                    float w = router[n];
-                    DownQ39{token, z}.store(n, row, w * acc[i][j], w * acc[i][j + 2]);
-                }
-            }
-        }
-        __syncthreads();
+            __syncthreads();
+        };
+        if (count <= 8)
+            panel(VqN<1>{});
+        else if (count <= 16)
+            panel(VqN<2>{});
+        else if (count <= 32)
+            panel(VqN<4>{});
+        else if (count <= 48)
+            panel(VqN<6>{});
+        else
+            panel(VqN<8>{});
     }
 }

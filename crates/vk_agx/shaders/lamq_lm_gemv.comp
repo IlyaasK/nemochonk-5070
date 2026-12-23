@@ -7,15 +7,18 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Low-GPR Vectorized LookAtMyQuant Lloyd-Max (`lm4`, `lm5`, `lm6`, `lm8`) GEMV/GEMM.
-// - `T_TILE == 1`: immediate FMA accumulation (ZERO live `w0..w7` register pressure -> <= 64 GPRs, 1024 thr!).
+// - `T_TILE == 1, X_IS_F16 == 1`: native G13S `f16vec4` `hfma` (2x FP16 ALU rate + 2x less X traffic!)
+//   with FP32 flush every 64 weights (pushes 200K LM Head & 37.2% Dense LM toward DRAM ceiling!).
 // - `T_TILE == 4`: 4-token prefill reuse sharing unpacked codes across 4 tokens!
 // Grid: (ceil_div(M, 8), ceil_div(T, T_TILE), 1), Block: (32, 8, 1).
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint T_TILE = 1u;
+layout(constant_id = 1) const uint X_IS_F16 = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4Buf { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf { uint8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
@@ -39,6 +42,7 @@ layout(push_constant) uniform Push {
 } p;
 
 shared float sh_levels[256];
+shared float16_t sh_levels_h[256];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -48,7 +52,9 @@ void main() {
 
     F32Buf LVL = F32Buf(p.levels_addr);
     if (tid < n_lvl) {
-        sh_levels[tid] = LVL.v[tid];
+        float lv = LVL.v[tid];
+        sh_levels[tid] = lv;
+        sh_levels_h[tid] = float16_t(lv);
     }
     barrier();
 
@@ -64,7 +70,89 @@ void main() {
         float acc = 0.0;
         uint xb4_base = t0 * n4;
 
-        if (p.bits == 8u && (p.N & 15u) == 0u) {
+        if (X_IS_F16 == 1u) {
+            F16Vec4Buf XH4 = F16Vec4Buf(p.x_addr);
+            if (p.bits == 8u && (p.N & 15u) == 0u) {
+                Uvec4Buf C16 = Uvec4Buf(p.codes_addr);
+                uint n16 = p.N >> 4u;
+                uint cb16 = m * n16;
+                f16vec4 s = f16vec4(0.0hf);
+                uint cnt = 0u;
+                for (uint g = lane; g < n16; g += 32u) {
+                    uvec4 q = C16.v[cb16 + g];
+                    uint xb = xb4_base + g * 4u;
+                    s = fma(XH4.v[xb + 0u], f16vec4(sh_levels_h[q.x & 0xFFu], sh_levels_h[(q.x >> 8u) & 0xFFu], sh_levels_h[(q.x >> 16u) & 0xFFu], sh_levels_h[q.x >> 24u]), s);
+                    s = fma(XH4.v[xb + 1u], f16vec4(sh_levels_h[q.y & 0xFFu], sh_levels_h[(q.y >> 8u) & 0xFFu], sh_levels_h[(q.y >> 16u) & 0xFFu], sh_levels_h[q.y >> 24u]), s);
+                    s = fma(XH4.v[xb + 2u], f16vec4(sh_levels_h[q.z & 0xFFu], sh_levels_h[(q.z >> 8u) & 0xFFu], sh_levels_h[(q.z >> 16u) & 0xFFu], sh_levels_h[q.z >> 24u]), s);
+                    s = fma(XH4.v[xb + 3u], f16vec4(sh_levels_h[q.w & 0xFFu], sh_levels_h[(q.w >> 8u) & 0xFFu], sh_levels_h[(q.w >> 16u) & 0xFFu], sh_levels_h[q.w >> 24u]), s);
+                    if ((++cnt & 3u) == 0u) {
+                        acc += float((s.x + s.y) + (s.z + s.w));
+                        s = f16vec4(0.0hf);
+                    }
+                }
+                acc += float((s.x + s.y) + (s.z + s.w));
+            } else if (p.bits == 6u && (p.N & 15u) == 0u) {
+                U32Buf C32 = U32Buf(p.codes_addr);
+                uint n16 = p.N >> 4u;
+                uint cw_row = m * (n16 * 3u);
+                f16vec4 s = f16vec4(0.0hf);
+                uint cnt = 0u;
+                for (uint g = lane; g < n16; g += 32u) {
+                    uint base = cw_row + g * 3u;
+                    uint u0 = C32.v[base + 0u];
+                    uint u1 = C32.v[base + 1u];
+                    uint u2 = C32.v[base + 2u];
+                    uint xb = xb4_base + g * 4u;
+                    s = fma(XH4.v[xb + 0u], f16vec4(sh_levels_h[u0 & 0x3Fu], sh_levels_h[(u0 >> 6u) & 0x3Fu], sh_levels_h[(u0 >> 12u) & 0x3Fu], sh_levels_h[(u0 >> 18u) & 0x3Fu]), s);
+                    s = fma(XH4.v[xb + 1u], f16vec4(sh_levels_h[(u0 >> 24u) & 0x3Fu], sh_levels_h[((u0 >> 30u) | (u1 << 2u)) & 0x3Fu], sh_levels_h[(u1 >> 4u) & 0x3Fu], sh_levels_h[(u1 >> 10u) & 0x3Fu]), s);
+                    s = fma(XH4.v[xb + 2u], f16vec4(sh_levels_h[(u1 >> 16u) & 0x3Fu], sh_levels_h[(u1 >> 22u) & 0x3Fu], sh_levels_h[((u1 >> 28u) | (u2 << 4u)) & 0x3Fu], sh_levels_h[(u2 >> 2u) & 0x3Fu]), s);
+                    s = fma(XH4.v[xb + 3u], f16vec4(sh_levels_h[(u2 >> 8u) & 0x3Fu], sh_levels_h[(u2 >> 14u) & 0x3Fu], sh_levels_h[(u2 >> 20u) & 0x3Fu], sh_levels_h[(u2 >> 26u) & 0x3Fu]), s);
+                    if ((++cnt & 3u) == 0u) {
+                        acc += float((s.x + s.y) + (s.z + s.w));
+                        s = f16vec4(0.0hf);
+                    }
+                }
+                acc += float((s.x + s.y) + (s.z + s.w));
+            } else if (p.bits == 5u && (p.N & 31u) == 0u) {
+                U32Buf C32 = U32Buf(p.codes_addr);
+                uint n32 = p.N >> 5u;
+                uint cw_row = m * (n32 * 5u);
+                f16vec4 s = f16vec4(0.0hf);
+                uint cnt = 0u;
+                for (uint g = lane; g < n32; g += 32u) {
+                    uint base = cw_row + g * 5u;
+                    uint u0 = C32.v[base + 0u];
+                    uint u1 = C32.v[base + 1u];
+                    uint xb = xb4_base + g * 8u;
+                    s = fma(XH4.v[xb + 0u], f16vec4(sh_levels_h[u0 & 0x1Fu], sh_levels_h[(u0 >> 5u) & 0x1Fu], sh_levels_h[(u0 >> 10u) & 0x1Fu], sh_levels_h[(u0 >> 15u) & 0x1Fu]), s);
+                    s = fma(XH4.v[xb + 1u], f16vec4(sh_levels_h[(u0 >> 20u) & 0x1Fu], sh_levels_h[(u0 >> 25u) & 0x1Fu], sh_levels_h[((u0 >> 30u) | (u1 << 2u)) & 0x1Fu], sh_levels_h[(u1 >> 3u) & 0x1Fu]), s);
+                    uint u2 = C32.v[base + 2u];
+                    s = fma(XH4.v[xb + 2u], f16vec4(sh_levels_h[(u1 >> 8u) & 0x1Fu], sh_levels_h[(u1 >> 13u) & 0x1Fu], sh_levels_h[(u1 >> 18u) & 0x1Fu], sh_levels_h[(u1 >> 23u) & 0x1Fu]), s);
+                    s = fma(XH4.v[xb + 3u], f16vec4(sh_levels_h[((u1 >> 28u) | (u2 << 4u)) & 0x1Fu], sh_levels_h[(u2 >> 1u) & 0x1Fu], sh_levels_h[(u2 >> 6u) & 0x1Fu], sh_levels_h[(u2 >> 11u) & 0x1Fu]), s);
+                    uint u3 = C32.v[base + 3u];
+                    s = fma(XH4.v[xb + 4u], f16vec4(sh_levels_h[(u2 >> 16u) & 0x1Fu], sh_levels_h[(u2 >> 21u) & 0x1Fu], sh_levels_h[(u2 >> 26u) & 0x1Fu], sh_levels_h[((u2 >> 31u) | (u3 << 1u)) & 0x1Fu]), s);
+                    s = fma(XH4.v[xb + 5u], f16vec4(sh_levels_h[(u3 >> 4u) & 0x1Fu], sh_levels_h[(u3 >> 9u) & 0x1Fu], sh_levels_h[(u3 >> 14u) & 0x1Fu], sh_levels_h[(u3 >> 19u) & 0x1Fu]), s);
+                    uint u4 = C32.v[base + 4u];
+                    s = fma(XH4.v[xb + 6u], f16vec4(sh_levels_h[(u3 >> 24u) & 0x1Fu], sh_levels_h[((u3 >> 29u) | (u4 << 3u)) & 0x1Fu], sh_levels_h[(u4 >> 2u) & 0x1Fu], sh_levels_h[(u4 >> 7u) & 0x1Fu]), s);
+                    s = fma(XH4.v[xb + 7u], f16vec4(sh_levels_h[(u4 >> 12u) & 0x1Fu], sh_levels_h[(u4 >> 17u) & 0x1Fu], sh_levels_h[(u4 >> 22u) & 0x1Fu], sh_levels_h[(u4 >> 27u) & 0x1Fu]), s);
+                    if ((++cnt & 1u) == 0u) {
+                        acc += float((s.x + s.y) + (s.z + s.w));
+                        s = f16vec4(0.0hf);
+                    }
+                }
+                acc += float((s.x + s.y) + (s.z + s.w));
+            } else {
+                F16Buf XH = F16Buf(p.x_addr);
+                U8Buf CODES = U8Buf(p.codes_addr);
+                uint x_base = t0 * p.N;
+                uint c_base = m * p.row_bytes;
+                for (uint c = lane; c < p.N; c += 32u) {
+                    uint b = uint(CODES.v[c_base + (c >> 1u)]);
+                    uint idx = ((c & 1u) != 0u) ? ((b >> 4u) & 0xFu) : (b & 0xFu);
+                    acc = fma(float(XH.v[x_base + c]), sh_levels[idx], acc);
+                }
+            }
+        } else if (p.bits == 8u && (p.N & 15u) == 0u) {
             Uvec4Buf C16 = Uvec4Buf(p.codes_addr);
             Vec4Buf X4 = Vec4Buf(p.x_addr);
             uint n16 = p.N >> 4u;

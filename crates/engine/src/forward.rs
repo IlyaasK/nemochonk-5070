@@ -459,6 +459,30 @@ fn read_host_f32(buf: &PinnedBuf, n: usize) -> EResult<Routes<f32>> {
     Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
 }
 
+/// Minimum offset inside `lay.moe_h_rot` safe for transient decode DMA staging.
+///
+/// When a DSA block runs with `total_keys > SCORE_KEYS`, `score_tile` places
+/// indexer scores `[rows, total_keys] f32` starting at `lay.dense_h` (12 MiB),
+/// spilling into `lay.moe_h_rot` (up to +20 MiB at `rows = 8, ctx = 1M`).
+/// Because `router_event` fires before `forward_dsa`, `gpu.dma` would otherwise
+/// overwrite live indexer scores while `dsa_indexer_scores` / `select_topk` run
+/// on `gpu.compute`, causing `select_topk` to overflow outputs (`CUresult 700`).
+pub(crate) fn transient_h_rot_reserved(
+    lay: &crate::scratch::ScratchLayout,
+    rows: usize,
+    total_keys: usize,
+    dsa_layer: bool,
+) -> usize {
+    let h_rot_small_footprint = rows * TOPK * HIDDEN * 2;
+    let score_in_h_rot = if dsa_layer && total_keys > crate::scratch::SCORE_KEYS {
+        let score_bytes = rows * total_keys * 4;
+        (lay.dense_h + score_bytes as u64).saturating_sub(lay.moe_h_rot) as usize
+    } else {
+        0
+    };
+    (h_rot_small_footprint.max(score_in_h_rot) + 255) & !255
+}
+
 impl<'a> ForwardCtx<'a> {
     #[inline]
     fn p(&self, off: u64) -> u64 {
@@ -645,6 +669,8 @@ impl<'a> ForwardCtx<'a> {
         moe_idx: usize,
         ids_h: &[i32],
         weights_h: &[f32],
+        dsa_layer: bool,
+        total_keys: usize,
     ) -> EResult<PendingMoe> {
         let ids_u32: Routes<u32> = ids_h.iter().map(|&e| e as u32).collect();
         for &e in ids_h {
@@ -675,11 +701,10 @@ impl<'a> ForwardCtx<'a> {
         // moe_h_rot beyond the FP16 output footprint is also idle during
         // the small-batch path and extends transient capacity at zero VRAM cost.
         let pf_stage_slots = crate::scratch::PREFILL_STAGE_BYTES / rec_len;
-        let h_rot_small_footprint = rows * TOPK * HIDDEN * 2;
+        let h_rot_reserved = transient_h_rot_reserved(&lay, rows, total_keys, dsa_layer);
         let h_rot_total = self.scratch.m_cap * TOPK * HIDDEN * 2;
-        let h_rot_extra_base = h_rot_base + h_rot_small_footprint as u64;
-        let h_rot_extra_slots =
-            h_rot_total.saturating_sub(h_rot_small_footprint) / rec_len;
+        let h_rot_extra_base = h_rot_base + h_rot_reserved as u64;
+        let h_rot_extra_slots = h_rot_total.saturating_sub(h_rot_reserved) / rec_len;
         let transient_capacity = pf_stage_slots + h_rot_extra_slots;
         let mut transient_next = 0usize;
         let (keep_slots, eff_weights) = if self.dynamic_topk
@@ -1074,13 +1099,15 @@ impl<'a> ForwardCtx<'a> {
         ids_h: &[i32],
         weights_h: &[f32],
         rows: usize,
+        dsa_layer: bool,
+        total_keys: usize,
     ) -> EResult<PendingMoe> {
         let t_prep = if self.prof.enabled {
             Some(Instant::now())
         } else {
             None
         };
-        let pending = self.prepare_moe(rows, moe_idx, ids_h, weights_h)?;
+        let pending = self.prepare_moe(rows, moe_idx, ids_h, weights_h, dsa_layer, total_keys)?;
         // Keep io_uring busy while queuing the resident experts' DMA and W1.
         if !pending.cold.is_empty() {
             let ids: Routes<u32> = pending.cold.iter().map(|(e, _)| *e).collect();
@@ -2975,8 +3002,9 @@ impl<'a> ForwardCtx<'a> {
                     }
                 }
                 if !prefill_done {
+                    let is_dsa = matches!(block.mixer, MixerWeights::Dsa(_));
                     pending_opt = Some(self.prepare_and_submit_moe(
-                        moe_idx, &ids_h, &weights_h, rows,
+                        moe_idx, &ids_h, &weights_h, rows, is_dsa, pos0 + rows,
                     )?);
                 }
             }
@@ -3181,5 +3209,95 @@ impl<'a> ForwardCtx<'a> {
         } else {
             run_mtp_tail(self)
         }
+    }
+}
+
+#[cfg(test)]
+mod transient_tests {
+    use super::*;
+
+    #[test]
+    fn transient_h_rot_avoids_dsa_score_tile_at_1m() {
+        let lay = crate::scratch::ScratchLayout::new(512, 1 << 20, 8);
+        // M=8 at 1M keys spills 20 MiB past dense_h (12 MiB) into moe_h_rot.
+        let r_1m = transient_h_rot_reserved(&lay, 8, 1 << 20, true);
+        assert_eq!(r_1m & 255, 0);
+        assert!(lay.moe_h_rot + r_1m as u64 >= lay.dense_h + (8 * (1 << 20) * 4) as u64);
+        assert!(lay.moe_h_rot + r_1m as u64 >= lay.moe_h_rot + (8 * TOPK * HIDDEN * 2) as u64);
+        // Remaining tail still fits AbsVQ-8D-256 and MXFP4 overflow slots.
+        let h_rot_total = 512 * TOPK * HIDDEN * 2;
+        assert!(h_rot_total.saturating_sub(r_1m) / 1_818_624 >= 11);
+        assert!(h_rot_total.saturating_sub(r_1m) / RECORD_SIZE_MXFP4 >= 9);
+        // M=8 at 256K keys fits inside dense_h (8 MiB < 12 MiB), so only h_rot_small is reserved.
+        let small = ((8 * TOPK * HIDDEN * 2) + 255) & !255;
+        assert_eq!(transient_h_rot_reserved(&lay, 8, 261_220, true), small);
+        // M=1 at 1M keys fits inside dense_h (4 MiB < 12 MiB).
+        assert_eq!(
+            transient_h_rot_reserved(&lay, 1, 1 << 20, true),
+            ((TOPK * HIDDEN * 2) + 255) & !255
+        );
+        // GDP layers do not allocate DSA score tiles in dense_h.
+        assert_eq!(transient_h_rot_reserved(&lay, 8, 1 << 20, false), small);
+    }
+
+    #[test]
+    fn dma_h_rot_extra_concurrent_with_dsa_1m_is_disjoint() -> EResult<()> {
+        let _guard = crate::tests::ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = Gpu::new()?;
+        let rows = 8usize;
+        let pos0 = 1_046_000usize;
+        let total_keys = pos0 + rows;
+        let scratch = Scratch::alloc(512, 1 << 20, 8)?;
+        let lay = scratch.layout;
+        let reserved = transient_h_rot_reserved(&lay, rows, total_keys, true);
+        let rec_len = 1_818_624usize;
+        let extra_base = scratch.p(lay.moe_h_rot) + reserved as u64;
+        let extra_slots = (512 * TOPK * HIDDEN * 2).saturating_sub(reserved) / rec_len;
+        assert!(extra_slots >= 11);
+        assert!(extra_base >= scratch.p(lay.dense_h) + (rows * total_keys * 4) as u64);
+
+        let k_cache = cuda::DeviceBuf::alloc(total_keys * 132)?;
+        let q_idx = cuda::DeviceBuf::alloc(rows * 512 * 2)?;
+        let w_h = cuda::DeviceBuf::alloc(rows * 4 * 2)?;
+        gpu.zero_f32(k_cache.ptr(), total_keys * 33)?;
+        gpu.zero_f32(q_idx.ptr(), rows * 256)?;
+        gpu.zero_f32(w_h.ptr(), rows * 2)?;
+        gpu.compute.synchronize()?;
+
+        let mut host_rec = PinnedBuf::alloc(extra_slots * rec_len)?;
+        host_rec.as_mut_slice().fill(0x5A);
+
+        // Fire concurrent compute (scores + top-k across dense_h..moe_h_rot)
+        // and DMA H2D into h_rot_extra_base (the exact fixed 1M M=8 race).
+        let (scores_base, tile) = scratch.score_tile(rows, total_keys);
+        assert_eq!(scores_base, scratch.p(lay.dense_h));
+        assert_eq!(tile, rows);
+        let topk_base = scratch.p(lay.dsa_topk_b);
+        gpu.dsa_indexer_score_tile(
+            q_idx.ptr(), w_h.ptr(), k_cache.ptr(), total_keys, pos0, rows, total_keys,
+            scores_base, rows,
+        )?;
+        gpu.dsa_indexer_topk2048_batched(scores_base, total_keys, pos0, rows, 2048, topk_base)?;
+        gpu.h2d(extra_base, host_rec.as_slice(), &gpu.dma)?;
+        gpu.compute.synchronize()?;
+        gpu.dma.synchronize()?;
+
+        let mut out_idx = vec![0i32; rows * 2048];
+        let out_bytes = unsafe {
+            std::slice::from_raw_parts_mut(out_idx.as_mut_ptr().cast::<u8>(), out_idx.len() * 4)
+        };
+        gpu.d2h(out_bytes, topk_base, &gpu.compute)?;
+        gpu.compute.synchronize()?;
+        for t in 0..rows {
+            let row = &out_idx[t * 2048..(t + 1) * 2048];
+            let self_pos = (pos0 + t) as i32;
+            assert!(row.iter().all(|&p| p >= 0 && p <= self_pos), "OOB index in row {t}");
+            assert!(row.contains(&self_pos), "missing self token {self_pos} in row {t}");
+        }
+        let mut check_tail = vec![0u8; 64];
+        gpu.d2h(&mut check_tail, extra_base, &gpu.dma)?;
+        gpu.dma.synchronize()?;
+        assert!(check_tail.iter().all(|&b| b == 0x5A));
+        Ok(())
     }
 }

@@ -11,13 +11,17 @@
 //! - 1-layer BF16 MTP (`IndexShare`) speculative decoding with Shared-Gumbel coupling
 
 pub mod config;
+pub mod exl3_weights;
 pub mod kernels;
 pub mod ple;
+pub mod pups_weights;
 pub mod runner;
 pub mod weights;
 
 pub use config::{qwen4_token_ids, Qwen4Config, Qwen4LayerKind};
-pub use kernels::Qwen4Sm120Kernels;
+pub use exl3_weights::{Qwen4Exl3ExpertLayout, Qwen4Exl3Weights, Qwen4WeightsFormat};
+pub use kernels::{Qwen4PupsMoeTile, Qwen4Sm120Kernels};
 pub use ple::{AsyncPleReader, PleHashParams, PleNgramState, PlePrefetchHandle, PleShardLayout};
+pub use pups_weights::{PupsPackMeta, PupsQ8Linear, Qwen4PupsExpertLayout, Qwen4PupsWeights};
 pub use runner::{Qwen4Runner, Qwen4RunnerConfig};
 pub use weights::{ExpertLoc, ExpertScales, Qwen4ExpertLayout, Qwen4Weights};

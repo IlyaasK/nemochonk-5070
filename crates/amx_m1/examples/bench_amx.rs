@@ -12,9 +12,11 @@ use std::time::Instant;
 use nemochonk_amx_m1::{
     f32_to_f16, gemm_f16_f16, gemm_f16_f16_packed, gemm_f16_f16_strided, gemm_f16_f32,
     gemm_f16_f32_packed, gemm_f16_f32_to_f16_strided, gemm_f32_f32, gemm_nt_f16_f16,
-    gemm_nt_f16_f32, is_amx_available, lamq_rtr_gemm_f16_f32_strided, lamq_rtr_gemm_f16_strided,
-    lamq_rtr_gemm_f16_to_f32_strided, nvfp4_gemm_f16, nvfp4_gemm_f32, pack_block_ptq1_0,
-    ternary_ptq1_0_gemm_f16, ternary_ptq1_0_gemm_f16_f32_strided, ternary_ptq1_0_gemm_f16_strided,
+    gemm_nt_f16_f32, is_amx_available, lamq_lm_gemm_f32_to_f32_strided,
+    lamq_rtr_gemm_f16_f32_strided, lamq_rtr_gemm_f16_strided, lamq_rtr_gemm_f16_to_f32_strided,
+    lamq_rtr_tiled32_gemm_f32_to_f32_strided, nvfp4_gemm_f16, nvfp4_gemm_f32, pack_block_ptq1_0,
+    ternary_pq2_tiled16_gemm_f16_to_f32_strided, ternary_ptq1_0_gemm_f16,
+    ternary_ptq1_0_gemm_f16_f32_strided, ternary_ptq1_0_gemm_f16_strided,
     ternary_ptq1_0_gemm_f16_to_f32_strided, ternary_ptq1_0_gemm_f32, AmxExecutor, PackedB16x32,
     PackedB16x64, RtrFormat, PTQ1_0_BLOCK_BYTES, QK_PTQ1_0,
 };
@@ -168,6 +170,38 @@ fn main() {
             bench(&format!("LAMQ {tag} f16->AMX f16->f16"), lflops, 1, 5, || {
                 lamq_rtr_gemm_f16_strided(&exec, fmt, &x16, lk, &codes, wpr, &scales, &lut, &mut y16, ln, lm, ln, lk);
             });
+            let wpr_pad = wpr + 3;
+            let codes_t32 = vec![0x55AA_33CCu32; (ln / 32) * wpr_pad * 32];
+            let lut16 = vec![f32_to_f16(0.25); 4096];
+            let x32 = vec![0.1f32; lm * lk];
+            bench(&format!("LAMQ {tag} TILED32 f32->AMX f16->f32"), lflops, 1, 5, || {
+                lamq_rtr_tiled32_gemm_f32_to_f32_strided(&exec, fmt, &x32, lk, &codes_t32, wpr_pad, 0, &scales, &lut16, &mut y32, ln, lm, ln, lk);
+            });
+        }
+        // PQ2-Tiled16 NEON -> AMX (Bonsai ffn_down shape: M=512, N=2048, K=17408 AND M=512, N=5120, K=5120!)
+        println!("\n=== 5. PQ2-TILED16 NEON -> AMX & LAMQ LM -> AMX ===");
+        {
+            for (pm, pn, pk, label) in [
+                (512usize, 5120usize, 5120usize, "PQ2-Tiled16 512x5120x5120"),
+                (512usize, 2048usize, 17408usize, "PQ2-Tiled16 ffn_down 512x2048x17408"),
+            ] {
+                let pflops = 2.0 * (pm as f64) * (pn as f64) * (pk as f64);
+                let px16 = vec![f32_to_f16(0.1); pm * pk];
+                let pcodes = vec![0x5Au8; (pn / 16) * (pk / 64) * 256];
+                let pscales = vec![f32_to_f16(0.05); (pn / 16) * (pk / 128) * 16];
+                let mut py32 = vec![0.0f32; pm * pn];
+                bench(label, pflops, 1, 5, || {
+                    ternary_pq2_tiled16_gemm_f16_to_f32_strided(&exec, &px16, pk, &pcodes, &pscales, &mut py32, pn, pm, pn, pk);
+                });
+            }
+            let x32 = vec![0.1f32; lm * lk];
+            let lvls = vec![0.25f32; 256];
+            for bits in [5usize, 6, 8] {
+                let c_u32 = vec![0x1234_5678u32; ln * ((lk * bits) / 32)];
+                bench(&format!("LAMQ lm{bits} f32->AMX f16->f32"), lflops, 1, 5, || {
+                    lamq_lm_gemm_f32_to_f32_strided(&exec, bits, &x32, lk, &c_u32, 0, &scales, &lvls, &mut y32, ln, lm, ln, lk);
+                });
+            }
         }
         let _ = (gemm_f16_f16_strided, gemm_f16_f32_to_f16_strided);
     }

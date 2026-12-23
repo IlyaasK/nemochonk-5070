@@ -1,0 +1,348 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Chunkwise Parallel WY Gated Delta Net (Stage 1: Chunk Prep, C = 64).
+//
+// Computes per (chunk c, head hv) in parallel:
+//   G[i]    = sum_{r=0..i} log(g_r)         (inclusive prefix sum in registers via subgroupInclusiveAdd)
+//   M[i, j] = (i > j)  ? beta_i * exp(G_i - G_j) * (k_i . k_j) : 0
+//   A[i, j] = (i >= j) ? exp(G_i - G_j) * (q_i . k_j)          : 0
+//   T       = (I + M)^{-1}                  (exact FP32 unit lower-triangular inversion!)
+//   W       = (T * diag(beta * exp(G))) @ K_norm   [64, 128] FP16
+//   U0      = (T * diag(beta))          @ V        [64, 128] FP16
+//   Q_g[i]  = exp(G_i) * q_i                       [64, 128] FP16
+//   K_end[i]= exp(G_end - G_i) * k_i               [64, 128] FP16
+//   G_end   = exp(G[L - 1])                        FP32
+//
+// Shared memory: 8 KiB (sh_M) + 8 KiB (sh_T) = 16.0 KiB EXACT (2 WGs/core on G13S!).
+// Dispatch: gx = ceil_div(T, 64), gy = Hv (48), gz = 1. Block: (32, 8, 1) = 256 threads.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32Ro   { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf           { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf         { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer F16Buf           { float16_t v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t qkv_addr;
+    uint64_t alpha_addr;
+    uint64_t beta_addr;
+    uint64_t ssm_a_addr;
+    uint64_t dt_bias_addr;
+    uint64_t wy_w_addr;    // [num_chunks * Hv, 64, 128] FP16 (also temp Q_norm)
+    uint64_t wy_u0_addr;   // [num_chunks * Hv, 64, 128] FP16 (also temp K_norm)
+    uint64_t wy_qg_addr;   // [num_chunks * Hv, 64, 128] FP16
+    uint64_t wy_ke_addr;   // [num_chunks * Hv, 64, 128] FP16
+    uint64_t wy_a_addr;    // [num_chunks * Hv, 64, 64]  FP16
+    uint64_t wy_gend_addr; // [num_chunks * Hv]          FP32
+    uint T;
+    uint Hv; // 48
+    uint Hk; // 16
+    uint _pad;
+} p;
+
+// 64 rows x 16 uvec2 (= 64 FP16 / 32 FP32 per row) = 8192 B each -> 16384 B total!
+shared uvec2 sh_M[64 * 16];
+shared uvec2 sh_T[64 * 16];
+
+float get_reg64(float r0, float r1, uint idx) {
+    float v0 = subgroupShuffle(r0, idx & 31u);
+    float v1 = subgroupShuffle(r1, idx & 31u);
+    return (idx < 32u) ? v0 : v1;
+}
+
+float read_f16_shM(uint row, uint col) {
+    uvec2 p2 = sh_M[row * 16u + (col >> 2u)];
+    uint w = ((col & 2u) != 0u) ? p2.y : p2.x;
+    vec2 pair = unpackHalf2x16(w);
+    return ((col & 1u) != 0u) ? pair.y : pair.x;
+}
+
+void main() {
+    const uint chunk = gl_WorkGroupID.x;
+    const uint hv    = gl_WorkGroupID.y;
+    const uint lane  = gl_LocalInvocationID.x; // 0..31
+    const uint sg    = gl_LocalInvocationID.y; // 0..7
+    const uint tid   = sg * 32u + lane;        // 0..255
+
+    const uint t0 = chunk * 64u;
+    if (t0 >= p.T) return;
+    const uint L = min(64u, p.T - t0);
+    const uint kh = hv % p.Hk;
+    const uint cid = chunk * p.Hv + hv;
+
+    Vec4Buf  QKV4   = Vec4Buf(p.qkv_addr);
+    F32Ro    Alpha  = F32Ro(p.alpha_addr);
+    F32Ro    Beta   = F32Ro(p.beta_addr);
+    F32Ro    SsmA   = F32Ro(p.ssm_a_addr);
+    F32Ro    DtBias = F32Ro(p.dt_bias_addr);
+    Uvec2Buf W_v2   = Uvec2Buf(p.wy_w_addr);
+    Uvec2Buf U0_v2  = Uvec2Buf(p.wy_u0_addr);
+    Uvec2Buf QG_v2  = Uvec2Buf(p.wy_qg_addr);
+    Uvec2Buf KE_v2  = Uvec2Buf(p.wy_ke_addr);
+    Uvec2Buf A_v2   = Uvec2Buf(p.wy_a_addr);
+    F32Buf   GEnd   = F32Buf(p.wy_gend_addr);
+
+    const float ssm_a   = SsmA.v[hv];
+    const float dt_bias = DtBias.v[hv];
+    const float q_scale = 0.08838834764831845; // 1 / sqrt(128)
+    const uint  qkv_stride4 = ((p.Hk * 2u + p.Hv) * 128u) >> 2u; // 2560
+    const uint  k_off4      = (p.Hk * 128u) >> 2u;               // 512
+    const uint  v_off4      = (p.Hk * 256u) >> 2u;               // 1024
+
+    // 1. Compute G[0..63] (inclusive prefix sum of log_g) and beta[0..63] in registers (ZERO shmem!)
+    float lg0 = 0.0, lg1 = 0.0, bt0 = 0.0, bt1 = 0.0;
+    if (lane < L) {
+        float a = Alpha.v[(t0 + lane) * p.Hv + hv] + dt_bias;
+        float sp = (a > 20.0) ? a : log(1.0 + exp(a));
+        lg0 = sp * ssm_a;
+        bt0 = 1.0 / (1.0 + exp(-Beta.v[(t0 + lane) * p.Hv + hv]));
+    }
+    if (lane + 32u < L) {
+        float a = Alpha.v[(t0 + lane + 32u) * p.Hv + hv] + dt_bias;
+        float sp = (a > 20.0) ? a : log(1.0 + exp(a));
+        lg1 = sp * ssm_a;
+        bt1 = 1.0 / (1.0 + exp(-Beta.v[(t0 + lane + 32u) * p.Hv + hv]));
+    }
+    float G0 = subgroupInclusiveAdd(lg0);
+    float G31 = subgroupBroadcast(G0, 31u);
+    float G1 = G31 + subgroupInclusiveAdd(lg1);
+    float G_end = (L <= 32u) ? subgroupBroadcast(G0, L - 1u) : subgroupBroadcast(G1, L - 33u);
+
+    if (tid == 0u) {
+        GEnd.v[cid] = exp(G_end);
+    }
+
+    // 2. L2-normalize Q and K, write Q_norm -> wy_w, K_norm -> wy_u0, Q_g -> wy_qg, K_end -> wy_ke (all FP16)
+    const uint base_64x128_v2 = cid * (64u * 32u); // 32 uvec2 = 128 FP16 per row
+    [[dont_unroll]] for (uint r = sg; r < 64u; r += 8u) {
+        uvec2 qn_p = uvec2(0u), kn_p = uvec2(0u), qg_p = uvec2(0u), ke_p = uvec2(0u);
+        if (r < L) {
+            uint row4 = (t0 + r) * qkv_stride4;
+            vec4 q = QKV4.v[row4 + kh * 32u + lane];
+            vec4 k = QKV4.v[row4 + k_off4 + kh * 32u + lane];
+            float q_ss = subgroupAdd(dot(q, q));
+            float k_ss = subgroupAdd(dot(k, k));
+            q *= inversesqrt(q_ss + 1e-6) * q_scale;
+            k *= inversesqrt(k_ss + 1e-6);
+
+            float g_r = get_reg64(G0, G1, r);
+            vec4 qg = q * exp(g_r);
+            vec4 ke = k * exp(G_end - g_r);
+
+            qn_p = uvec2(packHalf2x16(q.xy),  packHalf2x16(q.zw));
+            kn_p = uvec2(packHalf2x16(k.xy),  packHalf2x16(k.zw));
+            qg_p = uvec2(packHalf2x16(qg.xy), packHalf2x16(qg.zw));
+            ke_p = uvec2(packHalf2x16(ke.xy), packHalf2x16(ke.zw));
+        }
+        uint dst = base_64x128_v2 + r * 32u + lane;
+        W_v2.v[dst]  = qn_p;
+        U0_v2.v[dst] = kn_p;
+        QG_v2.v[dst] = qg_p;
+        KE_v2.v[dst] = ke_p;
+    }
+    memoryBarrierBuffer();
+    barrier();
+
+    // 3. Compute lower-triangular M = beta * exp(G_i - G_j) * (K K^T) -> sh_M
+    //    and lower-triangular A = exp(G_i - G_j) * (Q K^T) -> wy_a
+    //    using hardware 8x8x8 FP16->FP32 CoopMat!
+    //    Each subgroup `sg` owns 8 rows `r0 = sg * 8 .. sg * 8 + 7` and cols `j = 0..7`.
+    const uint base_64x64_v2 = cid * (64u * 16u);
+    const uint sbase = sg * 32u; // 32 uvec2 = 64 FP32 in sh_T (unused during Step 3!)
+    const uint lr = lane >> 2u;  // 0..7
+    const uint lc = (lane & 3u) * 2u; // 0, 2, 4, 6
+    const uint i_row = sg * 8u + lr;
+    const float g_i = get_reg64(G0, G1, i_row);
+    const float b_i = get_reg64(bt0, bt1, i_row);
+
+    [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+        if (j > sg) {
+            // Strictly upper block -> zero in both sh_M and wy_a!
+            if ((lane & 1u) == 0u) {
+                uint c4 = j * 2u + ((lane >> 1u) & 1u);
+                sh_M[i_row * 16u + c4] = uvec2(0u);
+                A_v2.v[base_64x64_v2 + i_row * 16u + c4] = uvec2(0u);
+            }
+            continue;
+        }
+
+        // 3a. K @ K^T -> M
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> kk_acc =
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> qk_acc =
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        [[dont_unroll]] for (uint k0 = 0u; k0 < 128u; k0 += 8u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> mk_a, mq_a;
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mk_b;
+            uint k_v2 = k0 >> 2u;
+            coopMatLoad(mk_a, U0_v2.v, base_64x128_v2 + (sg * 8u) * 32u + k_v2, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mq_a, W_v2.v,  base_64x128_v2 + (sg * 8u) * 32u + k_v2, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mk_b, U0_v2.v, base_64x128_v2 + (j * 8u)  * 32u + k_v2, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+            kk_acc = coopMatMulAdd(mk_a, mk_b, kk_acc);
+            qk_acc = coopMatMulAdd(mq_a, mk_b, qk_acc);
+        }
+
+        const uint col0 = j * 8u + lc;
+        const uint col1 = col0 + 1u;
+        const float g_j0 = get_reg64(G0, G1, col0);
+        const float g_j1 = get_reg64(G0, G1, col1);
+
+        // Stage kk_acc -> sh_T[sbase..sbase+31], scale, pack into sh_M!
+        coopMatStore(kk_acc, sh_T, sbase, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        vec2 kv = uintBitsToFloat(sh_T[sbase + lane]);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        float m0 = (i_row > col0 && i_row < L) ? (b_i * exp(g_i - g_j0) * kv.x) : 0.0;
+        float m1 = (i_row > col1 && i_row < L) ? (b_i * exp(g_i - g_j1) * kv.y) : 0.0;
+        uint p_m = packHalf2x16(vec2(m0, m1));
+        uint p_m_hi = subgroupShuffleXor(p_m, 1u);
+        if ((lane & 1u) == 0u) {
+            sh_M[i_row * 16u + j * 2u + ((lane >> 1u) & 1u)] = uvec2(p_m, p_m_hi);
+        }
+
+        // Stage qk_acc -> sh_T[sbase..sbase+31], scale, pack into wy_a!
+        coopMatStore(qk_acc, sh_T, sbase, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        vec2 qv = uintBitsToFloat(sh_T[sbase + lane]);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        float a0 = (i_row >= col0 && i_row < L) ? (exp(g_i - g_j0) * qv.x) : 0.0;
+        float a1 = (i_row >= col1 && i_row < L) ? (exp(g_i - g_j1) * qv.y) : 0.0;
+        uint p_a = packHalf2x16(vec2(a0, a1));
+        uint p_a_hi = subgroupShuffleXor(p_a, 1u);
+        if ((lane & 1u) == 0u) {
+            A_v2.v[base_64x64_v2 + i_row * 16u + j * 2u + ((lane >> 1u) & 1u)] = uvec2(p_a, p_a_hi);
+        }
+    }
+    barrier();
+
+    // 4. Exact FP32 Lower-Triangular Inversion T = (I + M)^{-1} in registers (ZERO WG barriers!)
+    //    Each subgroup `sg` owns 8 columns `c_idx = 0..7`: `col = sg * 8 + c_idx`?
+    //    Better load balance: pair `j` and `63 - j` via `col = (c_idx < 4) ? (c_idx*8 + sg) : (63 - ((c_idx-4)*8 + sg))` ->
+    //    actually simple interleaved `col = c_idx * 8u + sg` has nearly identical total work across all 8 sgs!
+    //    Wait: even simpler to pack 4 consecutive cols into uvec2 when writing!
+    //    Let subgroup `sg` own 2 contiguous 4-col groups: `g0 = sg * 4 + 0..3` and `g1 = (15 - sg) * 4 + 0..3`!
+    //    Then EVERY subgroup has EXACT same work AND writes aligned uvec2 with ZERO cross-sg conflict!
+    float t_lo[8];
+    float t_hi[8];
+    [[unroll]] for (uint ci = 0u; ci < 8u; ++ci) {
+        uint j_col = (ci < 4u) ? (sg * 4u + ci) : ((15u - sg) * 4u + (ci - 4u));
+        float r0 = (lane == j_col) ? 1.0 : 0.0;
+        float r1 = (lane + 32u == j_col) ? 1.0 : 0.0;
+        [[dont_unroll]] for (uint i = j_col + 1u; i < L; ++i) {
+            float m_lo = (lane >= j_col && lane < i) ? read_f16_shM(i, lane) : 0.0;
+            float m_hi = (lane + 32u >= j_col && lane + 32u < i) ? read_f16_shM(i, lane + 32u) : 0.0;
+            float val = -subgroupAdd(fma(m_lo, r0, m_hi * r1));
+            if (lane == i) r0 = val;
+            if (lane + 32u == i) r1 = val;
+        }
+        t_lo[ci] = r0;
+        t_hi[ci] = r1;
+    }
+    barrier();
+
+    // Write T_w[i, j] = T[i, j] * beta_j * exp(G_j) -> sh_T
+    //   and T_v[i, j] = T[i, j] * beta_j            -> sh_M
+    [[unroll]] for (uint grp = 0u; grp < 2u; ++grp) {
+        uint col_base = (grp == 0u) ? (sg * 4u) : ((15u - sg) * 4u);
+        uint c4 = col_base >> 2u;
+        uint ci0 = grp * 4u;
+        float bv0 = get_reg64(bt0, bt1, col_base + 0u);
+        float bv1 = get_reg64(bt0, bt1, col_base + 1u);
+        float bv2 = get_reg64(bt0, bt1, col_base + 2u);
+        float bv3 = get_reg64(bt0, bt1, col_base + 3u);
+        float bw0 = bv0 * exp(get_reg64(G0, G1, col_base + 0u));
+        float bw1 = bv1 * exp(get_reg64(G0, G1, col_base + 1u));
+        float bw2 = bv2 * exp(get_reg64(G0, G1, col_base + 2u));
+        float bw3 = bv3 * exp(get_reg64(G0, G1, col_base + 3u));
+
+        // Row `lane` (0..31)
+        sh_T[lane * 16u + c4] = uvec2(
+            packHalf2x16(vec2(t_lo[ci0 + 0u] * bw0, t_lo[ci0 + 1u] * bw1)),
+            packHalf2x16(vec2(t_lo[ci0 + 2u] * bw2, t_lo[ci0 + 3u] * bw3))
+        );
+        sh_M[lane * 16u + c4] = uvec2(
+            packHalf2x16(vec2(t_lo[ci0 + 0u] * bv0, t_lo[ci0 + 1u] * bv1)),
+            packHalf2x16(vec2(t_lo[ci0 + 2u] * bv2, t_lo[ci0 + 3u] * bv3))
+        );
+        // Row `lane + 32` (32..63)
+        sh_T[(lane + 32u) * 16u + c4] = uvec2(
+            packHalf2x16(vec2(t_hi[ci0 + 0u] * bw0, t_hi[ci0 + 1u] * bw1)),
+            packHalf2x16(vec2(t_hi[ci0 + 2u] * bw2, t_hi[ci0 + 3u] * bw3))
+        );
+        sh_M[(lane + 32u) * 16u + c4] = uvec2(
+            packHalf2x16(vec2(t_hi[ci0 + 0u] * bv0, t_hi[ci0 + 1u] * bv1)),
+            packHalf2x16(vec2(t_hi[ci0 + 2u] * bv2, t_hi[ci0 + 3u] * bv3))
+        );
+    }
+    barrier();
+
+    // 5. Compute W = sh_T (T_w, lower-tri!) @ wy_u0 (K_norm) -> wy_w (FP16) using CoopMat!
+    //    Each subgroup `sg` computes 8 rows `sg*8..sg*8+7` x 128 cols (`j = 0..15` tiles of 8x8).
+    //    Because T_w is lower-triangular, only k0 <= sg*8 contributes (cuts FLOPs in HALF!).
+    [[dont_unroll]] for (uint j = 0u; j < 16u; ++j) {
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> w_acc =
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        for (uint k0 = 0u; k0 <= sg * 8u; k0 += 8u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+            coopMatLoad(ma, sh_T, (sg * 8u) * 16u + (k0 >> 2u), 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb, U0_v2.v, base_64x128_v2 + k0 * 32u + j * 2u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            w_acc = coopMatMulAdd(ma, mb, w_acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> w_f16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(w_acc);
+        coopMatStore(w_f16, W_v2.v, base_64x128_v2 + (sg * 8u) * 32u + j * 2u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    memoryBarrierBuffer();
+    barrier();
+
+    // 6. Compute U0 = sh_M (T_v, lower-tri!) @ V -> wy_u0 (FP16)!
+    //    sh_T (8 KiB = 64x64 FP16) is now DEAD! Stage V in 2 halves of 64 cols into sh_T!
+    [[unroll]] for (uint v_half = 0u; v_half < 2u; ++v_half) {
+        // Load V[0..63, v_half*64 .. +63] FP32 from QKV4 -> FP16 into sh_T[64 x 16 uvec2]
+        [[dont_unroll]] for (uint idx = tid; idx < 64u * 16u; idx += 256u) {
+            uint r = idx >> 4u;
+            uint c4 = idx & 15u;
+            uvec2 vp = uvec2(0u);
+            if (r < L) {
+                vec4 v = QKV4.v[(t0 + r) * qkv_stride4 + v_off4 + hv * 32u + v_half * 16u + c4];
+                vp = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+            }
+            sh_T[idx] = vp;
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> u_acc =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+            for (uint k0 = 0u; k0 <= sg * 8u; k0 += 8u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                coopMatLoad(ma, sh_M, (sg * 8u) * 16u + (k0 >> 2u), 16u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, sh_T, k0 * 16u + j * 2u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                u_acc = coopMatMulAdd(ma, mb, u_acc);
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> u_f16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(u_acc);
+            coopMatStore(u_f16, U0_v2.v, base_64x128_v2 + (sg * 8u) * 32u + (v_half * 8u + j) * 2u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+    }
+}

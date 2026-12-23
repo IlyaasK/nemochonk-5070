@@ -74,6 +74,8 @@ pub struct Inkling2Kernels {
     block_attn_res: Function,
     controller_norm: Function,
     controller_mix: Function,
+    controller_mix_tc: Function,
+    bf16_gemm_tc: Function,
     sconv_static: Function,
     sconv_dynamic: Function,
     sconv_commit_state: Function,
@@ -106,8 +108,18 @@ pub struct Inkling2Kernels {
     scatter_vocab_cols: Function,
     build_vram_tiles_m1: Function,
     lamq_moe_direct_gemv: Function,
+    lamq_moe_grouped_tc: Function,
+    lamq_moe_mid_fused: Function,
     lamq_rht_out_masked: Function,
     lamq_rht_in_batch5: Function,
+    lamq_rht_out_batch5: Function,
+    nvfp4_moe_omma: Function,
+    mxfp8_quant: Function,
+    mxfp8_moe_qmma: Function,
+    attn_prefill_tc: Function,
+    f32_to_bf16_add: Function,
+    add_f32_to_bf16_inplace: Function,
+    zero_f32: Function,
 }
 
 impl Inkling2Kernels {
@@ -119,6 +131,8 @@ impl Inkling2Kernels {
             block_attn_res: module.function("inkling2_block_attn_res_kernel")?,
             controller_norm: module.function("inkling2_controller_norm_kernel")?,
             controller_mix: module.function("inkling2_controller_mix_kernel")?,
+            controller_mix_tc: module.function("inkling2_controller_mix_tc_kernel")?,
+            bf16_gemm_tc: module.function("inkling2_bf16_gemm_tc_kernel")?,
             sconv_static: module.function("inkling2_sconv_static_kernel")?,
             sconv_dynamic: module.function("inkling2_sconv_dynamic_kernel")?,
             sconv_commit_state: module.function("inkling2_sconv_commit_state_kernel")?,
@@ -153,8 +167,18 @@ impl Inkling2Kernels {
             scatter_vocab_cols: module.function("inkling2_scatter_vocab_cols_kernel")?,
             build_vram_tiles_m1: module.function("inkling2_build_vram_tiles_m1_kernel")?,
             lamq_moe_direct_gemv: module.function("inkling2_lamq_moe_direct_gemv_kernel")?,
+            lamq_moe_grouped_tc: module.function("inkling2_lamq_moe_grouped_tc_kernel")?,
+            lamq_moe_mid_fused: module.function("inkling2_lamq_moe_mid_fused_kernel")?,
             lamq_rht_out_masked: module.function("inkling2_lamq_rht_out_masked_kernel")?,
             lamq_rht_in_batch5: module.function("inkling2_lamq_rht_in_batch5_kernel")?,
+            lamq_rht_out_batch5: module.function("inkling2_lamq_rht_out_batch5_kernel")?,
+            nvfp4_moe_omma: module.function("inkling2_nvfp4_moe_omma_kernel")?,
+            mxfp8_quant: module.function("inkling2_mxfp8_quant_kernel")?,
+            mxfp8_moe_qmma: module.function("inkling2_mxfp8_moe_qmma_kernel")?,
+            attn_prefill_tc: module.function("inkling2_attn_prefill_tc_kernel")?,
+            f32_to_bf16_add: module.function("inkling2_f32_to_bf16_add_kernel")?,
+            add_f32_to_bf16_inplace: module.function("inkling2_add_f32_to_bf16_inplace_kernel")?,
+            zero_f32: module.function("inkling2_zero_f32_kernel")?,
             _module: module,
         })
     }
@@ -285,6 +309,24 @@ impl Inkling2Kernels {
         dim: usize,
         rank: usize,
     ) -> EResult<()> {
+        if rows >= 16 && rank == 64 && dim.is_multiple_of(2) {
+            return KernelArgs::new()
+                .p(hidden)
+                .p(gain_w)
+                .p(forget_w)
+                .p(dest)
+                .p(msg)
+                .p(out)
+                .i(rows as i32)
+                .i(dim as i32)
+                .launch(
+                    &self.controller_mix_tc,
+                    (ceil_div(dim, 64), ceil_div(rows, 64), 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         KernelArgs::new()
             .p(hidden)
             .p(gain_w)
@@ -298,6 +340,35 @@ impl Inkling2Kernels {
             .launch(
                 &self.controller_mix,
                 (ceil_div(dim, 256), rows as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemm_tc(
+        &self,
+        stream: &Stream,
+        w: u64,
+        x: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(w)
+            .p(x)
+            .p(out_bf16)
+            .p(out_f32)
+            .i(m as i32)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(
+                &self.bf16_gemm_tc,
+                (ceil_div(n, 128), ceil_div(m, 128), 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -1302,7 +1373,7 @@ impl Inkling2Kernels {
             )
     }
 
-    pub fn build_vram_tiles_m1(
+    pub fn build_vram_tiles_direct(
         &self,
         stream: &Stream,
         expert_ids: u64,
@@ -1310,6 +1381,7 @@ impl Inkling2Kernels {
         w13_src: u64,
         w13_dst: u64,
         w2_rows: u64,
+        routes: usize,
         top_k: usize,
     ) -> EResult<()> {
         KernelArgs::new()
@@ -1318,8 +1390,9 @@ impl Inkling2Kernels {
             .p(w13_src)
             .p(w13_dst)
             .p(w2_rows)
+            .i(routes as i32)
             .i(top_k as i32)
-            .launch(&self.build_vram_tiles_m1, (1, 1, 1), (32, 1, 1), 0, stream)
+            .launch(&self.build_vram_tiles_m1, (1, 1, 1), (64, 1, 1), 0, stream)
     }
 
     pub fn lamq_moe_direct_gemv(
@@ -1351,7 +1424,312 @@ impl Inkling2Kernels {
             .i(n_in as i32)
             .launch(
                 &self.lamq_moe_direct_gemv,
-                (ceil_div(m_out, 16), routes as u32, 1),
+                (ceil_div(m_out, 32), routes as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_grouped_tc(
+        &self,
+        stream: &Stream,
+        x_unrot: u64,
+        x_rot: u64,
+        exp_map: u64,
+        table: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_rows: u64,
+        y_rot: u64,
+        y_final: u64,
+        m_out: usize,
+        n_in: usize,
+        num_tiles: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_unrot)
+            .p(x_rot)
+            .p(exp_map)
+            .p(table)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_rows)
+            .p(y_rot)
+            .p(y_final)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .i(num_tiles as i32)
+            .launch(
+                &self.lamq_moe_grouped_tc,
+                (ceil_div(m_out, 64), num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_mid_fused(
+        &self,
+        stream: &Stream,
+        gu_u_rot: u64,
+        gu_y_nvfp4: u64,
+        gu_signs_out: u64,
+        dn_signs_in: u64,
+        paley72: u64,
+        expert_ids: u64,
+        gu_exp_map: u64,
+        dn_exp_map: u64,
+        gammas: u64,
+        mid_unrot_out: u64,
+        mid_rot_out: u64,
+        routes: usize,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(gu_u_rot)
+            .p(gu_y_nvfp4)
+            .p(gu_signs_out)
+            .p(dn_signs_in)
+            .p(paley72)
+            .p(expert_ids)
+            .p(gu_exp_map)
+            .p(dn_exp_map)
+            .p(gammas)
+            .p(mid_unrot_out)
+            .p(mid_rot_out)
+            .i(routes as i32)
+            .f(gate_cap)
+            .f(up_cap)
+            .launch(
+                &self.lamq_moe_mid_fused,
+                (routes as u32, 1, 1),
+                (256, 1, 1),
+                (2 * 2304 * 4) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_moe_omma(
+        &self,
+        stream: &Stream,
+        x_codes: u64,
+        x_scales: u64,
+        x_amax: u64,
+        w_codes: u64,
+        w_scales: u64,
+        w_amax: u64,
+        w_denom: f32,
+        tiles: u64,
+        src_rows: u64,
+        dst_rows: u64,
+        y_out_bf16: u64,
+        y_out_f32: u64,
+        n: usize,
+        k: usize,
+        num_tiles: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_codes)
+            .p(x_scales)
+            .p(x_amax)
+            .p(w_codes)
+            .p(w_scales)
+            .p(w_amax)
+            .f(w_denom)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_rows)
+            .p(y_out_bf16)
+            .p(y_out_f32)
+            .i(n as i32)
+            .i(k as i32)
+            .i(num_tiles as i32)
+            .launch(
+                &self.nvfp4_moe_omma,
+                (ceil_div(n, 64), num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn mxfp8_quant(
+        &self,
+        stream: &Stream,
+        x: u64,
+        out_fp8: u64,
+        out_scales: u64,
+        rows: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x)
+            .p(out_fp8)
+            .p(out_scales)
+            .i(rows as i32)
+            .i(k as i32)
+            .launch(
+                &self.mxfp8_quant,
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_moe_qmma(
+        &self,
+        stream: &Stream,
+        x_fp8: u64,
+        x_scales: u64,
+        w_fp8: u64,
+        w_scales: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_rows: u64,
+        y_out_bf16: u64,
+        y_out_f32: u64,
+        n: usize,
+        k: usize,
+        num_tiles: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_fp8)
+            .p(x_scales)
+            .p(w_fp8)
+            .p(w_scales)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_rows)
+            .p(y_out_bf16)
+            .p(y_out_f32)
+            .i(n as i32)
+            .i(k as i32)
+            .i(num_tiles as i32)
+            .launch(
+                &self.mxfp8_moe_qmma,
+                (ceil_div(n, 64), num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_prefill_tc(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_cache: u64,
+        v_cache: u64,
+        rel_logits: u64,
+        gate_buf: u64,
+        sink_buf: u64,
+        out: u64,
+        t_q: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        window_size: usize,
+        rel_extent: usize,
+        ring_cap: usize,
+        gate_stride: usize,
+        gate_col_off: usize,
+        sink_stride: usize,
+        sink_col_off: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k_cache)
+            .p(v_cache)
+            .p(rel_logits)
+            .p(gate_buf)
+            .p(sink_buf)
+            .p(out)
+            .i(t_q as i32)
+            .i(start_pos as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(window_size as i32)
+            .i(rel_extent as i32)
+            .i(ring_cap as i32)
+            .i(gate_stride as i32)
+            .i(gate_col_off as i32)
+            .i(sink_stride as i32)
+            .i(sink_col_off as i32)
+            .launch(
+                &self.attn_prefill_tc,
+                (ceil_div(t_q, 32), n_q as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn f32_to_bf16_add(
+        &self,
+        stream: &Stream,
+        in_f32: u64,
+        extra_f32: u64,
+        out_bf16: u64,
+        n_elems: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(in_f32)
+            .p(extra_f32)
+            .p(out_bf16)
+            .i(n_elems as i32)
+            .launch(
+                &self.f32_to_bf16_add,
+                (ceil_div(n_elems, 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn add_f32_to_bf16_inplace(
+        &self,
+        stream: &Stream,
+        dst_bf16: u64,
+        src_f32: u64,
+        n_elems: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(dst_bf16)
+            .p(src_f32)
+            .i(n_elems as i32)
+            .launch(
+                &self.add_f32_to_bf16_inplace,
+                (ceil_div(n_elems, 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn zero_f32(&self, stream: &Stream, dst: u64, n_elems: usize) -> EResult<()> {
+        KernelArgs::new()
+            .p(dst)
+            .i(n_elems as i32)
+            .launch(
+                &self.zero_f32,
+                (ceil_div(n_elems, 256), 1, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -1421,6 +1799,43 @@ impl Inkling2Kernels {
                 (5, 1, 1),
                 (256, 1, 1),
                 (2 * 2304 * 4) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rht_out_batch5(
+        &self,
+        stream: &Stream,
+        p0: u64,
+        p1: u64,
+        p2: u64,
+        p3: u64,
+        p4: u64,
+        s0: u64,
+        s1: u64,
+        s2: u64,
+        s3: u64,
+        s4: u64,
+        paley12: u64,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(p0)
+            .p(p1)
+            .p(p2)
+            .p(p3)
+            .p(p4)
+            .p(s0)
+            .p(s1)
+            .p(s2)
+            .p(s3)
+            .p(s4)
+            .p(paley12)
+            .launch(
+                &self.lamq_rht_out_batch5,
+                (5, 1, 1),
+                (256, 1, 1),
+                (2 * 3072 * 4) as u32,
                 stream,
             )
     }

@@ -14,19 +14,39 @@ fn ceil_div(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Exl3MoeTile {
+    pub rec_ptr: u64,
+    pub tile_start: i32,
+    pub tile_len: i32,
+}
+
 pub struct LowbitSm120Kernels {
     _module: Module,
     lamq_rht_sylvester: Function,
     lamq_rht_kronecker: Function,
     lamq_rtr_gemv: Function,
+    lamq_rtr_gemm_tc: Function,
     lamq_ht_gemv: Function,
     lamq_lm_gemv: Function,
+    lamq_lm_gemm_tc: Function,
     lamq_q4_g64_gemv: Function,
     lamq_nvfp4_passthrough: Function,
+    lamq_nvfp4_passthrough_gemm_tc: Function,
     exl3_had128: Function,
     exl3_reconstruct_f16: Function,
     exl3_reconstruct_i8: Function,
     exl3_gemv: Function,
+    exl3_gemv_5bpw: Function,
+    exl3_gemv_6bpw: Function,
+    exl3_gemm_f16_tc: Function,
+    exl3_gemm_f16_tc_5bpw: Function,
+    exl3_gemm_f16_tc_6bpw: Function,
+    exl3_moe_2bpw_gate_up_swiglu: Function,
+    exl3_moe_2bpw_down_accum: Function,
+    exl3_moe_2bpw_grouped_tc_gate_up_swiglu: Function,
+    exl3_moe_2bpw_grouped_tc_down_accum: Function,
     exl3_ngram_decode: Function,
 }
 
@@ -42,14 +62,29 @@ impl LowbitSm120Kernels {
             lamq_rht_sylvester,
             lamq_rht_kronecker,
             lamq_rtr_gemv: module.function("lamq_rtr_gemv_bf16_kernel")?,
+            lamq_rtr_gemm_tc: module.function("lamq_rtr_gemm_bf16_tc_kernel")?,
             lamq_ht_gemv: module.function("lamq_ht_gemv_bf16_kernel")?,
             lamq_lm_gemv: module.function("lamq_lm_gemv_bf16_kernel")?,
+            lamq_lm_gemm_tc: module.function("lamq_lm_gemm_bf16_tc_kernel")?,
             lamq_q4_g64_gemv: module.function("lamq_q4_g64_gemv_bf16_kernel")?,
             lamq_nvfp4_passthrough: module.function("lamq_nvfp4_passthrough_gemv_bf16_kernel")?,
+            lamq_nvfp4_passthrough_gemm_tc: module
+                .function("lamq_nvfp4_passthrough_gemm_tc_kernel")?,
             exl3_had128: module.function("exl3_had128_bf16_kernel")?,
             exl3_reconstruct_f16: module.function("exl3_reconstruct_tiles_f16_kernel")?,
             exl3_reconstruct_i8: module.function("exl3_reconstruct_int8_tiles_kernel")?,
             exl3_gemv: module.function("exl3_gemv_bf16_kernel")?,
+            exl3_gemv_5bpw: module.function("exl3_gemv_bf16_5bpw_kernel")?,
+            exl3_gemv_6bpw: module.function("exl3_gemv_bf16_6bpw_kernel")?,
+            exl3_gemm_f16_tc: module.function("exl3_gemm_f16_tc_kernel")?,
+            exl3_gemm_f16_tc_5bpw: module.function("exl3_gemm_f16_tc_5bpw_kernel")?,
+            exl3_gemm_f16_tc_6bpw: module.function("exl3_gemm_f16_tc_6bpw_kernel")?,
+            exl3_moe_2bpw_gate_up_swiglu: module.function("exl3_moe_2bpw_gate_up_swiglu_kernel")?,
+            exl3_moe_2bpw_down_accum: module.function("exl3_moe_2bpw_down_accum_kernel")?,
+            exl3_moe_2bpw_grouped_tc_gate_up_swiglu: module
+                .function("exl3_moe_2bpw_grouped_tc_gate_up_swiglu_kernel")?,
+            exl3_moe_2bpw_grouped_tc_down_accum: module
+                .function("exl3_moe_2bpw_grouped_tc_down_accum_kernel")?,
             exl3_ngram_decode: module.function("exl3_ngram_trellis_decode_kernel")?,
             _module: module,
         })
@@ -113,6 +148,7 @@ impl LowbitSm120Kernels {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn lamq_rtr_gemv(
         &self,
         stream: &Stream,
@@ -127,6 +163,29 @@ impl LowbitSm120Kernels {
         spec: RtrSpec,
         lut_is_f16: bool,
     ) -> EResult<()> {
+        if t_rows >= 8 && n_in.is_multiple_of(64) {
+            return KernelArgs::new()
+                .p(x)
+                .p(codes)
+                .p(scales)
+                .p(lut)
+                .p(y)
+                .i(t_rows as i32)
+                .i(m_out as i32)
+                .i(n_in as i32)
+                .i(spec.wpr(n_in) as i32)
+                .i(spec.period_len as i32)
+                .i(spec.bits_per_period as i32)
+                .u(spec.packed_period_offs())
+                .i(i32::from(lut_is_f16))
+                .launch(
+                    &self.lamq_rtr_gemm_tc,
+                    (ceil_div(m_out, 64), ceil_div(t_rows, 64), 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         KernelArgs::new()
             .p(x)
             .p(codes)
@@ -143,7 +202,7 @@ impl LowbitSm120Kernels {
             .i(i32::from(lut_is_f16))
             .launch(
                 &self.lamq_rtr_gemv,
-                (ceil_div(m_out, 16), ceil_div(t_rows, 4), 1),
+                (ceil_div(m_out, 32), ceil_div(t_rows, 4), 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -186,6 +245,7 @@ impl LowbitSm120Kernels {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn lamq_lm_gemv(
         &self,
         stream: &Stream,
@@ -200,6 +260,26 @@ impl LowbitSm120Kernels {
         row_bytes: usize,
         bits: usize,
     ) -> EResult<()> {
+        if t_rows >= 8 && n_in.is_multiple_of(64) && m_out.is_multiple_of(2) {
+            return KernelArgs::new()
+                .p(x)
+                .p(codes)
+                .p(scales)
+                .p(levels)
+                .p(y)
+                .i(t_rows as i32)
+                .i(m_out as i32)
+                .i(n_in as i32)
+                .i(row_bytes as i32)
+                .i(bits as i32)
+                .launch(
+                    &self.lamq_lm_gemm_tc,
+                    (ceil_div(m_out, 64), ceil_div(t_rows, 64), 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         KernelArgs::new()
             .p(x)
             .p(codes)
@@ -250,6 +330,7 @@ impl LowbitSm120Kernels {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn lamq_nvfp4_passthrough(
         &self,
         stream: &Stream,
@@ -262,6 +343,24 @@ impl LowbitSm120Kernels {
         m_out: usize,
         n_in: usize,
     ) -> EResult<()> {
+        if t_rows >= 8 && n_in.is_multiple_of(64) && m_out.is_multiple_of(2) {
+            return KernelArgs::new()
+                .p(x)
+                .p(codes)
+                .p(scales)
+                .f(outer_scale)
+                .p(y)
+                .i(t_rows as i32)
+                .i(m_out as i32)
+                .i(n_in as i32)
+                .launch(
+                    &self.lamq_nvfp4_passthrough_gemm_tc,
+                    (ceil_div(m_out, 64), ceil_div(t_rows, 64), 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         KernelArgs::new()
             .p(x)
             .p(codes)
@@ -357,6 +456,7 @@ impl LowbitSm120Kernels {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn exl3_gemv(
         &self,
         stream: &Stream,
@@ -369,6 +469,60 @@ impl LowbitSm120Kernels {
         bits_x2: usize,
         cb: Exl3Codebook,
     ) -> EResult<()> {
+        if t_rows >= 8 && n_dim.is_multiple_of(64) && k_dim.is_multiple_of(16) {
+            let grid = ((n_dim / 64) as u32, ceil_div(t_rows, 64), 1);
+            if cb == Exl3Codebook::Mul1 && bits_x2 == 10 {
+                return KernelArgs::new()
+                    .p(xh)
+                    .p(trellis)
+                    .p(yh)
+                    .i(t_rows as i32)
+                    .i(k_dim as i32)
+                    .i(n_dim as i32)
+                    .launch(&self.exl3_gemm_f16_tc_5bpw, grid, (128, 1, 1), 0, stream);
+            }
+            if cb == Exl3Codebook::Mul1 && bits_x2 == 12 {
+                return KernelArgs::new()
+                    .p(xh)
+                    .p(trellis)
+                    .p(yh)
+                    .i(t_rows as i32)
+                    .i(k_dim as i32)
+                    .i(n_dim as i32)
+                    .launch(&self.exl3_gemm_f16_tc_6bpw, grid, (128, 1, 1), 0, stream);
+            }
+            return KernelArgs::new()
+                .p(xh)
+                .p(trellis)
+                .p(yh)
+                .i(t_rows as i32)
+                .i(k_dim as i32)
+                .i(n_dim as i32)
+                .i(bits_x2 as i32)
+                .i(cb as i32)
+                .launch(&self.exl3_gemm_f16_tc, grid, (128, 1, 1), 0, stream);
+        }
+        let grid = ((n_dim / 16) as u32, t_rows as u32, 1);
+        if cb == Exl3Codebook::Mul1 && bits_x2 == 10 {
+            return KernelArgs::new()
+                .p(xh)
+                .p(trellis)
+                .p(yh)
+                .i(t_rows as i32)
+                .i(k_dim as i32)
+                .i(n_dim as i32)
+                .launch(&self.exl3_gemv_5bpw, grid, (128, 1, 1), 0, stream);
+        }
+        if cb == Exl3Codebook::Mul1 && bits_x2 == 12 {
+            return KernelArgs::new()
+                .p(xh)
+                .p(trellis)
+                .p(yh)
+                .i(t_rows as i32)
+                .i(k_dim as i32)
+                .i(n_dim as i32)
+                .launch(&self.exl3_gemv_6bpw, grid, (128, 1, 1), 0, stream);
+        }
         KernelArgs::new()
             .p(xh)
             .p(trellis)
@@ -378,10 +532,140 @@ impl LowbitSm120Kernels {
             .i(n_dim as i32)
             .i(bits_x2 as i32)
             .i(cb as i32)
+            .launch(&self.exl3_gemv, grid, (128, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn exl3_moe_2bpw_gate_up_swiglu(
+        &self,
+        stream: &Stream,
+        x: u64,
+        rec_ptrs: u64,
+        tok_ids: u64,
+        mid_out: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x)
+            .p(rec_ptrs)
+            .p(tok_ids)
+            .p(mid_out)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
             .launch(
-                &self.exl3_gemv,
-                ((n_dim / 16) as u32, t_rows as u32, 1),
-                (32, 1, 1),
+                &self.exl3_moe_2bpw_gate_up_swiglu,
+                ((i_dim / 128) as u32, num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn exl3_moe_2bpw_down_accum(
+        &self,
+        stream: &Stream,
+        mid_in: u64,
+        rec_ptrs: u64,
+        weights: u64,
+        tok_ids: u64,
+        out_f32: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_in)
+            .p(rec_ptrs)
+            .p(weights)
+            .p(tok_ids)
+            .p(out_f32)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .launch(
+                &self.exl3_moe_2bpw_down_accum,
+                ((h_dim / 128) as u32, num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn exl3_moe_2bpw_grouped_tc_gate_up_swiglu(
+        &self,
+        stream: &Stream,
+        x: u64,
+        tiles: u64,
+        src_toks: u64,
+        dst_rows: u64,
+        mid_out: u64,
+        num_tiles: usize,
+        h_dim: usize,
+        i_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x)
+            .p(tiles)
+            .p(src_toks)
+            .p(dst_rows)
+            .p(mid_out)
+            .i(num_tiles as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .launch(
+                &self.exl3_moe_2bpw_grouped_tc_gate_up_swiglu,
+                ((i_dim / 128) as u32, num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn exl3_moe_2bpw_grouped_tc_down_accum(
+        &self,
+        stream: &Stream,
+        mid_in: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_toks: u64,
+        route_weights: u64,
+        out_f32: u64,
+        num_tiles: usize,
+        h_dim: usize,
+        i_dim: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_in)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_toks)
+            .p(route_weights)
+            .p(out_f32)
+            .i(num_tiles as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .launch(
+                &self.exl3_moe_2bpw_grouped_tc_down_accum,
+                ((h_dim / 128) as u32, num_tiles as u32, 1),
+                (256, 1, 1),
                 0,
                 stream,
             )
@@ -417,5 +701,231 @@ impl LowbitSm120Kernels {
                 0,
                 stream,
             )
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use nemochonk_cuda::DeviceBuf;
+    use nemochonk_kernels::GpuContext;
+
+    fn f32_to_bf16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    }
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    #[test]
+    fn exl3_moe_2bpw_grouped_tc_matches_scalar() {
+        let gpu = GpuContext::new().unwrap();
+        let stream = &gpu.compute;
+        let lb = LowbitSm120Kernels::load().unwrap();
+
+        let t_rows = 20usize;
+        let h = 2048usize;
+        let i = 512usize;
+        let gu_t_bytes = (h / 16) * (i / 16) * 64;
+        let dn_t_bytes = (i / 16) * (h / 16) * 64;
+        let rec_bytes = 2 * (gu_t_bytes + h * 2 + i * 2) + dn_t_bytes + i * 2 + h * 2;
+
+        // Deterministic synthetic 2-bpw expert record (with realistic FP16 suh/svh ~ 0.1)
+        let mut rec = vec![0u8; rec_bytes];
+        for (idx, chunk) in rec.chunks_exact_mut(4).enumerate() {
+            let v = (idx as u32).wrapping_mul(0x9E37_79B9) ^ 0x5A3C_A5C3;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        // Overwrite suh/svh with valid small FP16 values (0x3400 = 0.25, 0xB400 = -0.25)
+        let mut fill_f16 = |off: usize, count: usize, seed: usize| {
+            for k in 0..count {
+                let bits: u16 = if (k + seed).is_multiple_of(3) { 0xB400 } else { 0x3400 };
+                rec[off + k * 2..off + k * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        };
+        let gu_rec = gu_t_bytes + h * 2 + i * 2;
+        fill_f16(gu_t_bytes, h, 1);
+        fill_f16(gu_t_bytes + h * 2, i, 2);
+        fill_f16(gu_rec + gu_t_bytes, h, 3);
+        fill_f16(gu_rec + gu_t_bytes + h * 2, i, 4);
+        fill_f16(2 * gu_rec + dn_t_bytes, i, 5);
+        fill_f16(2 * gu_rec + dn_t_bytes + i * 2, h, 6);
+
+        let d_rec = DeviceBuf::alloc(rec_bytes).unwrap();
+        d_rec.copy_from_host(&rec).unwrap();
+
+        let mut x_bf16 = vec![0u16; t_rows * h];
+        for r in 0..t_rows {
+            for c in 0..h {
+                let v = (((r * 31 + c * 17) % 23) as f32 - 11.0) * 0.05;
+                x_bf16[r * h + c] = f32_to_bf16(v);
+            }
+        }
+        let d_x = DeviceBuf::alloc(t_rows * h * 2).unwrap();
+        d_x.copy_from_host(unsafe {
+            std::slice::from_raw_parts(x_bf16.as_ptr() as *const u8, t_rows * h * 2)
+        })
+        .unwrap();
+
+        let rec_ptrs = vec![d_rec.ptr(); t_rows];
+        let tok_ids: Vec<i32> = (0..t_rows as i32).collect();
+        let wts: Vec<f32> = (0..t_rows).map(|r| 0.1 + 0.02 * (r as f32)).collect();
+        let d_ptrs = DeviceBuf::alloc(t_rows * 8).unwrap();
+        let d_tids = DeviceBuf::alloc(t_rows * 4).unwrap();
+        let d_wts = DeviceBuf::alloc(t_rows * 4).unwrap();
+        d_ptrs
+            .copy_from_host(unsafe {
+                std::slice::from_raw_parts(rec_ptrs.as_ptr() as *const u8, t_rows * 8)
+            })
+            .unwrap();
+        d_tids
+            .copy_from_host(unsafe {
+                std::slice::from_raw_parts(tok_ids.as_ptr() as *const u8, t_rows * 4)
+            })
+            .unwrap();
+        d_wts
+            .copy_from_host(unsafe {
+                std::slice::from_raw_parts(wts.as_ptr() as *const u8, t_rows * 4)
+            })
+            .unwrap();
+
+        let d_mid_ref = DeviceBuf::alloc(t_rows * i * 2).unwrap();
+        let d_out_ref = DeviceBuf::alloc(t_rows * h * 4).unwrap();
+        d_out_ref.copy_from_host(&vec![0u8; t_rows * h * 4]).unwrap();
+
+        lb.exl3_moe_2bpw_gate_up_swiglu(
+            stream, d_x.ptr(), d_ptrs.ptr(), d_tids.ptr(), d_mid_ref.ptr(), t_rows, h, i,
+        )
+        .unwrap();
+        lb.exl3_moe_2bpw_down_accum(
+            stream, d_mid_ref.ptr(), d_ptrs.ptr(), d_wts.ptr(), d_tids.ptr(), d_out_ref.ptr(),
+            t_rows, h, i,
+        )
+        .unwrap();
+
+        let tile = Exl3MoeTile {
+            rec_ptr: d_rec.ptr(),
+            tile_start: 0,
+            tile_len: t_rows as i32,
+        };
+        let d_tiles = DeviceBuf::alloc(std::mem::size_of::<Exl3MoeTile>()).unwrap();
+        d_tiles
+            .copy_from_host(unsafe {
+                std::slice::from_raw_parts(
+                    &tile as *const Exl3MoeTile as *const u8,
+                    std::mem::size_of::<Exl3MoeTile>(),
+                )
+            })
+            .unwrap();
+        let d_mid_tc = DeviceBuf::alloc(t_rows * i * 2).unwrap();
+        let d_out_tc = DeviceBuf::alloc(t_rows * h * 4).unwrap();
+        d_out_tc.copy_from_host(&vec![0u8; t_rows * h * 4]).unwrap();
+
+        lb.exl3_moe_2bpw_grouped_tc_gate_up_swiglu(
+            stream, d_x.ptr(), d_tiles.ptr(), d_tids.ptr(), d_tids.ptr(), d_mid_tc.ptr(), 1, h, i,
+        )
+        .unwrap();
+        lb.exl3_moe_2bpw_grouped_tc_down_accum(
+            stream, d_mid_tc.ptr(), d_tiles.ptr(), d_tids.ptr(), d_tids.ptr(), d_wts.ptr(),
+            d_out_tc.ptr(), 1, h, i,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut mid_ref = vec![0u16; t_rows * i];
+        let mut mid_tc = vec![0u16; t_rows * i];
+        d_mid_ref
+            .copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(mid_ref.as_mut_ptr() as *mut u8, t_rows * i * 2)
+            })
+            .unwrap();
+        d_mid_tc
+            .copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(mid_tc.as_mut_ptr() as *mut u8, t_rows * i * 2)
+            })
+            .unwrap();
+        let mut max_mid_diff = 0.0f32;
+        for idx in 0..t_rows * i {
+            let d = (bf16_to_f32(mid_ref[idx]) - bf16_to_f32(mid_tc[idx])).abs();
+            if d > max_mid_diff {
+                max_mid_diff = d;
+            }
+        }
+
+        let mut out_ref = vec![0.0f32; t_rows * h];
+        let mut out_tc = vec![0.0f32; t_rows * h];
+        d_out_ref
+            .copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(out_ref.as_mut_ptr() as *mut u8, t_rows * h * 4)
+            })
+            .unwrap();
+        d_out_tc
+            .copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(out_tc.as_mut_ptr() as *mut u8, t_rows * h * 4)
+            })
+            .unwrap();
+        let mut max_out_diff = 0.0f32;
+        for idx in 0..t_rows * h {
+            let d = (out_ref[idx] - out_tc[idx]).abs();
+            if d > max_out_diff {
+                max_out_diff = d;
+            }
+        }
+        eprintln!("max_mid_diff={max_mid_diff:.6} max_out_diff={max_out_diff:.6}");
+        assert!(max_mid_diff < 0.05, "mid mismatch: {max_mid_diff}");
+        assert!(max_out_diff < 0.05, "out mismatch: {max_out_diff}");
+
+        // Also verify exl3_gemm_f16_tc (BM=128, BN=64) vs exl3_gemv for T=20 and bits_x2 in {4, 10, 12}
+        for &bits_x2 in &[4usize, 10, 12] {
+            let k_dim = 2048usize;
+            let n_dim = 512usize;
+            let words = 4 * bits_x2;
+            let n_tiles = (k_dim / 16) * (n_dim / 16);
+            let trellis: Vec<u32> = (0..n_tiles * words)
+                .map(|j| (j as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1234)
+                .collect();
+            let d_t = DeviceBuf::alloc(trellis.len() * 4).unwrap();
+            d_t.copy_from_host(unsafe {
+                std::slice::from_raw_parts(trellis.as_ptr() as *const u8, trellis.len() * 4)
+            })
+            .unwrap();
+            let d_y_tc = DeviceBuf::alloc(t_rows * n_dim * 2).unwrap();
+            let d_y_gv = DeviceBuf::alloc(t_rows * n_dim * 2).unwrap();
+            // TC path (t_rows = 20 >= 8)
+            lb.exl3_gemv(stream, d_x.ptr(), d_t.ptr(), d_y_tc.ptr(), t_rows, k_dim, n_dim, bits_x2, Exl3Codebook::Mul1).unwrap();
+            // Scalar GEMV path (1 row at a time, t_rows = 1 < 8)
+            for r in 0..t_rows {
+                lb.exl3_gemv(
+                    stream,
+                    d_x.ptr() + (r * k_dim * 2) as u64,
+                    d_t.ptr(),
+                    d_y_gv.ptr() + (r * n_dim * 2) as u64,
+                    1,
+                    k_dim,
+                    n_dim,
+                    bits_x2,
+                    Exl3Codebook::Mul1,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let mut y_tc = vec![0u16; t_rows * n_dim];
+            let mut y_gv = vec![0u16; t_rows * n_dim];
+            d_y_tc.copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(y_tc.as_mut_ptr() as *mut u8, y_tc.len() * 2)
+            }).unwrap();
+            d_y_gv.copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(y_gv.as_mut_ptr() as *mut u8, y_gv.len() * 2)
+            }).unwrap();
+            let mut mdiff = 0.0f32;
+            for idx in 0..y_tc.len() {
+                mdiff = mdiff.max((bf16_to_f32(y_tc[idx]) - bf16_to_f32(y_gv[idx])).abs());
+            }
+            eprintln!("exl3_gemm_f16_tc bits_x2={bits_x2}: max_diff={mdiff:.6}");
+            assert!(mdiff < 0.30, "exl3_gemm_f16_tc mismatch bits_x2={bits_x2}: {mdiff}");
+        }
     }
 }

@@ -142,25 +142,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runner.total_drafts,
                 g_raw.text.trim(),
             );
+            if !exact {
+                eprintln!("  RAW tokens ({}): {:?}", g_raw.tokens.len(), g_raw.tokens);
+                eprintln!("  MTP tokens ({}): {:?}", g_mtp.tokens.len(), g_mtp.tokens);
+                eprintln!("  MTP text: {:?}", g_mtp.text.trim());
+            }
             assert!(exact, "greedy mismatch on {name}!");
         }
     }
 
     if mode == "all" || mode == "bench" {
-        // Prefill pp512 & pp2048
-        for &plen in &[512usize, 2048] {
+        // Prefill pp512, pp2048 & pp4096
+        for &plen in &[512usize, 2048, 4096] {
             let ids: Vec<u32> = (0..plen).map(|i| 100 + (i as u32 % 5000)).collect();
             let tp = Instant::now();
             runner.prefill_tokens(&ids)?;
             let dt = tp.elapsed().as_secs_f64();
             println!("BENCH pp{plen}: {:.2} tok/s ({dt:.3}s)", plen as f64 / dt);
         }
-        // tg64 raw vs mtp
+        // tg64 & tg128 raw vs mtp
         let prompt = "<|im_start|>user\nWrite a Rust implementation of quicksort with comments.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
         let ids = runner.tokenizer.encode(prompt);
-        for use_mtp in [false, true] {
+        for &(max_t, use_mtp) in &[(64usize, false), (64usize, true), (128usize, false)] {
             let opts = GenOptions {
-                max_tokens: 64,
+                max_tokens: max_t,
                 temperature: 0.0,
                 top_p: 1.0,
                 seed: 0,
@@ -173,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
             let tps = g.decode_tokens as f64 / g.decode_secs.max(1e-9);
             println!(
-                "BENCH tg64 (mtp={use_mtp}): {tps:.2} tok/s ({:.3}s, {} toks, acc={}/{})",
+                "BENCH tg{max_t} (mtp={use_mtp}): {tps:.2} tok/s ({:.3}s, {} toks, acc={}/{})",
                 g.decode_secs, g.decode_tokens, runner.total_accepted, runner.total_drafts
             );
         }

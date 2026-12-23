@@ -50,6 +50,7 @@ pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 2;
 
 /// `CUlaunchAttributeID` values (CUDA 13.5 `cuda.h`).
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
+pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 0x06;
 
 /// `CUlaunchAttribute` (72 bytes: 4-byte id, 4-byte pad, 64-byte value union).
 #[repr(C)]
@@ -265,6 +266,8 @@ struct Driver {
     cuCtxSetCurrent: FnCtxSetCurrent,
     cuCtxGetCurrent: FnCtxGetCurrent,
     cuCtxSynchronize: unsafe extern "C" fn() -> CUresult,
+    cuCtxSetLimit: unsafe extern "C" fn(c_int, usize) -> CUresult,
+    cuCtxResetPersistingL2Cache: unsafe extern "C" fn() -> CUresult,
     cuDevicePrimaryCtxRetain: FnPrimaryRetain,
     cuDevicePrimaryCtxRelease_v2: FnPrimaryRelease,
     cuCtxGetStreamPriorityRange: FnPriorityRange,
@@ -360,6 +363,8 @@ impl Driver {
             cuCtxSetCurrent: sym!("cuCtxSetCurrent"),
             cuCtxGetCurrent: sym!("cuCtxGetCurrent"),
             cuCtxSynchronize: sym!("cuCtxSynchronize"),
+            cuCtxSetLimit: sym!("cuCtxSetLimit"),
+            cuCtxResetPersistingL2Cache: sym!("cuCtxResetPersistingL2Cache"),
             cuDevicePrimaryCtxRetain: sym!("cuDevicePrimaryCtxRetain"),
             cuDevicePrimaryCtxRelease_v2: sym!("cuDevicePrimaryCtxRelease_v2"),
             cuCtxGetStreamPriorityRange: sym!("cuCtxGetStreamPriorityRange"),
@@ -621,6 +626,24 @@ impl Context {
         let d = driver()?;
         check("cuCtxSynchronize", unsafe { (d.cuCtxSynchronize)() })
     }
+}
+
+/// Configure persisting L2 cache size limit on the current CUDA context
+/// (e.g. `30 << 20` on RTX 5070 48 MiB L2 so 24 MiB of GDP states stay 100% L2-resident
+/// with zero DRAM write-backs!). Best-effort no-op only if driver returns error.
+pub fn set_persisting_l2_cache_size(bytes: usize) -> Result<()> {
+    let d = driver()?;
+    check("cuCtxSetLimit(PERSISTING_L2)", unsafe {
+        (d.cuCtxSetLimit)(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, bytes)
+    })
+}
+
+/// Drop all persisting L2 cache lines on the current context (cheap ~1.2 us host call, no sync).
+pub fn reset_persisting_l2_cache() -> Result<()> {
+    let d = driver()?;
+    check("cuCtxResetPersistingL2Cache", unsafe {
+        (d.cuCtxResetPersistingL2Cache)()
+    })
 }
 
 impl Drop for Context {

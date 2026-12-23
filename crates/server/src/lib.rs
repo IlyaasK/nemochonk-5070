@@ -12,7 +12,8 @@ mod tests;
 
 pub use nemochonk_tokenizer::{OutputParser, SpecialAction, Tekken as TekkenTokenizer, Tokenizer};
 pub use server::{
-    install_signal_handlers, serve, serve_listener, shutdown_requested_by_signal, ServerHandle,
+    install_signal_handlers, serve, serve_audio, serve_audio_listener, serve_listener,
+    shutdown_requested_by_signal, ServerHandle,
 };
 
 use std::sync::atomic::AtomicU64;
@@ -115,9 +116,38 @@ pub trait InferenceBackend {
     ) -> Result<GenerateUsage, String>;
 }
 
+#[derive(Debug, Clone)]
+pub struct TranscriptionToken {
+    pub id: u32,
+    pub text: String,
+    pub frame: u32,
+    pub duration_frames: u32,
+    pub timestamp_s: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptionResult {
+    pub text: String,
+    pub tokens: Vec<TranscriptionToken>,
+    pub audio_duration_s: f32,
+    pub total_ms: f64,
+    pub realtime_factor: f64,
+}
+
+/// Decoupled ASR transcription backend for `POST /v1/audio/transcriptions`.
+pub trait AudioTranscriptionBackend {
+    fn model_id(&self) -> &str;
+    fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<TranscriptionResult, String>;
+}
+
+pub(crate) enum AppBackend {
+    Llm(Arc<dyn InferenceBackend + Send + Sync>),
+    Audio(Arc<dyn AudioTranscriptionBackend + Send + Sync>),
+}
+
 pub(crate) struct AppState {
-    pub backend: Arc<dyn InferenceBackend + Send + Sync>,
-    /// Strict single-request serialization lock around generation.
+    pub backend: AppBackend,
+    /// Strict single-request serialization lock around generation/transcription.
     pub inference_lock: Mutex<()>,
     pub next_seq: AtomicU64,
 }
@@ -125,9 +155,24 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn new(backend: Arc<dyn InferenceBackend + Send + Sync>) -> Self {
         AppState {
-            backend,
+            backend: AppBackend::Llm(backend),
             inference_lock: Mutex::new(()),
             next_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn new_audio(backend: Arc<dyn AudioTranscriptionBackend + Send + Sync>) -> Self {
+        AppState {
+            backend: AppBackend::Audio(backend),
+            inference_lock: Mutex::new(()),
+            next_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn llm(&self) -> Option<&Arc<dyn InferenceBackend + Send + Sync>> {
+        match &self.backend {
+            AppBackend::Llm(b) => Some(b),
+            AppBackend::Audio(_) => None,
         }
     }
 }

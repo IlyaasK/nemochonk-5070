@@ -1,0 +1,143 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Apple M1 Pro G13S Ultra-Fast 4.5-KiB-Shmem FP16-HFMA Sylvester ⊗ Paley_72 RHT (N = 2304 or 1152)!
+// - Only 4.5 KiB shared memory (vs 24 KiB in generic lamq_rht -> 4 WGs/core occupancy!).
+// - Native G13S `f16vec4` `hfma` on exact FP16 `±1.0hf` Paley_72 matrix (2x FP16 ALU rate!).
+// - Exact FP32 subgroupShuffleXor FWHT butterfly!
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4Buf { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Buf { int8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+
+struct ExpertDesc {
+    uint64_t codes_addr;
+    uint64_t scales_addr;
+    uint64_t lut_addr;
+    uint wpr;
+    uint period_len;
+    uint tail_mask;
+    uint pack4;
+    float outer_scale;
+    uint _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { ExpertDesc v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t x_addr;
+    uint64_t signs_addr;
+    uint64_t paley_addr; // FP16 P_72 or P_72^T (±1.0hf exact!)
+    uint64_t out_addr;
+    uint64_t expert_ids_addr;
+    uint64_t desc_addr;
+    uint rows;
+    uint a; // 16 (N=1152) or 32 (N=2304)
+    uint b; // 72
+    uint is_output; // bit 0 = is_out_rht, bit 1 = out_f16
+} p;
+
+shared vec4 buf0[576]; // 9.0 KiB <= 16 KiB (2 WGs/core, exact FP32 Paley72!)
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+
+    if (p.desc_addr != 0ul) {
+        int eid = I32Buf(p.expert_ids_addr).v[row];
+        if (DescBuf(p.desc_addr).v[eid].period_len == 0u) return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint N = p.a * 72u;
+    uint n4 = N >> 2u;
+    uint row_off = row * N;
+    uint row_off4 = row * n4;
+    float inv_sqrt = (p.a == 32u) ? 0.020833333333333332 : 0.02946278254943948;
+    bool is_out = (p.is_output & 1u) != 0u;
+    bool out_f16 = (p.is_output & 2u) != 0u;
+
+    Vec4Buf X4 = Vec4Buf(p.x_addr);
+    if (!is_out && p.signs_addr != 0ul) {
+        I8Buf S = I8Buf(p.signs_addr);
+        for (uint i4 = tid; i4 < n4; i4 += 256u) {
+            uint i = i4 << 2u;
+            vec4 xv = X4.v[row_off4 + i4];
+            vec4 sv = vec4(float(S.v[i]), float(S.v[i + 1u]), float(S.v[i + 2u]), float(S.v[i + 3u]));
+            buf0[i4] = xv * sv;
+        }
+    } else {
+        for (uint i4 = tid; i4 < n4; i4 += 256u) {
+            buf0[i4] = X4.v[row_off4 + i4];
+        }
+    }
+    barrier();
+
+    F16Vec4Buf P4 = F16Vec4Buf(p.paley_addr);
+    F32Out OUT32 = F32Out(p.out_addr);
+    F16Out OUT16 = F16Out(p.out_addr);
+
+    if (p.a == 16u) {
+        uint r = lane & 15u;
+        uint half_sg = lane >> 4u;
+        uint xbase4 = r * 18u;
+        for (uint c_base = sg * 2u; c_base < 72u; c_base += 16u) {
+            uint c = c_base + half_sg;
+            float acc = 0.0;
+            if (c < 72u) {
+                uint pw_base = c * 18u;
+                [[dont_unroll]] for (uint kw = 0u; kw < 18u; kw += 3u) {
+                    acc += dot(buf0[xbase4 + kw + 0u], vec4(P4.v[pw_base + kw + 0u]));
+                    acc += dot(buf0[xbase4 + kw + 1u], vec4(P4.v[pw_base + kw + 1u]));
+                    acc += dot(buf0[xbase4 + kw + 2u], vec4(P4.v[pw_base + kw + 2u]));
+                }
+            }
+            [[unroll]] for (uint s_bit = 1u; s_bit < 16u; s_bit <<= 1u) {
+                float o = subgroupShuffleXor(acc, s_bit);
+                acc = ((r & s_bit) == 0u) ? (acc + o) : (o - acc);
+            }
+            if (c < 72u) {
+                uint idx = r * 72u + c;
+                float v = acc * inv_sqrt;
+                if (is_out && p.signs_addr != 0ul) v *= float(I8Buf(p.signs_addr).v[idx]);
+                if (out_f16) OUT16.v[row_off + idx] = float16_t(v);
+                else         OUT32.v[row_off + idx] = v;
+            }
+        }
+        return;
+    }
+
+    // a == 32 (N = 2304, b = 72)
+    uint xbase4 = lane * 18u;
+    for (uint c = sg; c < 72u; c += 8u) {
+        uint pw_base = c * 18u;
+        float acc = 0.0;
+        [[dont_unroll]] for (uint kw = 0u; kw < 18u; kw += 3u) {
+            acc += dot(buf0[xbase4 + kw + 0u], vec4(P4.v[pw_base + kw + 0u]));
+            acc += dot(buf0[xbase4 + kw + 1u], vec4(P4.v[pw_base + kw + 1u]));
+            acc += dot(buf0[xbase4 + kw + 2u], vec4(P4.v[pw_base + kw + 2u]));
+        }
+        [[unroll]] for (uint s_bit = 1u; s_bit < 32u; s_bit <<= 1u) {
+            float o = subgroupShuffleXor(acc, s_bit);
+            acc = ((lane & s_bit) == 0u) ? (acc + o) : (o - acc);
+        }
+        uint idx = lane * 72u + c;
+        float v = acc * inv_sqrt;
+        if (is_out && p.signs_addr != 0ul) v *= float(I8Buf(p.signs_addr).v[idx]);
+        if (out_f16) OUT16.v[row_off + idx] = float16_t(v);
+        else         OUT32.v[row_off + idx] = v;
+    }
+}

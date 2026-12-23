@@ -437,16 +437,16 @@ impl Qwen4Weights {
             ov.min(total_experts)
         } else {
             let (free, _) = cuda::mem_get_info()?;
-            // Reserve 1 GiB desktop safety floor + 576 MiB for KV/GDN/scratch/32-slot staging
-            let reserve = cuda::MIN_FREE_VRAM + 576 * (1 << 20);
+            // Reserve 1 GiB desktop safety floor + 800 MiB for KV/GDN/2048-tok scratch/32-slot staging/MTP
+            let reserve = cuda::MIN_FREE_VRAM + 800 * (1 << 20);
             let avail = free.saturating_sub(reserve);
             (avail / rec_bytes).min(total_experts)
         };
         let remaining_after_vram = total_experts - vram_hot_count;
 
-        // Strictly respect `MemAvailable >= MIN_AVAILABLE_RAM + 512 MiB` safety reserve!
+        // Strictly respect `MemAvailable >= MIN_AVAILABLE_RAM + 128 MiB` safety reserve!
         let mem_avail = cuda::mem_available_bytes()? as usize;
-        let ram_reserve = cuda::MIN_AVAILABLE_RAM + (512usize << 20);
+        let ram_reserve = cuda::MIN_AVAILABLE_RAM + (128usize << 20);
         let max_ram_experts = mem_avail.saturating_sub(ram_reserve) / rec_bytes;
         let ram_cold_count = remaining_after_vram.min(max_ram_experts);
         let disk_cold_count = remaining_after_vram - ram_cold_count;
@@ -501,31 +501,38 @@ impl Qwen4Weights {
             }
         }
 
-        let mut expert_locs = Vec::with_capacity(total_experts);
-        let mut expert_scales = Vec::with_capacity(total_experts);
+        let mut expert_locs = vec![ExpertLoc::Disk(0); total_experts];
+        let mut expert_scales = vec![ExpertScales::default(); total_experts];
         let mut disk_expert_refs = Vec::with_capacity(disk_cold_count);
         let mut scratch = vec![0u8; rec_bytes];
         let load_stream = cuda::Stream::new(cuda::CU_STREAM_NON_BLOCKING)?;
         let mut vram_cursor = 0usize;
         let mut ram_cursor = 0usize;
 
+        // Distribute VRAM hot slots EVENLY across all 40 layers (~62/layer) so every layer
+        // benefits from dynamic Zipfian LFU-LRU promotion (instead of 256 in L0..9 & 0 in L10..39!).
+        let per_layer_vram = vram_hot_count / cfg.num_layers;
+        let extra_vram = vram_hot_count % cfg.num_layers;
+
         for l in 0..cfg.num_layers {
+            let layer_vram_quota = per_layer_vram + usize::from(l < extra_vram);
             for e in 0..cfg.num_experts {
-                if vram_cursor < vram_hot_count {
+                let global_e = l * cfg.num_experts + e;
+                if e < layer_vram_quota && vram_cursor < vram_hot_count {
                     let sc = pack_routed_expert(&ckpt, l, e, &expert_layout, &mut scratch)?;
                     let base = vram_expert_pool.as_ref().unwrap().ptr()
                         + (vram_cursor * rec_bytes) as u64;
                     cuda::memcpy_h2d_async(base, scratch.as_ptr(), rec_bytes, Some(&load_stream))?;
                     load_stream.synchronize()?;
-                    expert_locs.push(ExpertLoc::Vram(vram_cursor as u32));
-                    expert_scales.push(sc);
+                    expert_locs[global_e] = ExpertLoc::Vram(vram_cursor as u32);
+                    expert_scales[global_e] = sc;
                     vram_cursor += 1;
                 } else if ram_cursor < ram_cold_count {
                     let pool = ram_expert_pool.as_mut().unwrap().as_mut_slice();
                     let dst = &mut pool[ram_cursor * rec_bytes..(ram_cursor + 1) * rec_bytes];
                     let sc = pack_routed_expert(&ckpt, l, e, &expert_layout, dst)?;
-                    expert_locs.push(ExpertLoc::Ram(ram_cursor as u32));
-                    expert_scales.push(sc);
+                    expert_locs[global_e] = ExpertLoc::Ram(ram_cursor as u32);
+                    expert_scales[global_e] = sc;
                     ram_cursor += 1;
                 } else {
                     let p = format!("model.language_model.layers.{l}.mlp.experts.{e}");
@@ -557,8 +564,8 @@ impl Qwen4Weights {
                         down_codes,
                         down_scales,
                     });
-                    expert_locs.push(ExpertLoc::Disk(dslot));
-                    expert_scales.push(sc);
+                    expert_locs[global_e] = ExpertLoc::Disk(dslot);
+                    expert_scales[global_e] = sc;
                 }
             }
         }

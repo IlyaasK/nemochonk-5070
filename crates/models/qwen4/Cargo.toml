@@ -18,5 +18,6 @@ nemochonk-cuda = { path = "../../cuda" }
 nemochonk-model = { path = "../../model" }
 nemochonk-tokenizer = { path = "../../tokenizer" }
 nemochonk-kernels = { path = "../../kernels" }
+nemochonk-quant-lowbit = { path = "../../quant_lowbit" }
 nemochonk-store = { path = "../../store" }
 nemochonk-runtime = { path = "../../runtime" }

@@ -8,6 +8,7 @@ use nemochonk_muse_glimmer::{MuseRunner, MuseRunnerConfig};
 use nemochonk_ternary_bonsai::{BonsaiRunnerConfig, TernaryBonsaiRunner};
 use nemochonk_inkling2::{Inkling2Runner, Inkling2RunnerConfig};
 use nemochonk_nemotron35::{DynamicTopKConfig, Nemotron35Runner, Nemotron35RunnerConfig, SpecMode};
+use nemochonk_bark_asr::{BarkAsrConfig, BarkAsrEngine, BarkPrecision};
 use nemochonk_qwen4::{Qwen4Runner, Qwen4RunnerConfig};
 use nemochonk_model::config::{Config, FfnKind, MixerKind};
 use nemochonk_model::detect::{detect_model_family, ModelFamily};
@@ -18,7 +19,8 @@ use nemochonk_model::pack::{
 use nemochonk_model::safetensors::Checkpoint;
 use nemochonk_model::default_checkpoint_dir;
 use nemochonk_server::{
-    serve, FinishReason, GenerateRequest, GenerateUsage, InferenceBackend, TokenEvent,
+    serve, serve_audio, AudioTranscriptionBackend, FinishReason, GenerateRequest, GenerateUsage,
+    InferenceBackend, TokenEvent, TranscriptionResult, TranscriptionToken,
 };
 use std::sync::{Arc, Mutex};
 use std::io::{Read, Write};
@@ -42,6 +44,7 @@ fn usage() {
 
 USAGE:
     nemochonk serve  [common flags] [--host 127.0.0.1] [--port 8080]
+    nemochonk transcribe --model-dir DIR [--precision native|mxfp8] [--json] <wav_path>
     nemochonk chat   [common flags] [--prompt TEXT] [--system TEXT]
     nemochonk verify [common flags] [--prompt TEXT | --prompt-file PATH]
     nemochonk verify-prefill [common flags] [--prompt TEXT | --prompt-file PATH]
@@ -1296,8 +1299,9 @@ fn print_qwen4_banner(runner: &Qwen4Runner, init_secs: f64) {
     let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
     let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
     println!(
-        "qwen4: {} (40L: 30 GDN + 10 QSA FP4-KV, 256E NVFP4 MoE, PLE O_DIRECT, mtp={}), init {:.3}s",
+        "qwen4: {} (40L: 30 GDN + 10 QSA FP4-KV, 256E {:?} MoE, PLE O_DIRECT, mtp={}), init {:.3}s",
         runner.model_id(),
+        runner.weights_format(),
         runner.weights.mtp.is_some(),
         init_secs,
     );
@@ -1975,9 +1979,161 @@ impl Drop for ServeBackend {
     }
 }
 
+struct BarkServeBackend {
+    model_id: String,
+    engine: Mutex<BarkAsrEngine>,
+}
+
+impl AudioTranscriptionBackend for BarkServeBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<TranscriptionResult, String> {
+        let mut guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let r = guard.transcribe_wav_bytes(wav_bytes)?;
+        Ok(TranscriptionResult {
+            text: r.text,
+            tokens: r
+                .tokens
+                .into_iter()
+                .map(|t| TranscriptionToken {
+                    id: t.id,
+                    text: t.text,
+                    frame: t.frame,
+                    duration_frames: t.duration_frames,
+                    timestamp_s: t.timestamp_s,
+                })
+                .collect(),
+            audio_duration_s: r.audio_duration_s,
+            total_ms: r.total_ms,
+            realtime_factor: r.realtime_factor,
+        })
+    }
+}
+
+fn parse_bark_precision(s: &str) -> Result<BarkPrecision, Box<dyn std::error::Error>> {
+    match s.to_ascii_lowercase().as_str() {
+        "native" | "bf16" | "levels2" => Ok(BarkPrecision::Native),
+        "mxfp8" | "fp8" => Ok(BarkPrecision::Mxfp8),
+        other => Err(format!("invalid --precision {other:?} (expected native|mxfp8)").into()),
+    }
+}
+
+fn cmd_transcribe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut model_dir = default_checkpoint_dir();
+    let mut precision = BarkPrecision::Native;
+    let mut as_json = false;
+    let mut wav_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model-dir" => {
+                i += 1;
+                model_dir = PathBuf::from(args.get(i).ok_or("--model-dir requires a path")?);
+            }
+            "--precision" => {
+                i += 1;
+                precision = parse_bark_precision(args.get(i).ok_or("--precision requires native|mxfp8")?)?;
+            }
+            "--json" => as_json = true,
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown flag {flag:?} for transcribe").into());
+            }
+            p => {
+                if wav_path.is_some() {
+                    return Err("transcribe accepts a single WAV path".into());
+                }
+                wav_path = Some(PathBuf::from(p));
+            }
+        }
+        i += 1;
+    }
+    let wav = wav_path.ok_or("usage: nemochonk transcribe --model-dir DIR [--precision native|mxfp8] [--json] <wav>")?;
+    let t_load = Instant::now();
+    let mut engine = BarkAsrEngine::load_with_precision(&model_dir, precision)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    let res = engine.transcribe_wav(&wav)?;
+    if as_json {
+        let toks: Vec<serde_json::Value> = res
+            .tokens
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "text": t.text,
+                    "frame": t.frame,
+                    "duration_frames": t.duration_frames,
+                    "timestamp_s": t.timestamp_s,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "text": res.text,
+            "duration": res.audio_duration_s,
+            "load_s": load_s,
+            "total_ms": res.total_ms,
+            "realtime_factor": res.realtime_factor,
+            "tokens": toks,
+        });
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        println!("{}", res.text);
+        eprintln!(
+            "bark-asr: {:?}/{:?} load={:.3}s audio={:.2}s total={:.2}ms ({:.0}x RT, {} tokens)",
+            engine.format, engine.precision, load_s, res.audio_duration_s, res.total_ms, res.realtime_factor, res.tokens.len()
+        );
+    }
+    Ok(())
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let c = parse_options(args, Common { ctx: 131_072, ..Common::default() })?;
+    let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+    let mut bark_precision = BarkPrecision::Native;
+    let mut j = 0usize;
+    while j < args.len() {
+        if args[j] == "--precision" {
+            j += 1;
+            bark_precision = parse_bark_precision(args.get(j).ok_or("--precision requires native|mxfp8")?)?;
+        } else {
+            filtered.push(args[j].clone());
+        }
+        j += 1;
+    }
+    let c = parse_options(&filtered, Common { ctx: 131_072, ..Common::default() })?;
     let t_init = Instant::now();
+    if BarkAsrConfig::detect_format(&c.model_dir).is_ok() {
+        let engine = BarkAsrEngine::load_with_precision(&c.model_dir, bark_precision)?;
+        let model_id = c
+            .model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "underdog-bark-3.0".to_string());
+        println!(
+            "bark-asr: loaded {model_id} ({:?}/{:?}) in {:.3}s | vram_weights={:.2} MB",
+            engine.format,
+            engine.precision,
+            t_init.elapsed().as_secs_f64(),
+            engine.vram_weights_bytes() as f64 / 1e6,
+        );
+        let addr = format!("{}:{}", c.host, c.port);
+        nemochonk_server::install_signal_handlers()?;
+        let backend = Arc::new(BarkServeBackend {
+            model_id,
+            engine: Mutex::new(engine),
+        });
+        let mut handle = serve_audio(backend.clone(), addr.as_str())?;
+        println!("serve: listening on http://{addr} (POST /v1/audio/transcriptions; SIGTERM/SIGINT for shutdown)");
+        while !nemochonk_server::shutdown_requested_by_signal() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("serve: signal received, draining...");
+        let drained = handle.shutdown_and_wait(Duration::from_secs(15));
+        drop(handle);
+        drop(backend);
+        println!("serve: shutdown complete (drained={drained})");
+        return Ok(());
+    }
     let runner_box: Box<dyn ModelRunner> = match detect_model_family(&c.model_dir) {
         Ok(ModelFamily::MuseGlimmer) => {
             let runner = MuseRunner::new(muse_runner_config(&c))?;
@@ -2417,6 +2573,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "chat" => cmd_chat(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "transcribe" => cmd_transcribe(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "verify-nchk" => cmd_verify_nchk(&args[1..]),

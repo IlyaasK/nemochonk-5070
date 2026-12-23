@@ -9,10 +9,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : enable
 
-// Apple M1 Pro G13S Cooperative-Matrix (8x8x8 FP16->FP32) Prefill GEMM for LAMQ RTR (`rtr1..rtr5`)!
-// Pre-masked zero-padded tiles -> branchless RTR decode into bank-conflict-free `shW` (20 KiB shmem)!
+// Apple M1 Pro G13S Cooperative-Matrix (64x64x32 FP16->FP32) Prefill GEMM for LAMQ RTR!
+// - Backwards-K incremental `b_cur` + branchless `step4 == 8/12/16` decode + direct FP16 `X` (`X_IS_F16=1`).
+// - Eliminates `shOut` (aliased into dead `shW`) -> 18.0 KiB total shmem, 2x weight reuse vs BM=32!
 // Grid: (ceil_div(T, 64), ceil_div(M, 64), 1), Block: (256, 1, 1).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint X_IS_F16 = 0u;
 
 const uint BM = 64u;
 const uint BN = 64u;
@@ -23,12 +26,12 @@ const uint STRIDE_W_V2 = 10u;
 shared float16_t sh_lut[4096];
 shared uvec4     shX[BM * STRIDE_X_V4];
 shared uvec2     shW[BN * STRIDE_W_V2];
-shared float     shOut[8 * 64];
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4Buf { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
 
@@ -49,6 +52,16 @@ layout(push_constant) uniform Push {
     uint _pad;
 } p;
 
+uvec2 lookup(uint win, uint o1, uint o2, uint o3) {
+    f16vec4 w = f16vec4(sh_lut[(win >> o3) & 4095u], sh_lut[(win >> o2) & 4095u],
+                        sh_lut[(win >> o1) & 4095u], sh_lut[win & 4095u]);
+    return uvec2(packFloat2x16(w.xy), packFloat2x16(w.zw));
+}
+
+uint window32(uint lo, uint hi, uint shift) {
+    return (lo >> shift) | ((hi << 1u) << (31u - shift));
+}
+
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint sg  = gl_SubgroupID;
@@ -56,22 +69,14 @@ void main() {
     const uint bn  = gl_WorkGroupID.y * BN;
     if (bm >= p.T || bn >= p.M) return;
 
-    Uvec4Buf LUT4 = Uvec4Buf(p.lut_addr);
-    for (uint i = tid; i < 512u; i += 256u) {
-        uvec4 v = LUT4.v[i];
-        uint base = i * 8u;
-        vec2 p0 = unpackHalf2x16(v.x);
-        vec2 p1 = unpackHalf2x16(v.y);
-        vec2 p2 = unpackHalf2x16(v.z);
-        vec2 p3 = unpackHalf2x16(v.w);
-        sh_lut[base + 0u] = float16_t(p0.x);
-        sh_lut[base + 1u] = float16_t(p0.y);
-        sh_lut[base + 2u] = float16_t(p1.x);
-        sh_lut[base + 3u] = float16_t(p1.y);
-        sh_lut[base + 4u] = float16_t(p2.x);
-        sh_lut[base + 5u] = float16_t(p2.y);
-        sh_lut[base + 6u] = float16_t(p3.x);
-        sh_lut[base + 7u] = float16_t(p3.y);
+    F16Vec4Buf LUT4 = F16Vec4Buf(p.lut_addr);
+    for (uint i = tid; i < 1024u; i += 256u) {
+        f16vec4 v = LUT4.v[i];
+        uint base = i << 2u;
+        sh_lut[base + 0u] = v.x;
+        sh_lut[base + 1u] = v.y;
+        sh_lut[base + 2u] = v.z;
+        sh_lut[base + 3u] = v.w;
     }
     barrier();
 
@@ -85,12 +90,13 @@ void main() {
         }
     }
 
-    Vec4Buf X4     = Vec4Buf(p.x_addr);
-    U32Buf  CODES  = U32Buf(p.codes_addr);
-    F16Buf  SCALES = F16Buf(p.scales_addr);
-    F32Out  Y      = F32Out(p.y_addr);
+    Uvec4Buf X8     = Uvec4Buf(p.x_addr);
+    Vec4Buf  X4     = Vec4Buf(p.x_addr);
+    U32Buf   CODES  = U32Buf(p.codes_addr);
+    F16Buf   SCALES = F16Buf(p.scales_addr);
+    F32Out   Y      = F32Out(p.y_addr);
 
-    const uint n4    = p.N >> 2u;
+    const uint n8    = p.N >> 3u;
     const uint o1    = p.pack4 & 0xFFu;
     const uint o2    = (p.pack4 >> 8u) & 0xFFu;
     const uint o3    = (p.pack4 >> 16u) & 0xFFu;
@@ -101,64 +107,62 @@ void main() {
     const uint xc8  = tid & 3u;
     const uint grX  = bm + xr;
     const uint dstX = xr * STRIDE_X_V4 + xc8;
+    const uint srcX = grX * n8 + xc8;
 
-    const uint wc8    = tid >> 6u;
-    const uint wr     = tid & 63u;
-    const uint w_toff = wr >> 5u;
-    const uint w_lane = wr & 31u;
-    const uint w_tile = gl_WorkGroupID.y * 2u + w_toff;
-    const uint tb     = w_tile * tile_stride + w_lane;
-    const uint dstW   = wr * STRIDE_W_V2 + wc8 * 2u;
+    const uint wc8  = tid >> 6u;
+    const uint wr   = tid & 63u;
+    const uint dstW = wr * STRIDE_W_V2 + wc8 * 2u;
+    const uint tb   = (gl_WorkGroupID.y * 2u + (wr >> 5u)) * tile_stride + (wr & 31u);
+    const uint pair = 3u - wc8;
+    uint b_cur      = pair * 2u * step4;
+    const bool w_ok = (bn + wr) < p.M;
 
-    [[dont_unroll]] for (uint k0 = 0u; k0 < p.N; k0 += BK) {
+    [[dont_unroll]] for (uint endK = p.N; endK >= BK; endK -= BK) {
+        uint k0 = endK - BK;
+        uvec4 xv = uvec4(0u);
         if (grX < p.T) {
-            uint x_off4 = grX * n4 + (k0 >> 2u) + xc8 * 2u;
-            vec4 a = X4.v[x_off4 + 0u];
-            vec4 b = X4.v[x_off4 + 1u];
-            shX[dstX] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
-        } else {
-            shX[dstX] = uvec4(0u);
+            uint off = srcX + (k0 >> 3u);
+            if (X_IS_F16 == 1u) {
+                xv = X8.v[off];
+            } else {
+                vec4 a = X4.v[2u * off], b = X4.v[2u * off + 1u];
+                xv = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw),
+                           packHalf2x16(b.xy), packHalf2x16(b.zw));
+            }
         }
+        shX[dstX] = xv;
 
-        if (bn + wr < p.M) {
-            uint q_hi  = (k0 >> 2u) + wc8 * 2u + 1u;
-            uint it_hi = (n4 - 1u) - q_hi;
-            uint b0    = it_hi * step4;
-            uint wi0   = b0 >> 5u;
-            uint bp    = b0 & 31u;
-
-            uint w0 = CODES.v[tb + wi0 * 32u];
-            uint w1 = CODES.v[tb + (wi0 + 1u) * 32u];
-            uint next_bp = bp + step4;
-            bool refill = (next_bp >= 32u);
-            uint w2 = refill ? CODES.v[tb + (wi0 + 2u) * 32u] : w1;
-
-            uint win_hi = (w0 >> bp) | ((w1 << 1u) << (31u - bp));
-            f16vec4 wh = f16vec4(
-                sh_lut[(win_hi >> o3) & 0xFFFu],
-                sh_lut[(win_hi >> o2) & 0xFFFu],
-                sh_lut[(win_hi >> o1) & 0xFFFu],
-                sh_lut[win_hi & 0xFFFu]
-            );
-
-            w0 = refill ? w1 : w0;
-            w1 = w2;
-            bp = refill ? (next_bp - 32u) : next_bp;
-            uint win_lo = (w0 >> bp) | ((w1 << 1u) << (31u - bp));
-            f16vec4 wl = f16vec4(
-                sh_lut[(win_lo >> o3) & 0xFFFu],
-                sh_lut[(win_lo >> o2) & 0xFFFu],
-                sh_lut[(win_lo >> o1) & 0xFFFu],
-                sh_lut[win_lo & 0xFFFu]
-            );
-
-            shW[dstW + 0u] = uvec2(packFloat2x16(wl.xy), packFloat2x16(wl.zw));
-            shW[dstW + 1u] = uvec2(packFloat2x16(wh.xy), packFloat2x16(wh.zw));
+        if (w_ok) {
+            uint addr = tb + (b_cur & ~31u);
+            uint lo = CODES.v[addr], hi = CODES.v[addr + 32u];
+            uint a, b;
+            if (step4 == 8u) {
+                a = (pair & 1u) == 0u ? lo : (lo >> 16u) | (hi << 16u);
+                b = a >> 8u;
+            } else if (step4 == 16u) {
+                a = lo;
+                b = (lo >> 16u) | (hi << 16u);
+            } else if (step4 == 12u) {
+                uint bp = (pair * 24u) & 31u;
+                a = window32(lo, hi, bp);
+                b = (a >> 12u) | ((hi >> bp) << 20u);
+            } else {
+                uint bp = b_cur & 31u;
+                a = window32(lo, hi, bp);
+                bp += step4;
+                if (bp >= 32u) {
+                    bp -= 32u;
+                    lo = hi;
+                    hi = CODES.v[addr + 64u];
+                }
+                b = window32(lo, hi, bp);
+            }
+            shW[dstW + 1u] = lookup(a, o1, o2, o3);
+            shW[dstW]      = lookup(b, o1, o2, o3);
         } else {
-            shW[dstW + 0u] = uvec2(0u);
-            shW[dstW + 1u] = uvec2(0u);
+            shW[dstW] = shW[dstW + 1u] = uvec2(0u);
         }
-
+        b_cur += step4 * 8u;
         barrier();
 
         [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
@@ -181,27 +185,26 @@ void main() {
     }
 
     const uint lane = gl_SubgroupInvocationID;
-    const uint sbase = sg * 64u;
+    const uint sbase = sg * 32u;
+    const uint col0 = bn + sg_n + (lane & 3u) * 2u;
     [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint row = bm + sg_m + i * 8u + (lane >> 2u);
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            coopMatStore(acc[i][j], shOut, sbase, 8u, gl_CooperativeMatrixLayoutRowMajor);
-            memoryBarrierShared();
+            coopMatStore(acc[i][j], shW, sbase, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
             subgroupBarrier();
-            uint r0 = bm + sg_m + i * 8u;
-            uint c0 = bn + sg_n + j * 8u;
-            for (uint idx = lane; idx < 64u; idx += 32u) {
-                uint lr = idx >> 3u;
-                uint lc = idx & 7u;
-                uint row = r0 + lr;
-                uint col = c0 + lc;
-                if (row < p.T && col < p.M) {
-                    float val = shOut[sbase + idx] * float(SCALES.v[col]);
-                    uint dst_col = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[col]) : col;
-                    Y.v[row * p.y_stride + dst_col] = val;
+            vec2 v = uintBitsToFloat(shW[sbase + lane]);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint col = col0 + j * 8u;
+            if (row < p.T && col < p.M) {
+                uint d0 = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[col]) : col;
+                Y.v[row * p.y_stride + d0] = v.x * float(SCALES.v[col]);
+                if (col + 1u < p.M) {
+                    uint d1 = (p.order_addr != 0ul) ? uint(I32Buf(p.order_addr).v[col + 1u]) : (col + 1u);
+                    Y.v[row * p.y_stride + d1] = v.y * float(SCALES.v[col + 1u]);
                 }
             }
-            memoryBarrierShared();
-            subgroupBarrier();
         }
     }
 }

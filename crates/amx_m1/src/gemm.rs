@@ -694,6 +694,211 @@ pub(crate) unsafe fn scatter_z_f16_f32_32x32(
 
 /// Scatter `32x64` FP16 Z-register dump directly into row-major **FP32** `C[M, N]` with row stride `ldc`,
 /// widening FP16 -> FP32 via NEON `fcvtl`/`fcvtl2` in one zero-copy pass!
+/// Supports optional `accum` (`C += Z`) and optional per-column FP16 `scales_f16` (length >= `n_start + n_valid`)!
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn scatter_z_f16_to_f32_32x64_ex(
+    z_raw: &[u16; 2048],
+    c_ptr: *mut f32,
+    ldc: usize,
+    m_start: usize,
+    m_valid: usize,
+    n_start: usize,
+    n_valid: usize,
+    accum: bool,
+    scales_f16: Option<*const u16>,
+) {
+    let n_lo = n_valid.min(32);
+    let n_hi = n_valid.saturating_sub(32);
+    let mut s_f32 = [1.0f32; 64];
+    let has_scale = scales_f16.is_some();
+    if let Some(sp) = scales_f16 {
+        for (c, slot) in s_f32.iter_mut().enumerate().take(n_valid) {
+            *slot = f16_to_f32(*sp.add(n_start + c));
+        }
+    }
+    for r in 0..m_valid {
+        let row_dst = c_ptr.add((m_start + r) * ldc + n_start);
+        let z_even = z_raw.as_ptr().add((2 * r) * 32);
+        let z_odd = z_raw.as_ptr().add((2 * r + 1) * 32);
+        let mut c = 0usize;
+        while c + 8 <= n_lo {
+            if !accum && !has_scale {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "stp q1, q2, [{dst}]",
+                    src = in(reg) z_even.add(c),
+                    dst = in(reg) row_dst.add(c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    options(nostack),
+                );
+            } else if accum && !has_scale {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "ldp q3, q4, [{dst}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "fadd v1.4s, v1.4s, v3.4s",
+                    "fadd v2.4s, v2.4s, v4.4s",
+                    "stp q1, q2, [{dst}]",
+                    src = in(reg) z_even.add(c),
+                    dst = in(reg) row_dst.add(c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    options(nostack),
+                );
+            } else if !accum {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "ldp q3, q4, [{sc}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "fmul v1.4s, v1.4s, v3.4s",
+                    "fmul v2.4s, v2.4s, v4.4s",
+                    "stp q1, q2, [{dst}]",
+                    src = in(reg) z_even.add(c),
+                    sc = in(reg) s_f32.as_ptr().add(c),
+                    dst = in(reg) row_dst.add(c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    options(nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "ldp q3, q4, [{sc}]",
+                    "ldp q5, q6, [{dst}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "fmla v5.4s, v1.4s, v3.4s",
+                    "fmla v6.4s, v2.4s, v4.4s",
+                    "stp q5, q6, [{dst}]",
+                    src = in(reg) z_even.add(c),
+                    sc = in(reg) s_f32.as_ptr().add(c),
+                    dst = in(reg) row_dst.add(c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    out("v6") _,
+                    options(nostack),
+                );
+            }
+            c += 8;
+        }
+        while c < n_lo {
+            let v = f16_to_f32(*z_even.add(c)) * s_f32[c];
+            if accum {
+                *row_dst.add(c) += v;
+            } else {
+                *row_dst.add(c) = v;
+            }
+            c += 1;
+        }
+        let mut c = 0usize;
+        while c + 8 <= n_hi {
+            if !accum && !has_scale {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "stp q1, q2, [{dst}]",
+                    src = in(reg) z_odd.add(c),
+                    dst = in(reg) row_dst.add(32 + c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    options(nostack),
+                );
+            } else if accum && !has_scale {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "ldp q3, q4, [{dst}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "fadd v1.4s, v1.4s, v3.4s",
+                    "fadd v2.4s, v2.4s, v4.4s",
+                    "stp q1, q2, [{dst}]",
+                    src = in(reg) z_odd.add(c),
+                    dst = in(reg) row_dst.add(32 + c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    options(nostack),
+                );
+            } else if !accum {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "ldp q3, q4, [{sc}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "fmul v1.4s, v1.4s, v3.4s",
+                    "fmul v2.4s, v2.4s, v4.4s",
+                    "stp q1, q2, [{dst}]",
+                    src = in(reg) z_odd.add(c),
+                    sc = in(reg) s_f32.as_ptr().add(32 + c),
+                    dst = in(reg) row_dst.add(32 + c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    options(nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "ldr q0, [{src}]",
+                    "ldp q3, q4, [{sc}]",
+                    "ldp q5, q6, [{dst}]",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "fmla v5.4s, v1.4s, v3.4s",
+                    "fmla v6.4s, v2.4s, v4.4s",
+                    "stp q5, q6, [{dst}]",
+                    src = in(reg) z_odd.add(c),
+                    sc = in(reg) s_f32.as_ptr().add(32 + c),
+                    dst = in(reg) row_dst.add(32 + c),
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    out("v6") _,
+                    options(nostack),
+                );
+            }
+            c += 8;
+        }
+        while c < n_hi {
+            let v = f16_to_f32(*z_odd.add(c)) * s_f32[32 + c];
+            if accum {
+                *row_dst.add(32 + c) += v;
+            } else {
+                *row_dst.add(32 + c) = v;
+            }
+            c += 1;
+        }
+    }
+}
+
+/// Scatter `32x64` FP16 Z-register dump directly into row-major **FP32** `C[M, N]` with row stride `ldc`,
+/// widening FP16 -> FP32 via NEON `fcvtl`/`fcvtl2` in one zero-copy pass!
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub(crate) unsafe fn scatter_z_f16_to_f32_32x64(
@@ -705,53 +910,7 @@ pub(crate) unsafe fn scatter_z_f16_to_f32_32x64(
     n_start: usize,
     n_valid: usize,
 ) {
-    let n_lo = n_valid.min(32);
-    let n_hi = n_valid.saturating_sub(32);
-    for r in 0..m_valid {
-        let row_dst = c_ptr.add((m_start + r) * ldc + n_start);
-        let z_even = z_raw.as_ptr().add((2 * r) * 32);
-        let z_odd = z_raw.as_ptr().add((2 * r + 1) * 32);
-        let mut c = 0usize;
-        while c + 8 <= n_lo {
-            core::arch::asm!(
-                "ldr q0, [{src}]",
-                "fcvtl v1.4s, v0.4h",
-                "fcvtl2 v2.4s, v0.8h",
-                "stp q1, q2, [{dst}]",
-                src = in(reg) z_even.add(c),
-                dst = in(reg) row_dst.add(c),
-                out("v0") _,
-                out("v1") _,
-                out("v2") _,
-                options(nostack),
-            );
-            c += 8;
-        }
-        while c < n_lo {
-            *row_dst.add(c) = f16_to_f32(*z_even.add(c));
-            c += 1;
-        }
-        let mut c = 0usize;
-        while c + 8 <= n_hi {
-            core::arch::asm!(
-                "ldr q0, [{src}]",
-                "fcvtl v1.4s, v0.4h",
-                "fcvtl2 v2.4s, v0.8h",
-                "stp q1, q2, [{dst}]",
-                src = in(reg) z_odd.add(c),
-                dst = in(reg) row_dst.add(32 + c),
-                out("v0") _,
-                out("v1") _,
-                out("v2") _,
-                options(nostack),
-            );
-            c += 8;
-        }
-        while c < n_hi {
-            *row_dst.add(32 + c) = f16_to_f32(*z_odd.add(c));
-            c += 1;
-        }
-    }
+    scatter_z_f16_to_f32_32x64_ex(z_raw, c_ptr, ldc, m_start, m_valid, n_start, n_valid, false, None);
 }
 
 /// Scatter `32x32` FP16->FP32 (`f32z`) Z-register dump directly into row-major **FP16** `C[M, N]`

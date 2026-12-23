@@ -5,6 +5,11 @@
 //! `mlp.down_proj` (with Blackwell `128x4` pre-swizzled FP8 scales), and its
 //! 4 BF16 layernorm vectors. That makes streaming any RAM-resident layer across
 //! PCIe Gen5 x16 a single `cuMemcpyHtoDAsync` transfer at ~53.8 GB/s.
+//!
+//! For RAM-resident layers, ALL 4 matrices (`qkvg` gate rows, `o_proj` output rows,
+//! `mlp.gate_up`, and `mlp.down_proj`) can be split simultaneously between the GPU
+//! PCIe slab and a host-DDR5 CPU slab (in the exact same `128x4` swizzled format!),
+//! saturating both PCIe Gen5 (`53.8 GB/s`) and 22-core Arrow Lake VEX-AVX2 (`22.7–92 GB/s`).
 
 use crate::config::{DFlash2Config, MuseConfig};
 use nemochonk_cuda::{DeviceBuf, PinnedBuf};
@@ -36,7 +41,12 @@ pub struct LayerSlabLayout {
     pub pre_ffn_norm: usize,
     pub post_ffn_norm: usize,
     pub total_bytes: usize,
+    /// Stacked `[q(4096), k(256), v(256), gate_gpu(gate_gpu_n)]` rows on GPU (`4608 + gate_gpu_n`).
     pub qkvg_n: usize,
+    /// Number of attention gate rows kept on GPU (`<= 4096`, multiple of 128).
+    pub gate_gpu_n: usize,
+    /// Number of `o_proj` output rows kept on GPU (`<= H = 6656`, multiple of 128).
+    pub o_n: usize,
     pub o_k: usize,
     pub f_dim: usize,
     pub gu_n: usize,
@@ -44,15 +54,30 @@ pub struct LayerSlabLayout {
 
 impl LayerSlabLayout {
     pub fn for_config(c: &MuseConfig) -> Self {
-        Self::for_config_f(c, c.intermediate_size)
+        Self::for_config_split(c, 0, 0, 0)
     }
 
     pub fn for_config_f(c: &MuseConfig, f: usize) -> Self {
-        assert!(f > 0 && f <= c.intermediate_size && f.is_multiple_of(128));
+        Self::for_config_split(c, 0, 0, c.intermediate_size - f)
+    }
+
+    pub fn for_config_split(
+        c: &MuseConfig,
+        gate_cpu: usize,
+        o_cpu: usize,
+        f_cpu: usize,
+    ) -> Self {
         let h = c.hidden_size;
-        let q_dim = c.num_q_heads * c.head_dim;
-        let kv_dim = c.num_kv_heads * c.head_dim;
-        let qkvg_n = q_dim + 2 * kv_dim + q_dim; // 8704
+        let q_dim = c.num_q_heads * c.head_dim; // 4096
+        let kv_dim = c.num_kv_heads * c.head_dim; // 256
+        let gate_gpu_n = q_dim - gate_cpu;
+        let o_n = h - o_cpu;
+        let f = c.intermediate_size - f_cpu;
+        assert!(gate_cpu <= q_dim && gate_cpu.is_multiple_of(128));
+        assert!(o_cpu < h && o_cpu.is_multiple_of(128));
+        assert!(f > 0 && f <= c.intermediate_size && f.is_multiple_of(128));
+
+        let qkvg_n = q_dim + 2 * kv_dim + gate_gpu_n; // 4608..=8704 (always multiple of 128!)
         let o_k = q_dim; // 4096
         let gu_n = 2 * f;
 
@@ -65,8 +90,8 @@ impl LayerSlabLayout {
 
         let qkvg_codes = alloc(qkvg_n * (h / 2));
         let qkvg_scales = alloc(qkvg_n * (h / 16));
-        let o_codes = alloc(h * (o_k / 2));
-        let o_scales = alloc(h * (o_k / 16));
+        let o_codes = alloc(o_n * (o_k / 2));
+        let o_scales = alloc(o_n * (o_k / 16));
         let gu_codes = alloc(gu_n * (h / 2));
         let gu_scales = alloc(gu_n * (h / 16));
         let down_codes = alloc(h * (f / 2));
@@ -92,6 +117,8 @@ impl LayerSlabLayout {
             post_ffn_norm,
             total_bytes,
             qkvg_n,
+            gate_gpu_n,
+            o_n,
             o_k,
             f_dim: f,
             gu_n,
@@ -99,11 +126,18 @@ impl LayerSlabLayout {
     }
 }
 
-/// Byte offsets of the CPU-resident F-split MLP slice (`f_cpu` intermediate channels,
-/// stored in the exact same `128x4` swizzled layout used by both VEX-AVX2 CPU decode
-/// and GPU W4A4 TMA prefill!).
+/// Byte offsets of the CPU-resident split slice across ALL 4 RAM-layer matrices
+/// (`gate_cpu` rows of `self_attn.gate_proj`, `o_cpu` rows of `o_proj`, and `f_cpu`
+/// intermediate channels of SwiGLU MLP), stored in the exact same `128x4` swizzled
+/// layout used by both VEX-AVX2 CPU decode and GPU W4A4 TMA prefill!
 #[derive(Debug, Clone, Copy)]
 pub struct CpuFSplitLayout {
+    pub gate_cpu: usize,
+    pub gate_codes: usize,
+    pub gate_scales: usize,
+    pub o_cpu: usize,
+    pub o_codes: usize,
+    pub o_scales: usize,
     pub f_cpu: usize,
     pub gu_n: usize,
     pub gu_codes: usize,
@@ -115,8 +149,22 @@ pub struct CpuFSplitLayout {
 
 impl CpuFSplitLayout {
     pub fn for_config(c: &MuseConfig, f_cpu: usize) -> Self {
-        assert!(f_cpu > 0 && f_cpu < c.intermediate_size && f_cpu.is_multiple_of(128));
+        Self::for_config_split(c, 0, 0, f_cpu)
+    }
+
+    pub fn for_config_split(
+        c: &MuseConfig,
+        gate_cpu: usize,
+        o_cpu: usize,
+        f_cpu: usize,
+    ) -> Self {
         let h = c.hidden_size;
+        let q_dim = c.num_q_heads * c.head_dim;
+        assert!(gate_cpu <= q_dim && gate_cpu.is_multiple_of(128));
+        assert!(o_cpu < h && o_cpu.is_multiple_of(128));
+        assert!(f_cpu < c.intermediate_size && f_cpu.is_multiple_of(128));
+        assert!(gate_cpu > 0 || o_cpu > 0 || f_cpu > 0);
+
         let gu_n = 2 * f_cpu;
         let mut off = 0usize;
         let mut alloc = |bytes: usize| -> usize {
@@ -124,12 +172,24 @@ impl CpuFSplitLayout {
             off = align_up(off + bytes, ALIGN);
             p
         };
+
+        let gate_codes = alloc(gate_cpu * (h / 2));
+        let gate_scales = alloc(gate_cpu * (h / 16));
+        let o_codes = alloc(o_cpu * (q_dim / 2));
+        let o_scales = alloc(o_cpu * (q_dim / 16));
         let gu_codes = alloc(gu_n * (h / 2));
         let gu_scales = alloc(gu_n * (h / 16));
         let down_codes = alloc(h * (f_cpu / 2));
         let down_scales = alloc(h * (f_cpu / 16));
         let total_bytes = align_up(off, 4096);
+
         CpuFSplitLayout {
+            gate_cpu,
+            gate_codes,
+            gate_scales,
+            o_cpu,
+            o_codes,
+            o_scales,
             f_cpu,
             gu_n,
             gu_codes,
@@ -221,6 +281,58 @@ fn pack_stacked_nvfp4_at(
     )
 }
 
+/// Pack `[q, k, v, gate[0..gate_gpu_n]]` into `dst` (for GPU slab when `gate_proj` is row-split).
+fn pack_qkvg_prefix_at(
+    ckpt: &Checkpoint,
+    p: &str,
+    gate_gpu_n: usize,
+    qkvg_n: usize,
+    k: usize,
+    dst: &mut [u8],
+    codes_off: usize,
+    scales_off: usize,
+) -> Result<()> {
+    let row_code_bytes = k / 2;
+    let row_scale_bytes = k / 16;
+    let codes_len = qkvg_n * row_code_bytes;
+    let scales_len = qkvg_n * row_scale_bytes;
+    assert!(codes_off + codes_len <= scales_off);
+    let mut raw_scales = vec![0u8; scales_len];
+    let (left, right) = dst.split_at_mut(scales_off);
+    let dst_codes = &mut left[codes_off..codes_off + codes_len];
+    let dst_scales = &mut right[..scales_len];
+
+    let mut r_off = 0usize;
+    for suffix in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"] {
+        let prefix = format!("{p}.{suffix}");
+        let w = ckpt.tensor(&format!("{prefix}.weight"))?;
+        let s = ckpt.tensor(&format!("{prefix}.weight_scale"))?;
+        let rows = w.shape[0];
+        dst_codes[r_off * row_code_bytes..(r_off + rows) * row_code_bytes]
+            .copy_from_slice(w.data);
+        raw_scales[r_off * row_scale_bytes..(r_off + rows) * row_scale_bytes]
+            .copy_from_slice(s.data);
+        r_off += rows;
+    }
+    if gate_gpu_n > 0 {
+        let prefix = format!("{p}.self_attn.gate_proj");
+        let w = ckpt.tensor(&format!("{prefix}.weight"))?;
+        let s = ckpt.tensor(&format!("{prefix}.weight_scale"))?;
+        dst_codes[r_off * row_code_bytes..(r_off + gate_gpu_n) * row_code_bytes]
+            .copy_from_slice(&w.data[..gate_gpu_n * row_code_bytes]);
+        raw_scales[r_off * row_scale_bytes..(r_off + gate_gpu_n) * row_scale_bytes]
+            .copy_from_slice(&s.data[..gate_gpu_n * row_scale_bytes]);
+        r_off += gate_gpu_n;
+    }
+    if r_off != qkvg_n {
+        return Err(ModelError::Invalid(format!(
+            "qkvg prefix row count {r_off} != expected {qkvg_n}"
+        )));
+    }
+    swizzle_nvfp4_scales_128x4(&raw_scales, qkvg_n, qkvg_n, k, dst_scales);
+    Ok(())
+}
+
 fn pack_row_slice_stacked_nvfp4_at(
     ckpt: &Checkpoint,
     names: &[String],
@@ -298,7 +410,7 @@ fn pack_col_slice_nvfp4_at(
 }
 
 /// Pack one Muse-Glimmer target layer into `dst_gpu` (size `gpu_layout.total_bytes`)
-/// and optional CPU F-split slice `dst_cpu` (size `cpu_layout.total_bytes`).
+/// and optional CPU split slice `dst_cpu` (size `cpu_layout.total_bytes`).
 pub fn pack_target_layer_split(
     ckpt: &Checkpoint,
     cfg: &MuseConfig,
@@ -306,42 +418,99 @@ pub fn pack_target_layer_split(
     cpu_layout: Option<&CpuFSplitLayout>,
     layer: usize,
     dst_gpu: &mut [u8],
-    dst_cpu: Option<&mut [u8]>,
+    mut dst_cpu: Option<&mut [u8]>,
 ) -> Result<LayerScales> {
     let p = format!("model.language_model.layers.{layer}");
     let h = cfg.hidden_size;
+    let q_dim = cfg.num_q_heads * cfg.head_dim;
     let f_full = cfg.intermediate_size;
     let f_gpu = gpu_layout.f_dim;
 
-    // 1. Stacked [q, k, v, gate] -> 8704 x 6656
-    let qkvg_names = vec![
-        format!("{p}.self_attn.q_proj"),
-        format!("{p}.self_attn.k_proj"),
-        format!("{p}.self_attn.v_proj"),
-        format!("{p}.self_attn.gate_proj"),
-    ];
-    pack_stacked_nvfp4_at(
-        ckpt,
-        &qkvg_names,
-        gpu_layout.qkvg_n,
-        h,
-        dst_gpu,
-        gpu_layout.qkvg_codes,
-        gpu_layout.qkvg_scales,
-    )?;
+    // 1. Stacked [q, k, v, gate_gpu] + optional CPU [gate_cpu]
+    if gpu_layout.gate_gpu_n == q_dim {
+        let qkvg_names = vec![
+            format!("{p}.self_attn.q_proj"),
+            format!("{p}.self_attn.k_proj"),
+            format!("{p}.self_attn.v_proj"),
+            format!("{p}.self_attn.gate_proj"),
+        ];
+        pack_stacked_nvfp4_at(
+            ckpt,
+            &qkvg_names,
+            gpu_layout.qkvg_n,
+            h,
+            dst_gpu,
+            gpu_layout.qkvg_codes,
+            gpu_layout.qkvg_scales,
+        )?;
+    } else {
+        let cl = cpu_layout.expect("cpu_layout required when gate_proj is split");
+        let dc = dst_cpu
+            .as_deref_mut()
+            .expect("dst_cpu required when gate_proj is split");
+        assert_eq!(gpu_layout.gate_gpu_n + cl.gate_cpu, q_dim);
+        pack_qkvg_prefix_at(
+            ckpt,
+            &p,
+            gpu_layout.gate_gpu_n,
+            gpu_layout.qkvg_n,
+            h,
+            dst_gpu,
+            gpu_layout.qkvg_codes,
+            gpu_layout.qkvg_scales,
+        )?;
+        pack_row_slice_stacked_nvfp4_at(
+            ckpt,
+            &[format!("{p}.self_attn.gate_proj")],
+            gpu_layout.gate_gpu_n,
+            cl.gate_cpu,
+            h,
+            dc,
+            cl.gate_codes,
+            cl.gate_scales,
+        )?;
+    }
 
-    // 2. o_proj -> 6656 x 4096
-    pack_stacked_nvfp4_at(
-        ckpt,
-        &[format!("{p}.self_attn.o_proj")],
-        h,
-        gpu_layout.o_k,
-        dst_gpu,
-        gpu_layout.o_codes,
-        gpu_layout.o_scales,
-    )?;
+    // 2. o_proj -> GPU rows [0..o_n] + optional CPU rows [o_n..H]
+    if gpu_layout.o_n == h {
+        pack_stacked_nvfp4_at(
+            ckpt,
+            &[format!("{p}.self_attn.o_proj")],
+            h,
+            gpu_layout.o_k,
+            dst_gpu,
+            gpu_layout.o_codes,
+            gpu_layout.o_scales,
+        )?;
+    } else {
+        let cl = cpu_layout.expect("cpu_layout required when o_proj is split");
+        let dc = dst_cpu
+            .as_deref_mut()
+            .expect("dst_cpu required when o_proj is split");
+        assert_eq!(gpu_layout.o_n + cl.o_cpu, h);
+        pack_row_slice_stacked_nvfp4_at(
+            ckpt,
+            &[format!("{p}.self_attn.o_proj")],
+            0,
+            gpu_layout.o_n,
+            gpu_layout.o_k,
+            dst_gpu,
+            gpu_layout.o_codes,
+            gpu_layout.o_scales,
+        )?;
+        pack_row_slice_stacked_nvfp4_at(
+            ckpt,
+            &[format!("{p}.self_attn.o_proj")],
+            gpu_layout.o_n,
+            cl.o_cpu,
+            gpu_layout.o_k,
+            dc,
+            cl.o_codes,
+            cl.o_scales,
+        )?;
+    }
 
-    // 3. Stacked [mlp.gate_proj, mlp.up_proj] split into GPU [0..f_gpu] + optional CPU [f_gpu..f_full]
+    // 3. Stacked [mlp.gate_proj, mlp.up_proj] + down_proj split into GPU [0..f_gpu] + optional CPU [f_gpu..f_full]
     let gu_names = vec![
         format!("{p}.mlp.gate_proj"),
         format!("{p}.mlp.up_proj"),
@@ -448,14 +617,14 @@ pub fn pack_target_layer(
 }
 
 /// Loaded target weights split cleanly between VRAM-resident layers and pinned-DDR5 layers
-/// (with optional in-layer CPU F-split on RAM layers).
+/// (with optional in-layer 4-matrix CPU split on RAM layers).
 pub struct MuseWeights {
     pub cfg: MuseConfig,
-    /// Layout for VRAM-resident layers (always full `F = intermediate_size`).
+    /// Layout for VRAM-resident layers (always full `qkvg`, `o`, `F`).
     pub layout: LayerSlabLayout,
-    /// Layout for RAM-resident GPU slabs (`f_gpu = F - f_cpu`).
+    /// Layout for RAM-resident GPU slabs (shrunk by `gate_cpu`, `o_cpu`, `f_cpu`).
     pub ram_layout: LayerSlabLayout,
-    /// Optional layout for RAM-resident CPU F-split slabs (`f_cpu`).
+    /// Optional layout for RAM-resident CPU split slabs.
     pub cpu_layout: Option<CpuFSplitLayout>,
     pub layer_scales: Vec<LayerScales>,
     /// Number of layers kept permanently in VRAM (`0..vram_layers`).
@@ -463,7 +632,7 @@ pub struct MuseWeights {
     pub vram_layer_bufs: Vec<DeviceBuf>,
     /// Remaining layers (`vram_layers..num_layers`) GPU slabs in pinned DDR5 for single-DMA PCIe streaming.
     pub ram_layer_bufs: Vec<PinnedBuf>,
-    /// Optional CPU F-split slabs (`vram_layers..num_layers`) in pinned DDR5 (zero PCIe during decode!).
+    /// Optional CPU split slabs (`vram_layers..num_layers`) in pinned DDR5 (zero PCIe during decode!).
     pub ram_cpu_bufs: Vec<PinnedBuf>,
     /// `embed_tokens` kept in host RAM (1 row = 3,744 B lookup -> frees 756 MB VRAM!).
     pub embed_codes: Vec<u8>,
@@ -477,12 +646,23 @@ pub struct MuseWeights {
 }
 
 impl MuseWeights {
-    /// Load text-only weights from `model_dir`, placing `vram_layers` in VRAM
-    /// and the rest in pinned host DDR5 (respecting `crates/cuda` 1 GiB VRAM / 4 GiB RAM floors).
     pub fn load(
         model_dir: impl AsRef<Path>,
         cfg: &MuseConfig,
         vram_layers: usize,
+        cpu_f_split: usize,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::load_split(model_dir, cfg, vram_layers, 0, 0, cpu_f_split)
+    }
+
+    /// Load text-only weights from `model_dir`, placing `vram_layers` in VRAM
+    /// and splitting the remaining RAM layers across PCIe GPU + host DDR5 CPU across ALL 4 matrices!
+    pub fn load_split(
+        model_dir: impl AsRef<Path>,
+        cfg: &MuseConfig,
+        vram_layers: usize,
+        cpu_gate_split: usize,
+        cpu_o_split: usize,
         cpu_f_split: usize,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let ckpt = Checkpoint::open_filtered(model_dir, |name| {
@@ -490,13 +670,19 @@ impl MuseWeights {
         })?;
         let layout = LayerSlabLayout::for_config(cfg);
         let vram_layers = vram_layers.min(cfg.num_layers);
-        let f_cpu = if vram_layers == cfg.num_layers {
-            0
+        let q_dim = cfg.num_q_heads * cfg.head_dim;
+        let (gate_cpu, o_cpu, f_cpu) = if vram_layers == cfg.num_layers {
+            (0, 0, 0)
         } else {
-            (cpu_f_split / 128) * 128
+            (
+                ((cpu_gate_split / 128) * 128).min(q_dim),
+                ((cpu_o_split / 128) * 128).min(cfg.hidden_size - 128),
+                ((cpu_f_split / 128) * 128).min(cfg.intermediate_size - 128),
+            )
         };
-        let ram_layout = LayerSlabLayout::for_config_f(cfg, cfg.intermediate_size - f_cpu);
-        let cpu_layout = (f_cpu > 0).then(|| CpuFSplitLayout::for_config(cfg, f_cpu));
+        let ram_layout = LayerSlabLayout::for_config_split(cfg, gate_cpu, o_cpu, f_cpu);
+        let cpu_layout = (gate_cpu > 0 || o_cpu > 0 || f_cpu > 0)
+            .then(|| CpuFSplitLayout::for_config_split(cfg, gate_cpu, o_cpu, f_cpu));
 
         // 1. Embeddings in host RAM (unswizzled row-major for O(1) CPU row lookup)
         let emb_w = ckpt.tensor("model.language_model.embed_tokens.weight")?;
@@ -525,7 +711,7 @@ impl MuseWeights {
         drop(lm_codes_pad);
         drop(lm_scales_swiz);
 
-        // 3. Pack layers: first `vram_layers` -> VRAM (full F), remaining -> pinned DDR5 (split F_gpu + F_cpu).
+        // 3. Pack layers: first `vram_layers` -> VRAM (full), remaining -> pinned DDR5 (4-matrix split).
         let mut layer_scales = Vec::with_capacity(cfg.num_layers);
         let mut vram_layer_bufs = Vec::with_capacity(vram_layers);
         let mut ram_layer_bufs = Vec::with_capacity(cfg.num_layers - vram_layers);

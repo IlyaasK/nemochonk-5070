@@ -2,7 +2,7 @@
 
 use crate::api;
 use crate::http::{read_request, write_error};
-use crate::{AppState, InferenceBackend};
+use crate::{AppState, AudioTranscriptionBackend, InferenceBackend};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
@@ -148,6 +148,45 @@ pub fn serve_listener(
     let shared2 = shared.clone();
     let thread = std::thread::Builder::new()
         .name("nemochonk-http".into())
+        .spawn(move || accept_loop(listener, shared2))
+        .map_err(io::Error::other)?;
+    Ok(ServerHandle {
+        addr,
+        shared,
+        thread: Some(thread),
+    })
+}
+
+/// Bind `addr` and serve an OpenAI-compatible audio transcription endpoint (`POST /v1/audio/transcriptions`).
+pub fn serve_audio(
+    backend: Arc<dyn AudioTranscriptionBackend + Send + Sync>,
+    addr: impl ToSocketAddrs,
+) -> io::Result<ServerHandle> {
+    let listener = TcpListener::bind(addr)?;
+    serve_audio_listener(listener, backend, Duration::from_secs(30))
+}
+
+/// Serve audio transcription on an already-bound listener with a custom graceful drain timeout.
+pub fn serve_audio_listener(
+    listener: TcpListener,
+    backend: Arc<dyn AudioTranscriptionBackend + Send + Sync>,
+    drain_timeout: Duration,
+) -> io::Result<ServerHandle> {
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let shared = Arc::new(Shared {
+        app: Arc::new(AppState::new_audio(backend)),
+        shutdown: AtomicBool::new(false),
+        drain: Mutex::new(DrainState {
+            active: 0,
+            finished: false,
+        }),
+        cv: Condvar::new(),
+        drain_timeout,
+    });
+    let shared2 = shared.clone();
+    let thread = std::thread::Builder::new()
+        .name("nemochonk-http-audio".into())
         .spawn(move || accept_loop(listener, shared2))
         .map_err(io::Error::other)?;
     Ok(ServerHandle {

@@ -159,7 +159,7 @@ struct Args {
 }
 
 const ROW_SMEM: u32 = 3 * 128 * 128 * 2;
-const ROW_TMA_SMEM: u32 = 3 * 128 * 64 * 2;
+const ROW_TMA_SMEM: u32 = 3 * 128 * 64 * 2 + 128;
 
 impl Args {
     fn new() -> Self {
@@ -329,6 +329,7 @@ kernels! {
     ],
     _gdp: GDP_CUBIN => [
         gdp_conv1d_silu_qkv_kernel,
+        gdp_conv1d_silu_qkv_vec4_kernel,
         gdp_conv1d_silu_qkv_tree_kernel,
         gdp_delta_h3_wy_kernel,
         gdp_delta_h3_wy_fast_kernel,
@@ -1527,6 +1528,21 @@ impl Gpu {
     }
 
     pub fn gdp_conv_qkv_raw(&self, qkv: [GdpConvArg; 3], rows: usize) -> EResult<()> {
+        if qkv[0].snap == 0 && rows >= 64 {
+            let mut a = Args::new();
+            for c in qkv {
+                a.p(c.input).p(c.weight).p(c.output).p(c.state);
+            }
+            a.i(rows as i32);
+            let tiles = ceil_div(rows, 64);
+            return self.go(
+                self.k.gdp_conv1d_silu_qkv_vec4_kernel,
+                (33, tiles, 1),
+                (128, 1, 1),
+                &self.compute,
+                &mut a,
+            );
+        }
         let mut a = Args::new();
         for c in qkv {
             a.p(c.input).p(c.weight).p(c.output).p(c.state).p(c.snap);

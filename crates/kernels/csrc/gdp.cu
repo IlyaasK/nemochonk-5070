@@ -5,6 +5,28 @@ __device__ __forceinline__ float softplus_dev(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
+// Opus 5.6 SM120 persisting-L2 cache hints: all 32 GDP S states = 24.0 MiB, fitting
+// 100% inside RTX 5070's 48 MiB L2 cache with zero DRAM write-backs (bit-exact!).
+__device__ __forceinline__ float4 gdp_ld_f4_last(const float4* p) {
+    float4 v;
+    asm volatile(
+        "{ .reg .b64 pol; createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], pol; }"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(p)
+        : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void gdp_st_f4_last(float4* p, float4 v) {
+    asm volatile(
+        "{ .reg .b64 pol; createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, pol; }"
+        :
+        : "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+        : "memory");
+}
+
 // Each lane contributes four interleaved columns to a 128-element row.
 __device__ __forceinline__ float gdp_row_dot(const float4 (&s)[8],
                                              const float4 (&x)[8]) {
@@ -77,6 +99,100 @@ extern "C" __global__ void gdp_conv1d_silu_qkv_kernel(
                  is_q ? qo : is_v ? vo : ko, is_q ? qs : is_v ? vs : ks,
                  is_q ? q_snap : is_v ? v_snap : k_snap, M,
                  is_q ? 3072 : is_v ? 4608 : 9216, c - (is_q ? 0 : is_v ? 12288 : 3072));
+}
+
+// Vectorized 4-channel-per-thread (uint2 = 4 BF16s), TILE=64 bit-exact prefill conv1d+SiLU.
+// Grid: (33, ceil_div(M, 64), 1), Block: (128, 1, 1) -> 33*128*4 = 16896 (Q=3072, K=9216, V=4608).
+// Cuts cache-sector traffic & halo reloads 4x while preserving exact per-channel fmaf order!
+extern "C" __global__ void gdp_conv1d_silu_qkv_vec4_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ qw, uint16_t* __restrict__ qo, float* __restrict__ qs,
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ kw, uint16_t* __restrict__ ko, float* __restrict__ ks,
+    const uint16_t* __restrict__ v, const uint16_t* __restrict__ vw, uint16_t* __restrict__ vo, float* __restrict__ vs,
+    int M) {
+    int b = blockIdx.x;
+    bool is_q = b < 6;
+    bool is_v = b >= 24;
+    const uint16_t* x = is_q ? q : (is_v ? v : k);
+    const uint16_t* weight = is_q ? qw : (is_v ? vw : kw);
+    uint16_t* out = is_q ? qo : (is_v ? vo : ko);
+    float* state = is_q ? qs : (is_v ? vs : ks);
+    int C = is_q ? 3072 : (is_v ? 4608 : 9216);
+    int c = (b * 128 + threadIdx.x) * 4 - (is_q ? 0 : (is_v ? 12288 : 3072));
+    if (c >= C) return;
+
+    float w0[4], w1[4], w2[4], w3[4], s0[4], s1[4], s2[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const ushort4 w = reinterpret_cast<const ushort4*>(weight)[c + i];
+        w0[i] = bf16_to_f32_dev(w.x); w1[i] = bf16_to_f32_dev(w.y);
+        w2[i] = bf16_to_f32_dev(w.z); w3[i] = bf16_to_f32_dev(w.w);
+    }
+
+    int first = blockIdx.y * 64;
+    int end = (gridDim.y == 1) ? M : min(M, first + 64);
+    if (first > 0) {
+        uint2 h0 = *reinterpret_cast<const uint2*>(x + (size_t)(first - 3) * C + c);
+        uint2 h1 = *reinterpret_cast<const uint2*>(x + (size_t)(first - 2) * C + c);
+        uint2 h2 = *reinterpret_cast<const uint2*>(x + (size_t)(first - 1) * C + c);
+        const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&h0);
+        const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&h1);
+        const uint16_t* p2 = reinterpret_cast<const uint16_t*>(&h2);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s0[i] = bf16_to_f32_dev(p0[i]);
+            s1[i] = bf16_to_f32_dev(p1[i]);
+            s2[i] = bf16_to_f32_dev(p2[i]);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float* st = state + 3 * (c + i);
+            s0[i] = st[0]; s1[i] = st[1]; s2[i] = st[2];
+        }
+    }
+
+    #pragma unroll 4
+    for (int t = first; t < end; ++t) {
+        uint2 raw = *reinterpret_cast<const uint2*>(x + (size_t)t * C + c);
+        const uint16_t* rp = reinterpret_cast<const uint16_t*>(&raw);
+        uint16_t o16[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float val = bf16_to_f32_dev(rp[i]);
+            float y = fmaf(s1[i], w1[i], s0[i] * w0[i]);
+            y = fmaf(s2[i], w2[i], y);
+            y = fmaf(val, w3[i], y);
+            o16[i] = f32_to_bf16_bits_dev(y * fast_sigmoid(y));
+            s0[i] = s1[i];
+            s1[i] = s2[i];
+            s2[i] = val;
+        }
+        *reinterpret_cast<uint2*>(out + (size_t)t * C + c) = *reinterpret_cast<const uint2*>(o16);
+    }
+
+    if (first == 0) {
+        if (end == M) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float* st = state + 3 * (c + i);
+                st[0] = s0[i]; st[1] = s1[i]; st[2] = s2[i];
+            }
+        } else {
+            uint2 t0 = *reinterpret_cast<const uint2*>(x + (size_t)(M - 3) * C + c);
+            uint2 t1 = *reinterpret_cast<const uint2*>(x + (size_t)(M - 2) * C + c);
+            uint2 t2 = *reinterpret_cast<const uint2*>(x + (size_t)(M - 1) * C + c);
+            const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&t0);
+            const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&t1);
+            const uint16_t* p2 = reinterpret_cast<const uint16_t*>(&t2);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float* st = state + 3 * (c + i);
+                st[0] = bf16_to_f32_dev(p0[i]);
+                st[1] = bf16_to_f32_dev(p1[i]);
+                st[2] = bf16_to_f32_dev(p2[i]);
+            }
+        }
+    }
 }
 
 // Tree-structured conv1d+SiLU for M <= 8 speculative verification trees.
@@ -224,7 +340,7 @@ extern "C" __global__ void gdp_delta_h3_gate_norm_kernel(
     float4* S = reinterpret_cast<float4*>(state + h * SDIM);
     float4 s[8];
     #pragma unroll
-    for (int i = 0; i < 8; ++i) s[i] = S[idx + i * 4];
+    for (int i = 0; i < 8; ++i) s[i] = gdp_ld_f4_last(S + idx + i * 4);
 
     float a = -expf(bf16_to_f32_dev(a_log[h]));
     float bias = bf16_to_f32_dev(dt_bias[h]);
@@ -261,7 +377,7 @@ extern "C" __global__ void gdp_delta_h3_gate_norm_kernel(
         }
     }
     #pragma unroll
-    for (int i = 0; i < 8; ++i) S[idx + i * 4] = s[i];
+    for (int i = 0; i < 8; ++i) gdp_st_f4_last(S + idx + i * 4, s[i]);
 }
 
 // Tree-structured GDP recurrence + gate norm for M <= 8 speculative trees.
@@ -365,7 +481,7 @@ extern "C" __global__ void gdp_delta_h3_split_kernel(
     float4 s[8];
     if (warp < 4) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) s[i] = S[idx + i * 4];
+        for (int i = 0; i < 8; ++i) s[i] = gdp_ld_f4_last(S + idx + i * 4);
     }
     float a = -expf(bf16_to_f32_dev(a_log[h]));
     float bias = bf16_to_f32_dev(dt_bias[h]);
@@ -421,7 +537,7 @@ extern "C" __global__ void gdp_delta_h3_split_kernel(
     }
     if (warp < 4) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) S[idx + i * 4] = s[i];
+        for (int i = 0; i < 8; ++i) gdp_st_f4_last(S + idx + i * 4, s[i]);
     }
 }
 

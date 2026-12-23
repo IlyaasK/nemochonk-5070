@@ -3,6 +3,13 @@ use nemochonk_runtime::{GenOptions, ModelRunner};
 use nemochonk_tokenizer::{ChatMessage, Ending, ReasoningEffort, RenderRequest, Tokenizer};
 use std::time::Instant;
 
+fn env_bool(key: &str, default: bool) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(default)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let model_dir = args
@@ -10,12 +17,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| "/home/ilyaas/models/Muse-Glimmer-1.5-30B-NVFP4".to_string());
     let mode = args.get(1).map(String::as_str).unwrap_or("all");
-    let cpu_f_split: usize = args
-        .get(2)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4096);
 
-    let ctx = if mode == "prefill" || mode == "prefill64k" || mode == "prefill64k_nodf" || mode == "all" {
+    let ctx = if mode == "prefill"
+        || mode == "prefill64k"
+        || mode == "prefill64k_nodf"
+        || mode == "all"
+    {
         65536
     } else {
         16384
@@ -24,17 +31,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t0 = Instant::now();
     let mut cfg = MuseRunnerConfig::from_dir(&model_dir, ctx, use_df);
-    cfg.cpu_f_split = cpu_f_split;
+    if let Some(f_arg) = args.get(2) {
+        if let Ok(f_val) = f_arg.parse::<usize>() {
+            cfg.cpu_f_split = f_val;
+        }
+    }
+    if let Ok(split_s) = std::env::var("MUSE_CPU_SPLIT") {
+        let parts: Vec<usize> = split_s
+            .split(',')
+            .filter_map(|p| p.trim().parse().ok())
+            .collect();
+        if parts.len() == 3 {
+            cfg.cpu_gate_split = parts[0];
+            cfg.cpu_o_split = parts[1];
+            cfg.cpu_f_split = parts[2];
+        }
+    }
+    cfg.use_w4a4_attn_prefill = env_bool("MUSE_W4A4_ATTN", cfg.use_w4a4_attn_prefill);
+    cfg.use_w4a8_attn_prefill = env_bool("MUSE_W4A8_ATTN", cfg.use_w4a8_attn_prefill);
+    cfg.use_fp8_attn_prefill = env_bool("MUSE_FP8_ATTN", cfg.use_fp8_attn_prefill);
+
+    let cpu_g = cfg.cpu_gate_split;
+    let cpu_o = cfg.cpu_o_split;
+    let cpu_f = cfg.cpu_f_split;
+    let w4a4_a = cfg.use_w4a4_attn_prefill;
+    let w4a8_a = cfg.use_w4a8_attn_prefill;
+    let fp8_a = cfg.use_fp8_attn_prefill;
+
     let mut runner = MuseRunner::new(cfg)?;
     let (vfree, vtot) = nemochonk_cuda::mem_get_info()?;
     let mavail = nemochonk_cuda::mem_available_bytes()?;
+    let cpu_mb = runner
+        .weights
+        .as_ref()
+        .and_then(|w| w.cpu_layout)
+        .map(|c| c.total_bytes as f64 / 1e6)
+        .unwrap_or(0.0);
+    let gpu_slab_mb = runner
+        .weights
+        .as_ref()
+        .map(|w| w.ram_layout.total_bytes as f64 / 1e6)
+        .unwrap_or(0.0);
     println!(
-        "INIT: {:.2}s | VRAM layers={} RAM layers={} | cpu_f_split={} (slab {:.1} MB) | ctx={} | dflash2={} | VRAM free={:.2}/{:.2} GiB | MemAvail={:.2} GiB",
+        "INIT: {:.2}s | VRAM={} RAM={} | split(g={},o={},f={}) gpu={:.1}MB cpu={:.1}MB | w4a4_attn={} w4a8_attn={} fp8_attn={} | ctx={} | df={} | VRAM free={:.2}/{:.2} GiB | MemAvail={:.2} GiB",
         t0.elapsed().as_secs_f64(),
         runner.vram_layers(),
         runner.ram_layers(),
-        cpu_f_split,
-        runner.weights.ram_layout.total_bytes as f64 / 1e6,
+        cpu_g,
+        cpu_o,
+        cpu_f,
+        gpu_slab_mb,
+        cpu_mb,
+        w4a4_a,
+        w4a8_a,
+        fp8_a,
         ctx,
         runner.has_dflash2(),
         vfree as f64 / (1u64 << 30) as f64,
@@ -44,19 +94,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if mode == "all" || mode == "prefill" || mode == "prefill8k" {
         let ids_8k: Vec<u32> = (0..8192).map(|i| 1000 + (i % 4096) as u32).collect();
-        // Warmup small
         let _ = runner.prefill_tokens(&ids_8k[..512])?;
         runner.reset_stats();
         let t = Instant::now();
         runner.prefill_tokens(&ids_8k)?;
         let secs = t.elapsed().as_secs_f64();
+        let tps = 8192.0 / secs;
         println!(
-            "PREFILL_8K (unprofiled): {:.1} tok/s ({:.3}s)",
-            8192.0 / secs,
-            secs
+            "PREFILL_8K (unprofiled): {:.1} tok/s ({:.3}s) | {:.1}% of 9540 tok/s FP4 ceiling",
+            tps,
+            secs,
+            100.0 * tps / 9540.0
         );
 
-        // Stage profile breakdown on 8K
         runner.stage_profile.enabled = true;
         runner.reset_stats();
         let tp = Instant::now();
@@ -85,9 +135,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if mode == "all" || mode == "decode" {
         let prompts = [
-            ("math", "What is 17 * 29? Show brief reasoning, then give the exact number.", 96usize),
-            ("code", "Write a Python function `merge_intervals(intervals)` that merges overlapping closed intervals, with docstring and examples.", 128usize),
-            ("prose", "Explain in 4 concise sentences how PCIe Gen5 x16 streaming enables running a 30B dense model on a 12 GB GPU.", 128usize),
+            (
+                "math",
+                "What is 17 * 29? Show brief reasoning, then give the exact number.",
+                96usize,
+            ),
+            (
+                "code",
+                "Write a Python function `merge_intervals(intervals)` that merges overlapping closed intervals, with docstring and examples.",
+                128usize,
+            ),
+            (
+                "json",
+                "Return ONLY a valid JSON object with keys \"city\", \"country\", and \"population_millions\" for Tokyo.",
+                160usize,
+            ),
+            (
+                "prose",
+                "Explain in 4 concise sentences how PCIe Gen5 x16 streaming enables running a 30B dense model on a 12 GB GPU.",
+                128usize,
+            ),
         ];
 
         for (pname, ptext, max_tok) in prompts {
@@ -120,15 +187,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 g0.decode_tokens
             );
 
-            // 2. DFlash2 K=7, K=15, and 2-step chained M=24 (15+8) & M=31 (15+15)
-            for (label, k1, k2) in [
-                ("K= 7", 7usize, 0usize),
-                ("K=15", 15usize, 0usize),
-                ("2step M=24", 15usize, 8usize),
-                ("2step M=31", 15usize, 15usize),
+            // 2. Compare K=15 fixed, Adaptive+PLD (default), and always 2-step M=31
+            for (label, k1, k2, adap, pld) in [
+                ("K=15", 15usize, 0usize, false, false),
+                ("Adap+PLD", 15usize, 0usize, true, true),
+                ("2step M=31", 15usize, 15usize, false, false),
             ] {
                 runner.runner_cfg.draft_k = k1;
                 runner.runner_cfg.draft_chain_k2 = k2;
+                runner.runner_cfg.adaptive_chain = adap;
+                runner.runner_cfg.use_pld_suffix = pld;
                 runner.reset_stats();
                 let opts = GenOptions {
                     max_tokens: max_tok,
@@ -139,7 +207,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
                 let tps = g.decode_tokens as f64 / g.decode_secs.max(1e-9);
                 let tpr = if runner.total_rounds > 0 {
-                    (runner.total_accepted + runner.total_rounds) as f64 / runner.total_rounds as f64
+                    (runner.total_accepted + runner.total_rounds) as f64
+                        / runner.total_rounds as f64
                 } else {
                     0.0
                 };
@@ -152,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let r_f = runner.total_rounds.max(1) as f64;
                 let d_f = sp.draft_calls.max(1) as f64;
                 println!(
-                    "DECODE [{pname}] dflash2 {label:10}: {:.2} tok/s ({:.2}x) | tok/round={:.2} | {:.1} ms/round (draft={:.2}ms/call mat={:.2}ms ver={:.2}ms cpu_fsplit={:.1}ms) | rounds={} acc={}/{}",
+                    "DECODE [{pname}] {label:10}: {:.2} tok/s ({:.2}x) | tok/r={:.2} | {:.1} ms/r (dr={:.2}ms mat={:.2}ms ver={:.1}ms cpu={:.1}ms c2={} pld={}) | rounds={} acc={}/{}",
                     tps,
                     tps / tps0.max(1e-9),
                     tpr,
@@ -161,6 +230,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sp.materialize_ms / r_f,
                     sp.verify_ms / r_f,
                     sp.cpu_fsplit_ms / r_f,
+                    sp.chain2_triggers,
+                    sp.pld_ext_tokens,
                     runner.total_rounds,
                     runner.total_accepted,
                     runner.total_drafts

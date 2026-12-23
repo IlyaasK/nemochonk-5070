@@ -709,6 +709,8 @@ __device__ __forceinline__ void bf16_gemm_dispatch(const uint16_t* w, const uint
     bool aligned = aligned16(w, x);
     if (K == 3072 && aligned)
         bf16_tiles<4, true>(tiles, w, x, out, M, N, 3072);
+    else if (aligned && K % 64 == 0 && K >= 256)
+        bf16_tiles<4, true>(tiles, w, x, out, M, N, K);
     else if (aligned && K % 64 == 0)
         bf16_tiles<2, true>(tiles, w, x, out, M, N, K);
     else
@@ -1345,8 +1347,11 @@ template<bool Relu>
 __device__ __forceinline__ void imma_row_tma(
     const CUtensorMap* w, const float* sw, const CUtensorMap* x, const float* sx,
     uint16_t* out, int N, int K, int first = 0) {
-    extern __shared__ __align__(1024) RowStage stages[];
-    __shared__ uint64_t ready[3];
+    // Keep ready[] inside dynamic SMEM so static SMEM stays 0 (1024B driver pad)
+    // and 2 CTAs/SM fit inside SM120's 101,376 B usable SMEM/SM (2 * 50,304 = 100,608 B)!
+    extern __shared__ __align__(1024) uint8_t raw_smem[];
+    RowStage* stages = reinterpret_cast<RowStage*>(raw_smem);
+    uint64_t* ready = reinterpret_cast<uint64_t*>(raw_smem + 3 * sizeof(RowStage));
     int wm = threadIdx.x / 64 * 32, wn = threadIdx.x / 32 % 2 * 64;
     int m = blockIdx.x * 128, n = blockIdx.y * 128;
     unsigned producer = 0;

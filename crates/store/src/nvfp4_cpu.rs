@@ -109,7 +109,7 @@ unsafe fn nvfp4_matmul_range_avx2(
 
     let lut = _mm_loadu_si128(E2M1_I8_X2.as_ptr().cast());
     let mask_lo = _mm_set1_epi8(0x0F);
-    let half_v = _mm256_set1_ps(0.5f32);
+    let half_alpha_v = _mm256_set1_ps(0.5f32 * alpha);
 
     // Process tokens in blocks of 4 so accumulators fit cleanly in 8 YMM registers (zero spills!).
     let mut m0 = 0usize;
@@ -123,6 +123,10 @@ unsafe fn nvfp4_matmul_range_avx2(
         for n in n_start..n_end {
             let wc = w_codes.as_ptr().add(n * k_half);
             let ws = w_scales.as_ptr().add(n * k_groups);
+            if n + 2 < n_end {
+                _mm_prefetch(w_codes.as_ptr().add((n + 2) * k_half).cast(), _MM_HINT_T0);
+                _mm_prefetch(w_scales.as_ptr().add((n + 2) * k_groups).cast(), _MM_HINT_T0);
+            }
 
             let mut a0 = _mm256_setzero_ps();
             let mut a1 = _mm256_setzero_ps();
@@ -137,7 +141,10 @@ unsafe fn nvfp4_matmul_range_avx2(
                 let idx16 = _mm_unpacklo_epi8(lo, hi); // [e0,o0,e1,o1,...,e7,o7]
                 let w_i8 = _mm_shuffle_epi8(lut, idx16);
 
-                let s = _mm256_mul_ps(_mm256_set1_ps(*e4m3.get_unchecked(*ws.add(g) as usize)), half_v);
+                let s = _mm256_mul_ps(
+                    _mm256_set1_ps(*e4m3.get_unchecked(*ws.add(g) as usize)),
+                    half_alpha_v,
+                );
                 let w_lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_i8)), s);
                 let w_hi = _mm256_mul_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_i8, 8))),
@@ -167,7 +174,7 @@ unsafe fn nvfp4_matmul_range_avx2(
                 let s4 = _mm_add_ps(lo, hi);
                 let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
                 let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
-                _mm_cvtss_f32(s1) * alpha
+                _mm_cvtss_f32(s1)
             };
 
             *out_f32.get_unchecked_mut(m0 * n_stride + n) = hsum(a0);

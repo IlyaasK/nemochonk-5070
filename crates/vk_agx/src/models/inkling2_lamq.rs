@@ -159,6 +159,25 @@ impl LamqFormat {
             _ => None,
         }
     }
+
+    pub const fn to_amx_rtr(self) -> Option<nemochonk_amx_m1::RtrFormat> {
+        use nemochonk_amx_m1::RtrFormat as A;
+        match self {
+            Self::Rtr1 => Some(A::Rtr1),
+            Self::Rtr1p25 => Some(A::Rtr1p25),
+            Self::Rtr1p5 => Some(A::Rtr1p5),
+            Self::Rtr1p75 => Some(A::Rtr1p75),
+            Self::Rtr2 => Some(A::Rtr2),
+            Self::Rtr2p25 => Some(A::Rtr2p25),
+            Self::Rtr2p5 => Some(A::Rtr2p5),
+            Self::Rtr2p75 => Some(A::Rtr2p75),
+            Self::Rtr3 => Some(A::Rtr3),
+            Self::Rtr3p5 => Some(A::Rtr3p5),
+            Self::Rtr4 => Some(A::Rtr4),
+            Self::Rtr5 => Some(A::Rtr5),
+            _ => None,
+        }
+    }
 }
 
 fn is_prime(n: usize) -> bool {
@@ -1486,11 +1505,27 @@ enum AttnKind {
     },
 }
 
+#[derive(Copy, Clone)]
+struct HostExpertInfo {
+    fmt: nemochonk_amx_m1::RtrFormat,
+    codes_ptr: *const u32,
+    codes_len: usize,
+    scales_ptr: *const u16,
+    lut_f16_ptr: *const u16,
+    wpr_pad: usize,
+}
+
+// SAFETY: pointers inside `HostExpertInfo` point to immutable unified-memory buffers kept alive by `LayerMoe` & `luts_f16`.
+unsafe impl Send for HostExpertInfo {}
+unsafe impl Sync for HostExpertInfo {}
+
 struct LayerMoe {
     /// Kept alive so BDA pointers inside `gu_descs` / `dn_descs` stay valid!
     _bucket_bufs: Vec<UnifiedBuffer>,
     gu_descs: UnifiedBuffer, // [128] ExpertDesc
     dn_descs: UnifiedBuffer, // [128] ExpertDesc
+    gu_host: Vec<Option<HostExpertInfo>>,
+    dn_host: Vec<Option<HostExpertInfo>>,
     gu_signs_in: UnifiedBuffer,
     gu_signs_out: UnifiedBuffer,
     dn_signs_in: UnifiedBuffer,
@@ -1525,23 +1560,25 @@ struct Pipelines {
     bf16_gemv: ComputePipeline,
     bf16_gemm8: ComputePipeline,
     lamq_rht: ComputePipeline,
-    lamq_rtr_gemv_128: ComputePipeline,
-    lamq_rtr_gemv_128_rtr2: ComputePipeline,
-    lamq_rtr_gemv_128_rtr4: ComputePipeline,
-    lamq_rtr_gemv_256: ComputePipeline,
-    lamq_rtr_gemv_256_rtr2: ComputePipeline,
-    lamq_rtr_gemv_256_rtr4: ComputePipeline,
+    lamq_rht_p72_f16: ComputePipeline,
+    // FMT_FAST = 0 (generic), 1 (rtr2), 2 (rtr4), 3 (rtr3), 4 (rtr2p5), 5 (rtr3p5), all X_IS_F16=1!
+    lamq_rtr_gemv_128: [ComputePipeline; 6], // WG_SG=8, SPLIT_K=4 -> 2 tiles/WG = 64 rows/WG
+    lamq_rtr_gemv_256: [ComputePipeline; 6], // WG_SG=6, SPLIT_K=1 -> 6 tiles/WG = 192 rows/WG
     lamq_rtr_gemm8: ComputePipeline,
     lamq_rtr_gemm_cm: Option<ComputePipeline>,
     lamq_lm_gemv: ComputePipeline,
+    lamq_lm_gemv_f16: ComputePipeline,
     lamq_lm_gemm4: ComputePipeline,
     lamq_lm_gemm_cm: Option<ComputePipeline>,
     lamq_nvfp4_gemv: ComputePipeline,
-    lamq_moe_rtr: ComputePipeline,
+    lamq_moe_rtr: ComputePipeline,    // WG_SG=8, SPLIT_K=2, X_IS_F16=1, N_TILES_PER_WG=2
+    lamq_moe_rtr_p1: ComputePipeline, // WG_SG=8, SPLIT_K=2, X_IS_F16=1, N_TILES_PER_WG=1 (A/B prof)
     lamq_moe_nvfp4: ComputePipeline,
     lamq_moe_tiled: ComputePipeline,
     lamq_moe_tiled_cm: Option<ComputePipeline>,
+    lamq_moe_tiled_cm64: Option<ComputePipeline>,
     lamq_moe_nvfp4_tiled_cm: Option<ComputePipeline>,
+    lamq_moe_nvfp4_tiled_cm64: Option<ComputePipeline>,
     moe_group: ComputePipeline,
     rmsnorm: ComputePipeline,
     attn_res: ComputePipeline,
@@ -1552,8 +1589,10 @@ struct Pipelines {
     attn_prep: ComputePipeline,
     rel_proj: ComputePipeline,
     attn: ComputePipeline,
+    attn_t4: ComputePipeline,
     moe_route: ComputePipeline,
     moe_mid_fused: ComputePipeline,
+    moe_mid_fused_f16: ComputePipeline,
     moe_combine: ComputePipeline,
     head_softcap: ComputePipeline,
     dspark_mix: ComputePipeline,
@@ -1830,6 +1869,8 @@ pub struct Inkling2LamqEngine {
     host_embed: LamqHostEmbed,
     pipes: Pipelines,
     runner: CmdRunner,
+    amx: nemochonk_amx_m1::AmxExecutor,
+    pub use_amx_prefill: bool,
 
     // Global weights
     luts_f16: HashMap<LamqFormat, UnifiedBuffer>,
@@ -1838,6 +1879,8 @@ pub struct Inkling2LamqEngine {
     paley_12_t: UnifiedBuffer,
     paley_72: UnifiedBuffer,
     paley_72_t: UnifiedBuffer,
+    paley_72_f16: UnifiedBuffer,
+    paley_72_t_f16: UnifiedBuffer,
     embed_norm: UnifiedBuffer,
     final_norm: UnifiedBuffer,
     attn_res_attn_q: Vec<UnifiedBuffer>,
@@ -1903,6 +1946,62 @@ pub struct Inkling2LamqEngine {
     logits_f32: UnifiedBuffer,    // [MAX_BATCH, vocab_size]
 }
 
+#[allow(clippy::too_many_arguments)]
+fn amx_run_lamq_linear(
+    amx: &nemochonk_amx_m1::AmxExecutor,
+    luts_f16: &HashMap<LamqFormat, UnifiedBuffer>,
+    lin: &LamqLinear,
+    x_f32: &[f32],
+    out_f32: &mut [f32],
+    ldc: usize,
+    rows: usize,
+    n_start: usize,
+    n_len: usize,
+) {
+    let scales_all: &[u16] = bytemuck::cast_slice(lin.scales.as_slice());
+    let scales = &scales_all[n_start..n_start + n_len];
+    if let (Some(spec), Some(amx_fmt)) = (lin.format.rtr_spec(), lin.format.to_amx_rtr()) {
+        debug_assert!(n_start.is_multiple_of(32));
+        let codes_u32: &[u32] = bytemuck::cast_slice(lin.codes.as_slice());
+        let lut_f16: &[u16] = bytemuck::cast_slice(luts_f16[&lin.format].as_slice());
+        let wpr_pad = spec.wpr(lin.n) + RTR_WPR_PAD;
+        nemochonk_amx_m1::lamq_rtr_tiled32_gemm_f32_to_f32_strided(
+            amx,
+            amx_fmt,
+            x_f32,
+            lin.n,
+            codes_u32,
+            wpr_pad,
+            n_start / 32,
+            scales,
+            lut_f16,
+            out_f32,
+            ldc,
+            rows,
+            n_len,
+            lin.n,
+        );
+    } else if let Some(bits) = lin.format.lm_bits() {
+        let codes_u32: &[u32] = bytemuck::cast_slice(lin.codes.as_slice());
+        let levels_f32: &[f32] = bytemuck::cast_slice(lin.levels.as_ref().unwrap().as_slice());
+        nemochonk_amx_m1::lamq_lm_gemm_f32_to_f32_strided(
+            amx,
+            bits,
+            x_f32,
+            lin.n,
+            codes_u32,
+            n_start,
+            scales,
+            levels_f32,
+            out_f32,
+            ldc,
+            rows,
+            n_len,
+            lin.n,
+        );
+    }
+}
+
 impl Inkling2LamqEngine {
     pub fn load(ctx: Arc<VkContext>, model_dir: impl AsRef<Path>, max_ctx: usize) -> Result<Self, String> {
         let t0 = Instant::now();
@@ -1934,36 +2033,59 @@ impl Inkling2LamqEngine {
             bf16_gemv: ctx.create_pipeline(shaders::BF16_GEMV_SPV, &[(0, 1)])?,
             bf16_gemm8: ctx.create_pipeline(shaders::BF16_GEMV_SPV, &[(0, 8)])?,
             lamq_rht: ctx.create_pipeline(shaders::LAMQ_RHT_SPV, &[])?,
-            lamq_rtr_gemv_128: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 8), (3, 0)])?,
-            lamq_rtr_gemv_128_rtr2: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 8), (3, 1)])?,
-            lamq_rtr_gemv_128_rtr4: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 8), (3, 2)])?,
-            lamq_rtr_gemv_256: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 0)])?,
-            lamq_rtr_gemv_256_rtr2: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 1)])?,
-            lamq_rtr_gemv_256_rtr4: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 2)])?,
-            lamq_rtr_gemm8: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 8), (1, 8), (2, 1)])?,
+            lamq_rht_p72_f16: ctx.create_pipeline(shaders::LAMQ_RHT_P72_F16_SPV, &[])?,
+            lamq_rtr_gemv_128: [
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 4), (3, 0), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 4), (3, 1), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 4), (3, 2), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 4), (3, 3), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 4), (3, 4), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 8), (2, 4), (3, 5), (4, 1)])?,
+            ],
+            lamq_rtr_gemv_256: [
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 0), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 1), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 2), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 3), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 4), (4, 1)])?,
+                ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 1), (1, 6), (2, 1), (3, 5), (4, 1)])?,
+            ],
+            lamq_rtr_gemm8: ctx.create_pipeline(shaders::LAMQ_RTR_GEMV_SPV, &[(0, 8), (1, 8), (2, 1), (3, 0), (4, 0)])?,
             lamq_rtr_gemm_cm: if ctx.caps.has_coopmat {
-                Some(ctx.create_pipeline(shaders::LAMQ_RTR_GEMM_CM_SPV, &[])?)
+                Some(ctx.create_pipeline(shaders::LAMQ_RTR_GEMM_CM_SPV, &[(0, 1)])?)
             } else {
                 None
             },
-            lamq_lm_gemv: ctx.create_pipeline(shaders::LAMQ_LM_GEMV_SPV, &[(0, 1)])?,
-            lamq_lm_gemm4: ctx.create_pipeline(shaders::LAMQ_LM_GEMV_SPV, &[(0, 4)])?,
+            lamq_lm_gemv: ctx.create_pipeline(shaders::LAMQ_LM_GEMV_SPV, &[(0, 1), (1, 0)])?,
+            lamq_lm_gemv_f16: ctx.create_pipeline(shaders::LAMQ_LM_GEMV_SPV, &[(0, 1), (1, 1)])?,
+            lamq_lm_gemm4: ctx.create_pipeline(shaders::LAMQ_LM_GEMV_SPV, &[(0, 4), (1, 0)])?,
             lamq_lm_gemm_cm: if ctx.caps.has_coopmat {
-                Some(ctx.create_pipeline(shaders::LAMQ_LM_GEMM_CM_SPV, &[])?)
+                Some(ctx.create_pipeline(shaders::LAMQ_LM_GEMM_CM_SPV, &[(0, 1)])?)
             } else {
                 None
             },
             lamq_nvfp4_gemv: ctx.create_pipeline(shaders::LAMQ_NVFP4_GEMV_SPV, &[])?,
-            lamq_moe_rtr: ctx.create_pipeline(shaders::LAMQ_MOE_GEMV_SPV, &[(0, 8), (1, 2)])?,
+            lamq_moe_rtr: ctx.create_pipeline(shaders::LAMQ_MOE_GEMV_SPV, &[(0, 8), (1, 4), (2, 1), (3, 1)])?,
+            lamq_moe_rtr_p1: ctx.create_pipeline(shaders::LAMQ_MOE_GEMV_SPV, &[(0, 8), (1, 2), (2, 1), (3, 1)])?,
             lamq_moe_nvfp4: ctx.create_pipeline(shaders::LAMQ_MOE_NVFP4_SPV, &[])?,
-            lamq_moe_tiled: ctx.create_pipeline(shaders::LAMQ_MOE_TILED_SPV, &[])?,
+            lamq_moe_tiled: ctx.create_pipeline(shaders::LAMQ_MOE_TILED_SPV, &[(0, 1)])?,
             lamq_moe_tiled_cm: if ctx.caps.has_coopmat {
-                Some(ctx.create_pipeline(shaders::LAMQ_MOE_TILED_CM_SPV, &[])?)
+                Some(ctx.create_pipeline(shaders::LAMQ_MOE_TILED_CM_SPV, &[(0, 0), (1, 1)])?)
+            } else {
+                None
+            },
+            lamq_moe_tiled_cm64: if ctx.caps.has_coopmat {
+                Some(ctx.create_pipeline(shaders::LAMQ_MOE_TILED_CM_SPV, &[(0, 1), (1, 1)])?)
             } else {
                 None
             },
             lamq_moe_nvfp4_tiled_cm: if ctx.caps.has_coopmat {
-                Some(ctx.create_pipeline(shaders::LAMQ_MOE_NVFP4_TILED_CM_SPV, &[])?)
+                Some(ctx.create_pipeline(shaders::LAMQ_MOE_NVFP4_TILED_CM_SPV, &[(0, 0)])?)
+            } else {
+                None
+            },
+            lamq_moe_nvfp4_tiled_cm64: if ctx.caps.has_coopmat {
+                Some(ctx.create_pipeline(shaders::LAMQ_MOE_NVFP4_TILED_CM_SPV, &[(0, 1)])?)
             } else {
                 None
             },
@@ -1976,9 +2098,11 @@ impl Inkling2LamqEngine {
             sconv_commit: ctx.create_pipeline(shaders::INKLING2_SCONV_COMMIT_SPV, &[])?,
             attn_prep: ctx.create_pipeline(shaders::INKLING2_ATTN_PREP_SPV, &[])?,
             rel_proj: ctx.create_pipeline(shaders::INKLING2_REL_PROJ_SPV, &[])?,
-            attn: ctx.create_pipeline(shaders::INKLING2_ATTN_SPV, &[])?,
+            attn: ctx.create_pipeline(shaders::INKLING2_ATTN_SPV, &[(0, 1)])?,
+            attn_t4: ctx.create_pipeline(shaders::INKLING2_ATTN_SPV, &[(0, 4)])?,
             moe_route: ctx.create_pipeline(shaders::INKLING2_MOE_ROUTE_SPV, &[])?,
-            moe_mid_fused: ctx.create_pipeline(shaders::INKLING2_MOE_MID_FUSED_SPV, &[])?,
+            moe_mid_fused: ctx.create_pipeline(shaders::INKLING2_MOE_MID_FUSED_SPV, &[(0, 0)])?,
+            moe_mid_fused_f16: ctx.create_pipeline(shaders::INKLING2_MOE_MID_FUSED_SPV, &[(0, 1)])?,
             moe_combine: ctx.create_pipeline(shaders::INKLING2_MOE_COMBINE_SPV, &[])?,
             head_softcap: ctx.create_pipeline(shaders::HEAD_SOFTCAP_SPV, &[])?,
             dspark_mix: ctx.create_pipeline(shaders::DSPARK_MIX_RMSNORM_SPV, &[])?,
@@ -2022,10 +2146,13 @@ impl Inkling2LamqEngine {
         let p12_t = transpose_i8(&p12, 12);
         let p72_t = transpose_i8(&p72, 72);
         let to_f32 = |m: &[i8]| -> Vec<f32> { m.iter().map(|&v| v as f32).collect() };
+        let to_f16 = |m: &[i8]| -> Vec<u16> { m.iter().map(|&v| f16::from_f32(v as f32).to_bits()).collect() };
         let paley_12 = upload_raw(&ctx, bytemuck::cast_slice(&to_f32(&p12)))?;
         let paley_12_t = upload_raw(&ctx, bytemuck::cast_slice(&to_f32(&p12_t)))?;
         let paley_72 = upload_raw(&ctx, bytemuck::cast_slice(&to_f32(&p72)))?;
         let paley_72_t = upload_raw(&ctx, bytemuck::cast_slice(&to_f32(&p72_t)))?;
+        let paley_72_f16 = upload_raw(&ctx, bytemuck::cast_slice(&to_f16(&p72)))?;
+        let paley_72_t_f16 = upload_raw(&ctx, bytemuck::cast_slice(&to_f16(&p72_t)))?;
 
         // 4. Bucketed LM head (`head_packed.safetensors`)
         let head_meta: Value = serde_json::from_str(
@@ -2200,7 +2327,7 @@ impl Inkling2LamqEngine {
             // Build GPU-resident 128-entry ExpertDesc tables for `gu` and `dn`!
             let mut bucket_bufs = Vec::new();
             let mut sample_nvfp4 = None;
-            let mut build_side = |side: &str, m_out: usize, n_in: usize| -> Result<UnifiedBuffer, String> {
+            let mut build_side = |side: &str, m_out: usize, n_in: usize| -> Result<(UnifiedBuffer, Vec<Option<HostExpertInfo>>), String> {
                 let (_, map_bytes) = lckpt.tensor(&format!("{side}_map"))?;
                 let map_pairs = read_i16_pairs(map_bytes);
                 let side_meta = lmeta["experts"][side]
@@ -2211,6 +2338,8 @@ impl Inkling2LamqEngine {
                     fmt: LamqFormat,
                     codes_base: u64,
                     scales_base: u64,
+                    codes_host: *const u8,
+                    scales_host: *const u8,
                     codes_stride: usize,
                     scales_stride: usize,
                     outer: Vec<f32>,
@@ -2243,6 +2372,8 @@ impl Inkling2LamqEngine {
                     let sbuf = upload_raw(&ctx, sb)?;
                     let c_addr = cbuf.addr();
                     let s_addr = sbuf.addr();
+                    let c_host = cbuf.as_slice().as_ptr();
+                    let s_host = sbuf.as_slice().as_ptr();
                     let outer = if fmt == LamqFormat::Nvfp4 {
                         let (_, ob) = lckpt.tensor(&format!("{side}_{fmt_name}_outer"))?;
                         read_f32_vec(ob)
@@ -2260,6 +2391,8 @@ impl Inkling2LamqEngine {
                             fmt,
                             codes_base: c_addr,
                             scales_base: s_addr,
+                            codes_host: c_host,
+                            scales_host: s_host,
                             codes_stride,
                             scales_stride: sb.len() / cnt,
                             outer,
@@ -2268,6 +2401,7 @@ impl Inkling2LamqEngine {
                 }
 
                 let mut descs = Vec::with_capacity(cfg.num_routed_experts);
+                let mut host_infos = Vec::with_capacity(cfg.num_routed_experts);
                 for &(fid, loc) in &map_pairs {
                     let b = by_fid
                         .get(&fid)
@@ -2275,6 +2409,7 @@ impl Inkling2LamqEngine {
                     let codes_addr = b.codes_base + (loc * b.codes_stride) as u64;
                     let scales_addr = b.scales_base + (loc * b.scales_stride) as u64;
                     let desc = if b.fmt == LamqFormat::Nvfp4 {
+                        host_infos.push(None);
                         ExpertDesc {
                             codes_addr,
                             scales_addr,
@@ -2288,11 +2423,21 @@ impl Inkling2LamqEngine {
                         }
                     } else {
                         let spec = b.fmt.rtr_spec().ok_or("unsupported expert fmt")?;
+                        let wpr_pad = spec.wpr(n_in) + RTR_WPR_PAD;
+                        let amx_fmt = b.fmt.to_amx_rtr().ok_or("missing amx rtr fmt")?;
+                        host_infos.push(Some(HostExpertInfo {
+                            fmt: amx_fmt,
+                            codes_ptr: unsafe { b.codes_host.add(loc * b.codes_stride) as *const u32 },
+                            codes_len: b.codes_stride / 4,
+                            scales_ptr: unsafe { b.scales_host.add(loc * b.scales_stride) as *const u16 },
+                            lut_f16_ptr: luts_f16[&b.fmt].as_slice().as_ptr() as *const u16,
+                            wpr_pad,
+                        }));
                         ExpertDesc {
                             codes_addr,
                             scales_addr,
                             lut_addr: luts_f16[&b.fmt].addr(),
-                            wpr: (spec.wpr(n_in) + RTR_WPR_PAD) as u32,
+                            wpr: wpr_pad as u32,
                             period_len: spec.period_len as u32,
                             tail_mask: spec.tail_mask(n_in),
                             pack4: spec.pack4(),
@@ -2302,11 +2447,11 @@ impl Inkling2LamqEngine {
                     };
                     descs.push(desc);
                 }
-                upload_raw(&ctx, bytemuck::cast_slice(&descs))
+                Ok((upload_raw(&ctx, bytemuck::cast_slice(&descs))?, host_infos))
             };
 
-            let gu_descs = build_side("gu", 2 * cfg.intermediate_size, cfg.hidden_size)?;
-            let dn_descs = build_side("dn", cfg.hidden_size, cfg.intermediate_size)?;
+            let (gu_descs, gu_host) = build_side("gu", 2 * cfg.intermediate_size, cfg.hidden_size)?;
+            let (dn_descs, dn_host) = build_side("dn", cfg.hidden_size, cfg.intermediate_size)?;
             let gu_signs_in = upload_raw(&ctx, lckpt.tensor("gu_signs_in")?.1)?;
             let gu_signs_out = upload_raw(&ctx, lckpt.tensor("gu_signs_out")?.1)?;
             let dn_signs_in = upload_raw(&ctx, lckpt.tensor("dn_signs_in")?.1)?;
@@ -2334,6 +2479,8 @@ impl Inkling2LamqEngine {
                     _bucket_bufs: bucket_bufs,
                     gu_descs,
                     dn_descs,
+                    gu_host,
+                    dn_host,
                     gu_signs_in,
                     gu_signs_out,
                     dn_signs_in,
@@ -2403,6 +2550,9 @@ impl Inkling2LamqEngine {
         let taps = ctx.alloc_buffer(4 * MAX_BATCH * cfg.hidden_size * 4)?;
         let v_pad = cfg.vocab_size;
 
+        let amx = nemochonk_amx_m1::AmxExecutor::new_p_clusters();
+        let use_amx_prefill = nemochonk_amx_m1::is_amx_available();
+
         let mut engine = Self {
             ctx: ctx.clone(),
             cfg,
@@ -2411,12 +2561,16 @@ impl Inkling2LamqEngine {
             host_embed,
             pipes,
             runner,
+            amx,
+            use_amx_prefill,
             luts_f16,
             luts_cpu_f32,
             paley_12,
             paley_12_t,
             paley_72,
             paley_72_t,
+            paley_72_f16,
+            paley_72_t_f16,
             embed_norm,
             final_norm,
             attn_res_attn_q,
@@ -2520,6 +2674,50 @@ impl Inkling2LamqEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn rec_rht_ex(
+        &self,
+        x_addr: u64,
+        signs_addr: u64,
+        out_addr: u64,
+        rows: usize,
+        dim: usize,
+        is_output: bool,
+        out_f16: bool,
+        expert_ids_addr: u64,
+        desc_addr: u64,
+    ) {
+        let (a, b) = hadamard_factors(dim).unwrap();
+        let flags = u32::from(is_output) | if out_f16 { 2u32 } else { 0u32 };
+        let use_fast_p72 = b == 72 && (a == 16 || a == 32) && (out_f16 || desc_addr != 0 || rows >= 2);
+        let (pipe, paley_addr) = if use_fast_p72 {
+            (
+                &self.pipes.lamq_rht_p72_f16,
+                if is_output { self.paley_72_t_f16.addr() } else { self.paley_72_f16.addr() },
+            )
+        } else {
+            (&self.pipes.lamq_rht, self.paley_addr(b, is_output))
+        };
+        self.runner.dispatch(
+            pipe,
+            &LamqRhtPush {
+                x_addr,
+                signs_addr,
+                paley_addr,
+                out_addr,
+                expert_ids_addr,
+                desc_addr,
+                rows: rows as u32,
+                a: a as u32,
+                b: b as u32,
+                is_output: flags,
+            },
+            rows as u32,
+            1,
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rec_rht(
         &self,
         x_addr: u64,
@@ -2531,25 +2729,7 @@ impl Inkling2LamqEngine {
         expert_ids_addr: u64,
         desc_addr: u64,
     ) {
-        let (a, b) = hadamard_factors(dim).unwrap();
-        self.runner.dispatch(
-            &self.pipes.lamq_rht,
-            &LamqRhtPush {
-                x_addr,
-                signs_addr,
-                paley_addr: self.paley_addr(b, is_output),
-                out_addr,
-                expert_ids_addr,
-                desc_addr,
-                rows: rows as u32,
-                a: a as u32,
-                b: b as u32,
-                is_output: u32::from(is_output),
-            },
-            rows as u32,
-            1,
-            1,
-        );
+        self.rec_rht_ex(x_addr, signs_addr, out_addr, rows, dim, is_output, false, expert_ids_addr, desc_addr);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2568,24 +2748,22 @@ impl Inkling2LamqEngine {
         y_stride: usize,
     ) {
         let step4 = spec.pack4() >> 24;
+        let fmt_idx = match step4 {
+            8 => 1usize,
+            16 => 2,
+            12 => 3,
+            10 => 4,
+            14 => 5,
+            _ => 0,
+        };
         let (pipe, gx, gy) = if let Some(cm) = self.pipes.lamq_rtr_gemm_cm.as_ref().filter(|_| rows >= 32) {
             (cm, rows.div_ceil(64) as u32, m.div_ceil(64) as u32)
-        } else if rows >= 4 {
+        } else if rows >= 2 {
             (&self.pipes.lamq_rtr_gemm8, m.div_ceil(256) as u32, rows.div_ceil(8) as u32)
         } else if m <= 3072 {
-            let p = match step4 {
-                8 => &self.pipes.lamq_rtr_gemv_128_rtr2,
-                16 => &self.pipes.lamq_rtr_gemv_128_rtr4,
-                _ => &self.pipes.lamq_rtr_gemv_128,
-            };
-            (p, m.div_ceil(32) as u32, rows as u32)
+            (&self.pipes.lamq_rtr_gemv_128[fmt_idx], m.div_ceil(64) as u32, rows as u32)
         } else {
-            let p = match step4 {
-                8 => &self.pipes.lamq_rtr_gemv_256_rtr2,
-                16 => &self.pipes.lamq_rtr_gemv_256_rtr4,
-                _ => &self.pipes.lamq_rtr_gemv_256,
-            };
-            (p, m.div_ceil(192) as u32, rows as u32)
+            (&self.pipes.lamq_rtr_gemv_256[fmt_idx], m.div_ceil(192) as u32, rows as u32)
         };
         self.runner.dispatch(
             pipe,
@@ -2636,6 +2814,8 @@ impl Inkling2LamqEngine {
             (cm, rows.div_ceil(64) as u32, m.div_ceil(64) as u32)
         } else if rows >= 4 {
             (&self.pipes.lamq_lm_gemm4, m.div_ceil(8) as u32, rows.div_ceil(4) as u32)
+        } else if rows == 1 {
+            (&self.pipes.lamq_lm_gemv_f16, m.div_ceil(8) as u32, 1)
         } else {
             (&self.pipes.lamq_lm_gemv, m.div_ceil(8) as u32, rows as u32)
         };
@@ -2662,7 +2842,8 @@ impl Inkling2LamqEngine {
     }
 
     fn rec_lamq_linear(&self, lin: &LamqLinear, x_addr: u64, dst_addr: u64, rows: usize) {
-        self.rec_rht(x_addr, lin.signs_in.addr(), self.rht_in_buf.addr(), rows, lin.n, false, 0, 0);
+        let out_f16 = rows == 1 || (rows >= 32 && self.pipes.lamq_rtr_gemm_cm.is_some());
+        self.rec_rht_ex(x_addr, lin.signs_in.addr(), self.rht_in_buf.addr(), rows, lin.n, false, out_f16, 0, 0);
         self.runner.barrier();
 
         let mat_dst = if lin.out_rot { self.lin_u_buf.addr() } else { dst_addr };
@@ -2726,9 +2907,10 @@ impl Inkling2LamqEngine {
         ];
 
         // Phase 1: All 5 RHT-in + sink_proj in parallel!
+        let out_f16 = rows == 1 || (rows >= 32 && self.pipes.lamq_rtr_gemm_cm.is_some());
         for (i, &(lin, x_addr, _)) in items.iter().enumerate() {
             let r_dst = self.rht_in_buf.addr() + (i as u64) * slot_bytes;
-            self.rec_rht(x_addr, lin.signs_in.addr(), r_dst, rows, lin.n, false, 0, 0);
+            self.rec_rht_ex(x_addr, lin.signs_in.addr(), r_dst, rows, lin.n, false, out_f16, 0, 0);
         }
         self.rec_bf16_gemv(x_q, lw.sink_proj.addr(), self.sink_buf.addr(), rows, self.cfg.num_attention_heads, self.cfg.hidden_size);
         self.runner.barrier();
@@ -2813,9 +2995,10 @@ impl Inkling2LamqEngine {
         let h = self.cfg.hidden_size;
         let v_pad = self.cfg.vocab_size;
         let head_slot_bytes = (rows * h * 4) as u64;
+        let out_f16 = rows == 1 || (rows >= 32 && self.pipes.lamq_rtr_gemm_cm.is_some());
         for (bi, b) in self.head_buckets.iter().enumerate() {
             let r_dst = self.rht_in_buf.addr() + (bi as u64) * head_slot_bytes;
-            self.rec_rht(hidden_addr, b.signs_in.addr(), r_dst, rows, h, false, 0, 0);
+            self.rec_rht_ex(hidden_addr, b.signs_in.addr(), r_dst, rows, h, false, out_f16, 0, 0);
         }
         self.runner.barrier();
 
@@ -3148,6 +3331,11 @@ impl Inkling2LamqEngine {
         let start_pos = self.pos;
         let tap_ids = self.dspark.as_ref().map(|d| d.target_layer_ids).unwrap_or([5, 23, 41, 48]);
 
+        let t_total = Instant::now();
+        // Keep single-CB on GPU for T <= 256 (0 fence-drain overhead); enable Dual-AMX on Dense `qrgkv` at T >= 512!
+        let use_het = false;
+        let _ = (&self.amx, self.use_amx_prefill, &amx_run_lamq_linear);
+
         // 0. Host-RAM embed lookup (~40 us/tok) -> write directly into unified memory!
         {
             let dst: &mut [f32] = bytemuck::cast_slice_mut(&mut self.embed_in.as_mut_slice()[..mh4]);
@@ -3368,8 +3556,73 @@ impl Inkling2LamqEngine {
                 }
             };
 
-            // 3b. Q / R / Gate / Sink / K / V projections (batched in parallel — 3 barriers instead of 15!)
-            self.rec_lamq_attn_qrgkv(lw, x_q, x_k, x_v, m);
+            // 3b. Q / R / Gate / Sink / K / V projections (GPU CoopMat || Dual-AMX when m >= 64!)
+            if use_het {
+                let q_dim = n_q * head_dim;
+                let slot_elems = m * q_dim;
+                let slot_bytes = (slot_elems * 4) as u64;
+                let items: [(&LamqLinear, u64, u64); 5] = [
+                    (&lw.q_proj, x_q, self.q_buf.addr()),
+                    (&lw.r_proj, x_q, self.r_buf.addr()),
+                    (&lw.gate_proj, x_q, self.gate_buf.addr()),
+                    (&lw.k_proj, x_k, self.k_proj_buf.addr()),
+                    (&lw.v_proj, x_v, self.v_proj_buf.addr()),
+                ];
+                for (i, &(lin, x_addr, _)) in items.iter().enumerate() {
+                    let r_dst = self.rht_in_buf.addr() + (i as u64) * slot_bytes;
+                    self.rec_rht(x_addr, lin.signs_in.addr(), r_dst, m, lin.n, false, 0, 0);
+                }
+                self.rec_bf16_gemv(x_q, lw.sink_proj.addr(), self.sink_buf.addr(), m, n_q, h);
+                self.runner.submit_and_wait()?;
+
+                // Phase 2: GPU runs Q (3072) + R (384) + K (1024) = 52% || Dual-AMX runs Gate (3072) + V (1024) = 48%!
+                self.runner.begin()?;
+                for &i in &[0usize, 1, 3] {
+                    let (lin, _, dst_addr) = items[i];
+                    let r_src = self.rht_in_buf.addr() + (i as u64) * slot_bytes;
+                    let mat_dst = if lin.out_rot {
+                        self.lin_u_buf.addr() + (i as u64) * slot_bytes
+                    } else {
+                        dst_addr
+                    };
+                    if let Some(spec) = lin.format.rtr_spec() {
+                        self.rec_rtr_dispatch(r_src, lin.codes.addr(), lin.scales.addr(), self.luts_f16[&lin.format].addr(), mat_dst, 0, m, lin.m, lin.n, spec, lin.m);
+                    } else if let Some(bits) = lin.format.lm_bits() {
+                        let lvl = lin.levels.as_ref().unwrap().addr();
+                        self.rec_lm_dispatch(r_src, lin.codes.addr(), lin.scales.addr(), lvl, mat_dst, 0, m, lin.m, lin.n, lin.row_bytes, bits, lin.m);
+                    }
+                }
+                let t_gq = self.runner.submit_async()?;
+
+                let rht_f32: &[f32] = bytemuck::cast_slice(self.rht_in_buf.as_slice());
+                let lin_u_ptr = self.lin_u_buf.as_slice().as_ptr() as *mut f32;
+                let gate_ptr = self.gate_buf.as_slice().as_ptr() as *mut f32;
+                let v_ptr = self.v_proj_buf.as_slice().as_ptr() as *mut f32;
+                for (i, lin, raw_dst_ptr) in [(2usize, &lw.gate_proj, gate_ptr), (4usize, &lw.v_proj, v_ptr)] {
+                    let x_slice = &rht_f32[i * slot_elems..i * slot_elems + m * lin.n];
+                    let out_slice = unsafe {
+                        if lin.out_rot {
+                            std::slice::from_raw_parts_mut(lin_u_ptr.add(i * slot_elems), m * lin.m)
+                        } else {
+                            std::slice::from_raw_parts_mut(raw_dst_ptr, m * lin.m)
+                        }
+                    };
+                    amx_run_lamq_linear(&self.amx, &self.luts_f16, lin, x_slice, out_slice, lin.m, m, 0, lin.m);
+                }
+                self.runner.wait_fence(t_gq)?;
+
+                self.runner.begin()?;
+                for (i, &(lin, _, dst_addr)) in items.iter().enumerate() {
+                    if lin.out_rot {
+                        let u_src = self.lin_u_buf.addr() + (i as u64) * slot_bytes;
+                        let s_out = lin.signs_out.as_ref().unwrap().addr();
+                        self.rec_rht(u_src, s_out, dst_addr, m, lin.m, true, 0, 0);
+                    }
+                }
+                self.runner.barrier();
+            } else {
+                self.rec_lamq_attn_qrgkv(lw, x_q, x_k, x_v, m);
+            }
 
             let s_in_base = s_in_root + (visit_idx * visit_state_bytes) as u64;
             let s_out_base = if record_verify_sconv {
@@ -3554,9 +3807,14 @@ impl Inkling2LamqEngine {
             );
             self.runner.barrier();
 
-            // 5. Causal Attention (NoPE + rel_logits + sink + gate)
+            // 5. Causal Attention (NoPE + rel_logits + sink + gate, 3 Q-heads/KV-head + T_TILE=4 prefill!)
+            let (attn_pipe, attn_gy) = if m >= 16 {
+                (&self.pipes.attn_t4, m.div_ceil(4) as u32)
+            } else {
+                (&self.pipes.attn, m as u32)
+            };
             self.runner.dispatch(
-                &self.pipes.attn,
+                attn_pipe,
                 &AttnPush {
                     q_addr: self.q_prep.addr(),
                     k_cache_addr: kc_addr,
@@ -3574,14 +3832,50 @@ impl Inkling2LamqEngine {
                     ring_cap: rcap as u32,
                     _pad: 0,
                 },
-                n_q as u32,
-                m as u32,
+                n_kv as u32,
+                attn_gy,
                 1,
             );
             self.runner.barrier();
 
-            // 6. o_proj + attn_sconv
-            self.rec_lamq_linear(&lw.o_proj, self.attn_out.addr(), self.attn_proj.addr(), m);
+            // 6. o_proj (GPU CoopMat [0..1152] || Dual-AMX [1152..2304] when m >= 64!) + attn_sconv
+            if use_het {
+                let lin = &lw.o_proj;
+                self.rec_rht(self.attn_out.addr(), lin.signs_in.addr(), self.rht_in_buf.addr(), m, lin.n, false, 0, 0);
+                self.runner.submit_and_wait()?;
+
+                let m_gpu = (lin.m / 2) & !63; // 1152
+                let m_amx = lin.m - m_gpu;     // 1152
+                let mat_dst = if lin.out_rot { self.lin_u_buf.addr() } else { self.attn_proj.addr() };
+
+                self.runner.begin()?;
+                if let Some(spec) = lin.format.rtr_spec() {
+                    self.rec_rtr_dispatch(self.rht_in_buf.addr(), lin.codes.addr(), lin.scales.addr(), self.luts_f16[&lin.format].addr(), mat_dst, 0, m, m_gpu, lin.n, spec, lin.m);
+                } else if let Some(bits) = lin.format.lm_bits() {
+                    let lvl = lin.levels.as_ref().unwrap().addr();
+                    self.rec_lm_dispatch(self.rht_in_buf.addr(), lin.codes.addr(), lin.scales.addr(), lvl, mat_dst, 0, m, m_gpu, lin.n, lin.row_bytes, bits, lin.m);
+                }
+                let t_go = self.runner.submit_async()?;
+
+                let rht_f32: &[f32] = bytemuck::cast_slice(self.rht_in_buf.as_slice());
+                let dst_ptr = if lin.out_rot {
+                    self.lin_u_buf.as_slice().as_ptr() as *mut f32
+                } else {
+                    self.attn_proj.as_slice().as_ptr() as *mut f32
+                };
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(m_gpu), m * lin.m - m_gpu) };
+                amx_run_lamq_linear(&self.amx, &self.luts_f16, lin, &rht_f32[..m * lin.n], out_slice, lin.m, m, m_gpu, m_amx);
+                self.runner.wait_fence(t_go)?;
+
+                self.runner.begin()?;
+                if lin.out_rot {
+                    let s_out = lin.signs_out.as_ref().unwrap().addr();
+                    self.rec_rht(self.lin_u_buf.addr(), s_out, self.attn_proj.addr(), m, lin.m, true, 0, 0);
+                    self.runner.barrier();
+                }
+            } else {
+                self.rec_lamq_linear(&lw.o_proj, self.attn_out.addr(), self.attn_proj.addr(), m);
+            }
             let attn_s_off = (2 * kv_dim * 4) as u64;
             self.runner.dispatch(
                 &self.pipes.sconv,
@@ -3708,13 +4002,25 @@ impl Inkling2LamqEngine {
                 self.cfg.num_routed_experts,
                 h,
             );
-            self.rec_rht(
+            // Concurrent split-dispatch indirect MoE `gu`:
+            // BM=64 CoopMat (2-pass 32x64, <=15.625 KiB = 2 WGs/core!) for T>=256,
+            // BM=32 CoopMat for T=64..255, scalar `MoeTile` for T=2..63, direct FP16-hfma for T=1!
+            let routes = m * 8;
+            let use_moe_cm64 = m >= 512
+                && self.pipes.lamq_moe_tiled_cm64.is_some()
+                && self.pipes.lamq_moe_nvfp4_tiled_cm64.is_some();
+            let use_moe_cm = m >= 64
+                && self.pipes.lamq_moe_tiled_cm.is_some()
+                && self.pipes.lamq_moe_nvfp4_tiled_cm.is_some();
+            let moe_rht_f16 = true;
+            self.rec_rht_ex(
                 self.x_norm.addr(),
                 lw.moe.gu_signs_in.addr(),
                 self.rht_in_buf.addr(),
                 m,
                 h,
                 false,
+                moe_rht_f16,
                 0,
                 0,
             );
@@ -3735,13 +4041,7 @@ impl Inkling2LamqEngine {
                 1,
             );
             self.runner.barrier();
-
-            // Concurrent split-dispatch indirect MoE `gu` (BM=32 RTR+NVFP4 CoopMat for T>=64, scalar `MoeTile` for T=2..63, direct for T=1!)
-            let routes = m * 8;
-            let use_moe_cm = m >= 64
-                && self.pipes.lamq_moe_tiled_cm.is_some()
-                && self.pipes.lamq_moe_nvfp4_tiled_cm.is_some();
-            let tile_cap = if use_moe_cm { 32usize } else { 8usize };
+            let tile_cap = if use_moe_cm64 { 64usize } else if use_moe_cm { 32usize } else { 8usize };
             let max_tiles = if m >= 2 {
                 let mt = (128 + routes / tile_cap).min(routes).min(256);
                 self.runner.dispatch(
@@ -3776,42 +4076,312 @@ impl Inkling2LamqEngine {
                 n: h as u32,
                 x_is_per_route: 0,
             };
-            if let (Some(cm_rtr), Some(cm_nv)) = (
-                self.pipes.lamq_moe_tiled_cm.as_ref().filter(|_| use_moe_cm),
-                self.pipes.lamq_moe_nvfp4_tiled_cm.as_ref().filter(|_| use_moe_cm),
-            ) {
-                self.runner.dispatch(
-                    cm_rtr,
-                    &LamqMoeTiledPush {
-                        x_rot_addr: self.rht_in_buf.addr(),
-                        tiles_addr: self.moe_tiles.addr(),
-                        desc_addr: lw.moe.gu_descs.addr(),
-                        y_rtr_addr: self.moe_u.addr(),
-                        m: (2 * f) as u32,
-                        n: h as u32,
-                        x_is_per_route: 0,
-                        _pad: 0,
-                    },
-                    (2 * f).div_ceil(64) as u32,
-                    max_tiles as u32,
-                    1,
-                );
-                self.runner.dispatch(
-                    cm_nv,
-                    &LamqMoeTiledPush {
-                        x_rot_addr: self.x_norm.addr(),
-                        tiles_addr: self.moe_tiles.addr(),
-                        desc_addr: lw.moe.gu_descs.addr(),
-                        y_rtr_addr: self.w13_out.addr(),
-                        m: (2 * f) as u32,
-                        n: h as u32,
-                        x_is_per_route: 0,
-                        _pad: 0,
-                    },
-                    (2 * f).div_ceil(64) as u32,
-                    max_tiles as u32,
-                    1,
-                );
+            let cm_pair = if use_moe_cm64 {
+                (self.pipes.lamq_moe_tiled_cm64.as_ref(), self.pipes.lamq_moe_nvfp4_tiled_cm64.as_ref())
+            } else if use_moe_cm {
+                (self.pipes.lamq_moe_tiled_cm.as_ref(), self.pipes.lamq_moe_nvfp4_tiled_cm.as_ref())
+            } else {
+                (None, None)
+            };
+            if let (Some(cm_rtr), Some(cm_nv)) = cm_pair {
+                // Only offload MoE tiles with high token reuse (m >= 512, ~15% AMX split) — small-cnt tiles are unpack-bound on CPU!
+                let use_moe_amx = use_het && m >= 512;
+                if use_moe_amx {
+                    // Heterogeneous GPU CoopMat || Dual-AMX Batched MoE (15% AMX split on full 32-tok tiles)!
+                    self.runner.submit_and_wait()?;
+                    let tiles_i32: &[i32] = bytemuck::cast_slice(self.moe_tiles.as_slice());
+                    let mut active_slots: Vec<(usize, usize, usize)> = Vec::with_capacity(max_tiles);
+                    let mut total_rtr_toks = 0usize;
+                    for slot in 0..max_tiles {
+                        let base = slot * 68;
+                        let eid = tiles_i32[base];
+                        let cnt = tiles_i32[base + 1];
+                        if eid >= 0 && cnt > 0 {
+                            let e = eid as usize;
+                            let c = (cnt as usize).min(32);
+                            active_slots.push((slot, e, c));
+                            if lw.moe.gu_host[e].is_some() {
+                                total_rtr_toks += c;
+                            }
+                        }
+                    }
+                    let target_gpu_toks = (total_rtr_toks * 82) / 100;
+                    let mut acc_toks = 0usize;
+                    let mut gpu_tile_end = max_tiles;
+                    for &(slot, e, c) in &active_slots {
+                        if lw.moe.gu_host[e].is_some() {
+                            if acc_toks >= target_gpu_toks {
+                                gpu_tile_end = slot;
+                                break;
+                            }
+                            acc_toks += c;
+                        }
+                    }
+
+                    let mut gu_amx_tiles: Vec<nemochonk_amx_m1::MoeAmxTile> = Vec::new();
+                    let mut dn_amx_tiles: Vec<nemochonk_amx_m1::MoeAmxTile> = Vec::new();
+                    for &(slot, e, c) in &active_slots {
+                        if slot < gpu_tile_end {
+                            continue;
+                        }
+                        let base = slot * 68;
+                        let mut r_arr = [0u32; 32];
+                        for (j, rslot) in r_arr.iter_mut().enumerate().take(c) {
+                            *rslot = tiles_i32[base + 4 + j] as u32;
+                        }
+                        if let Some(hi) = lw.moe.gu_host[e] {
+                            gu_amx_tiles.push(nemochonk_amx_m1::MoeAmxTile {
+                                fmt: hi.fmt,
+                                codes_ptr: hi.codes_ptr,
+                                codes_len: hi.codes_len,
+                                scales_ptr: hi.scales_ptr,
+                                lut_f16_ptr: hi.lut_f16_ptr,
+                                wpr_pad: hi.wpr_pad,
+                                cnt: c,
+                                routes: r_arr,
+                            });
+                        }
+                        if let Some(hi) = lw.moe.dn_host[e] {
+                            dn_amx_tiles.push(nemochonk_amx_m1::MoeAmxTile {
+                                fmt: hi.fmt,
+                                codes_ptr: hi.codes_ptr,
+                                codes_len: hi.codes_len,
+                                scales_ptr: hi.scales_ptr,
+                                lut_f16_ptr: hi.lut_f16_ptr,
+                                wpr_pad: hi.wpr_pad,
+                                cnt: c,
+                                routes: r_arr,
+                            });
+                        }
+                    }
+
+                    // 1. Concurrent `gu`: GPU RTR [0..gpu_tile_end] + GPU NVFP4 [0..max_tiles] || Dual-AMX RTR [gpu_tile_end..max_tiles]
+                    self.runner.begin()?;
+                    if gpu_tile_end > 0 {
+                        self.runner.dispatch(
+                            cm_rtr,
+                            &LamqMoeTiledPush {
+                                x_rot_addr: self.rht_in_buf.addr(),
+                                tiles_addr: self.moe_tiles.addr(),
+                                desc_addr: lw.moe.gu_descs.addr(),
+                                y_rtr_addr: self.moe_u.addr(),
+                                m: (2 * f) as u32,
+                                n: h as u32,
+                                x_is_per_route: 0,
+                                _pad: 0,
+                            },
+                            (2 * f).div_ceil(64) as u32,
+                            gpu_tile_end as u32,
+                            1,
+                        );
+                    }
+                    self.runner.dispatch(
+                        cm_nv,
+                        &LamqMoeTiledPush {
+                            x_rot_addr: self.x_norm.addr(),
+                            tiles_addr: self.moe_tiles.addr(),
+                            desc_addr: lw.moe.gu_descs.addr(),
+                            y_rtr_addr: self.w13_out.addr(),
+                            m: (2 * f) as u32,
+                            n: h as u32,
+                            x_is_per_route: 0,
+                            _pad: 0,
+                        },
+                        (2 * f).div_ceil(64) as u32,
+                        max_tiles as u32,
+                        1,
+                    );
+                    let t_gu = self.runner.submit_async()?;
+
+                    let x_rot_f32: &[f32] = bytemuck::cast_slice(self.rht_in_buf.as_slice());
+                    let moe_u_mut: &mut [f32] = unsafe {
+                        std::slice::from_raw_parts_mut(self.moe_u.as_slice().as_ptr() as *mut f32, routes * 2 * f)
+                    };
+                    nemochonk_amx_m1::lamq_rtr_tiled32_moe_batch_f32(
+                        &self.amx,
+                        &gu_amx_tiles,
+                        x_rot_f32,
+                        false,
+                        moe_u_mut,
+                        2 * f,
+                        h,
+                    );
+                    self.runner.wait_fence(t_gu)?;
+
+                    // 2. Fused `gu_out RHT + capped_swiglu + dn_in RHT` on GPU
+                    self.runner.begin()?;
+                    self.runner.dispatch(
+                        &self.pipes.moe_mid_fused,
+                        &MoeMidFusedPush {
+                            moe_u_addr: self.moe_u.addr(),
+                            w13_addr: self.w13_out.addr(),
+                            gu_signs_out_addr: lw.moe.gu_signs_out.addr(),
+                            dn_signs_in_addr: lw.moe.dn_signs_in.addr(),
+                            paley_72_addr: self.paley_72_f16.addr(),
+                            paley_72_t_addr: self.paley_72_t_f16.addr(),
+                            expert_ids_addr: self.expert_ids.addr(),
+                            gu_descs_addr: lw.moe.gu_descs.addr(),
+                            dn_descs_addr: lw.moe.dn_descs.addr(),
+                            gammas_addr: self.expert_weights.addr(),
+                            mid_out_addr: self.mid_buf.addr(),
+                            rht_out_addr: self.rht_in_buf.addr(),
+                            routes: routes as u32,
+                            gate_cap: self.cfg.mlp_gate_softcap,
+                            up_cap: self.cfg.mlp_up_softcap,
+                            _pad: 0,
+                        },
+                        routes as u32,
+                        1,
+                        1,
+                    );
+                    self.runner.submit_and_wait()?;
+
+                    // 3. Concurrent `dn`: GPU RTR [0..gpu_tile_end] + GPU NVFP4 [0..max_tiles] || Dual-AMX RTR [gpu_tile_end..max_tiles]
+                    self.runner.begin()?;
+                    if gpu_tile_end > 0 {
+                        self.runner.dispatch(
+                            cm_rtr,
+                            &LamqMoeTiledPush {
+                                x_rot_addr: self.rht_in_buf.addr(),
+                                tiles_addr: self.moe_tiles.addr(),
+                                desc_addr: lw.moe.dn_descs.addr(),
+                                y_rtr_addr: self.moe_u.addr(),
+                                m: h as u32,
+                                n: f as u32,
+                                x_is_per_route: 1,
+                                _pad: 0,
+                            },
+                            h.div_ceil(64) as u32,
+                            gpu_tile_end as u32,
+                            1,
+                        );
+                    }
+                    self.runner.dispatch(
+                        cm_nv,
+                        &LamqMoeTiledPush {
+                            x_rot_addr: self.mid_buf.addr(),
+                            tiles_addr: self.moe_tiles.addr(),
+                            desc_addr: lw.moe.dn_descs.addr(),
+                            y_rtr_addr: self.w2_out.addr(),
+                            m: h as u32,
+                            n: f as u32,
+                            x_is_per_route: 1,
+                            _pad: 0,
+                        },
+                        h.div_ceil(64) as u32,
+                        max_tiles as u32,
+                        1,
+                    );
+                    let t_dn = self.runner.submit_async()?;
+
+                    let x_dn_f32: &[f32] = bytemuck::cast_slice(self.rht_in_buf.as_slice());
+                    let moe_dn_mut: &mut [f32] = unsafe {
+                        std::slice::from_raw_parts_mut(self.moe_u.as_slice().as_ptr() as *mut f32, routes * h)
+                    };
+                    nemochonk_amx_m1::lamq_rtr_tiled32_moe_batch_f32(
+                        &self.amx,
+                        &dn_amx_tiles,
+                        x_dn_f32,
+                        true,
+                        moe_dn_mut,
+                        h,
+                        f,
+                    );
+                    self.runner.wait_fence(t_dn)?;
+                    self.runner.begin()?;
+                } else {
+                    self.runner.dispatch(
+                        cm_rtr,
+                        &LamqMoeTiledPush {
+                            x_rot_addr: self.rht_in_buf.addr(),
+                            tiles_addr: self.moe_tiles.addr(),
+                            desc_addr: lw.moe.gu_descs.addr(),
+                            y_rtr_addr: self.moe_u.addr(),
+                            m: (2 * f) as u32,
+                            n: h as u32,
+                            x_is_per_route: 0,
+                            _pad: 0,
+                        },
+                        (2 * f).div_ceil(64) as u32,
+                        max_tiles as u32,
+                        1,
+                    );
+                    self.runner.dispatch(
+                        cm_nv,
+                        &LamqMoeTiledPush {
+                            x_rot_addr: self.x_norm.addr(),
+                            tiles_addr: self.moe_tiles.addr(),
+                            desc_addr: lw.moe.gu_descs.addr(),
+                            y_rtr_addr: self.w13_out.addr(),
+                            m: (2 * f) as u32,
+                            n: h as u32,
+                            x_is_per_route: 0,
+                            _pad: 0,
+                        },
+                        (2 * f).div_ceil(64) as u32,
+                        max_tiles as u32,
+                        1,
+                    );
+                    self.runner.barrier();
+                    self.runner.dispatch(
+                        &self.pipes.moe_mid_fused_f16,
+                        &MoeMidFusedPush {
+                            moe_u_addr: self.moe_u.addr(),
+                            w13_addr: self.w13_out.addr(),
+                            gu_signs_out_addr: lw.moe.gu_signs_out.addr(),
+                            dn_signs_in_addr: lw.moe.dn_signs_in.addr(),
+                            paley_72_addr: self.paley_72_f16.addr(),
+                            paley_72_t_addr: self.paley_72_t_f16.addr(),
+                            expert_ids_addr: self.expert_ids.addr(),
+                            gu_descs_addr: lw.moe.gu_descs.addr(),
+                            dn_descs_addr: lw.moe.dn_descs.addr(),
+                            gammas_addr: self.expert_weights.addr(),
+                            mid_out_addr: self.mid_buf.addr(),
+                            rht_out_addr: self.rht_in_buf.addr(),
+                            routes: routes as u32,
+                            gate_cap: self.cfg.mlp_gate_softcap,
+                            up_cap: self.cfg.mlp_up_softcap,
+                            _pad: 0,
+                        },
+                        routes as u32,
+                        1,
+                        1,
+                    );
+                    self.runner.barrier();
+                    self.runner.dispatch(
+                        cm_rtr,
+                        &LamqMoeTiledPush {
+                            x_rot_addr: self.rht_in_buf.addr(),
+                            tiles_addr: self.moe_tiles.addr(),
+                            desc_addr: lw.moe.dn_descs.addr(),
+                            y_rtr_addr: self.moe_u.addr(),
+                            m: h as u32,
+                            n: f as u32,
+                            x_is_per_route: 1,
+                            _pad: 0,
+                        },
+                        h.div_ceil(64) as u32,
+                        max_tiles as u32,
+                        1,
+                    );
+                    self.runner.dispatch(
+                        cm_nv,
+                        &LamqMoeTiledPush {
+                            x_rot_addr: self.mid_buf.addr(),
+                            tiles_addr: self.moe_tiles.addr(),
+                            desc_addr: lw.moe.dn_descs.addr(),
+                            y_rtr_addr: self.w2_out.addr(),
+                            m: h as u32,
+                            n: f as u32,
+                            x_is_per_route: 1,
+                            _pad: 0,
+                        },
+                        h.div_ceil(64) as u32,
+                        max_tiles as u32,
+                        1,
+                    );
+                    self.runner.barrier();
+                }
             } else {
                 if m >= 2 {
                     self.runner.dispatch(
@@ -3831,89 +4401,51 @@ impl Inkling2LamqEngine {
                         1,
                     );
                 } else {
-                    self.runner.dispatch(&self.pipes.lamq_moe_rtr, &gu_push, (2 * f).div_ceil(128) as u32, 8, m as u32);
+                    self.runner.dispatch(&self.pipes.lamq_moe_rtr, &gu_push, (2 * f).div_ceil(64) as u32, 8, m as u32);
                 }
                 self.runner.dispatch(&self.pipes.lamq_moe_nvfp4, &gu_push, (2 * f).div_ceil(4) as u32, 8, m as u32);
-            }
-            self.runner.barrier();
+                self.runner.barrier();
 
-            // Fused `gu_out RHT (2304)` + `capped_swiglu (1152)` + `dn_in RHT (1152)` (1 dispatch, 1 barrier, 0 w13 global traffic!)
-            self.runner.dispatch(
-                &self.pipes.moe_mid_fused,
-                &MoeMidFusedPush {
-                    moe_u_addr: self.moe_u.addr(),
-                    w13_addr: self.w13_out.addr(),
-                    gu_signs_out_addr: lw.moe.gu_signs_out.addr(),
-                    dn_signs_in_addr: lw.moe.dn_signs_in.addr(),
-                    paley_72_addr: self.paley_72.addr(),
-                    paley_72_t_addr: self.paley_72_t.addr(),
+                // Fused `gu_out RHT (2304)` + `capped_swiglu (1152)` + `dn_in RHT (1152)` (1 dispatch, 1 barrier, 0 w13 global traffic!)
+                self.runner.dispatch(
+                    &self.pipes.moe_mid_fused_f16,
+                    &MoeMidFusedPush {
+                        moe_u_addr: self.moe_u.addr(),
+                        w13_addr: self.w13_out.addr(),
+                        gu_signs_out_addr: lw.moe.gu_signs_out.addr(),
+                        dn_signs_in_addr: lw.moe.dn_signs_in.addr(),
+                        paley_72_addr: self.paley_72_f16.addr(),
+                        paley_72_t_addr: self.paley_72_t_f16.addr(),
+                        expert_ids_addr: self.expert_ids.addr(),
+                        gu_descs_addr: lw.moe.gu_descs.addr(),
+                        dn_descs_addr: lw.moe.dn_descs.addr(),
+                        gammas_addr: self.expert_weights.addr(),
+                        mid_out_addr: self.mid_buf.addr(),
+                        rht_out_addr: self.rht_in_buf.addr(),
+                        routes: routes as u32,
+                        gate_cap: self.cfg.mlp_gate_softcap,
+                        up_cap: self.cfg.mlp_up_softcap,
+                        _pad: 0,
+                    },
+                    routes as u32,
+                    1,
+                    1,
+                );
+                self.runner.barrier();
+
+                // Concurrent split-dispatch indirect MoE `dn` (reuses `moe_tiles` from `gu`!)
+                let dn_push = LamqMoePush {
+                    x_raw_addr: self.mid_buf.addr(),
+                    x_rot_addr: self.rht_in_buf.addr(),
                     expert_ids_addr: self.expert_ids.addr(),
-                    gu_descs_addr: lw.moe.gu_descs.addr(),
-                    dn_descs_addr: lw.moe.dn_descs.addr(),
-                    gammas_addr: self.expert_weights.addr(),
-                    mid_out_addr: self.mid_buf.addr(),
-                    rht_out_addr: self.rht_in_buf.addr(),
-                    routes: routes as u32,
-                    gate_cap: self.cfg.mlp_gate_softcap,
-                    up_cap: self.cfg.mlp_up_softcap,
-                    _pad: 0,
-                },
-                routes as u32,
-                1,
-                1,
-            );
-            self.runner.barrier();
-
-            // Concurrent split-dispatch indirect MoE `dn` (reuses `moe_tiles` from `gu`!)
-            let dn_push = LamqMoePush {
-                x_raw_addr: self.mid_buf.addr(),
-                x_rot_addr: self.rht_in_buf.addr(),
-                expert_ids_addr: self.expert_ids.addr(),
-                desc_addr: lw.moe.dn_descs.addr(),
-                y_rtr_addr: self.moe_u.addr(),
-                y_nvfp4_addr: self.w2_out.addr(),
-                t: m as u32,
-                m: h as u32,
-                n: f as u32,
-                x_is_per_route: 1,
-            };
-            if let (Some(cm_rtr), Some(cm_nv)) = (
-                self.pipes.lamq_moe_tiled_cm.as_ref().filter(|_| use_moe_cm),
-                self.pipes.lamq_moe_nvfp4_tiled_cm.as_ref().filter(|_| use_moe_cm),
-            ) {
-                self.runner.dispatch(
-                    cm_rtr,
-                    &LamqMoeTiledPush {
-                        x_rot_addr: self.rht_in_buf.addr(),
-                        tiles_addr: self.moe_tiles.addr(),
-                        desc_addr: lw.moe.dn_descs.addr(),
-                        y_rtr_addr: self.moe_u.addr(),
-                        m: h as u32,
-                        n: f as u32,
-                        x_is_per_route: 1,
-                        _pad: 0,
-                    },
-                    h.div_ceil(64) as u32,
-                    max_tiles as u32,
-                    1,
-                );
-                self.runner.dispatch(
-                    cm_nv,
-                    &LamqMoeTiledPush {
-                        x_rot_addr: self.mid_buf.addr(),
-                        tiles_addr: self.moe_tiles.addr(),
-                        desc_addr: lw.moe.dn_descs.addr(),
-                        y_rtr_addr: self.w2_out.addr(),
-                        m: h as u32,
-                        n: f as u32,
-                        x_is_per_route: 1,
-                        _pad: 0,
-                    },
-                    h.div_ceil(64) as u32,
-                    max_tiles as u32,
-                    1,
-                );
-            } else {
+                    desc_addr: lw.moe.dn_descs.addr(),
+                    y_rtr_addr: self.moe_u.addr(),
+                    y_nvfp4_addr: self.w2_out.addr(),
+                    t: m as u32,
+                    m: h as u32,
+                    n: f as u32,
+                    x_is_per_route: 1,
+                };
                 if m >= 2 {
                     self.runner.dispatch(
                         &self.pipes.lamq_moe_tiled,
@@ -3932,11 +4464,11 @@ impl Inkling2LamqEngine {
                         1,
                     );
                 } else {
-                    self.runner.dispatch(&self.pipes.lamq_moe_rtr, &dn_push, h.div_ceil(128) as u32, 8, m as u32);
+                    self.runner.dispatch(&self.pipes.lamq_moe_rtr, &dn_push, h.div_ceil(64) as u32, 8, m as u32);
                 }
                 self.runner.dispatch(&self.pipes.lamq_moe_nvfp4, &dn_push, h.div_ceil(4) as u32, 8, m as u32);
+                self.runner.barrier();
             }
-            self.runner.barrier();
 
             // RHT-out for RTR `dn` experts (automatically skips NVFP4!)
             self.rec_rht(
@@ -4063,7 +4595,11 @@ impl Inkling2LamqEngine {
             self.sconv_cur ^= 1;
             self.pos += m;
         }
-        Ok(timing)
+        if use_het {
+            Ok((t_total.elapsed().as_secs_f64(), None))
+        } else {
+            Ok(timing)
+        }
     }
 
     fn commit_sconv(&mut self, verify_tokens: usize, committed: usize) -> Result<(), String> {
@@ -4927,51 +5463,77 @@ impl Inkling2LamqEngine {
         let (dw, dg) = self.runner.submit_and_wait()?;
         println!("  48x Dense LAMQ Linears (Q,K,V,R,G,O): {:.2} ms", dg.unwrap_or(dw) * 1e3);
 
-        // B. 48x Indirect MoE (8 active experts: gu + RHT + dn + RHT)
-        self.runner.begin()?;
-        for visit_idx in 0..self.schedule.len() {
-            let lw = &self.layers[self.schedule[visit_idx].physical_layer];
-            self.rec_rht(self.x_norm.addr(), lw.moe.gu_signs_in.addr(), self.rht_in_buf.addr(), 1, h, false, 0, 0);
-            self.runner.barrier();
-            let gu_push = LamqMoePush {
-                x_raw_addr: self.x_norm.addr(),
-                x_rot_addr: self.rht_in_buf.addr(),
-                expert_ids_addr: self.expert_ids.addr(),
-                desc_addr: lw.moe.gu_descs.addr(),
-                y_rtr_addr: self.moe_u.addr(),
-                y_nvfp4_addr: self.w13_out.addr(),
-                t: 1,
-                m: (2 * f) as u32,
-                n: h as u32,
-                x_is_per_route: 0,
-            };
-            self.runner.dispatch(&self.pipes.lamq_moe_rtr, &gu_push, (2 * f).div_ceil(128) as u32, 8, 1);
-            self.runner.dispatch(&self.pipes.lamq_moe_nvfp4, &gu_push, (2 * f).div_ceil(4) as u32, 8, 1);
-            self.runner.barrier();
-            self.rec_rht(self.moe_u.addr(), lw.moe.gu_signs_out.addr(), self.w13_out.addr(), 8, 2 * f, true, self.expert_ids.addr(), lw.moe.gu_descs.addr());
-            self.runner.barrier();
-            self.rec_rht(self.mid_buf.addr(), lw.moe.dn_signs_in.addr(), self.rht_in_buf.addr(), 8, f, false, self.expert_ids.addr(), lw.moe.dn_descs.addr());
-            self.runner.barrier();
-            let dn_push = LamqMoePush {
-                x_raw_addr: self.mid_buf.addr(),
-                x_rot_addr: self.rht_in_buf.addr(),
-                expert_ids_addr: self.expert_ids.addr(),
-                desc_addr: lw.moe.dn_descs.addr(),
-                y_rtr_addr: self.moe_u.addr(),
-                y_nvfp4_addr: self.w2_out.addr(),
-                t: 1,
-                m: h as u32,
-                n: f as u32,
-                x_is_per_route: 1,
-            };
-            self.runner.dispatch(&self.pipes.lamq_moe_rtr, &dn_push, h.div_ceil(128) as u32, 8, 1);
-            self.runner.dispatch(&self.pipes.lamq_moe_nvfp4, &dn_push, h.div_ceil(4) as u32, 8, 1);
-            self.runner.barrier();
-            self.rec_rht(self.moe_u.addr(), lw.moe.dn_signs_out.addr(), self.w2_out.addr(), 8, h, true, self.expert_ids.addr(), lw.moe.dn_descs.addr());
-            self.runner.barrier();
+        // B. 48x Indirect MoE (8 active experts: gu + mid + dn + RHT) — A/B SG=8/SK=4 vs SG=8/SK=2!
+        for (label, pipe, tiles_per_wg) in [
+            ("SG8_SK4", &self.pipes.lamq_moe_rtr, 64usize),
+            ("SG8_SK2", &self.pipes.lamq_moe_rtr_p1, 128usize),
+        ] {
+            self.runner.begin()?;
+            for visit_idx in 0..self.schedule.len() {
+                let lw = &self.layers[self.schedule[visit_idx].physical_layer];
+                self.rec_rht_ex(self.x_norm.addr(), lw.moe.gu_signs_in.addr(), self.rht_in_buf.addr(), 1, h, false, true, 0, 0);
+                self.runner.barrier();
+                let gu_push = LamqMoePush {
+                    x_raw_addr: self.x_norm.addr(),
+                    x_rot_addr: self.rht_in_buf.addr(),
+                    expert_ids_addr: self.expert_ids.addr(),
+                    desc_addr: lw.moe.gu_descs.addr(),
+                    y_rtr_addr: self.moe_u.addr(),
+                    y_nvfp4_addr: self.w13_out.addr(),
+                    t: 1,
+                    m: (2 * f) as u32,
+                    n: h as u32,
+                    x_is_per_route: 0,
+                };
+                self.runner.dispatch(pipe, &gu_push, (2 * f).div_ceil(tiles_per_wg) as u32, 8, 1);
+                self.runner.dispatch(&self.pipes.lamq_moe_nvfp4, &gu_push, (2 * f).div_ceil(4) as u32, 8, 1);
+                self.runner.barrier();
+                self.runner.dispatch(
+                    &self.pipes.moe_mid_fused_f16,
+                    &MoeMidFusedPush {
+                        moe_u_addr: self.moe_u.addr(),
+                        w13_addr: self.w13_out.addr(),
+                        gu_signs_out_addr: lw.moe.gu_signs_out.addr(),
+                        dn_signs_in_addr: lw.moe.dn_signs_in.addr(),
+                        paley_72_addr: self.paley_72_f16.addr(),
+                        paley_72_t_addr: self.paley_72_t_f16.addr(),
+                        expert_ids_addr: self.expert_ids.addr(),
+                        gu_descs_addr: lw.moe.gu_descs.addr(),
+                        dn_descs_addr: lw.moe.dn_descs.addr(),
+                        gammas_addr: self.expert_weights.addr(),
+                        mid_out_addr: self.mid_buf.addr(),
+                        rht_out_addr: self.rht_in_buf.addr(),
+                        routes: 8,
+                        gate_cap: self.cfg.mlp_gate_softcap,
+                        up_cap: self.cfg.mlp_up_softcap,
+                        _pad: 0,
+                    },
+                    8,
+                    1,
+                    1,
+                );
+                self.runner.barrier();
+                let dn_push = LamqMoePush {
+                    x_raw_addr: self.mid_buf.addr(),
+                    x_rot_addr: self.rht_in_buf.addr(),
+                    expert_ids_addr: self.expert_ids.addr(),
+                    desc_addr: lw.moe.dn_descs.addr(),
+                    y_rtr_addr: self.moe_u.addr(),
+                    y_nvfp4_addr: self.w2_out.addr(),
+                    t: 1,
+                    m: h as u32,
+                    n: f as u32,
+                    x_is_per_route: 1,
+                };
+                self.runner.dispatch(pipe, &dn_push, h.div_ceil(tiles_per_wg) as u32, 8, 1);
+                self.runner.dispatch(&self.pipes.lamq_moe_nvfp4, &dn_push, h.div_ceil(4) as u32, 8, 1);
+                self.runner.barrier();
+                self.rec_rht(self.moe_u.addr(), lw.moe.dn_signs_out.addr(), self.w2_out.addr(), 8, h, true, self.expert_ids.addr(), lw.moe.dn_descs.addr());
+                self.runner.barrier();
+            }
+            let (mw, mg) = self.runner.submit_and_wait()?;
+            println!("  48x Active MoE ({label} gu+mid+dn+RHT): {:.2} ms", mg.unwrap_or(mw) * 1e3);
         }
-        let (mw, mg) = self.runner.submit_and_wait()?;
-        println!("  48x Active MoE (8/128 gu+dn+RHT):     {:.2} ms", mg.unwrap_or(mw) * 1e3);
 
         // C. 48x RHT-only (to isolate RHT cost vs RTR/MoE GEMV!)
         self.runner.begin()?;
@@ -4992,7 +5554,7 @@ impl Inkling2LamqEngine {
         let head_slot_bytes = (h * 4) as u64;
         for (bi, b) in self.head_buckets.iter().enumerate() {
             let r_dst = self.rht_in_buf.addr() + (bi as u64) * head_slot_bytes;
-            self.rec_rht(self.x_norm.addr(), b.signs_in.addr(), r_dst, 1, h, false, 0, 0);
+            self.rec_rht_ex(self.x_norm.addr(), b.signs_in.addr(), r_dst, 1, h, false, true, 0, 0);
         }
         self.runner.barrier();
         for (bi, b) in self.head_buckets.iter().enumerate() {
@@ -5040,7 +5602,7 @@ impl Inkling2LamqEngine {
                 self.rec_rtr_dispatch(self.rht_in_buf.addr(), b.codes.addr(), b.scales.addr(), self.luts_f16[&b.format].addr(), self.logits_f32.addr(), b.order.addr(), 1, b.rows, h, spec, v_pad);
             } else if let Some(bits) = b.format.lm_bits() {
                 self.runner.dispatch(
-                    &self.pipes.lamq_lm_gemv,
+                    &self.pipes.lamq_lm_gemv_f16,
                     &LamqLmPush {
                         x_addr: self.rht_in_buf.addr(),
                         codes_addr: b.codes.addr(),

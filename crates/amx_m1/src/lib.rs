@@ -37,9 +37,11 @@ pub use hadamard::{
     HADAMARD_BLOCK, HADAMARD_INV_SQRT_1024,
 };
 pub use lamq::{
-    decode_rtr_row_f32, lamq_rtr_gemm_f16_f32_strided, lamq_rtr_gemm_f16_f32_to_f16_strided,
-    lamq_rtr_gemm_f16_strided, lamq_rtr_gemm_f16_to_f32_strided, unpack_rtr_microtile_f16,
-    RtrFormat, RtrSpec,
+    decode_rtr_row_f32, lamq_lm_gemm_f32_to_f32_strided, lamq_rtr_gemm_f16_f32_strided,
+    lamq_rtr_gemm_f16_f32_to_f16_strided, lamq_rtr_gemm_f16_strided,
+    lamq_rtr_gemm_f16_to_f32_strided, lamq_rtr_tiled32_gemm_f32_to_f32_strided,
+    lamq_rtr_tiled32_moe_batch_f32, unpack_lm_microtile_f16_64, unpack_rtr_microtile_f16,
+    unpack_rtr_tiled32_microtile_f16_64, MoeAmxTile, RtrFormat, RtrSpec,
 };
 pub use nvfp4::{
     nvfp4_gemm_f16, nvfp4_gemm_f16_f32_strided, nvfp4_gemm_f16_f32_to_f16_strided, nvfp4_gemm_f32,
@@ -48,7 +50,8 @@ pub use nvfp4::{
 pub use pool::{detect_p_cluster_cpus, pin_current_thread, AmxExecutor};
 pub use raw::{is_amx_available, AlignedBuf};
 pub use ternary::{
-    dequant_block_ptq1_0_f32, encode_5_trits, pack_block_ptq1_0, ternary_ptq1_0_gemm_f16,
+    dequant_block_ptq1_0_f32, encode_5_trits, pack_block_ptq1_0,
+    ternary_pq2_tiled16_gemm_f16_to_f32_strided, ternary_ptq1_0_gemm_f16,
     ternary_ptq1_0_gemm_f16_f32_strided, ternary_ptq1_0_gemm_f16_f32_to_f16_strided,
     ternary_ptq1_0_gemm_f16_strided, ternary_ptq1_0_gemm_f16_to_f32_strided,
     ternary_ptq1_0_gemm_f32, unpack_ptq1_0_microtile_f16, DIGIT5_LUT, PTQ1_0_BLOCK_BYTES,
@@ -561,6 +564,119 @@ mod tests {
                             "{fmt:?} f16->f16 err"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_pq2_tiled16_and_lamq_tiled32_and_lm_parity() {
+        let exec = AmxExecutor::new_p_clusters();
+        let mut rng = 0x5150_CAFEu64;
+
+        // 1. PQ2-Tiled16 parity (including multi-KC K=2560 > 2048!)
+        let (m, n, k) = (48usize, 80usize, 2560usize);
+        let n_tiles = n / 16;
+        let v4_per_row = k / 64;
+        let k_blocks = k / 128;
+        let mut codes = vec![0u8; n_tiles * v4_per_row * 256];
+        let mut scales = vec![0u16; n_tiles * k_blocks * 16];
+        let mut w_ref = vec![0.0f32; n * k];
+        for t16 in 0..n_tiles {
+            for lane in 0..16 {
+                let ni = t16 * 16 + lane;
+                for ib in 0..k_blocks {
+                    let d = f32_to_f16(0.02 + 0.01 * ((ib + lane) % 5) as f32);
+                    scales[(t16 * k_blocks + ib) * 16 + lane] = d;
+                    let df = f16_to_f32(d);
+                    for half in 0..2 {
+                        let v4i = ib * 2 + half;
+                        let off = (t16 * v4_per_row + v4i) * 256 + lane * 16;
+                        for j in 0..16 {
+                            let mut byte = 0u8;
+                            for q in 0..4 {
+                                let trit = ((lcg(&mut rng) + 1.0) * 1.5) as i32;
+                                let d2 = trit.clamp(0, 2) as u8;
+                                byte |= d2 << (q * 2);
+                                w_ref[ni * k + v4i * 64 + j * 4 + q] = (d2 as i32 - 1) as f32 * df;
+                            }
+                            codes[off + j] = byte;
+                        }
+                    }
+                }
+            }
+        }
+        let x_f16: Vec<u16> = (0..m * k).map(|_| f32_to_f16(lcg(&mut rng) * 0.25)).collect();
+        let mut y_out = vec![0.0f32; m * n];
+        ternary_pq2_tiled16_gemm_f16_to_f32_strided(
+            &exec, &x_f16, k, &codes, &scales, &mut y_out, n, m, n, k,
+        );
+        for mi in 0..m {
+            for ni in 0..n {
+                let mut acc = 0.0f32;
+                for ki in 0..k {
+                    acc += f16_to_f32(x_f16[mi * k + ki]) * w_ref[ni * k + ki];
+                }
+                assert!(
+                    (y_out[mi * n + ni] - acc).abs() < 3e-2,
+                    "pq2 mismatch ({mi},{ni}): {} vs {acc}",
+                    y_out[mi * n + ni]
+                );
+            }
+        }
+
+        // 2. LAMQ RTR Row-Tiled-32 parity across ALL key formats
+        let (mr, nr, kr) = (40usize, 96usize, 512usize);
+        let x_f32: Vec<f32> = (0..mr * kr).map(|_| lcg(&mut rng) * 0.25).collect();
+        let lut_f32: Vec<f32> = (0..4096).map(|_| lcg(&mut rng)).collect();
+        let lut_f16: Vec<u16> = lut_f32.iter().map(|&v| f32_to_f16(v)).collect();
+        let r_scales: Vec<u16> = (0..nr).map(|i| f32_to_f16(0.05 + 0.01 * (i % 7) as f32)).collect();
+        for fmt in [
+            RtrFormat::Rtr1p5,
+            RtrFormat::Rtr2,
+            RtrFormat::Rtr2p25,
+            RtrFormat::Rtr2p5,
+            RtrFormat::Rtr2p75,
+            RtrFormat::Rtr3,
+            RtrFormat::Rtr3p5,
+            RtrFormat::Rtr4,
+        ] {
+            let wpr = fmt.words_per_row(kr);
+            let wpr_pad = wpr + 3;
+            let spec = fmt.spec();
+            let rem = ((kr / spec.period_len) * spec.bits_per_period) & 31;
+            let tail_mask = if rem == 0 { u32::MAX } else { (1u32 << rem) - 1 };
+            let mut raw = vec![0u32; nr * wpr];
+            let mut tiled = vec![0u32; (nr / 32) * wpr_pad * 32];
+            for row in 0..nr {
+                for wi in 0..wpr {
+                    let mut w = ((row as u32 * 37 + wi as u32 * 13 + 7).wrapping_mul(0x9E37_79B9))
+                        ^ 0x5A5A_A5A5;
+                    if wi + 1 == wpr {
+                        w &= tail_mask;
+                    }
+                    raw[row * wpr + wi] = w;
+                    tiled[(row / 32) * wpr_pad * 32 + wi * 32 + (row & 31)] = w;
+                }
+            }
+            let mut y_t = vec![0.0f32; mr * nr];
+            lamq_rtr_tiled32_gemm_f32_to_f32_strided(
+                &exec, fmt, &x_f32, kr, &tiled, wpr_pad, 0, &r_scales, &lut_f16, &mut y_t, nr, mr,
+                nr, kr,
+            );
+            let mut wrow = vec![0.0f32; kr];
+            for ni in 0..nr {
+                decode_rtr_row_f32(fmt, &raw[ni * wpr..(ni + 1) * wpr], r_scales[ni], &lut_f32, kr, &mut wrow);
+                for mi in 0..mr {
+                    let mut acc = 0.0f32;
+                    for ki in 0..kr {
+                        acc += x_f32[mi * kr + ki] * wrow[ki];
+                    }
+                    assert!(
+                        (y_t[mi * nr + ni] - acc).abs() < 2e-2,
+                        "rtr_tiled32 {fmt:?} ({mi},{ni}): {} vs {acc}",
+                        y_t[mi * nr + ni]
+                    );
                 }
             }
         }

@@ -1,0 +1,604 @@
+//! Unified GPU weight loader for BOTH `Underdog-Bark-3.0-Pro` (BF16 safetensors)
+//! and `Underdog-Bark-3.0-Plus` (`model.bark` lossless `levels2` 4-bit-nibble+LUT8!).
+
+use crate::bark_format::{bf16_to_f32, f32_to_bf16, BarkArchive, DecodedTensor};
+use crate::config::{BarkAsrConfig, BarkFormat, BarkPrecision};
+use crate::kernels::BarkSm120Kernels;
+use nemochonk_cuda::{DeviceBuf, Stream};
+use nemochonk_model::safetensors::{Checkpoint, Dtype};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub enum BarkLinear {
+    /// Lossless BF16 row-major `[out, in]`.
+    Bf16(DeviceBuf),
+    /// Lossless `model.bark` `levels2`: 4-bit code nibbles `[out, in/2]` + BF16 LUT8 `[out, 8]`.
+    Levels2 { codes: DeviceBuf, lut8: DeviceBuf },
+    /// Double-rate `QMMA.SF` MXFP8: `q[out, in]` E4M3 + `s[out, in/32]` UE8M0.
+    Mxfp8 { q: DeviceBuf, s: DeviceBuf },
+}
+
+pub struct SubsamplingWeights {
+    pub conv0_w: DeviceBuf, // [256, 9] bf16
+    pub conv0_b: DeviceBuf,
+    pub conv2_w: DeviceBuf, // [256, 9] bf16 (dw)
+    pub conv2_b: DeviceBuf,
+    pub conv3_w: DeviceBuf, // [256, 256] bf16 (pw)
+    pub conv3_b: DeviceBuf,
+    pub conv5_w: DeviceBuf, // [256, 9] bf16 (dw)
+    pub conv5_b: DeviceBuf,
+    pub conv6_w: DeviceBuf, // [256, 256] bf16 (pw)
+    pub conv6_b: DeviceBuf,
+    pub linear_w: DeviceBuf, // [1024, 4096] bf16
+    pub linear_b: DeviceBuf,
+}
+
+pub struct EncoderLayerWeights {
+    pub norm_ff1_w: DeviceBuf,
+    pub norm_ff1_b: DeviceBuf,
+    pub ff1_w1: BarkLinear,
+    pub ff1_w2: BarkLinear,
+    pub norm_att_w: DeviceBuf,
+    pub norm_att_b: DeviceBuf,
+    pub q_proj: BarkLinear,
+    pub k_proj: BarkLinear,
+    pub v_proj: BarkLinear,
+    pub o_proj: BarkLinear,
+    pub rel_k_proj: BarkLinear,
+    pub bias_u: DeviceBuf,
+    pub bias_v: DeviceBuf,
+    pub norm_conv_w: DeviceBuf,
+    pub norm_conv_b: DeviceBuf,
+    pub conv_pw1: BarkLinear,
+    pub conv_dw: DeviceBuf, // [1024, 9] bf16
+    pub bn_scale: DeviceBuf, // [1024] f32 folded!
+    pub bn_bias: DeviceBuf,  // [1024] f32 folded!
+    pub conv_pw2: BarkLinear,
+    pub norm_ff2_w: DeviceBuf,
+    pub norm_ff2_b: DeviceBuf,
+    pub ff2_w1: BarkLinear,
+    pub ff2_w2: BarkLinear,
+    pub norm_out_w: DeviceBuf,
+    pub norm_out_b: DeviceBuf,
+}
+
+pub struct DecoderJointWeights {
+    pub emb: DeviceBuf,       // [8193, 640] bf16
+    pub w_ih0: DeviceBuf,     // [2560, 640] bf16
+    pub w_hh0: DeviceBuf,     // [2560, 640] bf16
+    pub b0: DeviceBuf,        // [2560] bf16 (bias_ih_l0 + bias_hh_l0 folded!)
+    pub w_ih1: DeviceBuf,     // [2560, 640] bf16
+    pub w_hh1: DeviceBuf,     // [2560, 640] bf16
+    pub b1: DeviceBuf,        // [2560] bf16 (bias_ih_l1 + bias_hh_l1 folded!)
+    pub dec_proj_w: DeviceBuf,
+    pub dec_proj_b: DeviceBuf,
+    pub enc_proj_w: DeviceBuf, // [640, 1024] bf16
+    pub enc_proj_b: DeviceBuf, // [640] bf16
+    pub joint_w: DeviceBuf,    // [8198, 640] bf16
+    pub joint_b: DeviceBuf,    // [8198] bf16
+    pub fp8: Option<DecoderFp8Weights>,
+    pub i8: Option<DecoderFp8Weights>,
+}
+
+pub struct DecoderFp8Weights {
+    pub w_ih0_q: DeviceBuf, pub w_ih0_s: DeviceBuf,
+    pub w_hh0_q: DeviceBuf, pub w_hh0_s: DeviceBuf,
+    pub w_ih1_q: DeviceBuf, pub w_ih1_s: DeviceBuf,
+    pub w_hh1_q: DeviceBuf, pub w_hh1_s: DeviceBuf,
+    pub proj_q: DeviceBuf, pub proj_s: DeviceBuf,
+    pub joint_q: DeviceBuf, pub joint_s: DeviceBuf,
+    pub ptrs_dev: DeviceBuf,
+}
+
+fn build_quant_decoder(
+    emb: &DeviceBuf,
+    w_ih0: &DeviceBuf, w_hh0: &DeviceBuf, b0: &DeviceBuf,
+    w_ih1: &DeviceBuf, w_hh1: &DeviceBuf, b1: &DeviceBuf,
+    proj_w: &DeviceBuf, proj_b: &DeviceBuf,
+    joint_w: &DeviceBuf, joint_b: &DeviceBuf,
+    h: usize, joint_out: usize,
+    use_i8: bool,
+    kernels: &BarkSm120Kernels,
+    stream: &Stream,
+) -> Result<(DecoderFp8Weights, usize), String> {
+    let quant = |src: &DeviceBuf, rows: usize, k: usize| -> Result<(DeviceBuf, DeviceBuf), String> {
+        let q = DeviceBuf::alloc(rows * k).map_err(|e| e.to_string())?;
+        let s = DeviceBuf::alloc(rows * 4).map_err(|e| e.to_string())?;
+        if use_i8 {
+            kernels
+                .quant_bf16_row_to_i8(stream, src.ptr(), q.ptr(), s.ptr(), rows, k)
+                .map_err(|e| e.to_string())?;
+        } else {
+            kernels
+                .quant_bf16_row_to_fp8(stream, src.ptr(), q.ptr(), s.ptr(), rows, k)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok((q, s))
+    };
+    let (w_ih0_q, w_ih0_s) = quant(w_ih0, 4 * h, h)?;
+    let (w_hh0_q, w_hh0_s) = quant(w_hh0, 4 * h, h)?;
+    let (w_ih1_q, w_ih1_s) = quant(w_ih1, 4 * h, h)?;
+    let (w_hh1_q, w_hh1_s) = quant(w_hh1, 4 * h, h)?;
+    let (proj_q, proj_s) = quant(proj_w, h, h)?;
+    let (joint_q, joint_s) = quant(joint_w, joint_out, h)?;
+    let ptrs = crate::kernels::TdtFp8Ptrs {
+        emb: emb.ptr(),
+        w_ih0: w_ih0_q.ptr(), s_ih0: w_ih0_s.ptr(),
+        w_hh0: w_hh0_q.ptr(), s_hh0: w_hh0_s.ptr(),
+        b0: b0.ptr(),
+        w_ih1: w_ih1_q.ptr(), s_ih1: w_ih1_s.ptr(),
+        w_hh1: w_hh1_q.ptr(), s_hh1: w_hh1_s.ptr(),
+        b1: b1.ptr(),
+        proj_w: proj_q.ptr(), proj_s: proj_s.ptr(),
+        proj_b: proj_b.ptr(),
+        joint_w: joint_q.ptr(), joint_s: joint_s.ptr(),
+        joint_b: joint_b.ptr(),
+    };
+    let raw = unsafe {
+        std::slice::from_raw_parts(
+            &ptrs as *const crate::kernels::TdtFp8Ptrs as *const u8,
+            std::mem::size_of::<crate::kernels::TdtFp8Ptrs>(),
+        )
+    };
+    let ptrs_dev = upload_bytes(raw)?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    let bytes = w_ih0_q.len() + w_ih0_s.len() + w_hh0_q.len() + w_hh0_s.len()
+        + w_ih1_q.len() + w_ih1_s.len() + w_hh1_q.len() + w_hh1_s.len()
+        + proj_q.len() + proj_s.len() + joint_q.len() + joint_s.len() + ptrs_dev.len();
+    Ok((
+        DecoderFp8Weights {
+            w_ih0_q, w_ih0_s, w_hh0_q, w_hh0_s,
+            w_ih1_q, w_ih1_s, w_hh1_q, w_hh1_s,
+            proj_q, proj_s, joint_q, joint_s, ptrs_dev,
+        },
+        bytes,
+    ))
+}
+
+pub struct BarkWeights {
+    pub format: BarkFormat,
+    pub precision: BarkPrecision,
+    pub inv_freq: DeviceBuf, // [D/2] f32
+    pub subsampling: SubsamplingWeights,
+    pub layers: Vec<EncoderLayerWeights>,
+    pub decoder: DecoderJointWeights,
+    pub total_vram_bytes: usize,
+}
+
+fn upload_bytes(bytes: &[u8]) -> Result<DeviceBuf, String> {
+    let buf = DeviceBuf::alloc(bytes.len()).map_err(|e| e.to_string())?;
+    buf.copy_from_host(bytes).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn upload_u16(vals: &[u16]) -> Result<DeviceBuf, String> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(vals.as_ptr() as *const u8, std::mem::size_of_val(vals))
+    };
+    upload_bytes(bytes)
+}
+
+fn upload_f32(vals: &[f32]) -> Result<DeviceBuf, String> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(vals.as_ptr() as *const u8, std::mem::size_of_val(vals))
+    };
+    upload_bytes(bytes)
+}
+
+fn fold_batchnorm(gamma: &[f32], beta: &[f32], mean: &[f32], var: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let eps = 1e-5f32;
+    let n = gamma.len();
+    let mut scale = Vec::with_capacity(n);
+    let mut bias = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = gamma[i] / (var[i] + eps).sqrt();
+        let b = beta[i] - mean[i] * s;
+        scale.push(s);
+        bias.push(b);
+    }
+    (scale, bias)
+}
+
+fn compute_inv_freq(hidden_size: usize) -> Vec<f32> {
+    let half = hidden_size / 2;
+    (0..half)
+        .map(|i| (1.0f64 / 10000.0f64.powf((2 * i) as f64 / (hidden_size as f64))) as f32)
+        .collect()
+}
+
+fn quant_bf16_buf_to_mxfp8(
+    bf16_buf: DeviceBuf,
+    m: usize,
+    k: usize,
+    kernels: &BarkSm120Kernels,
+    stream: &Stream,
+) -> Result<BarkLinear, String> {
+    let q = DeviceBuf::alloc(m * k).map_err(|e| e.to_string())?;
+    let s = DeviceBuf::alloc(m * (k / 32)).map_err(|e| e.to_string())?;
+    kernels
+        .mxfp8_quant(stream, bf16_buf.ptr(), q.ptr(), s.ptr(), m, k)
+        .map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    Ok(BarkLinear::Mxfp8 { q, s })
+}
+
+impl BarkWeights {
+    pub fn load(
+        model_dir: &Path,
+        cfg: &BarkAsrConfig,
+        format: BarkFormat,
+        precision: BarkPrecision,
+        kernels: &BarkSm120Kernels,
+        stream: &Stream,
+    ) -> Result<Self, String> {
+        match format {
+            BarkFormat::SafetensorsPro => {
+                Self::load_pro_safetensors(model_dir, cfg, precision, kernels, stream)
+            }
+            BarkFormat::BarkLevelsPlus => {
+                Self::load_plus_bark(model_dir, cfg, precision, kernels, stream)
+            }
+        }
+    }
+
+    fn load_pro_safetensors(
+        model_dir: &Path,
+        cfg: &BarkAsrConfig,
+        precision: BarkPrecision,
+        kernels: &BarkSm120Kernels,
+        stream: &Stream,
+    ) -> Result<Self, String> {
+        let ckpt = Checkpoint::open_file(model_dir.join("model.safetensors"))
+            .map_err(|e| e.to_string())?;
+        let total = std::cell::Cell::new(0usize);
+
+        let get_bf16_buf = |name: &str| -> Result<DeviceBuf, String> {
+            let v = ckpt.tensor(name).map_err(|e| e.to_string())?;
+            if v.dtype != Dtype::Bf16 {
+                return Err(format!("{name}: expected BF16, got {:?}", v.dtype));
+            }
+            total.set(total.get() + v.data.len());
+            upload_bytes(v.data)
+        };
+        let get_f32_vec = |name: &str| -> Result<Vec<f32>, String> {
+            let v = ckpt.tensor(name).map_err(|e| e.to_string())?;
+            if v.dtype != Dtype::Bf16 {
+                return Err(format!("{name}: expected BF16, got {:?}", v.dtype));
+            }
+            Ok(v.data
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect())
+        };
+
+        let inv_freq_vec = compute_inv_freq(cfg.encoder_config.hidden_size);
+        total.set(total.get() + inv_freq_vec.len() * 4);
+        let inv_freq = upload_f32(&inv_freq_vec)?;
+
+        let subsampling = SubsamplingWeights {
+            conv0_w: get_bf16_buf("encoder.subsampling.layers.0.weight")?,
+            conv0_b: get_bf16_buf("encoder.subsampling.layers.0.bias")?,
+            conv2_w: get_bf16_buf("encoder.subsampling.layers.2.weight")?,
+            conv2_b: get_bf16_buf("encoder.subsampling.layers.2.bias")?,
+            conv3_w: get_bf16_buf("encoder.subsampling.layers.3.weight")?,
+            conv3_b: get_bf16_buf("encoder.subsampling.layers.3.bias")?,
+            conv5_w: get_bf16_buf("encoder.subsampling.layers.5.weight")?,
+            conv5_b: get_bf16_buf("encoder.subsampling.layers.5.bias")?,
+            conv6_w: get_bf16_buf("encoder.subsampling.layers.6.weight")?,
+            conv6_b: get_bf16_buf("encoder.subsampling.layers.6.bias")?,
+            linear_w: get_bf16_buf("encoder.subsampling.linear.weight")?,
+            linear_b: get_bf16_buf("encoder.subsampling.linear.bias")?,
+        };
+
+        let mut layers = Vec::with_capacity(cfg.encoder_config.num_hidden_layers);
+        for l in 0..cfg.encoder_config.num_hidden_layers {
+            let p = format!("encoder.layers.{l}");
+            let load_lin = |suffix: &str, m: usize, k: usize| -> Result<BarkLinear, String> {
+                let name = format!("{p}.{suffix}");
+                let v = ckpt.tensor(&name).map_err(|e| e.to_string())?;
+                if v.dtype != Dtype::Bf16 {
+                    return Err(format!("{name}: expected BF16, got {:?}", v.dtype));
+                }
+                let buf = upload_bytes(v.data)?;
+                match precision {
+                    BarkPrecision::Native => {
+                        total.set(total.get() + buf.len());
+                        Ok(BarkLinear::Bf16(buf))
+                    }
+                    BarkPrecision::Mxfp8 => {
+                        let lin = quant_bf16_buf_to_mxfp8(buf, m, k, kernels, stream)?;
+                        if let BarkLinear::Mxfp8 { ref q, ref s } = lin {
+                            total.set(total.get() + q.len() + s.len());
+                        }
+                        Ok(lin)
+                    }
+                }
+            };
+            let h = cfg.encoder_config.hidden_size;
+            let inter = cfg.encoder_config.intermediate_size;
+            let bn_g = get_f32_vec(&format!("{p}.conv.norm.weight"))?;
+            let bn_b = get_f32_vec(&format!("{p}.conv.norm.bias"))?;
+            let bn_m = get_f32_vec(&format!("{p}.conv.norm.running_mean"))?;
+            let bn_v = get_f32_vec(&format!("{p}.conv.norm.running_var"))?;
+            let (s_vec, b_vec) = fold_batchnorm(&bn_g, &bn_b, &bn_m, &bn_v);
+            total.set(total.get() + (s_vec.len() + b_vec.len()) * 4);
+
+            layers.push(EncoderLayerWeights {
+                norm_ff1_w: get_bf16_buf(&format!("{p}.norm_feed_forward1.weight"))?,
+                norm_ff1_b: get_bf16_buf(&format!("{p}.norm_feed_forward1.bias"))?,
+                ff1_w1: load_lin("feed_forward1.linear1.weight", inter, h)?,
+                ff1_w2: load_lin("feed_forward1.linear2.weight", h, inter)?,
+                norm_att_w: get_bf16_buf(&format!("{p}.norm_self_att.weight"))?,
+                norm_att_b: get_bf16_buf(&format!("{p}.norm_self_att.bias"))?,
+                q_proj: load_lin("self_attn.q_proj.weight", h, h)?,
+                k_proj: load_lin("self_attn.k_proj.weight", h, h)?,
+                v_proj: load_lin("self_attn.v_proj.weight", h, h)?,
+                o_proj: load_lin("self_attn.o_proj.weight", h, h)?,
+                rel_k_proj: load_lin("self_attn.relative_k_proj.weight", h, h)?,
+                bias_u: get_bf16_buf(&format!("{p}.self_attn.bias_u"))?,
+                bias_v: get_bf16_buf(&format!("{p}.self_attn.bias_v"))?,
+                norm_conv_w: get_bf16_buf(&format!("{p}.norm_conv.weight"))?,
+                norm_conv_b: get_bf16_buf(&format!("{p}.norm_conv.bias"))?,
+                conv_pw1: load_lin("conv.pointwise_conv1.weight", 2 * h, h)?,
+                conv_dw: get_bf16_buf(&format!("{p}.conv.depthwise_conv.weight"))?,
+                bn_scale: upload_f32(&s_vec)?,
+                bn_bias: upload_f32(&b_vec)?,
+                conv_pw2: load_lin("conv.pointwise_conv2.weight", h, h)?,
+                norm_ff2_w: get_bf16_buf(&format!("{p}.norm_feed_forward2.weight"))?,
+                norm_ff2_b: get_bf16_buf(&format!("{p}.norm_feed_forward2.bias"))?,
+                ff2_w1: load_lin("feed_forward2.linear1.weight", inter, h)?,
+                ff2_w2: load_lin("feed_forward2.linear2.weight", h, inter)?,
+                norm_out_w: get_bf16_buf(&format!("{p}.norm_out.weight"))?,
+                norm_out_b: get_bf16_buf(&format!("{p}.norm_out.bias"))?,
+            });
+        }
+
+        let fold_lstm_bias = |a: &str, b: &str| -> Result<DeviceBuf, String> {
+            let va = get_f32_vec(a)?;
+            let vb = get_f32_vec(b)?;
+            let fused: Vec<u16> = va
+                .iter()
+                .zip(vb.iter())
+                .map(|(&x, &y)| f32_to_bf16(x + y))
+                .collect();
+            total.set(total.get() + fused.len() * 2);
+            upload_u16(&fused)
+        };
+
+        let emb = get_bf16_buf("decoder.embedding.weight")?;
+        let w_ih0 = get_bf16_buf("decoder.lstm.weight_ih_l0")?;
+        let w_hh0 = get_bf16_buf("decoder.lstm.weight_hh_l0")?;
+        let b0 = fold_lstm_bias("decoder.lstm.bias_ih_l0", "decoder.lstm.bias_hh_l0")?;
+        let w_ih1 = get_bf16_buf("decoder.lstm.weight_ih_l1")?;
+        let w_hh1 = get_bf16_buf("decoder.lstm.weight_hh_l1")?;
+        let b1 = fold_lstm_bias("decoder.lstm.bias_ih_l1", "decoder.lstm.bias_hh_l1")?;
+        let dec_proj_w = get_bf16_buf("decoder.decoder_projector.weight")?;
+        let dec_proj_b = get_bf16_buf("decoder.decoder_projector.bias")?;
+        let enc_proj_w = get_bf16_buf("encoder_projector.weight")?;
+        let enc_proj_b = get_bf16_buf("encoder_projector.bias")?;
+        let joint_w = get_bf16_buf("joint.head.weight")?;
+        let joint_b = get_bf16_buf("joint.head.bias")?;
+        let i8 = if precision == BarkPrecision::Mxfp8 {
+            let (f, b) = build_quant_decoder(
+                &emb, &w_ih0, &w_hh0, &b0, &w_ih1, &w_hh1, &b1,
+                &dec_proj_w, &dec_proj_b, &joint_w, &joint_b,
+                cfg.decoder_hidden_size, cfg.joint_out_dim(), true, kernels, stream,
+            )?;
+            total.set(total.get() + b);
+            Some(f)
+        } else {
+            None
+        };
+        let decoder = DecoderJointWeights {
+            emb, w_ih0, w_hh0, b0, w_ih1, w_hh1, b1,
+            dec_proj_w, dec_proj_b, enc_proj_w, enc_proj_b, joint_w, joint_b, fp8: None, i8,
+        };
+
+        Ok(Self {
+            format: BarkFormat::SafetensorsPro,
+            precision,
+            inv_freq,
+            subsampling,
+            layers,
+            decoder,
+            total_vram_bytes: total.get(),
+        })
+    }
+
+    fn load_plus_bark(
+        model_dir: &Path,
+        cfg: &BarkAsrConfig,
+        precision: BarkPrecision,
+        kernels: &BarkSm120Kernels,
+        stream: &Stream,
+    ) -> Result<Self, String> {
+        let archive = BarkArchive::open(&model_dir.join("model.bark"))?;
+        let n_entries = archive.header.index.len();
+        let n_workers = 8usize.min(n_entries.max(1));
+
+        // Parallel lossless rANS + XZ decoding across all 723 tensors.
+        let mut decoded_vec: Vec<(String, DecodedTensor)> = Vec::with_capacity(n_entries);
+        let chunk_size = n_entries.div_ceil(n_workers);
+        let results: Vec<Result<Vec<(String, DecodedTensor)>, String>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for w in 0..n_workers {
+                let start = w * chunk_size;
+                let end = (start + chunk_size).min(n_entries);
+                let arch_ref = &archive;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::with_capacity(end.saturating_sub(start));
+                    for idx in start..end {
+                        let e = &arch_ref.header.index[idx];
+                        if e.n.ends_with("num_batches_tracked") {
+                            continue;
+                        }
+                        let t = arch_ref.decode_entry(idx)?;
+                        local.push((e.n.clone(), t));
+                    }
+                    Ok(local)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in results {
+            decoded_vec.extend(r?);
+        }
+        let mut map: HashMap<String, DecodedTensor> = decoded_vec.into_iter().collect();
+        let total = std::cell::Cell::new(0usize);
+
+        let take_f32 = |map: &mut HashMap<String, DecodedTensor>, name: &str| -> Result<Vec<f32>, String> {
+            match map.remove(name).ok_or_else(|| format!("missing tensor {name}"))? {
+                DecodedTensor::F32(v) => Ok(v),
+                _ => Err(format!("{name}: expected F32 tensor")),
+            }
+        };
+        let take_bf16_buf = |map: &mut HashMap<String, DecodedTensor>, name: &str| -> Result<DeviceBuf, String> {
+            let v = take_f32(map, name)?;
+            let bf: Vec<u16> = v.into_iter().map(f32_to_bf16).collect();
+            total.set(total.get() + bf.len() * 2);
+            upload_u16(&bf)
+        };
+
+        let inv_freq_vec = compute_inv_freq(cfg.encoder_config.hidden_size);
+        total.set(total.get() + inv_freq_vec.len() * 4);
+        let inv_freq = upload_f32(&inv_freq_vec)?;
+
+        let subsampling = SubsamplingWeights {
+            conv0_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.0.weight")?,
+            conv0_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.0.bias")?,
+            conv2_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.2.weight")?,
+            conv2_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.2.bias")?,
+            conv3_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.3.weight")?,
+            conv3_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.3.bias")?,
+            conv5_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.5.weight")?,
+            conv5_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.5.bias")?,
+            conv6_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.6.weight")?,
+            conv6_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.6.bias")?,
+            linear_w: take_bf16_buf(&mut map, "encoder.subsampling.linear.weight")?,
+            linear_b: take_bf16_buf(&mut map, "encoder.subsampling.linear.bias")?,
+        };
+
+        let mut layers = Vec::with_capacity(cfg.encoder_config.num_hidden_layers);
+        for l in 0..cfg.encoder_config.num_hidden_layers {
+            let p = format!("encoder.layers.{l}");
+            let take_lin = |map: &mut HashMap<String, DecodedTensor>, suffix: &str| -> Result<BarkLinear, String> {
+                let name = format!("{p}.{suffix}");
+                match map.remove(&name).ok_or_else(|| format!("missing tensor {name}"))? {
+                    DecodedTensor::Levels2(l2) => match precision {
+                        BarkPrecision::Native => {
+                            let lut8 = l2.build_bf16_lut8();
+                            let codes_buf = upload_bytes(&l2.packed_codes)?;
+                            let lut_buf = upload_u16(&lut8)?;
+                            total.set(total.get() + codes_buf.len() + lut_buf.len());
+                            Ok(BarkLinear::Levels2 {
+                                codes: codes_buf,
+                                lut8: lut_buf,
+                            })
+                        }
+                        BarkPrecision::Mxfp8 => {
+                            let bf = l2.to_bf16_vec();
+                            let buf = upload_u16(&bf)?;
+                            let lin = quant_bf16_buf_to_mxfp8(buf, l2.rows, l2.cols, kernels, stream)?;
+                            if let BarkLinear::Mxfp8 { ref q, ref s } = lin {
+                                total.set(total.get() + q.len() + s.len());
+                            }
+                            Ok(lin)
+                        }
+                    },
+                    DecodedTensor::F32(v) => {
+                        let bf: Vec<u16> = v.into_iter().map(f32_to_bf16).collect();
+                        let buf = upload_u16(&bf)?;
+                        total.set(total.get() + buf.len());
+                        Ok(BarkLinear::Bf16(buf))
+                    }
+                    _ => Err(format!("{name}: unexpected tensor kind")),
+                }
+            };
+
+            let bn_g = take_f32(&mut map, &format!("{p}.conv.norm.weight"))?;
+            let bn_b = take_f32(&mut map, &format!("{p}.conv.norm.bias"))?;
+            let bn_m = take_f32(&mut map, &format!("{p}.conv.norm.running_mean"))?;
+            let bn_v = take_f32(&mut map, &format!("{p}.conv.norm.running_var"))?;
+            let (s_vec, b_vec) = fold_batchnorm(&bn_g, &bn_b, &bn_m, &bn_v);
+            total.set(total.get() + (s_vec.len() + b_vec.len()) * 4);
+
+            layers.push(EncoderLayerWeights {
+                norm_ff1_w: take_bf16_buf(&mut map, &format!("{p}.norm_feed_forward1.weight"))?,
+                norm_ff1_b: take_bf16_buf(&mut map, &format!("{p}.norm_feed_forward1.bias"))?,
+                ff1_w1: take_lin(&mut map, "feed_forward1.linear1.weight")?,
+                ff1_w2: take_lin(&mut map, "feed_forward1.linear2.weight")?,
+                norm_att_w: take_bf16_buf(&mut map, &format!("{p}.norm_self_att.weight"))?,
+                norm_att_b: take_bf16_buf(&mut map, &format!("{p}.norm_self_att.bias"))?,
+                q_proj: take_lin(&mut map, "self_attn.q_proj.weight")?,
+                k_proj: take_lin(&mut map, "self_attn.k_proj.weight")?,
+                v_proj: take_lin(&mut map, "self_attn.v_proj.weight")?,
+                o_proj: take_lin(&mut map, "self_attn.o_proj.weight")?,
+                rel_k_proj: take_lin(&mut map, "self_attn.relative_k_proj.weight")?,
+                bias_u: take_bf16_buf(&mut map, &format!("{p}.self_attn.bias_u"))?,
+                bias_v: take_bf16_buf(&mut map, &format!("{p}.self_attn.bias_v"))?,
+                norm_conv_w: take_bf16_buf(&mut map, &format!("{p}.norm_conv.weight"))?,
+                norm_conv_b: take_bf16_buf(&mut map, &format!("{p}.norm_conv.bias"))?,
+                conv_pw1: take_lin(&mut map, "conv.pointwise_conv1.weight")?,
+                conv_dw: take_bf16_buf(&mut map, &format!("{p}.conv.depthwise_conv.weight"))?,
+                bn_scale: upload_f32(&s_vec)?,
+                bn_bias: upload_f32(&b_vec)?,
+                conv_pw2: take_lin(&mut map, "conv.pointwise_conv2.weight")?,
+                norm_ff2_w: take_bf16_buf(&mut map, &format!("{p}.norm_feed_forward2.weight"))?,
+                norm_ff2_b: take_bf16_buf(&mut map, &format!("{p}.norm_feed_forward2.bias"))?,
+                ff2_w1: take_lin(&mut map, "feed_forward2.linear1.weight")?,
+                ff2_w2: take_lin(&mut map, "feed_forward2.linear2.weight")?,
+                norm_out_w: take_bf16_buf(&mut map, &format!("{p}.norm_out.weight"))?,
+                norm_out_b: take_bf16_buf(&mut map, &format!("{p}.norm_out.bias"))?,
+            });
+        }
+
+        let fold_lstm_bias = |map: &mut HashMap<String, DecodedTensor>, a: &str, b: &str| -> Result<DeviceBuf, String> {
+            let va = take_f32(map, a)?;
+            let vb = take_f32(map, b)?;
+            let fused: Vec<u16> = va
+                .iter()
+                .zip(vb.iter())
+                .map(|(&x, &y)| f32_to_bf16(x + y))
+                .collect();
+            total.set(total.get() + fused.len() * 2);
+            upload_u16(&fused)
+        };
+
+        let emb = take_bf16_buf(&mut map, "decoder.embedding.weight")?;
+        let w_ih0 = take_bf16_buf(&mut map, "decoder.lstm.weight_ih_l0")?;
+        let w_hh0 = take_bf16_buf(&mut map, "decoder.lstm.weight_hh_l0")?;
+        let b0 = fold_lstm_bias(&mut map, "decoder.lstm.bias_ih_l0", "decoder.lstm.bias_hh_l0")?;
+        let w_ih1 = take_bf16_buf(&mut map, "decoder.lstm.weight_ih_l1")?;
+        let w_hh1 = take_bf16_buf(&mut map, "decoder.lstm.weight_hh_l1")?;
+        let b1 = fold_lstm_bias(&mut map, "decoder.lstm.bias_ih_l1", "decoder.lstm.bias_hh_l1")?;
+        let dec_proj_w = take_bf16_buf(&mut map, "decoder.decoder_projector.weight")?;
+        let dec_proj_b = take_bf16_buf(&mut map, "decoder.decoder_projector.bias")?;
+        let enc_proj_w = take_bf16_buf(&mut map, "encoder_projector.weight")?;
+        let enc_proj_b = take_bf16_buf(&mut map, "encoder_projector.bias")?;
+        let joint_w = take_bf16_buf(&mut map, "joint.head.weight")?;
+        let joint_b = take_bf16_buf(&mut map, "joint.head.bias")?;
+        // Plus decoder originates as 6-bit integers -> per-row INT8 __dp4a is lossless & fits in L2!
+        let (qdec, b) = build_quant_decoder(
+            &emb, &w_ih0, &w_hh0, &b0, &w_ih1, &w_hh1, &b1,
+            &dec_proj_w, &dec_proj_b, &joint_w, &joint_b,
+            cfg.decoder_hidden_size, cfg.joint_out_dim(), true, kernels, stream,
+        )?;
+        total.set(total.get() + b);
+        let decoder = DecoderJointWeights {
+            emb, w_ih0, w_hh0, b0, w_ih1, w_hh1, b1,
+            dec_proj_w, dec_proj_b, enc_proj_w, enc_proj_b, joint_w, joint_b,
+            fp8: None,
+            i8: Some(qdec),
+        };
+
+        Ok(Self {
+            format: BarkFormat::BarkLevelsPlus,
+            precision,
+            inv_freq,
+            subsampling,
+            layers,
+            decoder,
+            total_vram_bytes: total.get(),
+        })
+    }
+}

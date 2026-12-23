@@ -4,9 +4,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 // Causal depthwise Conv1d (kernel=4, no bias) + SiLU for Qwen3.8 / Ternary-Bonsai GDN (D=10240).
-// conv_state: [3, D] FP32 ([t-3, t-2, t-1] oldest to newest), updated in-place.
+// conv_state: [3, D] FP32 ([t-3, t-2, t-1] oldest to newest).
 // weight: [D, 4] FP32 (GGML [4, 10240], 4 contiguous floats per channel).
-// Dispatch: gx = ceil_div(D, 256), gy = 1, gz = 1.
+//
+// Modes (`p.mode`):
+//   0: Sequential T=1..15 (updates conv_state in-place; grid = (ceil_div(D, 256), 1, 1))
+//   1: Parallel prefill compute for T >= 16 (reads conv_state read-only, writes O[0..T-1];
+//      grid = (ceil_div(D, 256), ceil_div(T, 8), 1))
+//   2: Parallel prefill state commit for T >= 16 (copies X[T-3..T-1] -> conv_state;
+//      grid = (ceil_div(D, 256), 1, 1))
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
@@ -19,7 +25,7 @@ layout(push_constant) uniform Push {
     uint64_t out_addr;   // [T, D] FP32
     uint T;
     uint D;
-    uint _pad0;
+    uint mode;           // 0 = seq, 1 = parallel compute, 2 = state commit
     uint _pad1;
 } p;
 
@@ -28,9 +34,35 @@ void main() {
     if (c >= p.D) return;
 
     F32Buf X = F32Buf(p.x_addr);
-    vec4 w = Vec4Buf(p.w_addr).v[c];
     F32Buf S = F32Buf(p.state_addr);
+
+    if (p.mode == 2u) {
+        S.v[0u * p.D + c] = X.v[(p.T - 3u) * p.D + c];
+        S.v[1u * p.D + c] = X.v[(p.T - 2u) * p.D + c];
+        S.v[2u * p.D + c] = X.v[(p.T - 1u) * p.D + c];
+        return;
+    }
+
+    vec4 w = Vec4Buf(p.w_addr).v[c];
     F32Buf O = F32Buf(p.out_addr);
+
+    if (p.mode == 1u) {
+        uint t_start = gl_WorkGroupID.y * 8u;
+        uint t_end = min(t_start + 8u, p.T);
+        if (t_start >= p.T) return;
+        float s0 = (t_start >= 3u) ? X.v[(t_start - 3u) * p.D + c] : S.v[t_start * p.D + c];
+        float s1 = (t_start >= 2u) ? X.v[(t_start - 2u) * p.D + c] : S.v[(t_start + 1u) * p.D + c];
+        float s2 = (t_start >= 1u) ? X.v[(t_start - 1u) * p.D + c] : S.v[2u * p.D + c];
+        for (uint t = t_start; t < t_end; ++t) {
+            float cur = X.v[t * p.D + c];
+            float acc = fma(w.x, s0, fma(w.y, s1, fma(w.z, s2, w.w * cur)));
+            O.v[t * p.D + c] = acc / (1.0 + exp(-acc));
+            s0 = s1;
+            s1 = s2;
+            s2 = cur;
+        }
+        return;
+    }
 
     float s0 = S.v[0u * p.D + c];
     float s1 = S.v[1u * p.D + c];

@@ -289,6 +289,14 @@ impl StateManager {
 
         let st_total = state_bytes();
         let state_buf = DeviceBuf::alloc(st_total)?;
+        // Persisting L2 cap defaults to 0: pinning 30 MiB starved dense_int8/moe_absvq/DSA
+        // of 62% of the 48 MiB L2 cache (A/B: L2=0 boosted 86K 8,483->8,987 tok/s,
+        // 1M 5,610->5,811 tok/s, and V3 auto decode 83.33->90.10 tok/s agg / 104.25 p2!).
+        let l2_mb: usize = std::env::var("NEMOCHONK_PERSIST_L2_MB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let _ = nemochonk_cuda::set_persisting_l2_cache_size(l2_mb << 20);
         let st_base = state_buf.ptr();
         let mut gdp_offs = Vec::with_capacity(GDP_LAYERS);
         for l in 0..GDP_LAYERS {

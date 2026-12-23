@@ -20,13 +20,17 @@ pub const SWIGLU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/swig
 pub const ROPE_QK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/rope_qk.spv"));
 pub const QWEN35_QK_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/qwen35_qk_prep.spv"));
 pub const GQA_DECODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gqa_decode.spv"));
+pub const GQA_PREFILL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gqa_prefill.spv"));
 pub const GDN_CONV1D_SILU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gdn_conv1d_silu.spv"));
 pub const GDN_RECURRENCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gdn_recurrence.spv"));
+pub const GDN_WY_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gdn_wy_prep.spv"));
+pub const GDN_WY_STATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gdn_wy_state.spv"));
 pub const GDN_GATED_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/gdn_gated_norm.spv"));
 pub const ADD_RESID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/add_resid.spv"));
 pub const HEAD_SOFTCAP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/head_softcap.spv"));
 pub const BF16_GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/bf16_gemv.spv"));
 pub const LAMQ_RHT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/lamq_rht.spv"));
+pub const LAMQ_RHT_P72_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/lamq_rht_p72_f16.spv"));
 pub const LAMQ_RTR_GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/lamq_rtr_gemv.spv"));
 pub const LAMQ_RTR_GEMM_CM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/lamq_rtr_gemm_cm.spv"));
 pub const LAMQ_LM_GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/lamq_lm_gemv.spv"));
@@ -78,13 +82,17 @@ pub fn all_audit_shaders() -> &'static [(&'static str, &'static [u8])] {
         ("rope_qk", ROPE_QK_SPV),
         ("qwen35_qk_prep", QWEN35_QK_PREP_SPV),
         ("gqa_decode", GQA_DECODE_SPV),
+        ("gqa_prefill", GQA_PREFILL_SPV),
         ("gdn_conv1d_silu", GDN_CONV1D_SILU_SPV),
         ("gdn_recurrence", GDN_RECURRENCE_SPV),
+        ("gdn_wy_prep", GDN_WY_PREP_SPV),
+        ("gdn_wy_state", GDN_WY_STATE_SPV),
         ("gdn_gated_norm", GDN_GATED_NORM_SPV),
         ("add_resid", ADD_RESID_SPV),
         ("head_softcap", HEAD_SOFTCAP_SPV),
         ("bf16_gemv", BF16_GEMV_SPV),
         ("lamq_rht", LAMQ_RHT_SPV),
+        ("lamq_rht_p72_f16", LAMQ_RHT_P72_F16_SPV),
         ("lamq_rtr_gemv", LAMQ_RTR_GEMV_SPV),
         ("lamq_rtr_gemm_cm", LAMQ_RTR_GEMM_CM_SPV),
         ("lamq_lm_gemv", LAMQ_LM_GEMV_SPV),

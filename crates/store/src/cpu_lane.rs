@@ -597,8 +597,15 @@ mod avx2 {
         let mut dots = [0f32; K];
         for r in r0..r1 {
             if r + 2 < r1 {
+                let pf = w1_weight.as_ptr().add((r + 2) * w1_row_w) as *const i8;
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                if w1_row_w > 192 {
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                }
                 _mm_prefetch(
-                    w1_weight.as_ptr().add((r + 2) * w1_row_w) as *const i8,
+                    w1_scale.as_ptr().add((r + 2) * w1_row_s) as *const i8,
                     _MM_HINT_T0,
                 );
             }
@@ -638,8 +645,14 @@ mod avx2 {
         let mut dots = [0f32; K];
         for r in r0..r1 {
             if r + 1 < r1 {
+                let pf = w2_weight.as_ptr().add((r + 1) * w2_row_w) as *const i8;
+                let mut off = 0usize;
+                while off < w2_row_w {
+                    _mm_prefetch(pf.add(off), _MM_HINT_T0);
+                    off += 128;
+                }
                 _mm_prefetch(
-                    w2_weight.as_ptr().add((r + 1) * w2_row_w) as *const i8,
+                    w2_scale.as_ptr().add((r + 1) * w2_row_s) as *const i8,
                     _MM_HINT_T0,
                 );
             }
@@ -693,6 +706,20 @@ fn dot_w1_row(
             dot_absvq4d_scalar(row_payload, row_scales, x, group_shift)
         }
         ExpertFormat::AbsVq8d256 => {
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                let mut out = [0f32; 1];
+                unsafe {
+                    avx2::dot_absvq8d256_k::<1, W1_CHUNKS>(
+                        row_payload,
+                        row_scales,
+                        &[x.as_ptr()],
+                        group_shift,
+                        &mut out,
+                    );
+                }
+                return out[0];
+            }
             dot_absvq8d256_scalar::<W1_CHUNKS>(row_payload, row_scales, x, group_shift)
         }
         ExpertFormat::Mxfp4 => {
@@ -724,6 +751,20 @@ fn dot_w2_row(
             dot_absvq8d16_scalar(row_payload, row_scales, hx, group_shift)
         }
         ExpertFormat::AbsVq8d256 => {
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                let mut out = [0f32; 1];
+                unsafe {
+                    avx2::dot_absvq8d256_k::<1, W2_CHUNKS>(
+                        row_payload,
+                        row_scales,
+                        &[hx.as_ptr()],
+                        group_shift,
+                        &mut out,
+                    );
+                }
+                return out[0];
+            }
             dot_absvq8d256_scalar::<W2_CHUNKS>(row_payload, row_scales, hx, group_shift)
         }
         _ => unreachable!("validated layout"),

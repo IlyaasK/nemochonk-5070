@@ -14,7 +14,8 @@
 use crate::config::BonsaiConfig;
 use crate::gguf::GgufFile;
 use crate::kernels::{
-    TernarySm120Kernels, ARGMAX_PROB_PARTS, ARGMAX_PROB_PART_BYTES, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS,
+    TernarySm120Kernels, ARGMAX_PROB_PARTS, ARGMAX_PROB_PART_BYTES, GDN_RING_SLOTS,
+    GQA_IMMA_TILE_BYTES, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS,
 };
 use crate::tokenizer::BonsaiTokenizer;
 use crate::weights::{BonsaiWeights, FullAttnLayerWeights, GdnLayerWeights, TrunkLayerWeights};
@@ -31,10 +32,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const PREFILL_CHUNK: usize = 512;
+const PREFILL_CHUNK: usize = 1024;
 const MAX_VERIFY_M: usize = 6; // 1 anchor + up to 5 MTP drafts (all fit in 1 N=8 OMMA.SF tile!)
 const MAX_MTP_DRAFTS: usize = MAX_VERIFY_M - 1;
-const GQA_DECODE_SPLITS: usize = 16;
+const GQA_DECODE_SPLITS: usize = 32;
+const GQA_IMMA_MAX_TILES: usize = 256; // 256 * 64 = 16,384 tokens -> 32.75 MiB workspace!
 
 // DecodeGraphs segment IDs
 const GRAPH_TRUNK: u8 = 1;
@@ -61,23 +63,22 @@ impl BonsaiRunnerConfig {
             gguf_path,
             ctx,
             use_mtp,
-            mtp_draft_n_max: 3,
+            mtp_draft_n_max: 4,
             mtp_draft_p_min: 0.0,
             use_ommasf_prefill: true,
         })
     }
 }
 
-/// Contiguous recurrent GDN state + verify rollback snapshots for all 48 GDN layers.
-/// Contiguous layout reduces snapshot rollback from 96 `cuMemcpyDtoDAsync` calls to **2**!
+/// Zero-copy 6-slot contiguous recurrent GDN state ring for all 48 GDN layers.
+/// MTP speculative rollback is a pure host index advance (`0` bytes copied, `0.000 ms`!).
 struct GdnStates {
     num_layers: usize,
+    ring_slots: usize,
     conv_layer_bytes: usize,
     ssm_layer_bytes: usize,
-    conv: DeviceBuf,              // [48, conv_layer_bytes]
-    ssm: DeviceBuf,               // [48, ssm_layer_bytes]
-    snap_conv: Option<DeviceBuf>, // [MAX_MTP_DRAFTS, 48, conv_layer_bytes]
-    snap_ssm: Option<DeviceBuf>,  // [MAX_MTP_DRAFTS, 48, ssm_layer_bytes]
+    conv_ring: DeviceBuf, // [ring_slots, 48, conv_layer_bytes]
+    ssm_ring: DeviceBuf,  // [ring_slots, 48, ssm_layer_bytes]
     slot_idx: Vec<usize>,
 }
 
@@ -95,99 +96,58 @@ impl GdnStates {
                 count += 1;
             }
         }
-        let conv = DeviceBuf::alloc(count * conv_layer_bytes)?;
-        let ssm = DeviceBuf::alloc(count * ssm_layer_bytes)?;
-        let (snap_conv, snap_ssm) = if alloc_snaps {
-            (
-                Some(DeviceBuf::alloc(MAX_MTP_DRAFTS * count * conv_layer_bytes)?),
-                Some(DeviceBuf::alloc(MAX_MTP_DRAFTS * count * ssm_layer_bytes)?),
-            )
-        } else {
-            (None, None)
-        };
+        let ring_slots = if alloc_snaps { GDN_RING_SLOTS } else { 1 };
+        let conv_ring = DeviceBuf::alloc(ring_slots * count * conv_layer_bytes)?;
+        let ssm_ring = DeviceBuf::alloc(ring_slots * count * ssm_layer_bytes)?;
         Ok(GdnStates {
             num_layers: count,
+            ring_slots,
             conv_layer_bytes,
             ssm_layer_bytes,
-            conv,
-            ssm,
-            snap_conv,
-            snap_ssm,
+            conv_ring,
+            ssm_ring,
             slot_idx,
         })
     }
 
     #[inline]
-    fn conv_ptr(&self, gslot: usize) -> u64 {
-        self.conv.ptr() + (gslot * self.conv_layer_bytes) as u64
+    fn conv_ring_ptr(&self, gslot: usize) -> u64 {
+        self.conv_ring.ptr() + (gslot * self.conv_layer_bytes) as u64
     }
 
     #[inline]
-    fn ssm_ptr(&self, gslot: usize) -> u64 {
-        self.ssm.ptr() + (gslot * self.ssm_layer_bytes) as u64
+    fn ssm_ring_ptr(&self, gslot: usize) -> u64 {
+        self.ssm_ring.ptr() + (gslot * self.ssm_layer_bytes) as u64
     }
 
     #[inline]
-    fn snap_conv_ptr(&self, gslot: usize) -> u64 {
-        self.snap_conv
-            .as_ref()
-            .map_or(0, |b| b.ptr() + (gslot * self.conv_layer_bytes) as u64)
-    }
-
-    #[inline]
-    fn snap_ssm_ptr(&self, gslot: usize) -> u64 {
-        self.snap_ssm
-            .as_ref()
-            .map_or(0, |b| b.ptr() + (gslot * self.ssm_layer_bytes) as u64)
-    }
-
-    #[inline]
-    fn snap_conv_stride_elems(&self) -> u64 {
+    fn conv_ring_stride_elems(&self) -> u64 {
         ((self.num_layers * self.conv_layer_bytes) / 2) as u64
     }
 
     #[inline]
-    fn snap_ssm_stride_elems(&self) -> u64 {
+    fn ssm_ring_stride_elems(&self) -> u64 {
         ((self.num_layers * self.ssm_layer_bytes) / 4) as u64
     }
 
-    fn clear(&self, stream: &cuda::Stream) -> EResult<()> {
-        let zero_conv = vec![0u8; self.conv.len()];
-        let zero_ssm = vec![0u8; self.ssm.len()];
+    fn clear_slot0(&self, stream: &cuda::Stream) -> EResult<()> {
+        let slot_conv_bytes = self.num_layers * self.conv_layer_bytes;
+        let slot_ssm_bytes = self.num_layers * self.ssm_layer_bytes;
+        let zero_conv = vec![0u8; slot_conv_bytes];
+        let zero_ssm = vec![0u8; slot_ssm_bytes];
         cuda::memcpy_h2d_async(
-            self.conv.ptr(),
+            self.conv_ring.ptr(),
             zero_conv.as_ptr(),
-            zero_conv.len(),
+            slot_conv_bytes,
             Some(stream),
         )?;
         cuda::memcpy_h2d_async(
-            self.ssm.ptr(),
+            self.ssm_ring.ptr(),
             zero_ssm.as_ptr(),
-            zero_ssm.len(),
+            slot_ssm_bytes,
             Some(stream),
         )?;
         stream.synchronize()?;
-        Ok(())
-    }
-
-    fn restore_snapshot(&self, stream: &cuda::Stream, snap_idx: usize) -> EResult<()> {
-        debug_assert!(snap_idx < MAX_MTP_DRAFTS);
-        let sc = self.snap_conv.as_ref().expect("snap_conv allocated");
-        let ss = self.snap_ssm.as_ref().expect("snap_ssm allocated");
-        let total_conv = self.conv.len();
-        let total_ssm = self.ssm.len();
-        cuda::memcpy_d2d_async(
-            self.conv.ptr(),
-            sc.ptr() + (snap_idx * total_conv) as u64,
-            total_conv,
-            Some(stream),
-        )?;
-        cuda::memcpy_d2d_async(
-            self.ssm.ptr(),
-            ss.ptr() + (snap_idx * total_ssm) as u64,
-            total_ssm,
-            Some(stream),
-        )?;
         Ok(())
     }
 }
@@ -239,28 +199,31 @@ struct ScratchArena {
     tok_ids: DeviceBuf,      // [PREFILL_CHUNK] u32
     d_pos: DeviceBuf,        // [1] i32
     d_mtp_pos: DeviceBuf,    // [1] i32
+    d_gdn_slot: DeviceBuf,   // [1] i32
     h: DeviceBuf,            // [PREFILL_CHUNK, 5120] BF16
     x_norm: DeviceBuf,       // [PREFILL_CHUNK, 5120] BF16
     x_q8: DeviceBuf,         // [MAX_VERIFY_M, 17408/32] BonsaiQ8Block
     x_fp4_codes: DeviceBuf,  // [PREFILL_CHUNK, 17408/2] u8
     x_fp4_scales: DeviceBuf, // [PREFILL_CHUNK, 17408/16] u8
     // GDN buffers
-    gdn_qkv: DeviceBuf,      // [PREFILL_CHUNK, 10240] BF16
-    gdn_qkv_conv: DeviceBuf, // [PREFILL_CHUNK, 10240] BF16
-    gdn_qk_norm: DeviceBuf,  // [PREFILL_CHUNK, 32, 128] F32
-    gdn_decay: DeviceBuf,    // [PREFILL_CHUNK, 48] F32
-    gdn_beta_act: DeviceBuf, // [PREFILL_CHUNK, 48] F32
-    gdn_z: DeviceBuf,        // [PREFILL_CHUNK, 6144] BF16
-    gdn_alpha: DeviceBuf,    // [PREFILL_CHUNK, 48] F32
-    gdn_beta: DeviceBuf,     // [PREFILL_CHUNK, 48] F32
-    gdn_o: DeviceBuf,        // [PREFILL_CHUNK, 6144] BF16
-    gdn_o_gated: DeviceBuf,  // [PREFILL_CHUNK, 6144] BF16
+    gdn_qkv: DeviceBuf,       // [PREFILL_CHUNK, 10240] BF16
+    gdn_qkv_conv: DeviceBuf,  // [PREFILL_CHUNK, 10240] BF16
+    gdn_qk_norm: DeviceBuf,   // [PREFILL_CHUNK, 32, 128] F32
+    gdn_log_decay: DeviceBuf, // [PREFILL_CHUNK, 48] F32
+    gdn_decay: DeviceBuf,     // [PREFILL_CHUNK, 48] F32
+    gdn_beta_act: DeviceBuf,  // [PREFILL_CHUNK, 48] F32
+    gdn_z: DeviceBuf,         // [PREFILL_CHUNK, 6144] BF16
+    gdn_alpha: DeviceBuf,     // [PREFILL_CHUNK, 48] F32
+    gdn_beta: DeviceBuf,      // [PREFILL_CHUNK, 48] F32
+    gdn_o: DeviceBuf,         // [PREFILL_CHUNK, 6144] BF16
+    gdn_o_gated: DeviceBuf,   // [MAX_VERIFY_M, 6144] BF16 (only Q8_1 probe uses this!)
     // Full-Attn buffers
     attn_qg: DeviceBuf,      // [PREFILL_CHUNK, 12288] BF16
     attn_k: DeviceBuf,       // [PREFILL_CHUNK, 1024] BF16
     attn_v: DeviceBuf,       // [PREFILL_CHUNK, 1024] BF16
     attn_q: DeviceBuf,       // [PREFILL_CHUNK, 6144] BF16
     attn_out: DeviceBuf,     // [PREFILL_CHUNK, 6144] BF16
+    gqa_kv_ws: DeviceBuf,    // [4, GQA_IMMA_MAX_TILES, GQA_IMMA_TILE_BYTES] (~32.75 MiB)
     part_out: DeviceBuf,     // [MAX_VERIFY_M, 24, GQA_DECODE_SPLITS, 256] F32
     part_m: DeviceBuf,       // [MAX_VERIFY_M, 24, GQA_DECODE_SPLITS] F32
     part_l: DeviceBuf,       // [MAX_VERIFY_M, 24, GQA_DECODE_SPLITS] F32
@@ -297,6 +260,7 @@ impl ScratchArena {
             tok_ids: DeviceBuf::alloc(m_max * 4)?,
             d_pos: DeviceBuf::alloc(4)?,
             d_mtp_pos: DeviceBuf::alloc(4)?,
+            d_gdn_slot: DeviceBuf::alloc(4)?,
             h: DeviceBuf::alloc(m_max * h * 2)?,
             x_norm: DeviceBuf::alloc(m_max * h * 2)?,
             x_q8: DeviceBuf::alloc(MAX_VERIFY_M * (max_k / Q8_BLOCK_ELEMS) * Q8_BLOCK_BYTES)?,
@@ -305,18 +269,20 @@ impl ScratchArena {
             gdn_qkv: DeviceBuf::alloc(m_max * cfg.ssm_conv_dim * 2)?,
             gdn_qkv_conv: DeviceBuf::alloc(m_max * cfg.ssm_conv_dim * 2)?,
             gdn_qk_norm: DeviceBuf::alloc(m_max * 32 * 128 * 4)?,
+            gdn_log_decay: DeviceBuf::alloc(m_max * cfg.ssm_num_v_heads * 4)?,
             gdn_decay: DeviceBuf::alloc(m_max * cfg.ssm_num_v_heads * 4)?,
             gdn_beta_act: DeviceBuf::alloc(m_max * cfg.ssm_num_v_heads * 4)?,
             gdn_z: DeviceBuf::alloc(m_max * cfg.ssm_inner_size * 2)?,
             gdn_alpha: DeviceBuf::alloc(m_max * cfg.ssm_num_v_heads * 4)?,
             gdn_beta: DeviceBuf::alloc(m_max * cfg.ssm_num_v_heads * 4)?,
             gdn_o: DeviceBuf::alloc(m_max * cfg.ssm_inner_size * 2)?,
-            gdn_o_gated: DeviceBuf::alloc(m_max * cfg.ssm_inner_size * 2)?,
+            gdn_o_gated: DeviceBuf::alloc(MAX_VERIFY_M * cfg.ssm_inner_size * 2)?,
             attn_qg: DeviceBuf::alloc(m_max * q_dim * 2 * 2)?,
             attn_k: DeviceBuf::alloc(m_max * kv_dim * 2)?,
             attn_v: DeviceBuf::alloc(m_max * kv_dim * 2)?,
             attn_q: DeviceBuf::alloc(m_max * q_dim * 2)?,
             attn_out: DeviceBuf::alloc(m_max * q_dim * 2)?,
+            gqa_kv_ws: DeviceBuf::alloc(4 * GQA_IMMA_MAX_TILES * GQA_IMMA_TILE_BYTES)?,
             part_out: DeviceBuf::alloc(
                 MAX_VERIFY_M * cfg.num_q_heads * GQA_DECODE_SPLITS * cfg.head_dim * 4,
             )?,
@@ -354,6 +320,7 @@ pub struct TernaryBonsaiRunner {
     gpu: GpuContext,
     tokenizer: Arc<dyn Tokenizer>,
     pos: usize,
+    gdn_slot: usize,
     pub total_mtp_rounds: u64,
     pub total_mtp_drafts: u64,
     pub total_mtp_accepted: u64,
@@ -401,6 +368,7 @@ impl TernaryBonsaiRunner {
             gpu,
             tokenizer,
             pos: 0,
+            gdn_slot: 0,
             total_mtp_rounds: 0,
             total_mtp_drafts: 0,
             total_mtp_accepted: 0,
@@ -468,7 +436,7 @@ impl TernaryBonsaiRunner {
             _ => unreachable!(),
         };
 
-        for &m in &[1usize, 4, 512] {
+        for &m in &[1usize, 4, 512, 1024] {
             self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
             self.ptq1_0_linear_prepared(gdn0.ffn_gate.ptr(), self.scratch.ffn_gate.ptr(), m, f, h)?;
             s.synchronize()?;
@@ -477,6 +445,7 @@ impl TernaryBonsaiRunner {
                 self.kern.rmsnorm_f32w(
                     s,
                     self.scratch.h.ptr(),
+                    0,
                     gdn0.attn_norm.ptr(),
                     self.scratch.x_norm.ptr(),
                     m,
@@ -557,51 +526,72 @@ impl TernaryBonsaiRunner {
                     s,
                     self.scratch.gdn_qkv.ptr(),
                     gdn0.ssm_conv1d.ptr(),
-                    self.gdn.conv_ptr(0),
+                    self.gdn.conv_ring_ptr(0),
                     0,
                     self.scratch.gdn_qkv_conv.ptr(),
                     m,
                     conv_dim,
                     false,
-                    0,
+                    self.gdn.ring_slots,
+                    self.gdn.conv_ring_stride_elems(),
                 )?;
-                self.kern.gdn_prep_qkd(
-                    s,
-                    self.scratch.gdn_qkv_conv.ptr(),
-                    self.scratch.gdn_alpha.ptr(),
-                    self.scratch.gdn_beta.ptr(),
-                    gdn0.ssm_a.ptr(),
-                    gdn0.ssm_dt_bias.ptr(),
-                    self.scratch.gdn_qk_norm.ptr(),
-                    self.scratch.gdn_decay.ptr(),
-                    self.scratch.gdn_beta_act.ptr(),
-                    m,
-                )?;
-                self.kern.gdn_recurrence(
-                    s,
-                    self.scratch.gdn_qkv_conv.ptr(),
-                    self.scratch.gdn_qk_norm.ptr(),
-                    self.scratch.gdn_decay.ptr(),
-                    self.scratch.gdn_beta_act.ptr(),
-                    self.gdn.ssm_ptr(0),
-                    0,
-                    self.scratch.gdn_o.ptr(),
-                    m,
-                    false,
-                    0,
-                )?;
-                self.kern.gdn_silu_norm(
+                if m <= 8 {
+                    self.kern.gdn_fused_decode(
+                        s,
+                        self.scratch.gdn_qkv_conv.ptr(),
+                        self.scratch.gdn_alpha.ptr(),
+                        self.scratch.gdn_beta.ptr(),
+                        gdn0.ssm_a.ptr(),
+                        gdn0.ssm_dt_bias.ptr(),
+                        self.gdn.ssm_ring_ptr(0),
+                        0,
+                        self.scratch.gdn_o.ptr(),
+                        m,
+                        false,
+                        self.gdn.ring_slots,
+                        self.gdn.ssm_ring_stride_elems(),
+                    )
+                } else {
+                    self.kern.gdn_prep_qkd(
+                        s,
+                        self.scratch.gdn_qkv_conv.ptr(),
+                        self.scratch.gdn_alpha.ptr(),
+                        self.scratch.gdn_beta.ptr(),
+                        gdn0.ssm_a.ptr(),
+                        gdn0.ssm_dt_bias.ptr(),
+                        self.scratch.gdn_qk_norm.ptr(),
+                        self.scratch.gdn_log_decay.ptr(),
+                        self.scratch.gdn_decay.ptr(),
+                        self.scratch.gdn_beta_act.ptr(),
+                        m,
+                    )?;
+                    self.kern.gdn_wy_prefill(
+                        s,
+                        self.scratch.gdn_qkv_conv.ptr(),
+                        self.scratch.gdn_qk_norm.ptr(),
+                        self.scratch.gdn_log_decay.ptr(),
+                        self.scratch.gdn_beta_act.ptr(),
+                        self.gdn.ssm_ring_ptr(0),
+                        0,
+                        self.scratch.gdn_o.ptr(),
+                        m,
+                        self.gdn.ssm_ring_stride_elems(),
+                    )
+                }
+            })?;
+            let t_gdn_out = time_fn(&mut || {
+                self.kern.gdn_silu_norm_fwht1024_nvfp4(
                     s,
                     self.scratch.gdn_o.ptr(),
                     self.scratch.gdn_z.ptr(),
                     gdn0.ssm_norm.ptr(),
-                    self.scratch.gdn_o_gated.ptr(),
+                    self.weights.signs_6144.ptr(),
+                    self.scratch.x_fp4_codes.ptr(),
+                    self.scratch.x_fp4_scales.ptr(),
                     m,
+                    self.cfg.hadamard.gdn_v_grouped,
                     self.cfg.rms_norm_eps,
-                )
-            })?;
-            let t_gdn_out = time_fn(&mut || {
-                self.prep_rotated_input(self.scratch.gdn_o_gated.ptr(), m, v_dim, true)?;
+                )?;
                 self.ptq1_0_linear_prepared(
                     gdn0.ssm_out.ptr(),
                     self.scratch.sub_out.ptr(),
@@ -674,9 +664,11 @@ impl TernaryBonsaiRunner {
                         self.kv.k[0].ptr(),
                         self.kv.v[0].ptr(),
                         self.scratch.attn_qg.ptr(),
+                        self.scratch.gqa_kv_ws.ptr(),
                         self.scratch.attn_out.ptr(),
                         m,
                         ctx_pos,
+                        GQA_IMMA_MAX_TILES,
                     )
                 }
             })?;
@@ -753,10 +745,10 @@ impl TernaryBonsaiRunner {
         for (il, layer) in self.weights.layers.iter().enumerate() {
             match layer {
                 TrunkLayerWeights::Gdn(lw) => {
-                    self.forward_gdn_layer(il, lw, m, false)?;
+                    self.forward_gdn_layer(il, lw, m, false, 0, false, false)?;
                 }
                 TrunkLayerWeights::FullAttn(lw) => {
-                    self.forward_full_attn_layer(il, lw, m, 0, 0)?;
+                    self.forward_full_attn_layer(il, lw, m, 0, 0, false, false)?;
                 }
             }
             if il == 0 {
@@ -769,6 +761,7 @@ impl TernaryBonsaiRunner {
         self.kern.rmsnorm_f32w(
             s,
             self.scratch.h.ptr(),
+            0,
             self.weights.output_norm.ptr(),
             self.scratch.x_norm.ptr(),
             m,
@@ -816,8 +809,12 @@ impl TernaryBonsaiRunner {
     }
 
     pub fn reset_state(&mut self) -> EResult<()> {
-        self.gdn.clear(&self.gpu.compute)?;
+        self.gdn.clear_slot0(&self.gpu.compute)?;
         self.pos = 0;
+        self.gdn_slot = 0;
+        let zero_i32 = 0i32;
+        self.gpu
+            .h2d(self.scratch.d_gdn_slot.ptr(), &zero_i32.to_le_bytes(), &self.gpu.compute)?;
         Ok(())
     }
 
@@ -941,6 +938,43 @@ impl TernaryBonsaiRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ptq1_0_linear_dual_prepared(
+        &self,
+        w_a: u64,
+        w_b: u64,
+        y_a: u64,
+        y_b: u64,
+        m: usize,
+        n_a: usize,
+        n_b: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let s = &self.gpu.compute;
+        if m <= MAX_VERIFY_M
+            && (self.runner_cfg.use_ommasf_prefill || m > 1)
+            && k == 5120
+            && n_a.is_multiple_of(16)
+            && n_b.is_multiple_of(16)
+        {
+            self.kern.ptq1_0_decode_dual_k40(
+                s,
+                w_a,
+                w_b,
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                y_a,
+                y_b,
+                m,
+                n_a,
+                n_b,
+            )
+        } else {
+            self.ptq1_0_linear_prepared(w_a, y_a, m, n_a, k)?;
+            self.ptq1_0_linear_prepared(w_b, y_b, m, n_b, k)
+        }
+    }
+
     fn q4_0_linear(
         &self,
         w_q4: u64,
@@ -959,18 +993,32 @@ impl TernaryBonsaiRunner {
             }
             self.kern
                 .q4_0_gemv_q8(s, w_q4, self.scratch.x_q8.ptr(), y_bf16, m, n, k)
+        } else if m >= 32 && k.is_multiple_of(128) {
+            // Alias into gdn_qkv (PREFILL_CHUNK * 10240 * 2 = 20.97 MB, 100% unused during MTP blk.64!)
+            let x_e4m3 = self.scratch.gdn_qkv.ptr();
+            let x_ue8m0 = x_e4m3 + ((m * k + 255) & !255) as u64;
+            if !already_q8 {
+                self.kern
+                    .quantize_bf16_to_mxfp8(s, x_bf16, x_e4m3, x_ue8m0, m, k)?;
+            }
+            self.kern
+                .q4_0_prefill_qmmasf(s, w_q4, x_e4m3, x_ue8m0, y_bf16, m, n, k)
         } else {
             self.kern
                 .q4_0_prefill_mma_bf16(s, w_q4, x_bf16, y_bf16, m, n, k)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_gdn_layer(
         &self,
         il: usize,
         lw: &GdnLayerWeights,
         m: usize,
         save_snaps: bool,
+        gdn_slot_ptr: u64,
+        has_pending_sub: bool,
+        defer_final_add: bool,
     ) -> EResult<()> {
         let s = &self.gpu.compute;
         let h = self.cfg.hidden_size;
@@ -978,16 +1026,40 @@ impl TernaryBonsaiRunner {
         let conv_dim = self.cfg.ssm_conv_dim;
         let v_dim = self.cfg.ssm_inner_size;
         let gslot = self.gdn.slot_idx[il];
+        let sub_in = if has_pending_sub {
+            self.scratch.sub_out.ptr()
+        } else {
+            0
+        };
 
-        self.kern.rmsnorm_f32w(
-            s,
-            self.scratch.h.ptr(),
-            lw.attn_norm.ptr(),
-            self.scratch.x_norm.ptr(),
-            m,
-            h,
-            self.cfg.rms_norm_eps,
-        )?;
+        if !self.runner_cfg.use_ommasf_prefill && m == 1 {
+            self.kern.rmsnorm_f32w(
+                s,
+                self.scratch.h.ptr(),
+                sub_in,
+                lw.attn_norm.ptr(),
+                self.scratch.x_norm.ptr(),
+                m,
+                h,
+                self.cfg.rms_norm_eps,
+            )?;
+            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
+        } else {
+            // Fused 1-pass: (h += sub_in) -> RMSNorm -> x_norm (for alpha/beta) + *signs -> FWHT_1024 -> NVFP4!
+            self.kern.add_rmsnorm_fwht1024_nvfp4(
+                s,
+                self.scratch.h.ptr(),
+                sub_in,
+                lw.attn_norm.ptr(),
+                self.weights.signs_5120.ptr(),
+                self.scratch.x_norm.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                m,
+                h,
+                self.cfg.rms_norm_eps,
+            )?;
+        }
 
         self.kern.f32_linear_dual(
             s,
@@ -1001,76 +1073,122 @@ impl TernaryBonsaiRunner {
             h,
         )?;
 
-        self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
-        self.ptq1_0_linear_prepared(lw.attn_qkv.ptr(), self.scratch.gdn_qkv.ptr(), m, conv_dim, h)?;
-        self.ptq1_0_linear_prepared(lw.attn_gate.ptr(), self.scratch.gdn_z.ptr(), m, v_dim, h)?;
+        self.ptq1_0_linear_dual_prepared(
+            lw.attn_qkv.ptr(),
+            lw.attn_gate.ptr(),
+            self.scratch.gdn_qkv.ptr(),
+            self.scratch.gdn_z.ptr(),
+            m,
+            conv_dim,
+            v_dim,
+            h,
+        )?;
 
-        let snap_conv = if save_snaps {
-            self.gdn.snap_conv_ptr(gslot)
-        } else {
-            0
-        };
         self.kern.gdn_conv1d_silu(
             s,
             self.scratch.gdn_qkv.ptr(),
             lw.ssm_conv1d.ptr(),
-            self.gdn.conv_ptr(gslot),
-            snap_conv,
+            self.gdn.conv_ring_ptr(gslot),
+            gdn_slot_ptr,
             self.scratch.gdn_qkv_conv.ptr(),
             m,
             conv_dim,
             save_snaps,
-            self.gdn.snap_conv_stride_elems(),
+            self.gdn.ring_slots,
+            self.gdn.conv_ring_stride_elems(),
         )?;
 
-        self.kern.gdn_prep_qkd(
-            s,
-            self.scratch.gdn_qkv_conv.ptr(),
-            self.scratch.gdn_alpha.ptr(),
-            self.scratch.gdn_beta.ptr(),
-            lw.ssm_a.ptr(),
-            lw.ssm_dt_bias.ptr(),
-            self.scratch.gdn_qk_norm.ptr(),
-            self.scratch.gdn_decay.ptr(),
-            self.scratch.gdn_beta_act.ptr(),
-            m,
-        )?;
-
-        let snap_st = if save_snaps {
-            self.gdn.snap_ssm_ptr(gslot)
+        if m <= 8 {
+            self.kern.gdn_fused_decode(
+                s,
+                self.scratch.gdn_qkv_conv.ptr(),
+                self.scratch.gdn_alpha.ptr(),
+                self.scratch.gdn_beta.ptr(),
+                lw.ssm_a.ptr(),
+                lw.ssm_dt_bias.ptr(),
+                self.gdn.ssm_ring_ptr(gslot),
+                gdn_slot_ptr,
+                self.scratch.gdn_o.ptr(),
+                m,
+                save_snaps,
+                self.gdn.ring_slots,
+                self.gdn.ssm_ring_stride_elems(),
+            )?;
         } else {
-            0
-        };
-        self.kern.gdn_recurrence(
-            s,
-            self.scratch.gdn_qkv_conv.ptr(),
-            self.scratch.gdn_qk_norm.ptr(),
-            self.scratch.gdn_decay.ptr(),
-            self.scratch.gdn_beta_act.ptr(),
-            self.gdn.ssm_ptr(gslot),
-            snap_st,
-            self.scratch.gdn_o.ptr(),
-            m,
-            save_snaps,
-            self.gdn.snap_ssm_stride_elems(),
-        )?;
+            self.kern.gdn_prep_qkd(
+                s,
+                self.scratch.gdn_qkv_conv.ptr(),
+                self.scratch.gdn_alpha.ptr(),
+                self.scratch.gdn_beta.ptr(),
+                lw.ssm_a.ptr(),
+                lw.ssm_dt_bias.ptr(),
+                self.scratch.gdn_qk_norm.ptr(),
+                self.scratch.gdn_log_decay.ptr(),
+                self.scratch.gdn_decay.ptr(),
+                self.scratch.gdn_beta_act.ptr(),
+                m,
+            )?;
+            if m >= 32 && !save_snaps {
+                self.kern.gdn_wy_prefill(
+                    s,
+                    self.scratch.gdn_qkv_conv.ptr(),
+                    self.scratch.gdn_qk_norm.ptr(),
+                    self.scratch.gdn_log_decay.ptr(),
+                    self.scratch.gdn_beta_act.ptr(),
+                    self.gdn.ssm_ring_ptr(gslot),
+                    gdn_slot_ptr,
+                    self.scratch.gdn_o.ptr(),
+                    m,
+                    self.gdn.ssm_ring_stride_elems(),
+                )?;
+            } else {
+                self.kern.gdn_recurrence(
+                    s,
+                    self.scratch.gdn_qkv_conv.ptr(),
+                    self.scratch.gdn_qk_norm.ptr(),
+                    self.scratch.gdn_decay.ptr(),
+                    self.scratch.gdn_beta_act.ptr(),
+                    self.gdn.ssm_ring_ptr(gslot),
+                    gdn_slot_ptr,
+                    self.scratch.gdn_o.ptr(),
+                    m,
+                    save_snaps,
+                    self.gdn.ring_slots,
+                    self.gdn.ssm_ring_stride_elems(),
+                )?;
+            }
+        }
 
-        self.kern.gdn_silu_norm(
-            s,
-            self.scratch.gdn_o.ptr(),
-            self.scratch.gdn_z.ptr(),
-            lw.ssm_norm.ptr(),
-            self.scratch.gdn_o_gated.ptr(),
-            m,
-            self.cfg.rms_norm_eps,
-        )?;
-
-        self.prep_rotated_input(
-            self.scratch.gdn_o_gated.ptr(),
-            m,
-            v_dim,
-            self.cfg.hadamard.gdn_v_grouped,
-        )?;
+        if !self.runner_cfg.use_ommasf_prefill && m == 1 {
+            self.kern.gdn_silu_norm(
+                s,
+                self.scratch.gdn_o.ptr(),
+                self.scratch.gdn_z.ptr(),
+                lw.ssm_norm.ptr(),
+                self.scratch.gdn_o_gated.ptr(),
+                m,
+                self.cfg.rms_norm_eps,
+            )?;
+            self.prep_rotated_input(
+                self.scratch.gdn_o_gated.ptr(),
+                m,
+                v_dim,
+                self.cfg.hadamard.gdn_v_grouped,
+            )?;
+        } else {
+            self.kern.gdn_silu_norm_fwht1024_nvfp4(
+                s,
+                self.scratch.gdn_o.ptr(),
+                self.scratch.gdn_z.ptr(),
+                lw.ssm_norm.ptr(),
+                self.weights.signs_6144.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                m,
+                self.cfg.hadamard.gdn_v_grouped,
+                self.cfg.rms_norm_eps,
+            )?;
+        }
         self.ptq1_0_linear_prepared(lw.ssm_out.ptr(), self.scratch.sub_out.ptr(), m, h, v_dim)?;
 
         self.forward_trunk_ffn_after_sub(
@@ -1081,9 +1199,11 @@ impl TernaryBonsaiRunner {
             m,
             h,
             f,
+            defer_final_add,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_full_attn_layer(
         &self,
         il: usize,
@@ -1091,6 +1211,8 @@ impl TernaryBonsaiRunner {
         m: usize,
         pos_ptr: u64,
         pos_offset: usize,
+        has_pending_sub: bool,
+        defer_final_add: bool,
     ) -> EResult<()> {
         let s = &self.gpu.compute;
         let h = self.cfg.hidden_size;
@@ -1098,11 +1220,17 @@ impl TernaryBonsaiRunner {
         let q_dim = self.cfg.num_q_heads * self.cfg.head_dim;
         let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
         let kslot = self.kv.slot_idx[il];
+        let sub_in = if has_pending_sub {
+            self.scratch.sub_out.ptr()
+        } else {
+            0
+        };
 
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
             self.kern.rmsnorm_f32w(
                 s,
                 self.scratch.h.ptr(),
+                sub_in,
                 lw.attn_norm.ptr(),
                 self.scratch.x_norm.ptr(),
                 m,
@@ -1114,9 +1242,10 @@ impl TernaryBonsaiRunner {
             self.kern.add_rmsnorm_fwht1024_nvfp4(
                 s,
                 self.scratch.h.ptr(),
-                0,
+                sub_in,
                 lw.attn_norm.ptr(),
                 self.weights.signs_5120.ptr(),
+                0,
                 self.scratch.x_fp4_codes.ptr(),
                 self.scratch.x_fp4_scales.ptr(),
                 m,
@@ -1125,8 +1254,16 @@ impl TernaryBonsaiRunner {
             )?;
         }
         self.ptq1_0_linear_prepared(lw.attn_q.ptr(), self.scratch.attn_qg.ptr(), m, q_dim * 2, h)?;
-        self.ptq1_0_linear_prepared(lw.attn_k.ptr(), self.scratch.attn_k.ptr(), m, kv_dim, h)?;
-        self.ptq1_0_linear_prepared(lw.attn_v.ptr(), self.scratch.attn_v.ptr(), m, kv_dim, h)?;
+        self.ptq1_0_linear_dual_prepared(
+            lw.attn_k.ptr(),
+            lw.attn_v.ptr(),
+            self.scratch.attn_k.ptr(),
+            self.scratch.attn_v.ptr(),
+            m,
+            kv_dim,
+            kv_dim,
+            h,
+        )?;
 
         self.kern.qk_prep_kv_store_d256(
             s,
@@ -1168,9 +1305,11 @@ impl TernaryBonsaiRunner {
                 self.kv.k[kslot].ptr(),
                 self.kv.v[kslot].ptr(),
                 self.scratch.attn_qg.ptr(),
+                self.scratch.gqa_kv_ws.ptr(),
                 self.scratch.attn_out.ptr(),
                 m,
                 pos_offset,
+                GQA_IMMA_MAX_TILES,
             )?;
         }
 
@@ -1185,6 +1324,7 @@ impl TernaryBonsaiRunner {
             m,
             h,
             f,
+            defer_final_add,
         )
     }
 
@@ -1198,14 +1338,14 @@ impl TernaryBonsaiRunner {
         m: usize,
         h: usize,
         f: usize,
+        defer_final_add: bool,
     ) -> EResult<()> {
         let s = &self.gpu.compute;
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
-            self.kern
-                .add_inplace_bf16(s, self.scratch.h.ptr(), self.scratch.sub_out.ptr(), m * h)?;
             self.kern.rmsnorm_f32w(
                 s,
                 self.scratch.h.ptr(),
+                self.scratch.sub_out.ptr(),
                 post_attn_norm.ptr(),
                 self.scratch.x_norm.ptr(),
                 m,
@@ -1215,13 +1355,13 @@ impl TernaryBonsaiRunner {
             self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
         } else {
             // Fused 1-pass: (h += sub_out) -> RMSNorm -> *signs -> FWHT_1024 -> NVFP4!
-            // Eliminates 128 kernel launches + 256 hidden DRAM roundtrips across 64 layers!
             self.kern.add_rmsnorm_fwht1024_nvfp4(
                 s,
                 self.scratch.h.ptr(),
                 self.scratch.sub_out.ptr(),
                 post_attn_norm.ptr(),
                 self.weights.signs_5120.ptr(),
+                0,
                 self.scratch.x_fp4_codes.ptr(),
                 self.scratch.x_fp4_scales.ptr(),
                 m,
@@ -1229,8 +1369,16 @@ impl TernaryBonsaiRunner {
                 self.cfg.rms_norm_eps,
             )?;
         }
-        self.ptq1_0_linear_prepared(ffn_gate.ptr(), self.scratch.ffn_gate.ptr(), m, f, h)?;
-        self.ptq1_0_linear_prepared(ffn_up.ptr(), self.scratch.ffn_up.ptr(), m, f, h)?;
+        self.ptq1_0_linear_dual_prepared(
+            ffn_gate.ptr(),
+            ffn_up.ptr(),
+            self.scratch.ffn_gate.ptr(),
+            self.scratch.ffn_up.ptr(),
+            m,
+            f,
+            f,
+            h,
+        )?;
 
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
             self.kern.swiglu_sep_bf16(
@@ -1254,8 +1402,11 @@ impl TernaryBonsaiRunner {
             )?;
         }
         self.ptq1_0_linear_prepared(ffn_down.ptr(), self.scratch.sub_out.ptr(), m, h, f)?;
-        self.kern
-            .add_inplace_bf16(s, self.scratch.h.ptr(), self.scratch.sub_out.ptr(), m * h)
+        if !defer_final_add {
+            self.kern
+                .add_inplace_bf16(s, self.scratch.h.ptr(), self.scratch.sub_out.ptr(), m * h)?;
+        }
+        Ok(())
     }
 
     fn enqueue_trunk_body(
@@ -1263,6 +1414,7 @@ impl TernaryBonsaiRunner {
         m: usize,
         pos_ptr: u64,
         pos_offset: usize,
+        gdn_slot_ptr: u64,
         compute_logits_rows: usize,
         save_gdn_snaps: bool,
     ) -> EResult<()> {
@@ -1279,20 +1431,23 @@ impl TernaryBonsaiRunner {
             h,
         )?;
 
+        let mut pending_sub = false;
         for (il, layer) in self.weights.layers.iter().enumerate() {
             match layer {
                 TrunkLayerWeights::Gdn(lw) => {
-                    self.forward_gdn_layer(il, lw, m, save_gdn_snaps)?;
+                    self.forward_gdn_layer(il, lw, m, save_gdn_snaps, gdn_slot_ptr, pending_sub, true)?;
                 }
                 TrunkLayerWeights::FullAttn(lw) => {
-                    self.forward_full_attn_layer(il, lw, m, pos_ptr, pos_offset)?;
+                    self.forward_full_attn_layer(il, lw, m, pos_ptr, pos_offset, pending_sub, true)?;
                 }
             }
+            pending_sub = true;
         }
 
         self.kern.rmsnorm_f32w(
             s,
             self.scratch.h.ptr(),
+            if pending_sub { self.scratch.sub_out.ptr() } else { 0 },
             self.weights.output_norm.ptr(),
             self.scratch.x_norm.ptr(),
             m,
@@ -1321,6 +1476,9 @@ impl TernaryBonsaiRunner {
         let id_bytes =
             unsafe { std::slice::from_raw_parts(token_ids.as_ptr().cast::<u8>(), m * 4) };
         self.gpu.h2d(self.scratch.tok_ids.ptr(), id_bytes, s)?;
+        let slot_i32 = self.gdn_slot as i32;
+        self.gpu
+            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), s)?;
 
         let use_graph = self.graphs.enabled()
             && self.runner_cfg.use_ommasf_prefill
@@ -1341,6 +1499,7 @@ impl TernaryBonsaiRunner {
                     m,
                     self.scratch.d_pos.ptr(),
                     0,
+                    self.scratch.d_gdn_slot.ptr(),
                     compute_logits_rows,
                     save_gdn_snaps,
                 );
@@ -1354,7 +1513,14 @@ impl TernaryBonsaiRunner {
             }
         }
 
-        self.enqueue_trunk_body(m, 0, start_pos, compute_logits_rows, save_gdn_snaps)
+        self.enqueue_trunk_body(
+            m,
+            0,
+            start_pos,
+            self.scratch.d_gdn_slot.ptr(),
+            compute_logits_rows,
+            save_gdn_snaps,
+        )
     }
 
     /// Pure-GPU MTP `blk.64.*` body — supports custom `tok_ids_ptr`, `pos_offset`, and `argmax_out_id_ptr`!
@@ -1414,6 +1580,7 @@ impl TernaryBonsaiRunner {
         self.kern.rmsnorm_f32w(
             s,
             self.scratch.mtp_h.ptr(),
+            0,
             mw.attn_norm.ptr(),
             self.scratch.x_norm.ptr(),
             m,
@@ -1487,9 +1654,11 @@ impl TernaryBonsaiRunner {
                 mtp_k,
                 mtp_v,
                 self.scratch.attn_qg.ptr(),
+                self.scratch.gqa_kv_ws.ptr(),
                 self.scratch.attn_out.ptr(),
                 m,
                 pos_offset,
+                GQA_IMMA_MAX_TILES,
             )?;
         }
         self.q4_0_linear(
@@ -1501,12 +1670,11 @@ impl TernaryBonsaiRunner {
             q_dim,
             false,
         )?;
-        self.kern
-            .add_inplace_bf16(s, self.scratch.mtp_h.ptr(), self.scratch.sub_out.ptr(), m * h)?;
 
         self.kern.rmsnorm_f32w(
             s,
             self.scratch.mtp_h.ptr(),
+            self.scratch.sub_out.ptr(),
             mw.post_attn_norm.ptr(),
             self.scratch.x_norm.ptr(),
             m,
@@ -1547,12 +1715,11 @@ impl TernaryBonsaiRunner {
             f,
             false,
         )?;
-        self.kern
-            .add_inplace_bf16(s, self.scratch.mtp_h.ptr(), self.scratch.sub_out.ptr(), m * h)?;
 
         self.kern.rmsnorm_f32w(
             s,
             self.scratch.mtp_h.ptr(),
+            self.scratch.sub_out.ptr(),
             mw.shared_head_norm.ptr(),
             self.scratch.mtp_h_norm.ptr(),
             m,
@@ -1666,10 +1833,13 @@ impl TernaryBonsaiRunner {
             .h2d(self.scratch.tok_ids.ptr(), &cur_tok.to_le_bytes(), s)?;
         let pos_i32 = cur_pos as i32;
         let mtp_pos_i32 = (cur_pos - 1) as i32;
+        let slot_i32 = self.gdn_slot as i32;
         self.gpu
             .h2d(self.scratch.d_pos.ptr(), &pos_i32.to_le_bytes(), s)?;
         self.gpu
             .h2d(self.scratch.d_mtp_pos.ptr(), &mtp_pos_i32.to_le_bytes(), s)?;
+        self.gpu
+            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), s)?;
 
         let key = (GRAPH_MTP_ROUND_GREEDY, k as u8, false, false);
         let run_body = |this: &Self| -> EResult<()> {
@@ -1690,7 +1860,14 @@ impl TernaryBonsaiRunner {
                     this.scratch.tok_ids.ptr() + ((step + 1) * 4) as u64,
                 )?;
             }
-            this.enqueue_trunk_body(w, this.scratch.d_pos.ptr(), 0, w, true)?;
+            this.enqueue_trunk_body(
+                w,
+                this.scratch.d_pos.ptr(),
+                0,
+                this.scratch.d_gdn_slot.ptr(),
+                w,
+                true,
+            )?;
             this.gpu.d2d(
                 this.scratch.ver_h_nextn.ptr(),
                 this.scratch.x_norm.ptr(),
@@ -1749,13 +1926,23 @@ impl TernaryBonsaiRunner {
         self.gpu
             .h2d(self.scratch.tok_ids.ptr(), &cur_tok.to_le_bytes(), s)?;
         let pos_i32 = cur_pos as i32;
+        let slot_i32 = self.gdn_slot as i32;
         self.gpu
             .h2d(self.scratch.d_pos.ptr(), &pos_i32.to_le_bytes(), s)?;
+        self.gpu
+            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), s)?;
 
         let key = (GRAPH_TRUNK_GREEDY_M1, 1, save_h, false);
         let run_body = |this: &Self| -> EResult<()> {
             let st = &this.gpu.compute;
-            this.enqueue_trunk_body(1, this.scratch.d_pos.ptr(), 0, 1, false)?;
+            this.enqueue_trunk_body(
+                1,
+                this.scratch.d_pos.ptr(),
+                0,
+                this.scratch.d_gdn_slot.ptr(),
+                1,
+                false,
+            )?;
             if save_h {
                 this.gpu.d2d(
                     this.scratch.last_h_nextn.ptr(),
@@ -1999,6 +2186,7 @@ impl ModelRunner for TernaryBonsaiRunner {
             }
             off += chunk;
         }
+        self.gpu.compute.synchronize()?;
         self.pos = n;
         Ok(n)
     }
@@ -2150,17 +2338,14 @@ impl ModelRunner for TernaryBonsaiRunner {
                     };
 
                     let k = drafts.len();
-                    let w = k + 1;
                     let mut acc = 0usize;
                     while acc < k && target_toks[acc] == drafts[acc] {
                         acc += 1;
                     }
                     let committed = acc + 1;
 
-                    if committed < w {
-                        self.gdn
-                            .restore_snapshot(&self.gpu.compute, committed - 1)?;
-                    }
+                    // Zero-copy GDN ring rollback: O(1) host pointer advance (0 bytes copied!)
+                    self.gdn_slot = (self.gdn_slot + committed) % self.gdn.ring_slots;
 
                     self.gpu.d2d(
                         self.scratch.last_h_nextn.ptr(),

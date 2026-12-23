@@ -7,20 +7,20 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : enable
 
-// Fused (AddResid +) RMSNorm + Signs + 5x FWHT_1024 -> FP16 h_rot (and optional FP32 h_norm)!
-// Eliminates 128 dispatches + 128 full CDM barriers + global h_norm roundtrips per token!
+// Fused (AddResid +) RMSNorm + Signs + 5x PARALLEL 2-Barrier FWHT_1024 -> FP16 h_rot (and optional FP32 h_norm)!
+// - 640 threads (5 blocks x 128 threads = 20 subgroups) run ALL 5 1024-pt FWHTs SIMULTANEOUSLY!
+// - 128-bit `vec4` loads/stores, 8-pt register + 32-lane shuffle (256-pt zero-barrier!), ONLY 2 barriers total!
 //
-// Supports H = 5120 (5 x 1024 blocks) or any multiple of 1024 <= 5120.
 // Flags:
 //   bit 2 (4): fused residual add: X[i] += Resid[i], write back X[i]
 //   bit 3 (8): also write FP32 normalized activation to y_norm_addr
 //
 // Dispatch: gx = T, gy = 1, gz = 1.
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 640, local_size_y = 1, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Buf { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ivec4Buf { ivec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer F16Buf { float16_t v[]; };
 
 layout(push_constant) uniform Push {
     uint64_t x_addr;      // [T, H] FP32 (in-place updated when flags & 4)
@@ -36,118 +36,130 @@ layout(push_constant) uniform Push {
 } p;
 
 shared float sm[5120];
-shared float sh_sq[8];
+shared float sh_sq[20];
 
 void main() {
     const uint t    = gl_WorkGroupID.x;
-    const uint tid  = gl_LocalInvocationID.x; // 0..255
-    const uint sg   = gl_SubgroupID;          // 0..7
+    const uint tid  = gl_LocalInvocationID.x; // 0..639
+    const uint sg   = gl_SubgroupID;          // 0..19
     const uint lane = gl_SubgroupInvocationID;// 0..31
-    const uint row_off = t * p.H;
+    const uint blk  = tid >> 7u;              // 0..4
+    const uint ltid = tid & 127u;             // 0..127
+    const uint h4   = p.H >> 2u;
+    const uint row_off  = t * p.H;
+    const uint row_off4 = t * h4;
     const bool add_resid  = (p.flags & 4u) != 0u;
     const bool write_norm = (p.flags & 8u) != 0u;
 
-    F32Buf X    = F32Buf(p.x_addr);
-    F32Buf R    = F32Buf(p.resid_addr);
-    F32Buf W    = F32Buf(p.w_addr);
-    I32Buf S    = I32Buf(p.signs_addr);
-    F32Buf Yn   = F32Buf(p.y_norm_addr);
-    F16Buf Yrot = F16Buf(p.y_rot_addr);
+    Vec4Buf  X4   = Vec4Buf(p.x_addr);
+    Vec4Buf  R4   = Vec4Buf(p.resid_addr);
+    Vec4Buf  W4   = Vec4Buf(p.w_addr);
+    Ivec4Buf S4   = Ivec4Buf(p.signs_addr);
+    Vec4Buf  Yn4  = Vec4Buf(p.y_norm_addr);
+    F16Buf   Yrot = F16Buf(p.y_rot_addr);
 
-    // 1. Load X (+ optional residual add) into sm[0..H-1] and compute sum_sq
+    // 1. Coalesced 128-bit load of 8 floats/thread (5120 floats in 1 step!) + optional residual add
+    uint i4 = tid * 2u;
+    vec4 a = vec4(0.0);
+    vec4 b = vec4(0.0);
     float sum_sq = 0.0;
-    for (uint i = tid; i < p.H; i += 256u) {
-        float v = X.v[row_off + i];
+    if (i4 < h4) {
+        a = X4.v[row_off4 + i4];
+        b = X4.v[row_off4 + i4 + 1u];
         if (add_resid) {
-            v += R.v[row_off + i];
-            X.v[row_off + i] = v;
+            a += R4.v[row_off4 + i4];
+            b += R4.v[row_off4 + i4 + 1u];
+            X4.v[row_off4 + i4]      = a;
+            X4.v[row_off4 + i4 + 1u] = b;
         }
-        sm[i] = v;
-        sum_sq = fma(v, v, sum_sq);
+        sum_sq = dot(a, a) + dot(b, b);
     }
 
     float sg_sq = subgroupAdd(sum_sq);
     if (lane == 0u) sh_sq[sg] = sg_sq;
     barrier();
 
-    float total_sq = (lane < 8u) ? sh_sq[lane] : 0.0;
+    float total_sq = (lane < 20u) ? sh_sq[lane] : 0.0;
     total_sq = subgroupAdd(total_sq);
     float inv_rms = inversesqrt(total_sq / float(p.H) + p.eps);
 
-    // 2. Apply RMSNorm weight (+ optional store y_norm) + signs * 0.03125
-    for (uint i = tid; i < p.H; i += 256u) {
-        float v = sm[i] * inv_rms * W.v[i];
+    // 2. Apply RMSNorm weight (+ optional FP32 y_norm store) + signs * 0.03125 in registers!
+    float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+    float v4 = 0.0, v5 = 0.0, v6 = 0.0, v7 = 0.0;
+    if (i4 < h4) {
+        a *= inv_rms * W4.v[i4];
+        b *= inv_rms * W4.v[i4 + 1u];
         if (write_norm) {
-            Yn.v[row_off + i] = v;
+            Yn4.v[row_off4 + i4]      = a;
+            Yn4.v[row_off4 + i4 + 1u] = b;
         }
-        sm[i] = v * float(S.v[i]) * 0.03125;
+        a *= vec4(S4.v[i4])      * 0.03125;
+        b *= vec4(S4.v[i4 + 1u]) * 0.03125;
+        v0 = a.x; v1 = a.y; v2 = a.z; v3 = a.w;
+        v4 = b.x; v5 = b.y; v6 = b.z; v7 = b.w;
+
+        // 3. Strides 1, 2, 4 in registers (8-pt FWHT)
+        float t0 = v0 + v1; float t1 = v0 - v1;
+        float t2 = v2 + v3; float t3 = v2 - v3;
+        float t4 = v4 + v5; float t5 = v4 - v5;
+        float t6 = v6 + v7; float t7 = v6 - v7;
+
+        v0 = t0 + t2; v2 = t0 - t2;
+        v1 = t1 + t3; v3 = t1 - t3;
+        v4 = t4 + t6; v6 = t4 - t6;
+        v5 = t5 + t7; v7 = t5 - t7;
+
+        t0 = v0 + v4; t4 = v0 - v4;
+        t1 = v1 + v5; t5 = v1 - v5;
+        t2 = v2 + v6; t6 = v2 - v6;
+        t3 = v3 + v7; t7 = v3 - v7;
+        v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        v4 = t4; v5 = t5; v6 = t6; v7 = t7;
+    }
+
+    // 4. Strides 8..128 via 5 subgroupShuffleXor stages (256-pt FWHT zero-barrier!)
+    [[unroll]] for (uint bit = 1u; bit < 32u; bit <<= 1u) {
+        float o0 = subgroupShuffleXor(v0, bit);
+        float o1 = subgroupShuffleXor(v1, bit);
+        float o2 = subgroupShuffleXor(v2, bit);
+        float o3 = subgroupShuffleXor(v3, bit);
+        float o4 = subgroupShuffleXor(v4, bit);
+        float o5 = subgroupShuffleXor(v5, bit);
+        float o6 = subgroupShuffleXor(v6, bit);
+        float o7 = subgroupShuffleXor(v7, bit);
+        bool hi = (lane & bit) != 0u;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+        v4 = hi ? (o4 - v4) : (v4 + o4);
+        v5 = hi ? (o5 - v5) : (v5 + o5);
+        v6 = hi ? (o6 - v6) : (v6 + o6);
+        v7 = hi ? (o7 - v7) : (v7 + o7);
+    }
+
+    const uint base_h = blk * 1024u;
+    if (i4 < h4) {
+        uint s0 = base_h + ltid * 8u;
+        sm[s0 + 0u] = v0; sm[s0 + 1u] = v1; sm[s0 + 2u] = v2; sm[s0 + 3u] = v3;
+        sm[s0 + 4u] = v4; sm[s0 + 5u] = v5; sm[s0 + 6u] = v6; sm[s0 + 7u] = v7;
     }
     barrier();
 
-    // 3. Five 1-barrier 1024-pt FWHT blocks -> FP16 y_rot_addr
-    const uint n_blks = p.H >> 10u;
-    [[dont_unroll]] for (uint blk = 0u; blk < n_blks; ++blk) {
-        uint base_h = blk * 1024u;
-        uint s0 = base_h + tid * 4u;
-        float v0 = sm[s0 + 0u];
-        float v1 = sm[s0 + 1u];
-        float v2 = sm[s0 + 2u];
-        float v3 = sm[s0 + 3u];
-
-        // Stride 1 & 2 in registers
-        float a0 = v0 + v1; float a1 = v0 - v1;
-        float a2 = v2 + v3; float a3 = v2 - v3;
-        v0 = a0 + a2; v2 = a0 - a2;
-        v1 = a1 + a3; v3 = a1 - a3;
-
-        // Strides 4..64 via subgroupShuffleXor
-        [[unroll]] for (uint bit = 1u; bit < 32u; bit <<= 1u) {
-            float o0 = subgroupShuffleXor(v0, bit);
-            float o1 = subgroupShuffleXor(v1, bit);
-            float o2 = subgroupShuffleXor(v2, bit);
-            float o3 = subgroupShuffleXor(v3, bit);
-            bool hi = (lane & bit) != 0u;
-            v0 = hi ? (o0 - v0) : (v0 + o0);
-            v1 = hi ? (o1 - v1) : (v1 + o1);
-            v2 = hi ? (o2 - v2) : (v2 + o2);
-            v3 = hi ? (o3 - v3) : (v3 + o3);
-        }
-
-        barrier();
-        sm[s0 + 0u] = v0;
-        sm[s0 + 1u] = v1;
-        sm[s0 + 2u] = v2;
-        sm[s0 + 3u] = v3;
-        barrier();
-
-        if (tid < 128u) {
-            float c0 = sm[base_h + tid +   0u];
-            float c1 = sm[base_h + tid + 128u];
-            float c2 = sm[base_h + tid + 256u];
-            float c3 = sm[base_h + tid + 384u];
-            float c4 = sm[base_h + tid + 512u];
-            float c5 = sm[base_h + tid + 640u];
-            float c6 = sm[base_h + tid + 768u];
-            float c7 = sm[base_h + tid + 896u];
-
-            float t0 = c0 + c1; float t1 = c0 - c1;
-            float t2 = c2 + c3; float t3 = c2 - c3;
-            float t4 = c4 + c5; float t5 = c4 - c5;
-            float t6 = c6 + c7; float t7 = c6 - c7;
-
-            c0 = t0 + t2; c2 = t0 - t2;
-            c1 = t1 + t3; c3 = t1 - t3;
-            c4 = t4 + t6; c6 = t4 - t6;
-            c5 = t5 + t7; c7 = t5 - t7;
-
-            Yrot.v[row_off + base_h + tid +   0u] = float16_t(c0 + c4);
-            Yrot.v[row_off + base_h + tid + 128u] = float16_t(c1 + c5);
-            Yrot.v[row_off + base_h + tid + 256u] = float16_t(c2 + c6);
-            Yrot.v[row_off + base_h + tid + 384u] = float16_t(c3 + c7);
-            Yrot.v[row_off + base_h + tid + 512u] = float16_t(c0 - c4);
-            Yrot.v[row_off + base_h + tid + 640u] = float16_t(c1 - c5);
-            Yrot.v[row_off + base_h + tid + 768u] = float16_t(c2 - c6);
-            Yrot.v[row_off + base_h + tid + 896u] = float16_t(c3 - c7);
+    // 5. Final strides 256 & 512 (2 x 4-pt butterflies per thread across all 5 blocks in parallel!)
+    if (base_h < p.H) {
+        [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+            uint idx = ltid * 2u + r;
+            float c0 = sm[base_h + idx +   0u];
+            float c1 = sm[base_h + idx + 256u];
+            float c2 = sm[base_h + idx + 512u];
+            float c3 = sm[base_h + idx + 768u];
+            float u0 = c0 + c1; float u1 = c0 - c1;
+            float u2 = c2 + c3; float u3 = c2 - c3;
+            Yrot.v[row_off + base_h + idx +   0u] = float16_t(u0 + u2);
+            Yrot.v[row_off + base_h + idx + 256u] = float16_t(u1 + u3);
+            Yrot.v[row_off + base_h + idx + 512u] = float16_t(u0 - u2);
+            Yrot.v[row_off + base_h + idx + 768u] = float16_t(u1 - u3);
         }
     }
 }

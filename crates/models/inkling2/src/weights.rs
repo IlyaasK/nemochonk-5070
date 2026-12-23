@@ -52,8 +52,8 @@ impl StageLayout {
     pub fn for_config(c: &Inkling2Config) -> Self {
         let h = c.hidden_size;
         let f = c.intermediate_size;
-        let nvfp4_cap = 20usize;
-        let mxfp8_cap = 11usize;
+        let nvfp4_cap = 16usize;
+        let mxfp8_cap = 8usize;
 
         let nvfp4_w13_codes_per_exp = (2 * f) * (h / 2);
         let nvfp4_w13_scales_per_exp = (2 * f) * (h / 16);
@@ -898,9 +898,9 @@ mod tests {
         }
         let cfg = Inkling2Config::from_json_strs(&std::fs::read_to_string(cfg_path).unwrap(), None).unwrap();
         let stage = StageLayout::for_config(&cfg);
-        assert_eq!(stage.nvfp4_cap, 20);
-        assert_eq!(stage.mxfp8_cap, 11);
-        assert!(stage.slot_bytes < 96 * 1024 * 1024);
+        assert_eq!(stage.nvfp4_cap, 16);
+        assert_eq!(stage.mxfp8_cap, 8);
+        assert!(stage.slot_bytes < 76 * 1024 * 1024);
 
         let est = VramBudgetEstimate::for_config(&cfg, 4096, true);
         let gib = (1usize << 30) as f64;

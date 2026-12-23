@@ -4,10 +4,16 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
 
 // Vectorized 64-bit `f16vec4` Inkling-2 Causal NoPE + rel_logits + Sink + Channel Gate GQA Attention (head_dim = 128).
-// Grid: (n_q, T, 1), Block: (32, 1, 1).
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// - Groups 3 Q-heads sharing 1 KV-head in 1 WG (`local_size_y = 3`) -> 3x KV cache reuse!
+// - `T_TILE == 4` (for prefill `T >= 16`): processes 4 tokens per WG sharing EVERY `KC4`/`VC4` load
+//   across 3 Q-heads x 4 tokens = 12 Q-vectors (12x KV reuse, ZERO shmem, ZERO barriers, bit-exact!).
+// Grid: (n_kv, ceil_div(T, T_TILE), 1), Block: (32, 3, 1).
+layout(local_size_x = 32, local_size_y = 3, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint T_TILE = 1u;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
@@ -35,53 +41,107 @@ layout(push_constant) uniform Push {
 const float ATTN_SCALE = 0.08838834764831845; // 1 / sqrt(128)
 
 void main() {
-    uint qh = gl_WorkGroupID.x;
-    uint t = gl_WorkGroupID.y;
-    if (qh >= p.n_q || t >= p.T) return;
+    uint kh = gl_WorkGroupID.x;
+    uint qh = kh * 3u + gl_LocalInvocationID.y;
+    uint t0 = gl_WorkGroupID.y * T_TILE;
+    if (qh >= p.n_q || t0 >= p.T) return;
 
     uint lane = gl_LocalInvocationID.x;
-    uint kh = qh / (p.n_q / p.n_kv);
-    uint qpos = p.start_pos + t;
-
-    uint q_idx4 = (t * p.n_q + qh) * 32u + lane;
-    vec4 qv = Vec4Buf(p.q_addr).v[q_idx4];
-
-    uint k_start = (p.window_size > 0u && qpos + 1u > p.window_size) ? (qpos + 1u - p.window_size) : 0u;
-    uint k_end = qpos + 1u;
-
     F16Vec4Buf KC4 = F16Vec4Buf(p.k_cache_addr);
     F16Vec4Buf VC4 = F16Vec4Buf(p.v_cache_addr);
     F32Buf RL = F32Buf(p.rel_logits_addr);
-    uint rl_base = (t * p.n_q + qh) * p.rel_extent;
 
-    vec4 ov = vec4(0.0);
-    float mv = -3.402823466e38;
-    float lv = 0.0;
+    if (T_TILE == 1u) {
+        uint qpos = p.start_pos + t0;
+        uint q_idx4 = (t0 * p.n_q + qh) * 32u + lane;
+        vec4 qv = Vec4Buf(p.q_addr).v[q_idx4];
+        uint k_start = (p.window_size > 0u && qpos + 1u > p.window_size) ? (qpos + 1u - p.window_size) : 0u;
+        uint k_end = qpos + 1u;
+        uint rl_base = (t0 * p.n_q + qh) * p.rel_extent;
 
-    for (uint kpos = k_start; kpos < k_end; ++kpos) {
+        vec4 ov = vec4(0.0);
+        float mv = -3.402823466e38;
+        float lv = 0.0;
+
+        [[dont_unroll]] for (uint kpos = k_start; kpos < k_end; ++kpos) {
+            uint slot = (p.ring_cap > 0u) ? (kpos % p.ring_cap) : kpos;
+            uint kv_idx4 = (slot * p.n_kv + kh) * 32u + lane;
+            vec4 kv = vec4(KC4.v[kv_idx4]);
+            vec4 vv = vec4(VC4.v[kv_idx4]);
+            float s = subgroupAdd(dot(qv, kv)) * ATTN_SCALE;
+            uint dist = qpos - kpos;
+            if (dist < p.rel_extent) s += RL.v[rl_base + dist];
+            float nm = max(mv, s);
+            float corr = (lv > 0.0) ? exp(mv - nm) : 0.0;
+            float w = exp(s - nm);
+            ov = fma(vec4(w), vv, ov * corr);
+            lv = lv * corr + w;
+            mv = nm;
+        }
+
+        float inv_l = (lv > 0.0) ? (1.0 / lv) : 0.0;
+        float lse = (lv > 0.0) ? (mv + log(lv)) : -3.402823466e38;
+        float sink_val = F32Buf(p.sink_addr).v[t0 * p.n_q + qh];
+        float sink_sig = 1.0 / (1.0 + exp(-(lse - sink_val)));
+        vec4 gv = Vec4Buf(p.gate_addr).v[q_idx4];
+        vec4 gsig = vec4(1.0) / (vec4(1.0) + exp(-gv));
+        Vec4Out(p.out_addr).v[q_idx4] = (ov * (inv_l * sink_sig)) * gsig;
+        return;
+    }
+
+    // T_TILE == 4 prefill path: 4 tokens x 3 Q-heads = 12 Q-vectors sharing EVERY K/V load!
+    uint t_cnt = min(T_TILE, p.T - t0);
+    vec4 qv[4];
+    vec4 ov[4];
+    float mv[4];
+    float lv[4];
+    uint qpos[4];
+    uint ks[4];
+    uint rl_b[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint ti = min(t0 + i, p.T - 1u);
+        qv[i] = Vec4Buf(p.q_addr).v[(ti * p.n_q + qh) * 32u + lane];
+        ov[i] = vec4(0.0);
+        mv[i] = -3.402823466e38;
+        lv[i] = 0.0;
+        qpos[i] = p.start_pos + ti;
+        ks[i] = (p.window_size > 0u && qpos[i] + 1u > p.window_size) ? (qpos[i] + 1u - p.window_size) : 0u;
+        rl_b[i] = (ti * p.n_q + qh) * p.rel_extent;
+    }
+
+    uint k_min = ks[0];
+    uint k_max = p.start_pos + t0 + t_cnt;
+    [[dont_unroll]] for (uint kpos = k_min; kpos < k_max; ++kpos) {
         uint slot = (p.ring_cap > 0u) ? (kpos % p.ring_cap) : kpos;
         uint kv_idx4 = (slot * p.n_kv + kh) * 32u + lane;
         vec4 kv = vec4(KC4.v[kv_idx4]);
         vec4 vv = vec4(VC4.v[kv_idx4]);
-        float s = subgroupAdd(dot(qv, kv)) * ATTN_SCALE;
-        uint dist = qpos - kpos;
-        if (dist < p.rel_extent) {
-            s += RL.v[rl_base + dist];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            if (i < t_cnt && kpos >= ks[i] && kpos <= qpos[i]) {
+                float s = subgroupAdd(dot(qv[i], kv)) * ATTN_SCALE;
+                uint dist = qpos[i] - kpos;
+                if (dist < p.rel_extent) s += RL.v[rl_b[i] + dist];
+                float nm = max(mv[i], s);
+                float corr = (lv[i] > 0.0) ? exp(mv[i] - nm) : 0.0;
+                float w = exp(s - nm);
+                ov[i] = fma(vec4(w), vv, ov[i] * corr);
+                lv[i] = lv[i] * corr + w;
+                mv[i] = nm;
+            }
         }
-        float nm = max(mv, s);
-        float corr = (lv > 0.0) ? exp(mv - nm) : 0.0;
-        float w = exp(s - nm);
-        ov = fma(vec4(w), vv, ov * corr);
-        lv = lv * corr + w;
-        mv = nm;
     }
 
-    float inv_l = (lv > 0.0) ? (1.0 / lv) : 0.0;
-    float lse = (lv > 0.0) ? (mv + log(lv)) : -3.402823466e38;
-    float sink_val = F32Buf(p.sink_addr).v[t * p.n_q + qh];
-    float sink_sig = 1.0 / (1.0 + exp(-(lse - sink_val)));
-
-    vec4 gv = Vec4Buf(p.gate_addr).v[q_idx4];
-    vec4 gsig = vec4(1.0) / (vec4(1.0) + exp(-gv));
-    Vec4Out(p.out_addr).v[q_idx4] = (ov * (inv_l * sink_sig)) * gsig;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        if (i < t_cnt) {
+            uint ti = t0 + i;
+            uint q_idx4 = (ti * p.n_q + qh) * 32u + lane;
+            float inv_l = (lv[i] > 0.0) ? (1.0 / lv[i]) : 0.0;
+            float lse = (lv[i] > 0.0) ? (mv[i] + log(lv[i])) : -3.402823466e38;
+            float sink_val = F32Buf(p.sink_addr).v[ti * p.n_q + qh];
+            float sink_sig = 1.0 / (1.0 + exp(-(lse - sink_val)));
+            vec4 gv = Vec4Buf(p.gate_addr).v[q_idx4];
+            vec4 gsig = vec4(1.0) / (vec4(1.0) + exp(-gv));
+            Vec4Out(p.out_addr).v[q_idx4] = (ov[i] * (inv_l * sink_sig)) * gsig;
+        }
+    }
 }
