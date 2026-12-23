@@ -57,11 +57,17 @@ struct ScratchBufs {
     rel_k: DeviceBuf,   // [2T-1, 1024] bf16
     bd_raw: DeviceBuf,  // [H, T, 2T-1] bf16
     conv_u: DeviceBuf,  // [T, 2048] bf16
-    conv_g: DeviceBuf,  // [T, 1024] bf16
     enc_proj: DeviceBuf, // [T, 640] bf16
-    // Optional MXFP8 dynamic activation scratch.
-    act_q: DeviceBuf, // [2T-1, 4096] u8
-    act_s: DeviceBuf, // [2T-1, 128] u8
+    // Optional MXFP8 dynamic activation scratch (ping-ponged so fused SiLU+quant never aliases!).
+    act_q: DeviceBuf, // [max(2T-1, T), 1024] u8
+    act_s: DeviceBuf, // [max(2T-1, T), 32] u8
+    ff_q: DeviceBuf,  // [T, 4096] u8
+    ff_s: DeviceBuf,  // [T, 128] u8
+    pos_q: DeviceBuf, // [2T-1, 1024] u8
+    pos_s: DeviceBuf, // [2T-1, 32] u8
+    // Pre-converted FP16 activation scratch for full-rate 141.4 TF Levels2 FP16-ACC.
+    l2_a_f16: DeviceBuf,   // [max(2T-1*H, T*inter)] u16
+    l2_pos_f16: DeviceBuf, // [2T-1, H] u16 (converted once outside 24-layer loop!)
     // TDT decoder scratch + outputs.
     tdt_ws: DeviceBuf,
     tdt_tokens: DeviceBuf,
@@ -96,6 +102,15 @@ impl ScratchBufs {
         };
         let zero_hdr = PinnedBuf::alloc(64).map_err(|err| err.to_string())?;
         zero_hdr.write_bytes(0, &[0u8; 64]).map_err(|err| err.to_string())?;
+        // Transpose mel_filters [128, 257] -> [257, 128] once at alloc for 100% coalesced GPU reads!
+        let n_mels = e.num_mel_bins;
+        let n_bins = fe.mel_filters.len() / n_mels;
+        let mut fe_mel_t = vec![0.0f32; fe.mel_filters.len()];
+        for m in 0..n_mels {
+            for k in 0..n_bins {
+                fe_mel_t[k * n_mels + m] = fe.mel_filters[m * n_bins + k];
+            }
+        }
 
         Ok(Self {
             max_t_mel,
@@ -105,7 +120,7 @@ impl ScratchBufs {
             fe_window: upload_f32(&fe.window_f32())?,
             fe_tw_re: upload_f32(&fe.tw_re_f32())?,
             fe_tw_im: upload_f32(&fe.tw_im_f32())?,
-            fe_mel: upload_f32(&fe.mel_filters)?,
+            fe_mel: upload_f32(&fe_mel_t)?,
             mel_f32: a(max_t_mel * e.num_mel_bins * 4)?,
             sub_b0: a(t1 * 256 * 64 * 2)?,
             sub_b1: a(t2 * 256 * 32 * 2)?,
@@ -121,10 +136,15 @@ impl ScratchBufs {
             rel_k: a(n_pos * h * 2)?,
             bd_raw: a(nh * max_t_enc * bd_stride * 2)?,
             conv_u: a(max_t_enc * 2 * h * 2)?,
-            conv_g: a(max_t_enc * h * 2)?,
             enc_proj: a(max_t_enc * hd * 2)?,
-            act_q: a(n_pos * inter)?,
-            act_s: a(n_pos * (inter / 32))?,
+            act_q: a(n_pos * h)?,
+            act_s: a(n_pos * (h / 32))?,
+            ff_q: a(max_t_enc * inter)?,
+            ff_s: a(max_t_enc * (inter / 32))?,
+            pos_q: a(n_pos * h)?,
+            pos_s: a(n_pos * (h / 32))?,
+            l2_a_f16: a((n_pos * h).max(max_t_enc * inter) * 2)?,
+            l2_pos_f16: a(n_pos * h * 2)?,
             tdt_ws: a(64 + 7 * hd * 4 + 512 * 4 + 8 * hd * 4)?,
             tdt_tokens: a(max_out_tokens * 4)?,
             tdt_frames: a(max_out_tokens * 4)?,
@@ -176,8 +196,16 @@ impl BarkAsrEngine {
         let vocab = BarkVocab::from_model_dir(model_dir, &config)?;
         let dev = Device::get(0).map_err(|e| e.to_string())?;
         let ctx = Context::primary(&dev).map_err(|e| e.to_string())?;
-        // Pin up to 30 MiB (RTX 5070 HW max = 31,457,280 B) of the 48 MiB L2 cache so the 17.7 MB INT8 TDT decoder+joint stays 100% L2-resident!
-        let _ = nemochonk_cuda::set_persisting_l2_cache_size(30 << 20);
+        // Default 0 MiB: empirical RTX 5070 L2 A/B (0 vs 18 vs 30 MiB) showed unified 48 MiB L2 wins
+        // (+4.6% on 55.15s enc, +1.3% on B=32, zero decoder regression!). Override via NEMOCHONK_BARK_PERSIST_L2_MB.
+        let l2_mb: usize = std::env::var("NEMOCHONK_BARK_PERSIST_L2_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+            .min(30);
+        if l2_mb > 0 {
+            let _ = nemochonk_cuda::set_persisting_l2_cache_size(l2_mb << 20);
+        }
         let stream = Stream::non_blocking().map_err(|e| e.to_string())?;
         let kernels = BarkSm120Kernels::load(&dev).map_err(|e| e.to_string())?;
         let weights = BarkWeights::load(model_dir, &config, format, precision, &kernels, &stream)?;
@@ -224,39 +252,206 @@ impl BarkAsrEngine {
         let b_q = DeviceBuf::alloc(4096 * 1024).map_err(|e| e.to_string())?;
         let b_s = DeviceBuf::alloc(4096 * 32).map_err(|e| e.to_string())?;
         let c = DeviceBuf::alloc(max_m * 4096 * 2).map_err(|e| e.to_string())?;
-        let run_one = |label: &str, m: usize, n: usize, k: usize, use_fp8: bool, with_quant: bool| -> Result<(), String> {
-            let f = || -> Result<(), String> {
-                if use_fp8 {
-                    if with_quant {
-                        self.kernels.mxfp8_quant(&self.stream, a_bf.ptr(), a_q.ptr(), a_s.ptr(), m, k).map_err(|e| e.to_string())?;
-                    }
-                    self.kernels.mxfp8_gemm(&self.stream, a_q.ptr(), a_s.ptr(), b_q.ptr(), b_s.ptr(), c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
-                } else {
-                    self.kernels.bf16_gemm(&self.stream, a_bf.ptr(), b_bf.ptr(), 0, c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
-                }
-            };
+        let out_q = DeviceBuf::alloc(max_m * 4096).map_err(|e| e.to_string())?;
+        let out_s = DeviceBuf::alloc(max_m * 128).map_err(|e| e.to_string())?;
+        let time_fn = |label: &str, m: usize, n: usize, k: usize, peak: f64, bytes: f64, f: &dyn Fn() -> Result<(), String>| -> Result<(), String> {
             f()?;
             self.stream.synchronize().map_err(|e| e.to_string())?;
-            let iters = 10;
+            let iters = 20;
             ev0.record(&self.stream).map_err(|e| e.to_string())?;
             for _ in 0..iters { f()?; }
             ev1.record(&self.stream).map_err(|e| e.to_string())?;
             self.stream.synchronize().map_err(|e| e.to_string())?;
             let ms = Event::elapsed_ms(&ev0, &ev1).map_err(|e| e.to_string())? as f64 / iters as f64;
             let tf = (2.0 * m as f64 * n as f64 * k as f64 / 1e12) / (ms / 1000.0);
-            let peak = if use_fp8 { 286.0 } else { 144.0 };
-            println!("  {label:28} M={m:4} N={n:4} K={k:4} => {ms:.4}ms | {tf:6.1} TF ({:5.1}% of {peak:.0} TF)", 100.0 * tf / peak);
+            let gbs = (bytes / 1e9) / (ms / 1000.0);
+            println!(
+                "  {label:30} M={m:4} N={n:4} K={k:4} => {ms:.4}ms | {tf:6.1} TF ({:5.1}% of {peak:.1} TF) | {gbs:6.1} GB/s ({:5.1}% MBU)",
+                100.0 * tf / peak,
+                100.0 * gbs / 642.7
+            );
             Ok(())
         };
-        for (m, n, k) in [(693, 4096, 1024), (693, 1024, 4096), (4128, 4096, 1024), (4128, 1024, 4096), (4128, 1024, 1024)] {
-            run_one("BF16 HMMA", m, n, k, false, false)?;
-            run_one("MXFP8 QMMA.SF (no quant)", m, n, k, true, false)?;
-            run_one("MXFP8 QMMA.SF (+quant)", m, n, k, true, true)?;
+        for (m, n, k) in [
+            (129, 4096, 1024),
+            (129, 3072, 1024),
+            (129, 1024, 1024),
+            (693, 4096, 1024),
+            (693, 1024, 4096),
+            (4128, 4096, 1024),
+            (4128, 1024, 4096),
+            (4128, 3072, 1024),
+            (4128, 1024, 1024),
+        ] {
+            let bf_bytes = ((m * k + n * k + m * n) * 2) as f64;
+            let fp8_bytes = (m * k + n * k + m * k / 32 + n * k / 32 + m * n * 2) as f64;
+            let fp8_q_bytes = (m * k + n * k + m * k / 32 + n * k / 32 + m * n + m * n / 32) as f64;
+            let a_map128 = BarkSm120Kernels::encode_tma_map_128(a_q.ptr(), m, k, 128).map_err(|e| e.to_string())?;
+            let a_map64 = BarkSm120Kernels::encode_tma_map_128(a_q.ptr(), m, k, 64).map_err(|e| e.to_string())?;
+            let b_map128 = BarkSm120Kernels::encode_tma_map_128(b_q.ptr(), n, k, 128).map_err(|e| e.to_string())?;
+            let b_map64 = BarkSm120Kernels::encode_tma_map_128(b_q.ptr(), n, k, 64).map_err(|e| e.to_string())?;
+            let b_map256 = BarkSm120Kernels::encode_tma_map_128(b_q.ptr(), n, k, 256).map_err(|e| e.to_string())?;
+            time_fn("BF16 HMMA (71.5 TF peak)", m, n, k, 71.5, bf_bytes, &|| {
+                self.kernels.bf16_gemm(&self.stream, a_bf.ptr(), b_bf.ptr(), 0, c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
+            })?;
+            time_fn("MXFP8 old BK=64 cp.async", m, n, k, 281.2, fp8_bytes, &|| {
+                self.kernels.mxfp8_gemm(&self.stream, a_q.ptr(), a_s.ptr(), b_q.ptr(), b_s.ptr(), c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
+            })?;
+            time_fn("MXFP8 TMA 128x128x128 3s", m, n, k, 281.2, fp8_bytes, &|| {
+                self.kernels.mxfp8_tma_bf16(&self.stream, 1, &a_map128, &b_map128, a_s.ptr(), b_s.ptr(), c.ptr(), m, n, k, 0.0).map_err(|e| e.to_string())
+            })?;
+            time_fn("MXFP8 TMA 128x256x128 2s", m, n, k, 281.2, fp8_bytes, &|| {
+                self.kernels.mxfp8_tma_bf16(&self.stream, 5, &a_map128, &b_map256, a_s.ptr(), b_s.ptr(), c.ptr(), m, n, k, 0.0).map_err(|e| e.to_string())
+            })?;
+            time_fn("MXFP8 TMA 64x128x128 3s", m, n, k, 281.2, fp8_bytes, &|| {
+                self.kernels.mxfp8_tma_bf16(&self.stream, 3, &a_map64, &b_map128, a_s.ptr(), b_s.ptr(), c.ptr(), m, n, k, 0.0).map_err(|e| e.to_string())
+            })?;
+            time_fn("MXFP8 TMA 64x64x128 4s", m, n, k, 281.2, fp8_bytes, &|| {
+                self.kernels.mxfp8_tma_bf16(&self.stream, 4, &a_map64, &b_map64, a_s.ptr(), b_s.ptr(), c.ptr(), m, n, k, 0.0).map_err(|e| e.to_string())
+            })?;
+            if n == 4096 {
+                time_fn("MXFP8 TMA 128x128 3s SiLU+Q", m, n, k, 281.2, fp8_q_bytes, &|| {
+                    self.kernels.mxfp8_tma_silu_q(&self.stream, 1, &a_map128, &b_map128, a_s.ptr(), b_s.ptr(), out_q.ptr(), out_s.ptr(), m, n, k).map_err(|e| e.to_string())
+                })?;
+                time_fn("MXFP8 TMA 128x256 2s SiLU+Q", m, n, k, 281.2, fp8_q_bytes, &|| {
+                    self.kernels.mxfp8_tma_silu_q(&self.stream, 5, &a_map128, &b_map256, a_s.ptr(), b_s.ptr(), out_q.ptr(), out_s.ptr(), m, n, k).map_err(|e| e.to_string())
+                })?;
+                time_fn("MXFP8 TMA 64x128 3s SiLU+Q", m, n, k, 281.2, fp8_q_bytes, &|| {
+                    self.kernels.mxfp8_tma_silu_q(&self.stream, 3, &a_map64, &b_map128, a_s.ptr(), b_s.ptr(), out_q.ptr(), out_s.ptr(), m, n, k).map_err(|e| e.to_string())
+                })?;
+            }
+            if n == 3072 {
+                time_fn("MXFP8 TMA 128x128 3s QKV", m, n, k, 281.2, fp8_bytes, &|| {
+                    self.kernels.mxfp8_tma_qkv(&self.stream, 1, &a_map128, &b_map128, a_s.ptr(), b_s.ptr(), c.ptr(), c.ptr() + (m * 1024 * 2) as u64, c.ptr() + (m * 2048 * 2) as u64, m, n, k).map_err(|e| e.to_string())
+                })?;
+                time_fn("MXFP8 TMA 128x256 2s QKV", m, n, k, 281.2, fp8_bytes, &|| {
+                    self.kernels.mxfp8_tma_qkv(&self.stream, 5, &a_map128, &b_map256, a_s.ptr(), b_s.ptr(), c.ptr(), c.ptr() + (m * 1024 * 2) as u64, c.ptr() + (m * 2048 * 2) as u64, m, n, k).map_err(|e| e.to_string())
+                })?;
+            }
+            if let BarkLinear::Levels2 { ref packed, ref lut_prmt4, lut_stride_u4, ref codes, ref lut8 } = self.weights.layers[0].ff1_w1 {
+                if n == 4096 && k == 1024 {
+                    let l2_bytes = (m * k * 2 + n * k / 2 + n * 16 + m * n * 2) as f64;
+                    if let (Some(c_old), Some(l_old)) = (codes, lut8) {
+                        time_fn("Levels2 OLD (BF16 71.5 TF)", m, n, k, 71.5, l2_bytes, &|| {
+                            self.kernels.levels2_gemm(&self.stream, a_bf.ptr(), c_old.ptr(), l_old.ptr(), c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
+                        })?;
+                    }
+                    self.kernels.bf16_to_fp16(&self.stream, a_bf.ptr(), self.scratch.l2_a_f16.ptr(), m * k).map_err(|e| e.to_string())?;
+                    for (lv, name) in [(1, "Levels2 FP16A 128x64"), (2, "Levels2 FP16A 64x128"), (3, "Levels2 FP16A 64x64")] {
+                        time_fn(name, m, n, k, 141.4, l2_bytes, &|| {
+                            self.kernels.levels2_prmt_gemm(&self.stream, lv, self.scratch.l2_a_f16.ptr(), packed.ptr(), lut_prmt4.ptr(), lut_stride_u4, c.ptr(), m, n, k, ACT_NONE).map_err(|e| e.to_string())
+                        })?;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Profile per-stage GPU time across 1 single pass (100%-synced CUDA events).
+    fn mxfp8_mode() -> i32 {
+        match std::env::var("BARK_MXFP8_MODE").as_deref() {
+            Ok("old") => -1,
+            Ok("cpasync128") => -2,
+            Ok("tma_nofuse") => -3,
+            Ok("tma128_3s") => 1,
+            Ok("tma128_2s") => 2,
+            Ok("tma64x128_3s") => 3,
+            Ok("tma64x64_4s") => 4,
+            Ok("tma128x256_2s") => 5,
+            _ => 0, // R2 default: fused BK=128 TMA auto!
+        }
+    }
+
+    fn levels2_mode() -> i32 {
+        match std::env::var("BARK_LEVELS2_MODE").as_deref() {
+            Ok("old") => -1,
+            Ok("prmt_128") => 1,
+            Ok("prmt_64x128") => 2,
+            Ok("prmt_64x64") => 3,
+            _ => 0, // R2 default: PRMT+v8.b32 FP16 auto!
+        }
+    }
+
+    fn pick_tma_variant(m: usize, n: usize, k: usize, mode: i32) -> i32 {
+        if (1..=5).contains(&mode) {
+            mode
+        } else if m >= 256 && n == 1024 && k >= 2048 {
+            3 // 64x128x128_3s beats 128x128 by +31.0% on N=1024, K=4096!
+        } else if m >= 256 {
+            1
+        } else if n <= 1024 {
+            4
+        } else {
+            3
+        }
+    }
+
+    fn run_mxfp8_tma(
+        &self,
+        lin: &BarkLinear,
+        a_map128: &nemochonk_cuda::CUtensorMap,
+        a_map64: &nemochonk_cuda::CUtensorMap,
+        a_s: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        resid_scale: f32,
+        mode: i32,
+    ) -> Result<(), String> {
+        let (ws, t128, t64, t256) = match lin {
+            BarkLinear::Mxfp8 { s, tma_128, tma_64, tma_256, .. } => (s.ptr(), tma_128, tma_64, tma_256),
+            BarkLinear::Mxfp8Slice { s_ptr, tma_128, tma_64, tma_256, .. } => (*s_ptr, tma_128, tma_64, tma_256),
+            _ => return Err("expected Mxfp8 linear".into()),
+        };
+        let mut pick = Self::pick_tma_variant(m, n, k, mode);
+        if resid_scale != 0.0 && pick == 5 {
+            pick = 3; // 128x256_2s only wired for non-resid overwrite/silu_q/qkv
+        }
+        let am = if pick == 1 || pick == 2 || pick == 5 { a_map128 } else { a_map64 };
+        let bm = match pick {
+            4 => t64,
+            5 => t256,
+            _ => t128,
+        };
+        self.kernels
+            .mxfp8_tma_bf16(&self.stream, pick, am, bm, a_s, ws, c, m, n, k, resid_scale)
+            .map_err(|e| e.to_string())
+    }
+
+    fn run_mxfp8_tma_silu_q(
+        &self,
+        lin: &BarkLinear,
+        a_map128: &nemochonk_cuda::CUtensorMap,
+        a_map64: &nemochonk_cuda::CUtensorMap,
+        a_s: u64,
+        out_q: u64,
+        out_s: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        mode: i32,
+    ) -> Result<(), String> {
+        let (ws, t128, t256) = match lin {
+            BarkLinear::Mxfp8 { s, tma_128, tma_256, .. } => (s.ptr(), tma_128, tma_256),
+            BarkLinear::Mxfp8Slice { s_ptr, tma_128, tma_256, .. } => (*s_ptr, tma_128, tma_256),
+            _ => return Err("expected Mxfp8 linear".into()),
+        };
+        let pick = if mode == 3 || mode == 5 {
+            mode
+        } else if mode == 1 || mode == 2 || mode == 4 || m >= 256 {
+            1
+        } else {
+            3
+        };
+        let am = if pick == 1 || pick == 5 { a_map128 } else { a_map64 };
+        let bm = if pick == 5 { t256 } else { t128 };
+        self.kernels
+            .mxfp8_tma_silu_q(&self.stream, pick, am, bm, a_s, ws, out_q, out_s, m, n, k)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Profile per-stage GPU time across 1 single pass (100%-synced CUDA events) with exact % MFU & % MBU.
     pub fn profile_breakdown(&mut self, pcm_16k: &[f32]) -> Result<(), String> {
         let feats = self.frontend.extract(pcm_16k, self.leading_pad_samples);
         if feats.n_frames > self.scratch.max_t_mel {
@@ -282,6 +477,8 @@ impl BarkAsrEngine {
         let scale_log2e = (1.0f32 / (self.config.head_dim() as f32).sqrt()) * std::f32::consts::LOG2_E;
         let sc = &self.scratch;
         let s = &self.weights.subsampling;
+        let use_fused_fp8 = self.precision == BarkPrecision::Mxfp8 && Self::mxfp8_mode() >= 0;
+        let fp8_mode = Self::mxfp8_mode();
 
         let ev0 = Event::new().map_err(|er| er.to_string())?;
         let ev1 = Event::new().map_err(|er| er.to_string())?;
@@ -306,45 +503,113 @@ impl BarkAsrEngine {
             self.kernels.bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.conv6_w.ptr(), 0, sc.sub_b2.ptr(), t3 * 16, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
             self.kernels.tfc_to_tcf_bias_relu(&self.stream, sc.sub_b2.ptr(), s.conv6_b.ptr(), sc.sub_b0.ptr(), t3, vt3, 256, 16).map_err(|er| er.to_string())?;
             self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), sc.x.ptr(), t3, h, 4096, ACT_BIAS).map_err(|er| er.to_string())?;
-            self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), sc.pos_emb.ptr(), t3, h).map_err(|er| er.to_string())
+            self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), sc.pos_emb.ptr(), t3, h).map_err(|er| er.to_string())?;
+            if use_fused_fp8 {
+                self.kernels.mxfp8_quant(&self.stream, sc.pos_emb.ptr(), sc.pos_q.ptr(), sc.pos_s.ptr(), n_pos, h).map_err(|er| er.to_string())?;
+            }
+            Ok(())
         })?;
 
         let (mut t_ln, mut t_ffn, mut t_qkv, mut t_bd, mut t_fa, mut t_o, mut t_conv_pw, mut t_conv_dw) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for layer in &self.weights.layers {
-            t_ln += time_op(&|| self.kernels.layernorm(&self.stream, sc.x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), sc.norm.ptr(), t3, h, eps).map_err(|er| er.to_string()))?;
-            t_ffn += time_op(&|| {
-                self.run_linear(&layer.ff1_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
-                self.run_linear(&layer.ff1_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)
-            })?;
-            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), sc.norm.ptr(), t3, h, 0.5, eps).map_err(|er| er.to_string()))?;
-            t_qkv += time_op(&|| {
-                self.run_linear(&layer.q_proj, sc.norm.ptr(), sc.q.ptr(), t3, h, h, ACT_NONE)?;
-                self.run_linear(&layer.k_proj, sc.norm.ptr(), sc.k.ptr(), t3, h, h, ACT_NONE)?;
-                self.run_linear(&layer.v_proj, sc.norm.ptr(), sc.v.ptr(), t3, h, h, ACT_NONE)?;
-                self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)
-            })?;
-            t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
-            t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
-            t_o += time_op(&|| self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
-            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
-            t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE))?;
-            t_conv_dw += time_op(&|| {
-                self.kernels.glu_mask(&self.stream, sc.conv_u.ptr(), sc.conv_g.ptr(), t3, vt3, h).map_err(|er| er.to_string())?;
-                self.kernels.conv_dw_bn_silu(&self.stream, sc.conv_g.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.norm.ptr(), t3, vt3, h, conv_k).map_err(|er| er.to_string())
-            })?;
-            t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
-            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
-            t_ffn += time_op(&|| {
-                self.run_linear(&layer.ff2_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
-                self.run_linear(&layer.ff2_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)
-            })?;
-            t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), sc.x.ptr(), t3, h, 0.5, eps).map_err(|er| er.to_string()))?;
+        if use_fused_fp8 {
+            let am1024_128 = BarkSm120Kernels::encode_tma_map_128(sc.act_q.ptr(), t3, h, 128).map_err(|er| er.to_string())?;
+            let am1024_64 = BarkSm120Kernels::encode_tma_map_128(sc.act_q.ptr(), t3, h, 64).map_err(|er| er.to_string())?;
+            let am4096_128 = BarkSm120Kernels::encode_tma_map_128(sc.ff_q.ptr(), t3, inter, 128).map_err(|er| er.to_string())?;
+            let am4096_64 = BarkSm120Kernels::encode_tma_map_128(sc.ff_q.ptr(), t3, inter, 64).map_err(|er| er.to_string())?;
+            let pm1024_128 = BarkSm120Kernels::encode_tma_map_128(sc.pos_q.ptr(), n_pos, h, 128).map_err(|er| er.to_string())?;
+            let pm1024_64 = BarkSm120Kernels::encode_tma_map_128(sc.pos_q.ptr(), n_pos, h, 64).map_err(|er| er.to_string())?;
+            for layer in &self.weights.layers {
+                t_ln += time_op(&|| self.kernels.layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps).map_err(|er| er.to_string()))?;
+                t_ffn += time_op(&|| {
+                    self.run_mxfp8_tma_silu_q(&layer.ff1_w1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.ff_q.ptr(), sc.ff_s.ptr(), t3, inter, h, fp8_mode)?;
+                    self.run_mxfp8_tma(&layer.ff1_w2, &am4096_128, &am4096_64, sc.ff_s.ptr(), sc.x.ptr(), t3, h, inter, 0.5, fp8_mode)
+                })?;
+                t_ln += time_op(&|| self.kernels.layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps).map_err(|er| er.to_string()))?;
+                t_qkv += time_op(&|| {
+                    if let Some(ref qkv) = layer.qkv_mxfp8 {
+                        let pick = Self::pick_tma_variant(t3, 3 * h, h, fp8_mode);
+                        let (qp, am, bm) = match pick {
+                            4 => (4, &am1024_64, &qkv.tma_64),
+                            3 => (3, &am1024_64, &qkv.tma_128),
+                            _ => (1, &am1024_128, &qkv.tma_128),
+                        };
+                        self.kernels.mxfp8_tma_qkv(&self.stream, qp, am, bm, sc.act_s.ptr(), qkv.s.ptr(), sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), t3, 3 * h, h).map_err(|er| er.to_string())?;
+                    }
+                    self.run_mxfp8_tma(&layer.rel_k_proj, &pm1024_128, &pm1024_64, sc.pos_s.ptr(), sc.rel_k.ptr(), n_pos, h, h, 0.0, fp8_mode)
+                })?;
+                t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
+                t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
+                t_o += time_op(&|| {
+                    self.kernels.mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h).map_err(|er| er.to_string())?;
+                    self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)
+                })?;
+                t_ln += time_op(&|| self.kernels.layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps).map_err(|er| er.to_string()))?;
+                t_conv_pw += time_op(&|| self.run_mxfp8_tma(&layer.conv_pw1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, 0.0, fp8_mode))?;
+                t_conv_dw += time_op(&|| self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1).map_err(|er| er.to_string()))?;
+                t_conv_pw += time_op(&|| self.run_mxfp8_tma(&layer.conv_pw2, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode))?;
+                t_ln += time_op(&|| self.kernels.layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps).map_err(|er| er.to_string()))?;
+                t_ffn += time_op(&|| {
+                    self.run_mxfp8_tma_silu_q(&layer.ff2_w1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.ff_q.ptr(), sc.ff_s.ptr(), t3, inter, h, fp8_mode)?;
+                    self.run_mxfp8_tma(&layer.ff2_w2, &am4096_128, &am4096_64, sc.ff_s.ptr(), sc.x.ptr(), t3, h, inter, 0.5, fp8_mode)
+                })?;
+                t_ln += time_op(&|| self.kernels.layernorm_bf16_d1024_inplace(&self.stream, sc.x.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), t3, eps).map_err(|er| er.to_string()))?;
+            }
+        } else {
+            for layer in &self.weights.layers {
+                t_ln += time_op(&|| self.kernels.layernorm(&self.stream, sc.x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), sc.norm.ptr(), t3, h, eps).map_err(|er| er.to_string()))?;
+                t_ffn += time_op(&|| {
+                    self.run_linear(&layer.ff1_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
+                    self.run_linear(&layer.ff1_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)
+                })?;
+                t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), sc.norm.ptr(), t3, h, 0.5, eps).map_err(|er| er.to_string()))?;
+                t_qkv += time_op(&|| {
+                    self.run_linear(&layer.q_proj, sc.norm.ptr(), sc.q.ptr(), t3, h, h, ACT_NONE)?;
+                    self.run_linear(&layer.k_proj, sc.norm.ptr(), sc.k.ptr(), t3, h, h, ACT_NONE)?;
+                    self.run_linear(&layer.v_proj, sc.norm.ptr(), sc.v.ptr(), t3, h, h, ACT_NONE)?;
+                    self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)
+                })?;
+                t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
+                t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
+                t_o += time_op(&|| self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
+                t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
+                t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE))?;
+                t_conv_dw += time_op(&|| self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.norm.ptr(), 0, t3, vt3, h, conv_k, 1).map_err(|er| er.to_string()))?;
+                t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
+                t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
+                t_ffn += time_op(&|| {
+                    self.run_linear(&layer.ff2_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
+                    self.run_linear(&layer.ff2_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)
+                })?;
+                t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), sc.x.ptr(), t3, h, 0.5, eps).map_err(|er| er.to_string()))?;
+            }
         }
         let sum = sub_ms + t_ln + t_ffn + t_qkv + t_bd + t_fa + t_o + t_conv_pw + t_conv_dw;
+        let peak_tf = if self.precision == BarkPrecision::Mxfp8 { 281.2 } else { 144.0 };
+        let l24 = 24.0 * t3 as f64;
+        let ffn_gf = l24 * 4.0 * (2.0 * h as f64 * inter as f64) / 1e9;
+        let qkv_gf = (l24 * 3.0 + 24.0 * n_pos as f64) * (2.0 * h as f64 * h as f64) / 1e9;
+        let o_gf = l24 * (2.0 * h as f64 * h as f64) / 1e9;
+        let cpw_gf = l24 * 3.0 * (2.0 * h as f64 * h as f64) / 1e9;
+        let bd_gf = 24.0 * nh as f64 * (2.0 * t3 as f64 * n_pos as f64 * 128.0) / 1e9;
+        let fa_gf = 24.0 * nh as f64 * (4.0 * vt3 as f64 * vt3 as f64 * 128.0) / 1e9;
+        let enc_gf = 1.2582912 * t3 as f64 + 0.000196608 * (t3 * t3) as f64 + 0.0217 * t3 as f64;
+        let enc_tf = enc_gf / sum;
         println!(
-            "PROFILE {:?}/{:?} T={vt3}: sum={sum:.3}ms | sub={sub_ms:.3} ln={t_ln:.3} ffn={t_ffn:.3} qkv+rel={t_qkv:.3} bd={t_bd:.3} fa={t_fa:.3} o={t_o:.3} cpw={t_conv_pw:.3} cdw+glu={t_conv_dw:.3}",
-            self.format, self.precision
+            "ROOFLINE {:?}/{:?} T={vt3} (mode={fp8_mode}): sum={sum:.3}ms | {enc_tf:.1} TF ({:.1}% of {peak_tf:.1} TF)",
+            self.format, self.precision, 100.0 * enc_tf / peak_tf
         );
+        println!("  sub     ={sub_ms:6.3}ms ({:4.1}%)", 100.0 * sub_ms / sum);
+        println!("  ln      ={t_ln:6.3}ms ({:4.1}%)", 100.0 * t_ln / sum);
+        println!("  ffn     ={t_ffn:6.3}ms ({:4.1}%) | {:5.1} TF ({:4.1}% of {peak_tf:.1} TF)", 100.0 * t_ffn / sum, ffn_gf / t_ffn, 100.0 * (ffn_gf / t_ffn) / peak_tf);
+        println!("  qkv+rel ={t_qkv:6.3}ms ({:4.1}%) | {:5.1} TF ({:4.1}% of {peak_tf:.1} TF)", 100.0 * t_qkv / sum, qkv_gf / t_qkv, 100.0 * (qkv_gf / t_qkv) / peak_tf);
+        println!("  bd_hmma ={t_bd:6.3}ms ({:4.1}%) | {:5.1} TF ({:4.1}% of 144.0 TF)", 100.0 * t_bd / sum, bd_gf / t_bd, 100.0 * (bd_gf / t_bd) / 144.0);
+        println!("  fa_hmma ={t_fa:6.3}ms ({:4.1}%) | {:5.1} TF ({:4.1}% of 144.0 TF)", 100.0 * t_fa / sum, fa_gf / t_fa, 100.0 * (fa_gf / t_fa) / 144.0);
+        println!("  o_proj  ={t_o:6.3}ms ({:4.1}%) | {:5.1} TF ({:4.1}% of {peak_tf:.1} TF)", 100.0 * t_o / sum, o_gf / t_o, 100.0 * (o_gf / t_o) / peak_tf);
+        println!("  conv_pw ={t_conv_pw:6.3}ms ({:4.1}%) | {:5.1} TF ({:4.1}% of {peak_tf:.1} TF)", 100.0 * t_conv_pw / sum, cpw_gf / t_conv_pw, 100.0 * (cpw_gf / t_conv_pw) / peak_tf);
+        println!("  conv_dw ={t_conv_dw:6.3}ms ({:4.1}%)", 100.0 * t_conv_dw / sum);
+        let wt_gb = (self.vram_weights_bytes() as f64 - 35e6).max(1.0) / 1e9;
+        let mbu = (wt_gb / (sum / 1000.0)) / 642.7 * 100.0;
+        println!("  wt_MBU  ={:.1}% of 642.7 GB/s (wt={:.1} MB)", mbu, wt_gb * 1e3);
         Ok(())
     }
 
@@ -363,34 +628,65 @@ impl BarkAsrEngine {
                 .kernels
                 .bf16_gemm(&self.stream, a, w.ptr(), 0, c, m, n, k, act)
                 .map_err(|e| e.to_string()),
-            BarkLinear::Levels2 { codes, lut8 } => self
-                .kernels
-                .levels2_gemm(&self.stream, a, codes.ptr(), lut8.ptr(), c, m, n, k, act)
-                .map_err(|e| e.to_string()),
-            BarkLinear::Mxfp8 { q, s } => {
+            BarkLinear::Levels2 {
+                codes,
+                lut8,
+                packed,
+                lut_prmt4,
+                lut_stride_u4,
+            } => {
+                let lmode = Self::levels2_mode();
+                if lmode == -1 {
+                    if let (Some(c_old), Some(l_old)) = (codes, lut8) {
+                        return self
+                            .kernels
+                            .levels2_gemm(&self.stream, a, c_old.ptr(), l_old.ptr(), c, m, n, k, act)
+                            .map_err(|e| e.to_string());
+                    }
+                }
                 self.kernels
-                    .mxfp8_quant(
-                        &self.stream,
-                        a,
-                        self.scratch.act_q.ptr(),
-                        self.scratch.act_s.ptr(),
-                        m,
-                        k,
-                    )
+                    .bf16_to_fp16(&self.stream, a, self.scratch.l2_a_f16.ptr(), m * k)
                     .map_err(|e| e.to_string())?;
                 self.kernels
-                    .mxfp8_gemm(
+                    .levels2_prmt_gemm(
                         &self.stream,
-                        self.scratch.act_q.ptr(),
-                        self.scratch.act_s.ptr(),
-                        q.ptr(),
-                        s.ptr(),
+                        lmode.max(0),
+                        self.scratch.l2_a_f16.ptr(),
+                        packed.ptr(),
+                        lut_prmt4.ptr(),
+                        *lut_stride_u4,
                         c,
                         m,
                         n,
                         k,
                         act,
                     )
+                    .map_err(|e| e.to_string())
+            }
+            BarkLinear::Mxfp8 { q, s, .. } => {
+                let (aq, a_s) = if k > self.config.encoder_config.hidden_size {
+                    (self.scratch.ff_q.ptr(), self.scratch.ff_s.ptr())
+                } else {
+                    (self.scratch.act_q.ptr(), self.scratch.act_s.ptr())
+                };
+                self.kernels
+                    .mxfp8_quant(&self.stream, a, aq, a_s, m, k)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .mxfp8_gemm(&self.stream, aq, a_s, q.ptr(), s.ptr(), c, m, n, k, act)
+                    .map_err(|e| e.to_string())
+            }
+            BarkLinear::Mxfp8Slice { q_ptr, s_ptr, .. } => {
+                let (aq, a_s) = if k > self.config.encoder_config.hidden_size {
+                    (self.scratch.ff_q.ptr(), self.scratch.ff_s.ptr())
+                } else {
+                    (self.scratch.act_q.ptr(), self.scratch.act_s.ptr())
+                };
+                self.kernels
+                    .mxfp8_quant(&self.stream, a, aq, a_s, m, k)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .mxfp8_gemm(&self.stream, aq, a_s, *q_ptr, *s_ptr, c, m, n, k, act)
                     .map_err(|e| e.to_string())
             }
         }
@@ -407,7 +703,7 @@ impl BarkAsrEngine {
         act: i32,
     ) -> Result<(), String> {
         match lin {
-            BarkLinear::Mxfp8 { q, s } => self
+            BarkLinear::Mxfp8 { q, s, .. } => self
                 .kernels
                 .mxfp8_gemm(
                     &self.stream,
@@ -422,6 +718,53 @@ impl BarkAsrEngine {
                     act,
                 )
                 .map_err(|e| e.to_string()),
+            BarkLinear::Mxfp8Slice { q_ptr, s_ptr, .. } => self
+                .kernels
+                .mxfp8_gemm(
+                    &self.stream,
+                    self.scratch.act_q.ptr(),
+                    self.scratch.act_s.ptr(),
+                    *q_ptr,
+                    *s_ptr,
+                    c,
+                    m,
+                    n,
+                    k,
+                    act,
+                )
+                .map_err(|e| e.to_string()),
+            BarkLinear::Levels2 {
+                codes,
+                lut8,
+                packed,
+                lut_prmt4,
+                lut_stride_u4,
+            } => {
+                let lmode = Self::levels2_mode();
+                if lmode == -1 {
+                    if let (Some(c_old), Some(l_old)) = (codes, lut8) {
+                        return self
+                            .kernels
+                            .levels2_gemm(&self.stream, a_bf16, c_old.ptr(), l_old.ptr(), c, m, n, k, act)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+                self.kernels
+                    .levels2_prmt_gemm(
+                        &self.stream,
+                        lmode.max(0),
+                        self.scratch.l2_a_f16.ptr(),
+                        packed.ptr(),
+                        lut_prmt4.ptr(),
+                        *lut_stride_u4,
+                        c,
+                        m,
+                        n,
+                        k,
+                        act,
+                    )
+                    .map_err(|e| e.to_string())
+            }
             other => self.run_linear(other, a_bf16, c, m, n, k, act),
         }
     }
@@ -619,7 +962,81 @@ impl BarkAsrEngine {
 
         let n_pos = 2 * t3 - 1;
         let scale_log2e = (1.0f32 / (self.config.head_dim() as f32).sqrt()) * std::f32::consts::LOG2_E;
+        let fp8_mode = Self::mxfp8_mode();
 
+        if self.precision == BarkPrecision::Mxfp8 && fp8_mode >= 0 && h == 1024 {
+            // R2 Superhuman Fused BK=128 TMA QMMA.SF encoder (~11 launches fewer/layer = -264 launches!).
+            let am1024_128 = BarkSm120Kernels::encode_tma_map_128(sc.act_q.ptr(), t3, h, 128).map_err(|er| er.to_string())?;
+            let am1024_64 = BarkSm120Kernels::encode_tma_map_128(sc.act_q.ptr(), t3, h, 64).map_err(|er| er.to_string())?;
+            let am4096_128 = BarkSm120Kernels::encode_tma_map_128(sc.ff_q.ptr(), t3, inter, 128).map_err(|er| er.to_string())?;
+            let am4096_64 = BarkSm120Kernels::encode_tma_map_128(sc.ff_q.ptr(), t3, inter, 64).map_err(|er| er.to_string())?;
+            let pm1024_128 = BarkSm120Kernels::encode_tma_map_128(sc.pos_q.ptr(), n_pos, h, 128).map_err(|er| er.to_string())?;
+            let pm1024_64 = BarkSm120Kernels::encode_tma_map_128(sc.pos_q.ptr(), n_pos, h, 64).map_err(|er| er.to_string())?;
+            // Quantize pos_emb ONCE outside the 24-layer loop (kills 23 redundant quant launches!).
+            self.kernels
+                .mxfp8_quant(&self.stream, sc.pos_emb.ptr(), sc.pos_q.ptr(), sc.pos_s.ptr(), n_pos, h)
+                .map_err(|er| er.to_string())?;
+
+            for layer in &self.weights.layers {
+                self.kernels
+                    .layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps)
+                    .map_err(|er| er.to_string())?;
+                self.run_mxfp8_tma_silu_q(&layer.ff1_w1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.ff_q.ptr(), sc.ff_s.ptr(), t3, inter, h, fp8_mode)?;
+                self.run_mxfp8_tma(&layer.ff1_w2, &am4096_128, &am4096_64, sc.ff_s.ptr(), sc.x.ptr(), t3, h, inter, 0.5, fp8_mode)?;
+
+                self.kernels
+                    .layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps)
+                    .map_err(|er| er.to_string())?;
+                if let Some(ref qkv) = layer.qkv_mxfp8 {
+                    let pick = Self::pick_tma_variant(t3, 3 * h, h, fp8_mode);
+                    let (qp, am, bm) = match pick {
+                        4 => (4, &am1024_64, &qkv.tma_64),
+                        3 => (3, &am1024_64, &qkv.tma_128),
+                        _ => (1, &am1024_128, &qkv.tma_128),
+                    };
+                    self.kernels
+                        .mxfp8_tma_qkv(&self.stream, qp, am, bm, sc.act_s.ptr(), qkv.s.ptr(), sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), t3, 3 * h, h)
+                        .map_err(|er| er.to_string())?;
+                }
+                self.run_mxfp8_tma(&layer.rel_k_proj, &pm1024_128, &pm1024_64, sc.pos_s.ptr(), sc.rel_k.ptr(), n_pos, h, h, 0.0, fp8_mode)?;
+                self.kernels
+                    .rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh)
+                    .map_err(|er| er.to_string())?;
+                self.kernels
+                    .rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e)
+                    .map_err(|er| er.to_string())?;
+                self.kernels
+                    .mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h)
+                    .map_err(|er| er.to_string())?;
+                self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)?;
+
+                self.kernels
+                    .layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps)
+                    .map_err(|er| er.to_string())?;
+                self.run_mxfp8_tma(&layer.conv_pw1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, 0.0, fp8_mode)?;
+                self.kernels
+                    .glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1)
+                    .map_err(|er| er.to_string())?;
+                self.run_mxfp8_tma(&layer.conv_pw2, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)?;
+
+                self.kernels
+                    .layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps)
+                    .map_err(|er| er.to_string())?;
+                self.run_mxfp8_tma_silu_q(&layer.ff2_w1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.ff_q.ptr(), sc.ff_s.ptr(), t3, inter, h, fp8_mode)?;
+                self.run_mxfp8_tma(&layer.ff2_w2, &am4096_128, &am4096_64, sc.ff_s.ptr(), sc.x.ptr(), t3, h, inter, 0.5, fp8_mode)?;
+                self.kernels
+                    .layernorm_bf16_d1024_inplace(&self.stream, sc.x.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), t3, eps)
+                    .map_err(|er| er.to_string())?;
+            }
+        } else {
+        let is_l2_f16 = self.format == BarkFormat::BarkLevelsPlus
+            && self.precision == BarkPrecision::Native
+            && Self::levels2_mode() >= 0;
+        if is_l2_f16 {
+            self.kernels
+                .bf16_to_fp16(&self.stream, sc.pos_emb.ptr(), sc.l2_pos_f16.ptr(), n_pos * h)
+                .map_err(|err| err.to_string())?;
+        }
         for layer in &self.weights.layers {
             // 1) FFN1 (0.5 residual): norm_ff1 -> W1+SiLU -> W2
             self.kernels
@@ -637,7 +1054,7 @@ impl BarkAsrEngine {
             self.run_linear(&layer.ff1_w1, sc.norm.ptr(), sc.ff_h.ptr(), t3, inter, h, ACT_SILU)?;
             self.run_linear(&layer.ff1_w2, sc.ff_h.ptr(), sc.tmp_d.ptr(), t3, h, inter, ACT_NONE)?;
 
-            // Fused x += 0.5 * ff1; norm = LN_att(x)
+            // Fused x += 0.5 * ff1; norm = LN_att(x) (discards dead tmp_d from L2!)
             self.kernels
                 .residual_scale_layernorm(
                     &self.stream,
@@ -653,7 +1070,7 @@ impl BarkAsrEngine {
                 )
                 .map_err(|err| err.to_string())?;
 
-            // 2) Relative Multi-Head Self-Attention (quantize `norm` ONCE for Q, K, V in MXFP8!)
+            // 2) Relative Multi-Head Self-Attention (quantize/convert `norm` ONCE for Q, K, V!)
             if self.precision == BarkPrecision::Mxfp8 {
                 self.kernels
                     .mxfp8_quant(
@@ -665,11 +1082,25 @@ impl BarkAsrEngine {
                         h,
                     )
                     .map_err(|err| err.to_string())?;
+            } else if is_l2_f16 {
+                self.kernels
+                    .bf16_to_fp16(&self.stream, sc.norm.ptr(), sc.l2_a_f16.ptr(), t3 * h)
+                    .map_err(|err| err.to_string())?;
             }
             self.run_linear_prequant(&layer.q_proj, sc.norm.ptr(), sc.q.ptr(), t3, h, h, ACT_NONE)?;
             self.run_linear_prequant(&layer.k_proj, sc.norm.ptr(), sc.k.ptr(), t3, h, h, ACT_NONE)?;
             self.run_linear_prequant(&layer.v_proj, sc.norm.ptr(), sc.v.ptr(), t3, h, h, ACT_NONE)?;
-            self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+            if is_l2_f16 {
+                if let BarkLinear::Levels2 { ref packed, ref lut_prmt4, lut_stride_u4, .. } = layer.rel_k_proj {
+                    self.kernels
+                        .levels2_prmt_gemm(&self.stream, Self::levels2_mode().max(0), sc.l2_pos_f16.ptr(), packed.ptr(), lut_prmt4.ptr(), lut_stride_u4, sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)
+                        .map_err(|err| err.to_string())?;
+                } else {
+                    self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+                }
+            } else {
+                self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+            }
 
             self.kernels
                 .rel_bd_hmma(
@@ -716,23 +1147,22 @@ impl BarkAsrEngine {
                 )
                 .map_err(|err| err.to_string())?;
 
-            // 3) Convolution Module: pw1 -> GLU+mask -> dw_conv+BN+SiLU -> pw2
+            // 3) Convolution Module: pw1 -> fused GLU+dw_conv+BN+SiLU -> pw2
             self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE)?;
             self.kernels
-                .glu_mask(&self.stream, sc.conv_u.ptr(), sc.conv_g.ptr(), t3, vt3, h)
-                .map_err(|err| err.to_string())?;
-            self.kernels
-                .conv_dw_bn_silu(
+                .glu_conv_dw_bn_silu_fused(
                     &self.stream,
-                    sc.conv_g.ptr(),
+                    sc.conv_u.ptr(),
                     layer.conv_dw.ptr(),
                     layer.bn_scale.ptr(),
                     layer.bn_bias.ptr(),
                     sc.norm.ptr(),
+                    0,
                     t3,
                     vt3,
                     h,
                     conv_k,
+                    1,
                 )
                 .map_err(|err| err.to_string())?;
             self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE)?;
@@ -770,13 +1200,7 @@ impl BarkAsrEngine {
                     eps,
                 )
                 .map_err(|err| err.to_string())?;
-            // Wait: subtle bug! residual_scale_layernorm writes x AND norm_out!
-            // Writing norm_out = x is safe only after mean/var reads x — which it IS because of __syncthreads()!
-            // Wait: what if we need un-normed x? NO! In ParakeetEncoderBlock:
-            //   hidden_states = hidden_states + 0.5 * ff2_output
-            //   hidden_states = self.norm_out(hidden_states)
-            //   return hidden_states
-            // So overwriting x with norm_out is 100% exact!
+        }
         }
 
         // Encoder projector: [t3, 1024] -> [t3, 640] + bias
@@ -796,82 +1220,118 @@ impl BarkAsrEngine {
         Ok(vt3)
     }
 
-    fn launch_tdt_decode(&self, vt3: usize, max_out: usize) -> Result<(), String> {
+    fn launch_tdt_decode_ptr(&self, ep_ptr: u64, vt3: usize, max_out: usize) -> Result<(), String> {
         let d = &self.weights.decoder;
-        if let Some(ref i8) = d.i8 {
-            self.kernels
-                .tdt_greedy_decode_i8_dp4a(
-                    &self.stream,
-                    self.scratch.enc_proj.ptr(),
-                    vt3,
-                    self.config.decoder_hidden_size,
-                    self.config.vocab_size,
-                    self.config.blank_token_id,
-                    &self.config.durations,
-                    self.config.max_symbols_per_step,
-                    max_out,
-                    i8.ptrs_dev.ptr(),
-                    self.scratch.tdt_ws.ptr(),
-                    self.scratch.tdt_tokens.ptr(),
-                    self.scratch.tdt_frames.ptr(),
-                    self.scratch.tdt_durs.ptr(),
-                    self.scratch.tdt_count.ptr(),
-                    self.kernels.max_tdt_ctas,
-                )
-                .map_err(|e| e.to_string())
-        } else if let Some(ref fp8) = d.fp8 {
-            self.kernels
-                .tdt_greedy_decode_fp8(
-                    &self.stream,
-                    self.scratch.enc_proj.ptr(),
-                    vt3,
-                    self.config.decoder_hidden_size,
-                    self.config.vocab_size,
-                    self.config.blank_token_id,
-                    &self.config.durations,
-                    self.config.max_symbols_per_step,
-                    max_out,
-                    fp8.ptrs_dev.ptr(),
-                    self.scratch.tdt_ws.ptr(),
-                    self.scratch.tdt_tokens.ptr(),
-                    self.scratch.tdt_frames.ptr(),
-                    self.scratch.tdt_durs.ptr(),
-                    self.scratch.tdt_count.ptr(),
-                    self.kernels.max_tdt_ctas,
-                )
-                .map_err(|e| e.to_string())
-        } else {
-            self.kernels
-                .tdt_greedy_decode(
-                    &self.stream,
-                    self.scratch.enc_proj.ptr(),
-                    vt3,
-                    self.config.decoder_hidden_size,
-                    self.config.vocab_size,
-                    self.config.blank_token_id,
-                    &self.config.durations,
-                    self.config.max_symbols_per_step,
-                    max_out,
-                    d.emb.ptr(),
-                    d.w_ih0.ptr(),
-                    d.w_hh0.ptr(),
-                    d.b0.ptr(),
-                    d.w_ih1.ptr(),
-                    d.w_hh1.ptr(),
-                    d.b1.ptr(),
-                    d.dec_proj_w.ptr(),
-                    d.dec_proj_b.ptr(),
-                    d.joint_w.ptr(),
-                    d.joint_b.ptr(),
-                    self.scratch.tdt_ws.ptr(),
-                    self.scratch.tdt_tokens.ptr(),
-                    self.scratch.tdt_frames.ptr(),
-                    self.scratch.tdt_durs.ptr(),
-                    self.scratch.tdt_count.ptr(),
-                    self.kernels.max_tdt_ctas,
-                )
-                .map_err(|e| e.to_string())
+        let dec_env = std::env::var("BARK_DEC_MODE").unwrap_or_default();
+        let use_bf16_joint = dec_env == "i8_bf16joint";
+        if dec_env != "bf16" {
+            if let Some(ref i8) = d.i8 {
+                if use_bf16_joint {
+                    return self
+                        .kernels
+                        .tdt_greedy_decode_i8_bf16joint(
+                            &self.stream,
+                            ep_ptr,
+                            vt3,
+                            self.config.decoder_hidden_size,
+                            self.config.vocab_size,
+                            self.config.blank_token_id,
+                            &self.config.durations,
+                            self.config.max_symbols_per_step,
+                            max_out,
+                            i8.ptrs_dev.ptr(),
+                            d.joint_w.ptr(),
+                            self.scratch.tdt_ws.ptr(),
+                            self.scratch.tdt_tokens.ptr(),
+                            self.scratch.tdt_frames.ptr(),
+                            self.scratch.tdt_durs.ptr(),
+                            self.scratch.tdt_count.ptr(),
+                            self.kernels.max_tdt_ctas,
+                        )
+                        .map_err(|e| e.to_string());
+                }
+                return self
+                    .kernels
+                    .tdt_greedy_decode_i8_dp4a(
+                        &self.stream,
+                        ep_ptr,
+                        vt3,
+                        self.config.decoder_hidden_size,
+                        self.config.vocab_size,
+                        self.config.blank_token_id,
+                        &self.config.durations,
+                        self.config.max_symbols_per_step,
+                        max_out,
+                        i8.ptrs_dev.ptr(),
+                        self.scratch.tdt_ws.ptr(),
+                        self.scratch.tdt_tokens.ptr(),
+                        self.scratch.tdt_frames.ptr(),
+                        self.scratch.tdt_durs.ptr(),
+                        self.scratch.tdt_count.ptr(),
+                        self.kernels.max_tdt_ctas,
+                    )
+                    .map_err(|e| e.to_string());
+            }
         }
+        if dec_env != "bf16" {
+            if let Some(ref fp8) = d.fp8 {
+                return self
+                    .kernels
+                    .tdt_greedy_decode_fp8(
+                        &self.stream,
+                        ep_ptr,
+                        vt3,
+                        self.config.decoder_hidden_size,
+                        self.config.vocab_size,
+                        self.config.blank_token_id,
+                        &self.config.durations,
+                        self.config.max_symbols_per_step,
+                        max_out,
+                        fp8.ptrs_dev.ptr(),
+                        self.scratch.tdt_ws.ptr(),
+                        self.scratch.tdt_tokens.ptr(),
+                        self.scratch.tdt_frames.ptr(),
+                        self.scratch.tdt_durs.ptr(),
+                        self.scratch.tdt_count.ptr(),
+                        self.kernels.max_tdt_ctas,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+        }
+        self.kernels
+            .tdt_greedy_decode(
+                &self.stream,
+                ep_ptr,
+                vt3,
+                self.config.decoder_hidden_size,
+                self.config.vocab_size,
+                self.config.blank_token_id,
+                &self.config.durations,
+                self.config.max_symbols_per_step,
+                max_out,
+                d.emb.ptr(),
+                d.w_ih0.ptr(),
+                d.w_hh0.ptr(),
+                d.b0.ptr(),
+                d.w_ih1.ptr(),
+                d.w_hh1.ptr(),
+                d.b1.ptr(),
+                d.dec_proj_w.ptr(),
+                d.dec_proj_b.ptr(),
+                d.joint_w.ptr(),
+                d.joint_b.ptr(),
+                self.scratch.tdt_ws.ptr(),
+                self.scratch.tdt_tokens.ptr(),
+                self.scratch.tdt_frames.ptr(),
+                self.scratch.tdt_durs.ptr(),
+                self.scratch.tdt_count.ptr(),
+                self.kernels.max_tdt_ctas,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn launch_tdt_decode(&self, vt3: usize, max_out: usize) -> Result<(), String> {
+        self.launch_tdt_decode_ptr(self.scratch.enc_proj.ptr(), vt3, max_out)
     }
 
     fn launch_encoder_and_decode(
@@ -1192,10 +1652,17 @@ impl BarkAsrEngine {
         let rel_k = a(n_pos * h * 2)?;
         let bd_raw = a(batch * nh * t3 * bd_stride * 2)?;
         let conv_u = a(bt * 2 * h * 2)?;
-        let conv_g = a(bt * h * 2)?;
         let enc_proj = a(bt * hd * 2)?;
-        let act_q = a(bt.max(n_pos) * inter)?;
-        let act_s = a(bt.max(n_pos) * (inter / 32))?;
+        let act_q = a(bt.max(n_pos) * h)?;
+        let act_s = a(bt.max(n_pos) * (h / 32))?;
+        let ff_q = a(bt * inter)?;
+        let ff_s = a(bt * (inter / 32))?;
+        let pos_q = a(n_pos * h)?;
+        let pos_s = a(n_pos * (h / 32))?;
+        let l2_a_f16 = a((n_pos * h).max(bt * inter) * 2)?;
+        let l2_pos_f16 = a(n_pos * h * 2)?;
+        let fp8_mode = Self::mxfp8_mode();
+        let l2_mode = Self::levels2_mode();
 
         let pcm_bytes = unsafe {
             std::slice::from_raw_parts(pcm_16k.as_ptr() as *const u8, pcm_16k.len() * 4)
@@ -1214,19 +1681,49 @@ impl BarkAsrEngine {
         let run_lin_b = |lin: &BarkLinear, inp: u64, out: u64, m: usize, n: usize, kk: usize, act: i32| -> Result<(), String> {
             match lin {
                 BarkLinear::Bf16(w) => self.kernels.bf16_gemm(&self.stream, inp, w.ptr(), 0, out, m, n, kk, act).map_err(|err| err.to_string()),
-                BarkLinear::Levels2 { codes, lut8 } => self.kernels.levels2_gemm(&self.stream, inp, codes.ptr(), lut8.ptr(), out, m, n, kk, act).map_err(|err| err.to_string()),
-                BarkLinear::Mxfp8 { q: wq, s: ws } => {
-                    self.kernels.mxfp8_quant(&self.stream, inp, act_q.ptr(), act_s.ptr(), m, kk).map_err(|err| err.to_string())?;
-                    self.kernels.mxfp8_gemm(&self.stream, act_q.ptr(), act_s.ptr(), wq.ptr(), ws.ptr(), out, m, n, kk, act).map_err(|err| err.to_string())
+                BarkLinear::Levels2 { codes, lut8, packed, lut_prmt4, lut_stride_u4 } => {
+                    if l2_mode == -1 {
+                        if let (Some(co), Some(lo)) = (codes, lut8) {
+                            return self.kernels.levels2_gemm(&self.stream, inp, co.ptr(), lo.ptr(), out, m, n, kk, act).map_err(|err| err.to_string());
+                        }
+                    }
+                    self.kernels.bf16_to_fp16(&self.stream, inp, l2_a_f16.ptr(), m * kk).map_err(|err| err.to_string())?;
+                    self.kernels.levels2_prmt_gemm(&self.stream, l2_mode.max(0), l2_a_f16.ptr(), packed.ptr(), lut_prmt4.ptr(), *lut_stride_u4, out, m, n, kk, act).map_err(|err| err.to_string())
+                }
+                BarkLinear::Mxfp8 { q: wq, s: ws, .. } => {
+                    let (aq, a_s) = if kk > h { (ff_q.ptr(), ff_s.ptr()) } else { (act_q.ptr(), act_s.ptr()) };
+                    self.kernels.mxfp8_quant(&self.stream, inp, aq, a_s, m, kk).map_err(|err| err.to_string())?;
+                    self.kernels.mxfp8_gemm(&self.stream, aq, a_s, wq.ptr(), ws.ptr(), out, m, n, kk, act).map_err(|err| err.to_string())
+                }
+                BarkLinear::Mxfp8Slice { q_ptr, s_ptr, .. } => {
+                    let (aq, a_s) = if kk > h { (ff_q.ptr(), ff_s.ptr()) } else { (act_q.ptr(), act_s.ptr()) };
+                    self.kernels.mxfp8_quant(&self.stream, inp, aq, a_s, m, kk).map_err(|err| err.to_string())?;
+                    self.kernels.mxfp8_gemm(&self.stream, aq, a_s, *q_ptr, *s_ptr, out, m, n, kk, act).map_err(|err| err.to_string())
                 }
             }
         };
         let run_lin_preq_b = |lin: &BarkLinear, inp: u64, out: u64, m: usize, n: usize, kk: usize, act: i32| -> Result<(), String> {
             match lin {
-                BarkLinear::Mxfp8 { q: wq, s: ws } => self.kernels.mxfp8_gemm(&self.stream, act_q.ptr(), act_s.ptr(), wq.ptr(), ws.ptr(), out, m, n, kk, act).map_err(|err| err.to_string()),
+                BarkLinear::Mxfp8 { q: wq, s: ws, .. } => self.kernels.mxfp8_gemm(&self.stream, act_q.ptr(), act_s.ptr(), wq.ptr(), ws.ptr(), out, m, n, kk, act).map_err(|err| err.to_string()),
+                BarkLinear::Mxfp8Slice { q_ptr, s_ptr, .. } => self.kernels.mxfp8_gemm(&self.stream, act_q.ptr(), act_s.ptr(), *q_ptr, *s_ptr, out, m, n, kk, act).map_err(|err| err.to_string()),
+                BarkLinear::Levels2 { codes, lut8, packed, lut_prmt4, lut_stride_u4 } => {
+                    if l2_mode == -1 {
+                        if let (Some(co), Some(lo)) = (codes, lut8) {
+                            return self.kernels.levels2_gemm(&self.stream, inp, co.ptr(), lo.ptr(), out, m, n, kk, act).map_err(|err| err.to_string());
+                        }
+                    }
+                    self.kernels.levels2_prmt_gemm(&self.stream, l2_mode.max(0), l2_a_f16.ptr(), packed.ptr(), lut_prmt4.ptr(), *lut_stride_u4, out, m, n, kk, act).map_err(|err| err.to_string())
+                }
                 other => run_lin_b(other, inp, out, m, n, kk, act),
             }
         };
+
+        let am1024_128 = BarkSm120Kernels::encode_tma_map_128(act_q.ptr(), bt, h, 128).map_err(|err| err.to_string())?;
+        let am1024_64 = BarkSm120Kernels::encode_tma_map_128(act_q.ptr(), bt, h, 64).map_err(|err| err.to_string())?;
+        let am4096_128 = BarkSm120Kernels::encode_tma_map_128(ff_q.ptr(), bt, inter, 128).map_err(|err| err.to_string())?;
+        let am4096_64 = BarkSm120Kernels::encode_tma_map_128(ff_q.ptr(), bt, inter, 64).map_err(|err| err.to_string())?;
+        let pm1024_128 = BarkSm120Kernels::encode_tma_map_128(pos_q.ptr(), n_pos, h, 128).map_err(|err| err.to_string())?;
+        let pm1024_64 = BarkSm120Kernels::encode_tma_map_128(pos_q.ptr(), n_pos, h, 64).map_err(|err| err.to_string())?;
 
         let mut enc_times = Vec::new();
         let mut dec_times = Vec::new();
@@ -1234,14 +1731,19 @@ impl BarkAsrEngine {
         let mut item0_ids = Vec::new();
         let mut item0_text = String::new();
 
+        let b_toks = a(batch * max_out * 4)?;
+        let b_frms = a(batch * max_out * 4)?;
+        let b_durs = a(batch * max_out * 4)?;
+        let b_cnts = a(batch * 4)?;
+        let dec_env = std::env::var("BARK_DEC_MODE").unwrap_or_default();
+        let use_batched_dec = batch >= 16
+            && self.weights.decoder.i8.is_some()
+            && !matches!(dec_env.as_str(), "bf16" | "i8_bf16joint" | "i8_seq");
+
         for iter in 0..4 {
             let t_wall = Instant::now();
-            for bi in 0..batch {
-                let mp = mel_f32.ptr() + (bi * n_frames * e.num_mel_bins * 4) as u64;
-                let pp = pcm_f32.ptr() + (bi * pcm_16k.len() * 4) as u64;
-                self.kernels.stft_mel(&self.stream, pp, pcm_16k.len(), self.leading_pad_samples, self.scratch.fe_window.ptr(), self.scratch.fe_tw_re.ptr(), self.scratch.fe_tw_im.ptr(), self.scratch.fe_mel.ptr(), mp, n_frames, valid_mel).map_err(|err| err.to_string())?;
-                self.kernels.mel_norm(&self.stream, mp, valid_mel).map_err(|err| err.to_string())?;
-            }
+            self.kernels.stft_mel_b(&self.stream, pcm_f32.ptr(), pcm_16k.len(), self.leading_pad_samples, self.scratch.fe_window.ptr(), self.scratch.fe_tw_re.ptr(), self.scratch.fe_tw_im.ptr(), self.scratch.fe_mel.ptr(), mel_f32.ptr(), n_frames, valid_mel, batch).map_err(|err| err.to_string())?;
+            self.kernels.mel_norm_b(&self.stream, mel_f32.ptr(), n_frames, valid_mel, batch).map_err(|err| err.to_string())?;
             self.ev_start.record(&self.stream).map_err(|err| err.to_string())?;
             let s = &self.weights.subsampling;
             self.kernels.subsampling_conv0_relu_b(&self.stream, mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sub_b0.ptr(), n_frames, valid_mel, t1, vt1, batch).map_err(|err| err.to_string())?;
@@ -1258,43 +1760,123 @@ impl BarkAsrEngine {
             self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), x.ptr(), bt, h, 4096, ACT_BIAS).map_err(|err| err.to_string())?;
             self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), pos_emb.ptr(), t3, h).map_err(|err| err.to_string())?;
 
-            for layer in &self.weights.layers {
-                self.kernels.layernorm(&self.stream, x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), norm.ptr(), bt, h, eps).map_err(|err| err.to_string())?;
-                run_lin_b(&layer.ff1_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
-                run_lin_b(&layer.ff1_w2, ff_h.ptr(), tmp_d.ptr(), bt, h, inter, ACT_NONE)?;
-                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), norm.ptr(), bt, h, 0.5, eps).map_err(|err| err.to_string())?;
-                if self.precision == BarkPrecision::Mxfp8 {
+            if self.precision == BarkPrecision::Mxfp8 && fp8_mode >= 0 && h == 1024 {
+                self.kernels.mxfp8_quant(&self.stream, pos_emb.ptr(), pos_q.ptr(), pos_s.ptr(), n_pos, h).map_err(|err| err.to_string())?;
+                for layer in &self.weights.layers {
+                    self.kernels.layernorm_mxfp8_d1024(&self.stream, x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), act_q.ptr(), act_s.ptr(), bt, eps).map_err(|err| err.to_string())?;
+                    self.run_mxfp8_tma_silu_q(&layer.ff1_w1, &am1024_128, &am1024_64, act_s.ptr(), ff_q.ptr(), ff_s.ptr(), bt, inter, h, fp8_mode)?;
+                    self.run_mxfp8_tma(&layer.ff1_w2, &am4096_128, &am4096_64, ff_s.ptr(), x.ptr(), bt, h, inter, 0.5, fp8_mode)?;
+
+                    self.kernels.layernorm_mxfp8_d1024(&self.stream, x.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), act_q.ptr(), act_s.ptr(), bt, eps).map_err(|err| err.to_string())?;
+                    if let Some(ref qkv) = layer.qkv_mxfp8 {
+                        let pick = Self::pick_tma_variant(bt, 3 * h, h, fp8_mode);
+                        let (qp, am, bm) = match pick {
+                            4 => (4, &am1024_64, &qkv.tma_64),
+                            3 => (3, &am1024_64, &qkv.tma_128),
+                            _ => (1, &am1024_128, &qkv.tma_128),
+                        };
+                        self.kernels.mxfp8_tma_qkv(&self.stream, qp, am, bm, act_s.ptr(), qkv.s.ptr(), q.ptr(), k.ptr(), v.ptr(), bt, 3 * h, h).map_err(|err| err.to_string())?;
+                    }
+                    self.run_mxfp8_tma(&layer.rel_k_proj, &pm1024_128, &pm1024_64, pos_s.ptr(), rel_k.ptr(), n_pos, h, h, 0.0, fp8_mode)?;
+                    self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
+                    self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
                     self.kernels.mxfp8_quant(&self.stream, norm.ptr(), act_q.ptr(), act_s.ptr(), bt, h).map_err(|err| err.to_string())?;
+                    self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, act_s.ptr(), x.ptr(), bt, h, h, 1.0, fp8_mode)?;
+
+                    self.kernels.layernorm_mxfp8_d1024(&self.stream, x.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), act_q.ptr(), act_s.ptr(), bt, eps).map_err(|err| err.to_string())?;
+                    self.run_mxfp8_tma(&layer.conv_pw1, &am1024_128, &am1024_64, act_s.ptr(), conv_u.ptr(), bt, 2 * h, h, 0.0, fp8_mode)?;
+                    self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), act_q.ptr(), act_s.ptr(), t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    self.run_mxfp8_tma(&layer.conv_pw2, &am1024_128, &am1024_64, act_s.ptr(), x.ptr(), bt, h, h, 1.0, fp8_mode)?;
+
+                    self.kernels.layernorm_mxfp8_d1024(&self.stream, x.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), act_q.ptr(), act_s.ptr(), bt, eps).map_err(|err| err.to_string())?;
+                    self.run_mxfp8_tma_silu_q(&layer.ff2_w1, &am1024_128, &am1024_64, act_s.ptr(), ff_q.ptr(), ff_s.ptr(), bt, inter, h, fp8_mode)?;
+                    self.run_mxfp8_tma(&layer.ff2_w2, &am4096_128, &am4096_64, ff_s.ptr(), x.ptr(), bt, h, inter, 0.5, fp8_mode)?;
+                    self.kernels.layernorm_bf16_d1024_inplace(&self.stream, x.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), bt, eps).map_err(|err| err.to_string())?;
                 }
-                run_lin_preq_b(&layer.q_proj, norm.ptr(), q.ptr(), bt, h, h, ACT_NONE)?;
-                run_lin_preq_b(&layer.k_proj, norm.ptr(), k.ptr(), bt, h, h, ACT_NONE)?;
-                run_lin_preq_b(&layer.v_proj, norm.ptr(), v.ptr(), bt, h, h, ACT_NONE)?;
-                run_lin_b(&layer.rel_k_proj, pos_emb.ptr(), rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
-                self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
-                self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
-                run_lin_b(&layer.o_proj, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
-                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
-                run_lin_b(&layer.conv_pw1, norm.ptr(), conv_u.ptr(), bt, 2 * h, h, ACT_NONE)?;
-                self.kernels.glu_mask_b(&self.stream, conv_u.ptr(), conv_g.ptr(), t3, vt3, h, batch).map_err(|err| err.to_string())?;
-                self.kernels.conv_dw_bn_silu_b(&self.stream, conv_g.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), norm.ptr(), t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
-                run_lin_b(&layer.conv_pw2, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
-                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
-                run_lin_b(&layer.ff2_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
-                run_lin_b(&layer.ff2_w2, ff_h.ptr(), tmp_d.ptr(), bt, h, inter, ACT_NONE)?;
-                self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), x.ptr(), bt, h, 0.5, eps).map_err(|err| err.to_string())?;
+            } else {
+                let is_l2_f16 = self.format == BarkFormat::BarkLevelsPlus
+                    && self.precision == BarkPrecision::Native
+                    && l2_mode >= 0;
+                if is_l2_f16 {
+                    self.kernels.bf16_to_fp16(&self.stream, pos_emb.ptr(), l2_pos_f16.ptr(), n_pos * h).map_err(|err| err.to_string())?;
+                }
+                for layer in &self.weights.layers {
+                    self.kernels.layernorm(&self.stream, x.ptr(), layer.norm_ff1_w.ptr(), layer.norm_ff1_b.ptr(), norm.ptr(), bt, h, eps).map_err(|err| err.to_string())?;
+                    run_lin_b(&layer.ff1_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
+                    run_lin_b(&layer.ff1_w2, ff_h.ptr(), tmp_d.ptr(), bt, h, inter, ACT_NONE)?;
+                    self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_att_w.ptr(), layer.norm_att_b.ptr(), norm.ptr(), bt, h, 0.5, eps).map_err(|err| err.to_string())?;
+                    if self.precision == BarkPrecision::Mxfp8 {
+                        self.kernels.mxfp8_quant(&self.stream, norm.ptr(), act_q.ptr(), act_s.ptr(), bt, h).map_err(|err| err.to_string())?;
+                    } else if is_l2_f16 {
+                        self.kernels.bf16_to_fp16(&self.stream, norm.ptr(), l2_a_f16.ptr(), bt * h).map_err(|err| err.to_string())?;
+                    }
+                    run_lin_preq_b(&layer.q_proj, norm.ptr(), q.ptr(), bt, h, h, ACT_NONE)?;
+                    run_lin_preq_b(&layer.k_proj, norm.ptr(), k.ptr(), bt, h, h, ACT_NONE)?;
+                    run_lin_preq_b(&layer.v_proj, norm.ptr(), v.ptr(), bt, h, h, ACT_NONE)?;
+                    if is_l2_f16 {
+                        if let BarkLinear::Levels2 { ref packed, ref lut_prmt4, lut_stride_u4, .. } = layer.rel_k_proj {
+                            self.kernels.levels2_prmt_gemm(&self.stream, l2_mode.max(0), l2_pos_f16.ptr(), packed.ptr(), lut_prmt4.ptr(), lut_stride_u4, rel_k.ptr(), n_pos, h, h, ACT_NONE).map_err(|err| err.to_string())?;
+                        } else {
+                            run_lin_b(&layer.rel_k_proj, pos_emb.ptr(), rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+                        }
+                    } else {
+                        run_lin_b(&layer.rel_k_proj, pos_emb.ptr(), rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
+                    }
+                    self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
+                    self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                    run_lin_b(&layer.o_proj, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
+                    self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
+                    run_lin_b(&layer.conv_pw1, norm.ptr(), conv_u.ptr(), bt, 2 * h, h, ACT_NONE)?;
+                    self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), norm.ptr(), 0, t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    run_lin_b(&layer.conv_pw2, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
+                    self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
+                    run_lin_b(&layer.ff2_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
+                    run_lin_b(&layer.ff2_w2, ff_h.ptr(), tmp_d.ptr(), bt, h, inter, ACT_NONE)?;
+                    self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_out_w.ptr(), layer.norm_out_b.ptr(), x.ptr(), bt, h, 0.5, eps).map_err(|err| err.to_string())?;
+                }
             }
             self.kernels.bf16_gemm(&self.stream, x.ptr(), self.weights.decoder.enc_proj_w.ptr(), self.weights.decoder.enc_proj_b.ptr(), enc_proj.ptr(), bt, hd, h, ACT_BIAS).map_err(|err| err.to_string())?;
             self.ev_enc_end.record(&self.stream).map_err(|err| err.to_string())?;
 
+            if use_batched_dec {
+                let i8 = self.weights.decoder.i8.as_ref().unwrap();
+                self.kernels.tdt_greedy_decode_i8_batched(
+                    &self.stream,
+                    enc_proj.ptr(),
+                    t3,
+                    vt3,
+                    hd,
+                    self.config.vocab_size,
+                    self.config.blank_token_id,
+                    &self.config.durations,
+                    self.config.max_symbols_per_step,
+                    max_out,
+                    i8.ptrs_dev.ptr(),
+                    b_toks.ptr(),
+                    b_frms.ptr(),
+                    b_durs.ptr(),
+                    b_cnts.ptr(),
+                    batch,
+                ).map_err(|err| err.to_string())?;
+                if iter == 0 {
+                    self.stream.synchronize().map_err(|err| err.to_string())?;
+                    let mut cb = [0u8; 4];
+                    nemochonk_cuda::memcpy_dtoh_async(cb.as_mut_ptr(), b_cnts.ptr(), 4, Some(&self.stream)).map_err(|err| err.to_string())?;
+                    self.stream.synchronize().map_err(|err| err.to_string())?;
+                    let n_out = (i32::from_le_bytes(cb).max(0) as usize).min(max_out);
+                    let mut tr = vec![0u8; n_out * 4];
+                    if n_out > 0 {
+                        nemochonk_cuda::memcpy_dtoh_async(tr.as_mut_ptr(), b_toks.ptr(), n_out * 4, Some(&self.stream)).map_err(|err| err.to_string())?;
+                        self.stream.synchronize().map_err(|err| err.to_string())?;
+                    }
+                    item0_ids = tr.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                    item0_text = self.vocab.decode_ids(&item0_ids);
+                }
+            } else {
             for bi in 0..batch {
                 nemochonk_cuda::memcpy_h2d_async(self.scratch.tdt_ws.ptr(), self.scratch.zero_hdr.as_ptr(), 64, Some(&self.stream)).map_err(|err| err.to_string())?;
                 let ep_ptr = enc_proj.ptr() + (bi * t3 * hd * 2) as u64;
-                let d = &self.weights.decoder;
-                if let Some(ref i8) = d.i8 {
-                    self.kernels.tdt_greedy_decode_i8_dp4a(&self.stream, ep_ptr, vt3, hd, self.config.vocab_size, self.config.blank_token_id, &self.config.durations, self.config.max_symbols_per_step, max_out, i8.ptrs_dev.ptr(), self.scratch.tdt_ws.ptr(), self.scratch.tdt_tokens.ptr(), self.scratch.tdt_frames.ptr(), self.scratch.tdt_durs.ptr(), self.scratch.tdt_count.ptr(), self.kernels.max_tdt_ctas).map_err(|err| err.to_string())?;
-                } else {
-                    self.kernels.tdt_greedy_decode(&self.stream, ep_ptr, vt3, hd, self.config.vocab_size, self.config.blank_token_id, &self.config.durations, self.config.max_symbols_per_step, max_out, d.emb.ptr(), d.w_ih0.ptr(), d.w_hh0.ptr(), d.b0.ptr(), d.w_ih1.ptr(), d.w_hh1.ptr(), d.b1.ptr(), d.dec_proj_w.ptr(), d.dec_proj_b.ptr(), d.joint_w.ptr(), d.joint_b.ptr(), self.scratch.tdt_ws.ptr(), self.scratch.tdt_tokens.ptr(), self.scratch.tdt_frames.ptr(), self.scratch.tdt_durs.ptr(), self.scratch.tdt_count.ptr(), self.kernels.max_tdt_ctas).map_err(|err| err.to_string())?;
-                }
+                self.launch_tdt_decode_ptr(ep_ptr, vt3, max_out)?;
                 if iter == 0 && bi == 0 {
                     self.stream.synchronize().map_err(|err| err.to_string())?;
                     let mut cb = [0u8; 4];
@@ -1309,6 +1891,7 @@ impl BarkAsrEngine {
                     item0_ids = tr.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                     item0_text = self.vocab.decode_ids(&item0_ids);
                 }
+            }
             }
             self.ev_dec_end.record(&self.stream).map_err(|err| err.to_string())?;
             self.stream.synchronize().map_err(|err| err.to_string())?;

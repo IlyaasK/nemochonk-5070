@@ -48,6 +48,16 @@ pub struct LowbitSm120Kernels {
     exl3_moe_2bpw_grouped_tc_gate_up_swiglu: Function,
     exl3_moe_2bpw_grouped_tc_down_accum: Function,
     exl3_ngram_decode: Function,
+    // R2 LAMQ superhuman sm_120a kernels (backwards-compatible additions!)
+    lamq_rtr_gemv_r2: Function,
+    lamq_lm_gemv_r2: Function,
+    lamq_f16_lut_to_e4m3: Function,
+    lamq_unpack_rtr_to_e4m3: Function,
+    lamq_unpack_lm_to_e4m3: Function,
+    lamq_mxfp8_quant_bf16: Function,
+    lamq_mxfp8_gemm_qmma: Function,
+    lamq_discard_l2: Function,
+    lamq_rht_kronecker_p72: Function,
 }
 
 impl LowbitSm120Kernels {
@@ -58,6 +68,8 @@ impl LowbitSm120Kernels {
         let lamq_rht_kronecker = module.function("lamq_rht_kronecker_bf16_kernel")?;
         // Up to N=6144 * 2 * 4B = 49,152 B dynamic shared memory (opt-in on sm_120a for >48 KiB)
         lamq_rht_kronecker.set_max_dynamic_shared(65_536)?;
+        let lamq_rht_kronecker_p72 = module.function("lamq_rht_kronecker_p72_bf16_kernel")?;
+        lamq_rht_kronecker_p72.set_max_dynamic_shared(65_536)?;
         Ok(LowbitSm120Kernels {
             lamq_rht_sylvester,
             lamq_rht_kronecker,
@@ -86,6 +98,15 @@ impl LowbitSm120Kernels {
             exl3_moe_2bpw_grouped_tc_down_accum: module
                 .function("exl3_moe_2bpw_grouped_tc_down_accum_kernel")?,
             exl3_ngram_decode: module.function("exl3_ngram_trellis_decode_kernel")?,
+            lamq_rtr_gemv_r2: module.function("lamq_rtr_gemv_r2_bf16_kernel")?,
+            lamq_lm_gemv_r2: module.function("lamq_lm_gemv_r2_bf16_kernel")?,
+            lamq_f16_lut_to_e4m3: module.function("lamq_f16_lut_to_e4m3_kernel")?,
+            lamq_unpack_rtr_to_e4m3: module.function("lamq_unpack_rtr_to_e4m3_kernel")?,
+            lamq_unpack_lm_to_e4m3: module.function("lamq_unpack_lm_to_e4m3_kernel")?,
+            lamq_mxfp8_quant_bf16: module.function("lamq_mxfp8_quant_bf16_kernel")?,
+            lamq_mxfp8_gemm_qmma: module.function("lamq_mxfp8_gemm_qmma_kernel")?,
+            lamq_discard_l2: module.function("lamq_discard_l2_kernel")?,
+            lamq_rht_kronecker_p72,
             _module: module,
         })
     }
@@ -699,6 +720,298 @@ impl LowbitSm120Kernels {
                 (num_rows as u32, 1, 1),
                 (row_dim as u32, 1, 1),
                 0,
+                stream,
+            )
+    }
+
+    // ------------------------------------------------------------------------
+    // R2 LAMQ Superhuman sm_120a Launchers (all backwards-compatible additions)
+    // ------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rtr_gemv_r2(
+        &self,
+        stream: &Stream,
+        x: u64,
+        codes: u64,
+        scales: u64,
+        lut_f16: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        softcap: f32,
+        m_out: usize,
+        n_in: usize,
+        spec: RtrSpec,
+        rows_per_cta: usize,
+        x_rep_stride: usize,
+    ) -> EResult<()> {
+        let wpr = spec.wpr(n_in);
+        debug_assert!(wpr >= 36 && n_in <= 3072 && codes.is_multiple_of(32));
+        let rpc = rows_per_cta.max(8);
+        let warps = if m_out <= 1024 && rpc <= 16 {
+            8u32
+        } else {
+            (rpc / 4).clamp(2, 8) as u32
+        };
+        KernelArgs::new()
+            .p(x)
+            .p(codes)
+            .p(scales)
+            .p(lut_f16)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .f(softcap)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .i(wpr as i32)
+            .i(spec.period_len as i32)
+            .i(spec.bits_per_period as i32)
+            .u(spec.packed_period_offs())
+            .i(rpc as i32)
+            .i(x_rep_stride as i32)
+            .u(0u32)
+            .launch(
+                &self.lamq_rtr_gemv_r2,
+                (ceil_div(m_out, rpc), 1, 1),
+                (warps * 32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_lm_gemv_r2(
+        &self,
+        stream: &Stream,
+        x: u64,
+        codes: u64,
+        scales: u64,
+        levels: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        softcap: f32,
+        m_out: usize,
+        n_in: usize,
+        row_bytes: usize,
+        bits: usize,
+        rows_per_cta: usize,
+        x_rep_stride: usize,
+    ) -> EResult<()> {
+        let rpc = rows_per_cta.max(8);
+        let warps = if m_out <= 1024 && rpc <= 16 {
+            8u32
+        } else {
+            (rpc / 4).clamp(2, 8) as u32
+        };
+        KernelArgs::new()
+            .p(x)
+            .p(codes)
+            .p(scales)
+            .p(levels)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .f(softcap)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .i(row_bytes as i32)
+            .i(bits as i32)
+            .i(rpc as i32)
+            .i(x_rep_stride as i32)
+            .u(0u32)
+            .launch(
+                &self.lamq_lm_gemv_r2,
+                (ceil_div(m_out, rpc), 1, 1),
+                (warps * 32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn lamq_f16_lut_to_e4m3(
+        &self,
+        stream: &Stream,
+        lut_f16: u64,
+        lut_e4m3: u64,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(lut_f16)
+            .p(lut_e4m3)
+            .launch(&self.lamq_f16_lut_to_e4m3, (16, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_unpack_rtr_to_e4m3(
+        &self,
+        stream: &Stream,
+        codes: u64,
+        lut_e4m3: u64,
+        out_fp8: u64,
+        m_out: usize,
+        n_in: usize,
+        spec: RtrSpec,
+    ) -> EResult<()> {
+        debug_assert!(n_in.is_multiple_of(16));
+        let total_groups = m_out * (n_in / 16);
+        KernelArgs::new()
+            .p(codes)
+            .p(lut_e4m3)
+            .p(out_fp8)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .i(spec.wpr(n_in) as i32)
+            .i(spec.period_len as i32)
+            .i(spec.bits_per_period as i32)
+            .u(spec.packed_period_offs())
+            .launch(
+                &self.lamq_unpack_rtr_to_e4m3,
+                (ceil_div(total_groups, 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_unpack_lm_to_e4m3(
+        &self,
+        stream: &Stream,
+        codes: u64,
+        levels: u64,
+        out_fp8: u64,
+        m_out: usize,
+        n_in: usize,
+        row_bytes: usize,
+        bits: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(codes)
+            .p(levels)
+            .p(out_fp8)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .i(row_bytes as i32)
+            .i(bits as i32)
+            .launch(
+                &self.lamq_unpack_lm_to_e4m3,
+                (ceil_div(m_out, 8), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn lamq_mxfp8_quant_bf16(
+        &self,
+        stream: &Stream,
+        x: u64,
+        out_fp8: u64,
+        out_scales: u64,
+        rows: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x)
+            .p(out_fp8)
+            .p(out_scales)
+            .i(rows as i32)
+            .i(k as i32)
+            .launch(
+                &self.lamq_mxfp8_quant_bf16,
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_mxfp8_gemm_qmma(
+        &self,
+        stream: &Stream,
+        x_fp8: u64,
+        x_scales: u64,
+        w_fp8: u64,
+        w_row_scales: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        vocab_stride: usize,
+        softcap: f32,
+        t_rows: usize,
+        m_out: usize,
+        n_in: usize,
+    ) -> EResult<()> {
+        debug_assert!(n_in.is_multiple_of(128));
+        KernelArgs::new()
+            .p(x_fp8)
+            .p(x_scales)
+            .p(w_fp8)
+            .p(w_row_scales)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .i(vocab_stride as i32)
+            .f(softcap)
+            .i(t_rows as i32)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .launch(
+                &self.lamq_mxfp8_gemm_qmma,
+                (ceil_div(m_out, 64), ceil_div(t_rows, 64), 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn lamq_discard_l2(&self, stream: &Stream, ptr: u64, n_bytes: usize) -> EResult<()> {
+        let lines = n_bytes.div_ceil(128);
+        if lines == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(ptr)
+            .u(lines as u32)
+            .launch(
+                &self.lamq_discard_l2,
+                (ceil_div(lines, 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rht_kronecker_p72(
+        &self,
+        stream: &Stream,
+        x: u64,
+        signs: u64,
+        p72_bf16: u64,
+        out: u64,
+        rows: usize,
+        a: usize,
+        is_output: bool,
+    ) -> EResult<()> {
+        debug_assert!(a == 16 || a == 32);
+        let smem = (2 * a * 72 * 4) as u32;
+        KernelArgs::new()
+            .p(x)
+            .p(signs)
+            .p(p72_bf16)
+            .p(out)
+            .i(rows as i32)
+            .i(a as i32)
+            .i(i32::from(is_output))
+            .launch(
+                &self.lamq_rht_kronecker_p72,
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                smem,
                 stream,
             )
     }

@@ -63,6 +63,7 @@ pub struct Qwen4Sm120Kernels {
     pups_fwht512_sign: Function,
     pups_q8_gemv: Function,
     pups_q8_gemv_splitk: Function,
+    pups_q8_gemv_splitk_v2: Function,
     pups_quant_to_s8_k128: Function,
     pups_q8_gemm_imma: Function,
     pups_q8_gemm_imma_bn32: Function,
@@ -80,11 +81,63 @@ pub struct Qwen4Sm120Kernels {
     pups_qsa_fp4_prefill_tc_v2: Function,
     pups_qsa_fp4_prefill_tc_sparse: Function,
     pups_qsa_indexer_prep: Function,
+    // R2 Pack-of-Pups kernels
+    pups_zero_f32: Function,
+    pups_discard_l2: Function,
+    pups_replicate_x4_bf16: Function,
+    pups_hc_norm_quant_inject: Function,
+    pups_hc_merge_norm_quant_inject: Function,
+    pups_hc_mix_up_split: Function,
+    pups_q8_gemm_imma_bm128: Function,
+    pups_q8_gemm_imma_bm64_bn128_bk128: Function,
+    pups_fwht512_sign_quant_s8: Function,
+    pups_fwht512_sign_quant_nvfp4: Function,
+    pups_unpack_experts_to_s8: Function,
+    pups_moe_s8_grouped_gate_up_swiglu: Function,
+    pups_moe_s8_grouped_down_accum: Function,
+    pups_unpack_experts_to_nvfp4: Function,
+    pups_moe_omma_gu_v2: Function,
+    pups_moe_omma_dn_v2: Function,
+    pups_gdn_wy_prefill_v2: Function,
+    pups_gdn_wy_prefill_v3: Function,
+    pups_gdn_sigmoid_norm: Function,
+    pups_gdn_decode_fused: Function,
+    pups_qsa_fp4_prefill_tc_v3: Function,
+    pups_qsa_fp4_prefill_tc_sparse_v2: Function,
+    pups_qsa_fp4_prefill_gqa4_dense: Function,
+    pups_qsa_fp4_prefill_gqa4_sparse: Function,
+    pups_q8_gemv_stream_m1: Function,
+    pups_q8_gemv_stream_m1_ld16: Function,
+    pups_moe_decode_gate_up_swiglu_v2: Function,
+    pups_moe_decode_down_accum_v2: Function,
+    pups_moe_decode_gate_up_swiglu_v3: Function,
+    pups_moe_decode_down_accum_v3: Function,
+    pups_hc_merge_norm_inject_m1: Function,
+    pups_hc_silu_mix_up_split_m1: Function,
 }
 
 impl Qwen4Sm120Kernels {
     pub fn load() -> EResult<Self> {
         let module = Module::load_data(QWEN4_SM120_CUBIN)?;
+        let pups_hc_mix_up_split = module.function("qwen4_pups_hc_mix_up_split_kernel")?;
+        pups_hc_mix_up_split.set_max_dynamic_shared(50_176)?;
+        let pups_q8_gemm_imma_bm128 = module.function("qwen4_pups_q8_gemm_imma_bm128_kernel")?;
+        pups_q8_gemm_imma_bm128.set_max_dynamic_shared(99_840)?;
+        let pups_q8_gemm_imma_bm64_bn128_bk128 =
+            module.function("qwen4_pups_q8_gemm_imma_bm64_bn128_bk128_kernel")?;
+        pups_q8_gemm_imma_bm64_bn128_bk128.set_max_dynamic_shared(50_176)?;
+        let pups_moe_s8_grouped_gate_up_swiglu =
+            module.function("qwen4_pups_moe_s8_grouped_gate_up_swiglu_kernel")?;
+        pups_moe_s8_grouped_gate_up_swiglu.set_max_dynamic_shared(50_432)?;
+        let pups_qsa_fp4_prefill_tc_v3 =
+            module.function("qwen4_pups_qsa_fp4_prefill_tc_v3_kernel")?;
+        pups_qsa_fp4_prefill_tc_v3.set_max_dynamic_shared(53_248)?;
+        let pups_qsa_fp4_prefill_gqa4_dense =
+            module.function("qwen4_pups_qsa_fp4_prefill_gqa4_dense_kernel")?;
+        pups_qsa_fp4_prefill_gqa4_dense.set_max_dynamic_shared(47_616)?;
+        let pups_qsa_fp4_prefill_gqa4_sparse =
+            module.function("qwen4_pups_qsa_fp4_prefill_gqa4_sparse_kernel")?;
+        pups_qsa_fp4_prefill_gqa4_sparse.set_max_dynamic_shared(49_696)?;
         Ok(Qwen4Sm120Kernels {
             hc_broadcast_embed: module.function("qwen4_hc_broadcast_embed_kernel")?,
             hc_grouped_norm: module.function("qwen4_hc_grouped_norm_kernel")?,
@@ -120,6 +173,7 @@ impl Qwen4Sm120Kernels {
             pups_fwht512_sign: module.function("qwen4_pups_fwht512_sign_kernel")?,
             pups_q8_gemv: module.function("qwen4_pups_q8_gemv_kernel")?,
             pups_q8_gemv_splitk: module.function("qwen4_pups_q8_gemv_splitk_kernel")?,
+            pups_q8_gemv_splitk_v2: module.function("qwen4_pups_q8_gemv_splitk_v2_kernel")?,
             pups_quant_to_s8_k128: module.function("qwen4_pups_quant_to_s8_k128_kernel")?,
             pups_q8_gemm_imma: module.function("qwen4_pups_q8_gemm_imma_kernel")?,
             pups_q8_gemm_imma_bn32: module.function("qwen4_pups_q8_gemm_imma_bn32_kernel")?,
@@ -146,6 +200,51 @@ impl Qwen4Sm120Kernels {
             pups_qsa_fp4_prefill_tc_sparse: module
                 .function("qwen4_pups_qsa_fp4_prefill_tc_sparse_kernel")?,
             pups_qsa_indexer_prep: module.function("qwen4_pups_qsa_indexer_prep_kernel")?,
+            pups_zero_f32: module.function("qwen4_pups_zero_f32_kernel")?,
+            pups_discard_l2: module.function("qwen4_pups_discard_l2_kernel")?,
+            pups_replicate_x4_bf16: module.function("qwen4_pups_replicate_x4_bf16_kernel")?,
+            pups_hc_norm_quant_inject: module.function("qwen4_pups_hc_norm_quant_inject_kernel")?,
+            pups_hc_merge_norm_quant_inject: module
+                .function("qwen4_pups_hc_merge_norm_quant_inject_kernel")?,
+            pups_hc_mix_up_split,
+            pups_q8_gemm_imma_bm128,
+            pups_q8_gemm_imma_bm64_bn128_bk128,
+            pups_fwht512_sign_quant_s8: module
+                .function("qwen4_pups_fwht512_sign_quant_s8_kernel")?,
+            pups_fwht512_sign_quant_nvfp4: module
+                .function("qwen4_pups_fwht512_sign_quant_nvfp4_kernel")?,
+            pups_unpack_experts_to_s8: module.function("qwen4_pups_unpack_experts_to_s8_kernel")?,
+            pups_moe_s8_grouped_gate_up_swiglu,
+            pups_moe_s8_grouped_down_accum: module
+                .function("qwen4_pups_moe_s8_grouped_down_accum_kernel")?,
+            pups_unpack_experts_to_nvfp4: module
+                .function("qwen4_pups_unpack_experts_to_nvfp4_kernel")?,
+            pups_moe_omma_gu_v2: module.function("qwen4_pups_moe_omma_gu_v2_kernel")?,
+            pups_moe_omma_dn_v2: module.function("qwen4_pups_moe_omma_dn_v2_kernel")?,
+            pups_gdn_wy_prefill_v2: module.function("qwen4_pups_gdn_wy_prefill_v2_kernel")?,
+            pups_gdn_wy_prefill_v3: module.function("qwen4_pups_gdn_wy_prefill_v3_kernel")?,
+            pups_gdn_sigmoid_norm: module.function("qwen4_pups_gdn_sigmoid_norm_kernel")?,
+            pups_gdn_decode_fused: module.function("qwen4_pups_gdn_decode_fused_kernel")?,
+            pups_qsa_fp4_prefill_tc_v3,
+            pups_qsa_fp4_prefill_tc_sparse_v2: module
+                .function("qwen4_pups_qsa_fp4_prefill_tc_sparse_v2_kernel")?,
+            pups_qsa_fp4_prefill_gqa4_dense,
+            pups_qsa_fp4_prefill_gqa4_sparse,
+            pups_q8_gemv_stream_m1: module.function("qwen4_pups_q8_gemv_stream_m1_kernel")?,
+            pups_q8_gemv_stream_m1_ld16: module
+                .function("qwen4_pups_q8_gemv_stream_m1_ld16_kernel")?,
+            pups_moe_decode_gate_up_swiglu_v2: module
+                .function("qwen4_pups_moe_decode_gate_up_swiglu_v2_kernel")?,
+            pups_moe_decode_down_accum_v2: module
+                .function("qwen4_pups_moe_decode_down_accum_v2_kernel")?,
+            pups_moe_decode_gate_up_swiglu_v3: module
+                .function("qwen4_pups_moe_decode_gate_up_swiglu_v3_kernel")?,
+            pups_moe_decode_down_accum_v3: module
+                .function("qwen4_pups_moe_decode_down_accum_v3_kernel")?,
+            pups_hc_merge_norm_inject_m1: module
+                .function("qwen4_pups_hc_merge_norm_inject_m1_kernel")?,
+            pups_hc_silu_mix_up_split_m1: module
+                .function("qwen4_pups_hc_silu_mix_up_split_m1_kernel")?,
             _module: module,
         })
     }
@@ -1010,6 +1109,29 @@ impl Qwen4Sm120Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemv_splitk_v2(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(x)
+            .p(out_bf16)
+            .p(out_f32)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(&self.pups_q8_gemv_splitk_v2, (n as u32, 1, 1), (128, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn pups_quant_to_s8_k128(
         &self,
         stream: &Stream,
@@ -1597,6 +1719,1056 @@ impl Qwen4Sm120Kernels {
             .f(eps)
             .f(rope_theta)
             .launch(&self.pups_qsa_indexer_prep, (5, grid_y, 1), (32, 1, 1), 0, stream)
+    }
+
+    // ---- R2 Pack-of-Pups typed wrappers ----
+
+    pub fn pups_zero_f32(&self, stream: &Stream, dst: u64, n_f32: usize) -> EResult<()> {
+        if n_f32 == 0 {
+            return Ok(());
+        }
+        let n4 = n_f32.div_ceil(4);
+        KernelArgs::new()
+            .p(dst)
+            .i(n_f32 as i32)
+            .launch(&self.pups_zero_f32, (ceil_div(n4, 256), 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    pub fn pups_discard_l2(&self, stream: &Stream, base: u64, bytes: usize) -> EResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let lines = bytes.div_ceil(128);
+        KernelArgs::new()
+            .p(base)
+            .i(bytes as i32)
+            .launch(&self.pups_discard_l2, (ceil_div(lines, 256), 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    pub fn pups_replicate_x4_bf16(
+        &self,
+        stream: &Stream,
+        src: u64,
+        dst: u64,
+        k: usize,
+        stride_elems: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(src)
+            .p(dst)
+            .i(k as i32)
+            .i(stride_elems as i32)
+            .launch(&self.pups_replicate_x4_bf16, (4, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_norm_quant_inject(
+        &self,
+        stream: &Stream,
+        streams: u64,
+        norm_w: u64,
+        inj_w: u64,
+        out_s8: u64,
+        out_sc: u64,
+        out_sum: u64,
+        inj_part: u64,
+        t_rows: usize,
+        h_dim: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(streams)
+            .p(norm_w)
+            .p(inj_w)
+            .p(out_s8)
+            .p(out_sc)
+            .p(out_sum)
+            .p(inj_part)
+            .i(t_rows as i32)
+            .i(h_dim as i32)
+            .f(eps)
+            .launch(
+                &self.pups_hc_norm_quant_inject,
+                (t_rows as u32, 4, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_merge_norm_quant_inject(
+        &self,
+        stream: &Stream,
+        streams: u64,
+        sub_out: u64,
+        inject_gates: u64,
+        norm_w: u64,
+        inj_w: u64,
+        out_s8: u64,
+        out_sc: u64,
+        out_sum: u64,
+        inj_part: u64,
+        t_rows: usize,
+        h_dim: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(streams)
+            .p(sub_out)
+            .p(inject_gates)
+            .p(norm_w)
+            .p(inj_w)
+            .p(out_s8)
+            .p(out_sc)
+            .p(out_sum)
+            .p(inj_part)
+            .i(t_rows as i32)
+            .i(h_dim as i32)
+            .f(eps)
+            .launch(
+                &self.pups_hc_merge_norm_quant_inject,
+                (t_rows as u32, 4, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_mix_up_split(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x_s8: u64,
+        x_sc: u64,
+        x_sum: u64,
+        norm_s8: u64,
+        norm_sc: u64,
+        inj_part: u64,
+        sub_in: u64,
+        inject_gates: u64,
+        m: usize,
+        h: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(x_s8)
+            .p(x_sc)
+            .p(x_sum)
+            .p(norm_s8)
+            .p(norm_sc)
+            .p(inj_part)
+            .p(sub_in)
+            .p(inject_gates)
+            .i(m as i32)
+            .i(h as i32)
+            .i(k as i32)
+            .launch(
+                &self.pups_hc_mix_up_split,
+                (ceil_div(m, 64), (h / 32) as u32, 1),
+                (256, 1, 1),
+                50_176,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemm_imma_bm64_128(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x_s8: u64,
+        x_sc: u64,
+        x_sum: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        if m >= 64 && k.is_multiple_of(128) && n.is_multiple_of(128) {
+            return KernelArgs::new()
+                .p(q_w)
+                .p(s_w)
+                .p(x_s8)
+                .p(x_sc)
+                .p(x_sum)
+                .p(out_bf16)
+                .p(out_f32)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .launch(
+                    &self.pups_q8_gemm_imma_bm64_bn128_bk128,
+                    (ceil_div(m, 64), ceil_div(n, 128), 1),
+                    (256, 1, 1),
+                    50_176,
+                    stream,
+                );
+        }
+        self.pups_q8_gemm_imma(stream, q_w, s_w, x_s8, x_sc, x_sum, out_bf16, out_f32, m, n, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemm_imma_v2(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x_s8: u64,
+        x_sc: u64,
+        x_sum: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        if m >= 128 && n >= 1024 && k.is_multiple_of(128) && m.is_multiple_of(128) && n.is_multiple_of(128) {
+            return KernelArgs::new()
+                .p(q_w)
+                .p(s_w)
+                .p(x_s8)
+                .p(x_sc)
+                .p(x_sum)
+                .p(out_bf16)
+                .p(out_f32)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .launch(
+                    &self.pups_q8_gemm_imma_bm128,
+                    (ceil_div(m, 128), ceil_div(n, 128), 1),
+                    (512, 1, 1),
+                    99_840,
+                    stream,
+                );
+        }
+        if m >= 64 && k.is_multiple_of(128) && n.is_multiple_of(128) && n <= 512 {
+            return KernelArgs::new()
+                .p(q_w)
+                .p(s_w)
+                .p(x_s8)
+                .p(x_sc)
+                .p(x_sum)
+                .p(out_bf16)
+                .p(out_f32)
+                .i(m as i32)
+                .i(n as i32)
+                .i(k as i32)
+                .launch(
+                    &self.pups_q8_gemm_imma_bm64_bn128_bk128,
+                    (ceil_div(m, 64), ceil_div(n, 128), 1),
+                    (256, 1, 1),
+                    50_176,
+                    stream,
+                );
+        }
+        self.pups_q8_gemm_imma(stream, q_w, s_w, x_s8, x_sc, x_sum, out_bf16, out_f32, m, n, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_fwht512_sign_quant_s8(
+        &self,
+        stream: &Stream,
+        x: u64,
+        signs: u64,
+        out_s8: u64,
+        out_sc: u64,
+        m: usize,
+        n: usize,
+    ) -> EResult<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x)
+            .p(signs)
+            .p(out_s8)
+            .p(out_sc)
+            .i(m as i32)
+            .i(n as i32)
+            .launch(
+                &self.pups_fwht512_sign_quant_s8,
+                ((n / 512) as u32, m as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_fwht512_sign_quant_nvfp4(
+        &self,
+        stream: &Stream,
+        x: u64,
+        signs: u64,
+        out_codes: u64,
+        out_scales: u64,
+        out_s2: u64,
+        m: usize,
+        n: usize,
+    ) -> EResult<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x)
+            .p(signs)
+            .p(out_codes)
+            .p(out_scales)
+            .p(out_s2)
+            .i(m as i32)
+            .i(n as i32)
+            .launch(
+                &self.pups_fwht512_sign_quant_nvfp4,
+                (m as u32, 1, 1),
+                ((n / 16) as u32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn pups_unpack_experts_to_s8(
+        &self,
+        stream: &Stream,
+        rec_ptrs: u64,
+        wave_s8_buf: u64,
+        step_lut: u64,
+        num_wave_experts: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_wave_experts == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(rec_ptrs)
+            .p(wave_s8_buf)
+            .p(step_lut)
+            .i(num_wave_experts as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_unpack_experts_to_s8,
+                (1024, num_wave_experts as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_s8_grouped_gate_up_swiglu(
+        &self,
+        stream: &Stream,
+        x_s8: u64,
+        x_sc: u64,
+        tiles: u64,
+        src_toks: u64,
+        dst_rows: u64,
+        mid_bf16: u64,
+        num_tiles: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_s8)
+            .p(x_sc)
+            .p(tiles)
+            .p(src_toks)
+            .p(dst_rows)
+            .p(mid_bf16)
+            .i(num_tiles as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_moe_s8_grouped_gate_up_swiglu,
+                ((i / 64) as u32, num_tiles as u32, 1),
+                (256, 1, 1),
+                50_432,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_s8_grouped_down_accum(
+        &self,
+        stream: &Stream,
+        mid_s8: u64,
+        mid_sc: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_toks: u64,
+        route_weights: u64,
+        out_f32: u64,
+        num_tiles: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_s8)
+            .p(mid_sc)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_toks)
+            .p(route_weights)
+            .p(out_f32)
+            .i(num_tiles as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_moe_s8_grouped_down_accum,
+                ((h / 64) as u32, num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn pups_unpack_experts_to_nvfp4(
+        &self,
+        stream: &Stream,
+        rec_ptrs: u64,
+        wave_nvfp4_buf: u64,
+        step_lut: u64,
+        num_wave_experts: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_wave_experts == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(rec_ptrs)
+            .p(wave_nvfp4_buf)
+            .p(step_lut)
+            .i(num_wave_experts as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_unpack_experts_to_nvfp4,
+                (64, num_wave_experts as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_omma_gu_v2(
+        &self,
+        stream: &Stream,
+        x_codes: u64,
+        x_scales: u64,
+        x_s2: u64,
+        tiles: u64,
+        src_toks: u64,
+        dst_rows: u64,
+        mid_bf16: u64,
+        num_tiles: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_codes)
+            .p(x_scales)
+            .p(x_s2)
+            .p(tiles)
+            .p(src_toks)
+            .p(dst_rows)
+            .p(mid_bf16)
+            .i(num_tiles as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_moe_omma_gu_v2,
+                ((i / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_omma_dn_v2(
+        &self,
+        stream: &Stream,
+        mid_codes: u64,
+        mid_scales: u64,
+        mid_s2: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_toks: u64,
+        route_weights: u64,
+        out_f32: u64,
+        num_tiles: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_codes)
+            .p(mid_scales)
+            .p(mid_s2)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_toks)
+            .p(route_weights)
+            .p(out_f32)
+            .i(num_tiles as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_moe_omma_dn_v2,
+                ((h / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_gdn_wy_prefill_v3(
+        &self,
+        stream: &Stream,
+        qkv: u64,
+        a_in: u64,
+        b_in: u64,
+        a_log: u64,
+        dt_bias: u64,
+        state: u64,
+        out: u64,
+        t_rows: usize,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(qkv)
+            .p(a_in)
+            .p(b_in)
+            .p(a_log)
+            .p(dt_bias)
+            .p(state)
+            .p(out)
+            .i(t_rows as i32)
+            .launch(&self.pups_gdn_wy_prefill_v3, (32, 3, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_qsa_fp4_prefill_gqa4_dense(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_codes: u64,
+        k_scales: u64,
+        v_codes: u64,
+        v_scales: u64,
+        gate_in: u64,
+        out: u64,
+        t_rows: usize,
+        start_pos: usize,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(q)
+            .p(k_codes)
+            .p(k_scales)
+            .p(v_codes)
+            .p(v_scales)
+            .p(gate_in)
+            .p(out)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .launch(
+                &self.pups_qsa_fp4_prefill_gqa4_dense,
+                (ceil_div(t_rows, 16), 4, 1),
+                (256, 1, 1),
+                47_616,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_qsa_fp4_prefill_gqa4_sparse(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_codes: u64,
+        k_scales: u64,
+        v_codes: u64,
+        v_scales: u64,
+        sel_blocks: u64,
+        sel_counts: u64,
+        gate_in: u64,
+        out: u64,
+        t_rows: usize,
+        start_pos: usize,
+        num_full_blocks: usize,
+        top_k_blocks: usize,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(q)
+            .p(k_codes)
+            .p(k_scales)
+            .p(v_codes)
+            .p(v_scales)
+            .p(sel_blocks)
+            .p(sel_counts)
+            .p(gate_in)
+            .p(out)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .i(num_full_blocks as i32)
+            .i(top_k_blocks as i32)
+            .launch(
+                &self.pups_qsa_fp4_prefill_gqa4_sparse,
+                (ceil_div(t_rows, 16), 4, 1),
+                (256, 1, 1),
+                49_696,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_gdn_wy_prefill_v2(
+        &self,
+        stream: &Stream,
+        qkv: u64,
+        a_in: u64,
+        b_in: u64,
+        a_log: u64,
+        dt_bias: u64,
+        state: u64,
+        out: u64,
+        t_rows: usize,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(qkv)
+            .p(a_in)
+            .p(b_in)
+            .p(a_log)
+            .p(dt_bias)
+            .p(state)
+            .p(out)
+            .i(t_rows as i32)
+            .launch(&self.pups_gdn_wy_prefill_v2, (32, 4, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_gdn_sigmoid_norm(
+        &self,
+        stream: &Stream,
+        o_in: u64,
+        z_in: u64,
+        norm_w: u64,
+        out: u64,
+        t_rows: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(o_in)
+            .p(z_in)
+            .p(norm_w)
+            .p(out)
+            .i(t_rows as i32)
+            .f(eps)
+            .launch(&self.pups_gdn_sigmoid_norm, (t_rows as u32, 32, 1), (32, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_gdn_decode_fused(
+        &self,
+        stream: &Stream,
+        qkv: u64,
+        z_in: u64,
+        norm_w: u64,
+        a_in: u64,
+        b_in: u64,
+        a_log: u64,
+        dt_bias: u64,
+        state: u64,
+        out: u64,
+        t_rows: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(qkv)
+            .p(z_in)
+            .p(norm_w)
+            .p(a_in)
+            .p(b_in)
+            .p(a_log)
+            .p(dt_bias)
+            .p(state)
+            .p(out)
+            .i(t_rows as i32)
+            .f(eps)
+            .launch(&self.pups_gdn_decode_fused, (32, 1, 1), (512, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_qsa_fp4_prefill_tc_v3(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_codes: u64,
+        k_scales: u64,
+        v_codes: u64,
+        v_scales: u64,
+        gate_in: u64,
+        out: u64,
+        t_rows: usize,
+        start_pos: usize,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(q)
+            .p(k_codes)
+            .p(k_scales)
+            .p(v_codes)
+            .p(v_scales)
+            .p(gate_in)
+            .p(out)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .launch(
+                &self.pups_qsa_fp4_prefill_tc_v3,
+                (ceil_div(t_rows, 32), 8, 1),
+                (256, 1, 1),
+                53_248,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_qsa_fp4_prefill_tc_sparse_v2(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_codes: u64,
+        k_scales: u64,
+        v_codes: u64,
+        v_scales: u64,
+        sel_blocks: u64,
+        sel_counts: u64,
+        gate_in: u64,
+        out: u64,
+        t_rows: usize,
+        start_pos: usize,
+        num_full_blocks: usize,
+        top_k_blocks: usize,
+    ) -> EResult<()> {
+        if t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(q)
+            .p(k_codes)
+            .p(k_scales)
+            .p(v_codes)
+            .p(v_scales)
+            .p(sel_blocks)
+            .p(sel_counts)
+            .p(gate_in)
+            .p(out)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .i(num_full_blocks as i32)
+            .i(top_k_blocks as i32)
+            .launch(
+                &self.pups_qsa_fp4_prefill_tc_sparse_v2,
+                (ceil_div(t_rows, 32), 16, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemv_stream_m1(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x_rep4: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        n: usize,
+        k: usize,
+        rep_stride: usize,
+        use_ld16: bool,
+    ) -> EResult<()> {
+        let blocks = ceil_div(n, 8).min(384);
+        let func = if use_ld16 {
+            &self.pups_q8_gemv_stream_m1_ld16
+        } else {
+            &self.pups_q8_gemv_stream_m1
+        };
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(x_rep4)
+            .p(out_bf16)
+            .p(out_f32)
+            .i(n as i32)
+            .i(k as i32)
+            .i(rep_stride as i32)
+            .u(0u32)
+            .launch(func, (blocks, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_decode_gate_up_swiglu_v3(
+        &self,
+        stream: &Stream,
+        x_rot: u64,
+        rec_ptrs: u64,
+        tok_or_top_ids: u64,
+        step_lut: u64,
+        mid_out: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+        indirect_mode: bool,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_rot)
+            .p(rec_ptrs)
+            .p(tok_or_top_ids)
+            .p(step_lut)
+            .p(mid_out)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .i(if indirect_mode { 1 } else { 0 })
+            .launch(
+                &self.pups_moe_decode_gate_up_swiglu_v3,
+                (ceil_div(i_dim, 8), num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_decode_down_accum_v3(
+        &self,
+        stream: &Stream,
+        mid_rot: u64,
+        rec_ptrs: u64,
+        top_ids: u64,
+        weights: u64,
+        out_ids: u64,
+        step_lut: u64,
+        out_f32: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+        det_slots: bool,
+        indirect_mode: bool,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_rot)
+            .p(rec_ptrs)
+            .p(top_ids)
+            .p(weights)
+            .p(out_ids)
+            .p(step_lut)
+            .p(out_f32)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .i(if det_slots { 1 } else { 0 })
+            .i(if indirect_mode { 1 } else { 0 })
+            .launch(
+                &self.pups_moe_decode_down_accum_v3,
+                (ceil_div(h_dim, 32), num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_merge_norm_inject_m1(
+        &self,
+        stream: &Stream,
+        streams: u64,
+        sub_out: u64,
+        prev_gates: u64,
+        norm_w: u64,
+        inj_w: u64,
+        streams_norm: u64,
+        inj_part: u64,
+        h: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(streams)
+            .p(sub_out)
+            .p(prev_gates)
+            .p(norm_w)
+            .p(inj_w)
+            .p(streams_norm)
+            .p(inj_part)
+            .i(h as i32)
+            .f(eps)
+            .launch(&self.pups_hc_merge_norm_inject_m1, (4, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_silu_mix_up_split_m1(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        lowrank: u64,
+        norm_x: u64,
+        inj_part: u64,
+        sub_in: u64,
+        inject_gates: u64,
+        h: usize,
+        k: usize,
+        lr_scale: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(lowrank)
+            .p(norm_x)
+            .p(inj_part)
+            .p(sub_in)
+            .p(inject_gates)
+            .i(h as i32)
+            .i(k as i32)
+            .f(lr_scale)
+            .launch(
+                &self.pups_hc_silu_mix_up_split_m1,
+                (ceil_div(h, 8), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_decode_gate_up_swiglu_v2(
+        &self,
+        stream: &Stream,
+        x_rot: u64,
+        rec_ptrs: u64,
+        tok_or_top_ids: u64,
+        step_lut: u64,
+        mid_out: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+        indirect_mode: bool,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_rot)
+            .p(rec_ptrs)
+            .p(tok_or_top_ids)
+            .p(step_lut)
+            .p(mid_out)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .i(i32::from(indirect_mode))
+            .u(0u32)
+            .launch(
+                &self.pups_moe_decode_gate_up_swiglu_v2,
+                (ceil_div(i_dim, 8), num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_decode_down_accum_v2(
+        &self,
+        stream: &Stream,
+        mid_rot: u64,
+        rec_ptrs: u64,
+        top_ids: u64,
+        weights: u64,
+        out_ids: u64,
+        step_lut: u64,
+        out_f32: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+        det_slots: bool,
+        indirect_mode: bool,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_rot)
+            .p(rec_ptrs)
+            .p(top_ids)
+            .p(weights)
+            .p(out_ids)
+            .p(step_lut)
+            .p(out_f32)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .i(i32::from(det_slots))
+            .i(i32::from(indirect_mode))
+            .u(0u32)
+            .launch(
+                &self.pups_moe_decode_down_accum_v2,
+                (ceil_div(h_dim, 8), num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
     }
 }
 

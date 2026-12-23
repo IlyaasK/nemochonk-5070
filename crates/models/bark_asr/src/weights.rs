@@ -4,18 +4,48 @@
 use crate::bark_format::{bf16_to_f32, f32_to_bf16, BarkArchive, DecodedTensor};
 use crate::config::{BarkAsrConfig, BarkFormat, BarkPrecision};
 use crate::kernels::BarkSm120Kernels;
-use nemochonk_cuda::{DeviceBuf, Stream};
+use nemochonk_cuda::{CUtensorMap, DeviceBuf, Stream};
 use nemochonk_model::safetensors::{Checkpoint, Dtype};
 use std::collections::HashMap;
 use std::path::Path;
 
+pub struct Mxfp8Weight {
+    pub q: DeviceBuf,
+    pub s: DeviceBuf,
+    pub tma_128: CUtensorMap,
+    pub tma_64: CUtensorMap,
+    pub tma_256: CUtensorMap,
+}
+
 pub enum BarkLinear {
     /// Lossless BF16 row-major `[out, in]`.
     Bf16(DeviceBuf),
-    /// Lossless `model.bark` `levels2`: 4-bit code nibbles `[out, in/2]` + BF16 LUT8 `[out, 8]`.
-    Levels2 { codes: DeviceBuf, lut8: DeviceBuf },
-    /// Double-rate `QMMA.SF` MXFP8: `q[out, in]` E4M3 + `s[out, in/32]` UE8M0.
-    Mxfp8 { q: DeviceBuf, s: DeviceBuf },
+    /// Lossless `model.bark` `levels2`:
+    /// - R2 default: repacked `[N/8, K/256, 32, 32]` for `v8.b32` + 4x L2-slice `PRMT` exact FP16 LUT (`lut_prmt4`).
+    /// - Optional `BARK_KEEP_OLD_LEVELS2=1`: keeps raw `codes` + BF16 `lut8` for A/B testing.
+    Levels2 {
+        codes: Option<DeviceBuf>,
+        lut8: Option<DeviceBuf>,
+        packed: DeviceBuf,
+        lut_prmt4: DeviceBuf,
+        lut_stride_u4: usize,
+    },
+    /// Double-rate `QMMA.SF` MXFP8: `q[out, in]` E4M3 + `s[out, in/32]` UE8M0 + cached TMA maps.
+    Mxfp8 {
+        q: DeviceBuf,
+        s: DeviceBuf,
+        tma_128: CUtensorMap,
+        tma_64: CUtensorMap,
+        tma_256: CUtensorMap,
+    },
+    /// Non-owning slice into a fused `qkv_mxfp8` buffer (0 extra VRAM for A/B fallback!).
+    Mxfp8Slice {
+        q_ptr: u64,
+        s_ptr: u64,
+        tma_128: CUtensorMap,
+        tma_64: CUtensorMap,
+        tma_256: CUtensorMap,
+    },
 }
 
 pub struct SubsamplingWeights {
@@ -43,6 +73,7 @@ pub struct EncoderLayerWeights {
     pub q_proj: BarkLinear,
     pub k_proj: BarkLinear,
     pub v_proj: BarkLinear,
+    pub qkv_mxfp8: Option<Mxfp8Weight>,
     pub o_proj: BarkLinear,
     pub rel_k_proj: BarkLinear,
     pub bias_u: DeviceBuf,
@@ -219,7 +250,140 @@ fn quant_bf16_buf_to_mxfp8(
         .mxfp8_quant(stream, bf16_buf.ptr(), q.ptr(), s.ptr(), m, k)
         .map_err(|e| e.to_string())?;
     stream.synchronize().map_err(|e| e.to_string())?;
-    Ok(BarkLinear::Mxfp8 { q, s })
+    let tma_128 = BarkSm120Kernels::encode_tma_map_128(q.ptr(), m, k, 128)
+        .map_err(|e| e.to_string())?;
+    let tma_64 = BarkSm120Kernels::encode_tma_map_128(q.ptr(), m, k, 64)
+        .map_err(|e| e.to_string())?;
+    let tma_256 = BarkSm120Kernels::encode_tma_map_128(q.ptr(), m, k, 256)
+        .map_err(|e| e.to_string())?;
+    Ok(BarkLinear::Mxfp8 {
+        q,
+        s,
+        tma_128,
+        tma_64,
+        tma_256,
+    })
+}
+
+fn fuse_qkv_mxfp8(
+    q_lin: BarkLinear,
+    k_lin: BarkLinear,
+    v_lin: BarkLinear,
+    h: usize,
+    stream: &Stream,
+) -> Result<(BarkLinear, BarkLinear, BarkLinear, Option<Mxfp8Weight>), String> {
+    match (&q_lin, &k_lin, &v_lin) {
+        (
+            BarkLinear::Mxfp8 { q: qq, s: qs, .. },
+            BarkLinear::Mxfp8 { q: kq, s: ks, .. },
+            BarkLinear::Mxfp8 { q: vq, s: vs, .. },
+        ) => {
+            let q_bytes = h * h;
+            let s_bytes = h * (h / 32);
+            let qkv_q = DeviceBuf::alloc(3 * q_bytes).map_err(|e| e.to_string())?;
+            let qkv_s = DeviceBuf::alloc(3 * s_bytes).map_err(|e| e.to_string())?;
+            for (i, (src_q, src_s)) in [(qq, qs), (kq, ks), (vq, vs)].iter().enumerate() {
+                nemochonk_cuda::memcpy_d2d_async(
+                    qkv_q.ptr() + (i * q_bytes) as u64,
+                    src_q.ptr(),
+                    q_bytes,
+                    Some(stream),
+                )
+                .map_err(|e| e.to_string())?;
+                nemochonk_cuda::memcpy_d2d_async(
+                    qkv_s.ptr() + (i * s_bytes) as u64,
+                    src_s.ptr(),
+                    s_bytes,
+                    Some(stream),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            stream.synchronize().map_err(|e| e.to_string())?;
+            let tma_128 = BarkSm120Kernels::encode_tma_map_128(qkv_q.ptr(), 3 * h, h, 128)
+                .map_err(|e| e.to_string())?;
+            let tma_64 = BarkSm120Kernels::encode_tma_map_128(qkv_q.ptr(), 3 * h, h, 64)
+                .map_err(|e| e.to_string())?;
+            let tma_256 = BarkSm120Kernels::encode_tma_map_128(qkv_q.ptr(), 3 * h, h, 256)
+                .map_err(|e| e.to_string())?;
+            let make_slice = |idx: usize| -> Result<BarkLinear, String> {
+                let qp = qkv_q.ptr() + (idx * q_bytes) as u64;
+                let sp = qkv_s.ptr() + (idx * s_bytes) as u64;
+                Ok(BarkLinear::Mxfp8Slice {
+                    q_ptr: qp,
+                    s_ptr: sp,
+                    tma_128: BarkSm120Kernels::encode_tma_map_128(qp, h, h, 128)
+                        .map_err(|e| e.to_string())?,
+                    tma_64: BarkSm120Kernels::encode_tma_map_128(qp, h, h, 64)
+                        .map_err(|e| e.to_string())?,
+                    tma_256: BarkSm120Kernels::encode_tma_map_128(qp, h, h, 256)
+                        .map_err(|e| e.to_string())?,
+                })
+            };
+            let s0 = make_slice(0)?;
+            let s1 = make_slice(1)?;
+            let s2 = make_slice(2)?;
+            Ok((
+                s0,
+                s1,
+                s2,
+                Some(Mxfp8Weight {
+                    q: qkv_q,
+                    s: qkv_s,
+                    tma_128,
+                    tma_64,
+                    tma_256,
+                }),
+            ))
+        }
+        _ => Ok((q_lin, k_lin, v_lin, None)),
+    }
+}
+
+fn build_levels2_linear(
+    raw_codes: &[u8],
+    lut8_fp16_u16: &[u16],
+    lut8_bf16_old: Option<&[u16]>,
+    rows: usize,
+    cols: usize,
+    kernels: &BarkSm120Kernels,
+    stream: &Stream,
+) -> Result<(BarkLinear, usize), String> {
+    let codes_buf = upload_bytes(raw_codes)?;
+    let lut_fp16_buf = upload_u16(lut8_fp16_u16)?;
+    let packed = DeviceBuf::alloc(raw_codes.len()).map_err(|e| e.to_string())?;
+    let stride_bytes = (rows * 16).next_multiple_of(4096);
+    let lut_stride_u4 = stride_bytes / 16;
+    let lut_prmt4 = DeviceBuf::alloc(4 * stride_bytes).map_err(|e| e.to_string())?;
+    kernels
+        .levels2_repack_bfrag(stream, codes_buf.ptr(), packed.ptr(), rows, cols)
+        .map_err(|e| e.to_string())?;
+    kernels
+        .levels2_lut_to_prmt(stream, lut_fp16_buf.ptr(), lut_prmt4.ptr(), rows, lut_stride_u4)
+        .map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    let lut_bf16_buf = if let Some(b) = lut8_bf16_old {
+        Some(upload_u16(b)?)
+    } else {
+        None
+    };
+    let keep_old = lut_bf16_buf.is_some();
+    let vram = packed.len()
+        + lut_prmt4.len()
+        + if keep_old {
+            codes_buf.len() + lut_bf16_buf.as_ref().unwrap().len()
+        } else {
+            0
+        };
+    Ok((
+        BarkLinear::Levels2 {
+            codes: if keep_old { Some(codes_buf) } else { None },
+            lut8: lut_bf16_buf,
+            packed,
+            lut_prmt4,
+            lut_stride_u4,
+        },
+        vram,
+    ))
 }
 
 impl BarkWeights {
@@ -307,7 +471,7 @@ impl BarkWeights {
                     }
                     BarkPrecision::Mxfp8 => {
                         let lin = quant_bf16_buf_to_mxfp8(buf, m, k, kernels, stream)?;
-                        if let BarkLinear::Mxfp8 { ref q, ref s } = lin {
+                        if let BarkLinear::Mxfp8 { ref q, ref s, .. } = lin {
                             total.set(total.get() + q.len() + s.len());
                         }
                         Ok(lin)
@@ -323,6 +487,14 @@ impl BarkWeights {
             let (s_vec, b_vec) = fold_batchnorm(&bn_g, &bn_b, &bn_m, &bn_v);
             total.set(total.get() + (s_vec.len() + b_vec.len()) * 4);
 
+            let (q_proj, k_proj, v_proj, qkv_mxfp8) = fuse_qkv_mxfp8(
+                load_lin("self_attn.q_proj.weight", h, h)?,
+                load_lin("self_attn.k_proj.weight", h, h)?,
+                load_lin("self_attn.v_proj.weight", h, h)?,
+                h,
+                stream,
+            )?;
+
             layers.push(EncoderLayerWeights {
                 norm_ff1_w: get_bf16_buf(&format!("{p}.norm_feed_forward1.weight"))?,
                 norm_ff1_b: get_bf16_buf(&format!("{p}.norm_feed_forward1.bias"))?,
@@ -330,9 +502,10 @@ impl BarkWeights {
                 ff1_w2: load_lin("feed_forward1.linear2.weight", h, inter)?,
                 norm_att_w: get_bf16_buf(&format!("{p}.norm_self_att.weight"))?,
                 norm_att_b: get_bf16_buf(&format!("{p}.norm_self_att.bias"))?,
-                q_proj: load_lin("self_attn.q_proj.weight", h, h)?,
-                k_proj: load_lin("self_attn.k_proj.weight", h, h)?,
-                v_proj: load_lin("self_attn.v_proj.weight", h, h)?,
+                q_proj,
+                k_proj,
+                v_proj,
+                qkv_mxfp8,
                 o_proj: load_lin("self_attn.o_proj.weight", h, h)?,
                 rel_k_proj: load_lin("self_attn.relative_k_proj.weight", h, h)?,
                 bias_u: get_bf16_buf(&format!("{p}.self_attn.bias_u"))?,
@@ -486,20 +659,29 @@ impl BarkWeights {
                 match map.remove(&name).ok_or_else(|| format!("missing tensor {name}"))? {
                     DecodedTensor::Levels2(l2) => match precision {
                         BarkPrecision::Native => {
-                            let lut8 = l2.build_bf16_lut8();
-                            let codes_buf = upload_bytes(&l2.packed_codes)?;
-                            let lut_buf = upload_u16(&lut8)?;
-                            total.set(total.get() + codes_buf.len() + lut_buf.len());
-                            Ok(BarkLinear::Levels2 {
-                                codes: codes_buf,
-                                lut8: lut_buf,
-                            })
+                            let lut8_fp16 = l2.build_fp16_lut8();
+                            let lut8_bf16_old = if std::env::var_os("BARK_KEEP_OLD_LEVELS2").is_some() {
+                                Some(l2.build_bf16_lut8())
+                            } else {
+                                None
+                            };
+                            let (lin, vram) = build_levels2_linear(
+                                &l2.packed_codes,
+                                &lut8_fp16,
+                                lut8_bf16_old.as_deref(),
+                                l2.rows,
+                                l2.cols,
+                                kernels,
+                                stream,
+                            )?;
+                            total.set(total.get() + vram);
+                            Ok(lin)
                         }
                         BarkPrecision::Mxfp8 => {
                             let bf = l2.to_bf16_vec();
                             let buf = upload_u16(&bf)?;
                             let lin = quant_bf16_buf_to_mxfp8(buf, l2.rows, l2.cols, kernels, stream)?;
-                            if let BarkLinear::Mxfp8 { ref q, ref s } = lin {
+                            if let BarkLinear::Mxfp8 { ref q, ref s, .. } = lin {
                                 total.set(total.get() + q.len() + s.len());
                             }
                             Ok(lin)
@@ -522,6 +704,14 @@ impl BarkWeights {
             let (s_vec, b_vec) = fold_batchnorm(&bn_g, &bn_b, &bn_m, &bn_v);
             total.set(total.get() + (s_vec.len() + b_vec.len()) * 4);
 
+            let (q_proj, k_proj, v_proj, qkv_mxfp8) = fuse_qkv_mxfp8(
+                take_lin(&mut map, "self_attn.q_proj.weight")?,
+                take_lin(&mut map, "self_attn.k_proj.weight")?,
+                take_lin(&mut map, "self_attn.v_proj.weight")?,
+                cfg.encoder_config.hidden_size,
+                stream,
+            )?;
+
             layers.push(EncoderLayerWeights {
                 norm_ff1_w: take_bf16_buf(&mut map, &format!("{p}.norm_feed_forward1.weight"))?,
                 norm_ff1_b: take_bf16_buf(&mut map, &format!("{p}.norm_feed_forward1.bias"))?,
@@ -529,9 +719,10 @@ impl BarkWeights {
                 ff1_w2: take_lin(&mut map, "feed_forward1.linear2.weight")?,
                 norm_att_w: take_bf16_buf(&mut map, &format!("{p}.norm_self_att.weight"))?,
                 norm_att_b: take_bf16_buf(&mut map, &format!("{p}.norm_self_att.bias"))?,
-                q_proj: take_lin(&mut map, "self_attn.q_proj.weight")?,
-                k_proj: take_lin(&mut map, "self_attn.k_proj.weight")?,
-                v_proj: take_lin(&mut map, "self_attn.v_proj.weight")?,
+                q_proj,
+                k_proj,
+                v_proj,
+                qkv_mxfp8,
                 o_proj: take_lin(&mut map, "self_attn.o_proj.weight")?,
                 rel_k_proj: take_lin(&mut map, "self_attn.relative_k_proj.weight")?,
                 bias_u: take_bf16_buf(&mut map, &format!("{p}.self_attn.bias_u"))?,

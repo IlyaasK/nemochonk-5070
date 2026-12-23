@@ -141,7 +141,7 @@ fn bench_variant(
         let t_enc = (t_enc - 1) / 2 + 1;
         let enc_gflops = 1.2582912 * t_enc as f64 + 0.000196608 * (t_enc * t_enc) as f64 + 0.0217 * t_enc as f64;
         let enc_tflops = enc_gflops / enc_ms[2];
-        let peak_tf = if precision == BarkPrecision::Mxfp8 { 286.0 } else { 144.0 };
+        let peak_tf = if precision == BarkPrecision::Mxfp8 { 281.2 } else { 144.0 };
         let mfu_pct = if !use_graph { 100.0 * enc_tflops / peak_tf } else { 0.0 };
         let mbu_pct = if !use_graph {
             let wt_gb = (engine.vram_weights_bytes() as f64 - 35e6) / 1e9;
@@ -151,7 +151,7 @@ fn bench_variant(
         };
         if !use_graph {
             println!(
-                "  [{clip_name:14}] med fe={:.3}ms enc={:.3}ms dec={:.3}ms total={:.3}ms => {:.0}x RT | enc={:.1} TF ({:.1}% of {peak_tf:.0} TF, {:.1}% MBU) (last={:.0}x, len={} chars)",
+                "  [{clip_name:14}] med fe={:.3}ms enc={:.3}ms dec={:.3}ms total={:.3}ms => {:.0}x RT | enc={:.1} TF ({:.1}% of {peak_tf:.1} TF, {:.1}% MBU) (last={:.0}x, len={} chars)",
                 fe_ms[2], enc_ms[2], dec_ms[2], med_tot, med_rtf, enc_tflops, mfu_pct, mbu_pct, last_rtf, last_text.len()
             );
         } else {
@@ -164,7 +164,7 @@ fn bench_variant(
     engine.use_cuda_graph = true;
 
     // 4) Batched 10s encoder + sequential L2-pinned decoder (B=1, 8, 32)
-    let peak_tf = if precision == BarkPrecision::Mxfp8 { 286.0 } else { 144.0 };
+    let peak_tf = if precision == BarkPrecision::Mxfp8 { 281.2 } else { 144.0 };
     for batch in [1usize, 8, 32] {
         let (enc_ms, dec_ms, tot_ms, text0, ids0) =
             engine.bench_batch(pcm_10s, batch).expect("bench_batch");
@@ -177,7 +177,7 @@ fn bench_variant(
         let mfu_pct = 100.0 * enc_tf / peak_tf;
         let ok = text0 == ref_text && ids0 == ref_ids;
         println!(
-            "  [batch B={batch:2}x10s] enc={enc_ms:.3}ms ({enc_tf:.1} TF = {mfu_pct:.1}% of {peak_tf:.0} TF, {enc_rtf:.0}x enc-RT) dec={dec_ms:.3}ms tot={tot_ms:.3}ms => {rtf:.0}x RT | item0_exact={ok}"
+            "  [batch B={batch:2}x10s] enc={enc_ms:.3}ms ({enc_tf:.1} TF = {mfu_pct:.1}% of {peak_tf:.1} TF, {enc_rtf:.0}x enc-RT) dec={dec_ms:.3}ms tot={tot_ms:.3}ms => {rtf:.0}x RT | item0_exact={ok}"
         );
     }
 }
@@ -198,16 +198,27 @@ fn main() {
     let pro_bin = scratch.join("bark_pro_enc_proj.bin");
     let plus_bin = scratch.join("bark_plus_enc_proj.bin");
 
-    if mode == "gemm" {
-        let mut eng = BarkAsrEngine::load_with_precision(pro_dir, BarkPrecision::Mxfp8).unwrap();
+    if mode == "gemm" || mode == "gemm_plus" {
+        let (dir, prec) = if mode == "gemm_plus" {
+            (plus_dir, BarkPrecision::Native)
+        } else {
+            (pro_dir, BarkPrecision::Mxfp8)
+        };
+        let mut eng = BarkAsrEngine::load_with_precision(dir, prec).unwrap();
         eng.bench_gemm_shapes().unwrap();
+        if mode == "gemm" {
+            let mut eng_plus = BarkAsrEngine::load_with_precision(plus_dir, BarkPrecision::Native).unwrap();
+            println!("\n--- Plus Levels2 GEMM Sweep ---");
+            eng_plus.bench_gemm_shapes().unwrap();
+        }
         return;
     }
-    if mode == "profile" {
+    if mode == "profile" || mode == "roofline" || mode == "--roofline" {
         for (name, dir, prec) in [
             ("Pro BF16", pro_dir, BarkPrecision::Native),
             ("Pro MXFP8", pro_dir, BarkPrecision::Mxfp8),
             ("Plus Levels2", plus_dir, BarkPrecision::Native),
+            ("Plus MXFP8", plus_dir, BarkPrecision::Mxfp8),
         ] {
             let mut eng = BarkAsrEngine::load_with_precision(dir, prec).unwrap();
             println!("--- {name} (10s) ---");

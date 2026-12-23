@@ -1,5 +1,5 @@
 //! Shared Blackwell `sm_120a` Recurrent & State-Space kernel bindings
-//! (Qwen4 GDN, Nemotron-3.5 Mamba-2, Inkling-2-Mini sconv & capped SwiGLU).
+//! (Qwen4 GDN, Mamba-2, Inkling-2-Mini sconv & capped SwiGLU).
 
 use crate::context::KernelArgs;
 use crate::{ceil_div, EResult};

@@ -137,7 +137,6 @@ dependencies = [
  "nemochonk-kernels",
  "nemochonk-model",
  "nemochonk-muse-glimmer",
- "nemochonk-nemotron35",
  "nemochonk-qwen4",
  "nemochonk-runtime",
  "nemochonk-server",
@@ -225,21 +224,6 @@ dependencies = [
  "nemochonk-tokenizer",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "nemochonk-nemotron35"
-version = "0.1.0"
-dependencies = [
- "nemochonk-cuda",
- "nemochonk-kernels",
- "nemochonk-model",
- "nemochonk-runtime",
- "nemochonk-store",
- "nemochonk-tokenizer",
- "serde",
- "serde_json",
- "smallvec",
 ]
 
 [[package]]

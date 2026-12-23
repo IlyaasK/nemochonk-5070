@@ -2,8 +2,8 @@
 //!
 //! Eliminates the v1 `.nchk` 4096-byte header cap (max 29 MoE layers) while keeping
 //! v1 `.nchk` byte-compatible for NemoChonk-Nano. Supports arbitrary layer counts
-//! (e.g. 52 Muse-Glimmer dense layers, 40 Qwen4 MoE layers, 41 Nemotron-3.5 LatentMoE
-//! layers, 24 Inkling-2-Mini layers), up to 8 slab classes, and offline Blackwell
+//! (e.g. 52 Muse-Glimmer dense layers, 40 Qwen4 MoE layers, 24 Inkling-2-Mini
+//! layers), up to 8 slab classes, and offline Blackwell
 //! `128x4` NVFP4 scale tile pre-swizzling.
 
 use crate::{ModelError, Result};

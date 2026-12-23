@@ -120,6 +120,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let cfg = MuseRunnerConfig::from_dir(&model_dir, ctx, use_df);
     let mut runner = MuseRunner::new(cfg)?;
+    if mode.contains("now4a4") {
+        runner.set_use_w4a4_prefill(false);
+    }
     let (vfree, vtot) = nemochonk_cuda::mem_get_info()?;
     let mavail = nemochonk_cuda::mem_available_bytes()?;
     let puli_gb = runner

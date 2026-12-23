@@ -311,7 +311,7 @@ impl SampleKernels {
 }
 
 /// Shared BF16 GEMV/GEMM kernel module (`dense_int8.cubin`), used by DFlash2,
-/// Inkling-2-Mini attention/DSpark, Qwen4 GDN/QSA/HC, and Nemotron-3.5 MTP.
+/// Inkling-2-Mini attention/DSpark, and Qwen4 GDN/QSA/HC.
 pub struct Bf16GemmKernels {
     _module: Module,
     gemv_bf16: Function,

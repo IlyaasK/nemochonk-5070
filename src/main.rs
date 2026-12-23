@@ -7,7 +7,6 @@ use nemochonk_engine::{
 use nemochonk_muse_glimmer::{MuseRunner, MuseRunnerConfig};
 use nemochonk_ternary_bonsai::{BonsaiRunnerConfig, TernaryBonsaiRunner};
 use nemochonk_inkling2::{Inkling2Runner, Inkling2RunnerConfig};
-use nemochonk_nemotron35::{DynamicTopKConfig, Nemotron35Runner, Nemotron35RunnerConfig, SpecMode};
 use nemochonk_bark_asr::{BarkAsrConfig, BarkAsrEngine, BarkPrecision};
 use nemochonk_qwen4::{Qwen4Runner, Qwen4RunnerConfig};
 use nemochonk_model::config::{Config, FfnKind, MixerKind};
@@ -1298,10 +1297,16 @@ fn qwen4_runner_config(c: &Common) -> Qwen4RunnerConfig {
 fn print_qwen4_banner(runner: &Qwen4Runner, init_secs: f64) {
     let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
     let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
+    let ple_mode = if runner.ple_is_ram_resident() {
+        "PLE RAM-mmap"
+    } else {
+        "PLE O_DIRECT"
+    };
     println!(
-        "qwen4: {} (40L: 30 GDN + 10 QSA FP4-KV, 256E {:?} MoE, PLE O_DIRECT, mtp={}), init {:.3}s",
+        "qwen4: {} (40L: 30 GDN + 10 QSA FP4-KV, 256E {:?} MoE, {}, mtp={}), init {:.3}s",
         runner.model_id(),
         runner.weights_format(),
+        ple_mode,
         runner.weights.mtp.is_some(),
         init_secs,
     );
@@ -1505,216 +1510,6 @@ fn cmd_qwen4_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Nemotron-3.5-Super-VL-120B-A12B-NVFP4 (+ LiLiCorr DFlash) CLI Handlers
-// ---------------------------------------------------------------------------
-
-fn nemotron35_runner_config(c: &Common) -> Nemotron35RunnerConfig {
-    let ctx = if c.ctx == 32768 { 16384 } else { c.ctx };
-    let mut cfg = Nemotron35RunnerConfig::from_dir(&c.model_dir, ctx);
-    if let Some(p) = &c.nchk_path {
-        cfg.rpk_path = p.clone();
-    }
-    if !c.mtp {
-        cfg.spec_mode = SpecMode::None;
-    } else if let Some(k) = c.draft_k {
-        cfg.spec_mode = match cfg.spec_mode {
-            SpecMode::LiLiCorr { .. } => SpecMode::LiLiCorr { draft_k: k.clamp(1, 7) },
-            _ => SpecMode::Mtp { draft_k: k.clamp(1, 7) },
-        };
-    }
-    if c.dynamic_topk {
-        let thresh = (1.0 - c.nvme_tail_threshold).clamp(0.5, 0.99);
-        cfg.dynamic_topk = DynamicTopKConfig::enabled(8, thresh);
-    }
-    if !c.ram_gb_auto && c.ram_gb > 0.0 {
-        cfg.ram_budget_bytes = Some((c.ram_gb * (1u64 << 30) as f64) as u64);
-    }
-    cfg
-}
-
-fn print_nemotron35_banner(runner: &Nemotron35Runner, init_secs: f64) {
-    let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
-    let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
-    let (vs, rs) = runner.expert_store_slots();
-    println!(
-        "nemotron35: {} (88L: 40 Mamba2 + 8 NoPE GQA + 40 LatentMoE 512E-top22, spec={:?}), init {:.3}s",
-        runner.model_id(),
-        runner.spec_mode(),
-        init_secs,
-    );
-    println!(
-        "nemotron35 budgets: ctx={} vram_slots={} ram_slots={} vram_free={:.3}/{:.3} GiB mem_avail={:.3} GiB",
-        runner.max_context(),
-        vs,
-        rs,
-        vfree as f64 / (1u64 << 30) as f64,
-        vtot as f64 / (1u64 << 30) as f64,
-        mavail as f64 / (1u64 << 30) as f64,
-    );
-}
-
-fn nemotron35_render_ids(
-    runner: &Nemotron35Runner,
-    prompt: &str,
-    system: Option<&str>,
-    effort: Option<ReasoningEffort>,
-) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-    let mut msgs = Vec::new();
-    if let Some(s) = system {
-        msgs.push(ChatMessage::system(s));
-    }
-    msgs.push(ChatMessage::user(prompt));
-    let req = RenderRequest {
-        messages: msgs,
-        tools: Vec::new(),
-        reasoning_effort: effort,
-        ending: Ending::Generate,
-    };
-    Ok(runner.tokenizer().render_chat(&req)?.token_ids)
-}
-
-fn print_nemotron35_summary(
-    label: &str,
-    prompt: &str,
-    g: &nemochonk_runtime::GenerationSummary,
-) {
-    let pre_tps = if g.prefill_secs > 0.0 {
-        g.prompt_tokens as f64 / g.prefill_secs
-    } else {
-        0.0
-    };
-    let dec_tps = if g.decode_secs > 0.0 {
-        g.decode_tokens as f64 / g.decode_secs
-    } else {
-        0.0
-    };
-    println!("=== {label} ===");
-    println!("prompt: {prompt}");
-    println!("output:\n{}", g.text);
-    println!(
-        "stats: prompt={} gen={} prefill={:.2} tok/s ({:.3}s) decode={:.2} tok/s ({:.3}s) spec={} finish={:?}",
-        g.prompt_tokens, g.tokens.len(), pre_tps, g.prefill_secs, dec_tps, g.decode_secs, g.used_spec, g.finish
-    );
-}
-
-fn cmd_nemotron35_verify(c: &Common, compare: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let t_init = Instant::now();
-    let mut runner = Nemotron35Runner::load(nemotron35_runner_config(c))?;
-    print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
-    let opts = GenOptions {
-        use_mtp: Some(c.mtp),
-        ..gen_options(c)
-    };
-    let prompts: Vec<String> = match &c.prompt {
-        Some(p) => vec![p.clone()],
-        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
-    };
-    if compare {
-        let mut passed = true;
-        for (i, p) in prompts.iter().enumerate() {
-            let ids = nemotron35_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
-            let reference = runner.prefill_logits_sequential(&ids)?;
-            let candidate = runner.prefill_logits(&ids)?;
-            let a = logit_agreement(&reference, &candidate)?;
-            let ok = a.passes(ids.len());
-            println!(
-                "prompt={} tokens={} logits={} cos={:.10} kl_nats={:.10} top1={} top5={}/5 exact={:?} candidate={:?} pass={ok}",
-                i + 1, ids.len(), reference.len(), a.cos, a.kl,
-                a.exact[0] == a.fast[0], a.common(), a.exact, a.fast,
-            );
-            passed &= ok;
-        }
-        if !passed {
-            return Err("nemotron35 prefill agreement failed".into());
-        }
-        return Ok(());
-    }
-    let mut texts = Vec::new();
-    for (i, p) in prompts.iter().enumerate() {
-        let ids = nemotron35_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
-        let mut cb = |_ev: &GeneratedToken| -> bool { true };
-        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
-        print_nemotron35_summary(&format!("prompt {}", i + 1), p, &g);
-        texts.push(g.text.clone());
-    }
-    if c.prompt.is_none() && c.prompt_file.is_none() && texts.len() == 2 {
-        let p1_ok = !texts[0].trim().is_empty();
-        let p2_ok = texts[1].contains("493");
-        println!("verification: prompt1_nonempty={p1_ok} prompt2_contains_493={p2_ok}");
-        if !p1_ok || !p2_ok {
-            return Err("nemotron35 live verification check failed".into());
-        }
-    }
-    Ok(())
-}
-
-fn cmd_nemotron35_chat(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
-    let t_init = Instant::now();
-    let mut runner = Nemotron35Runner::load(nemotron35_runner_config(c))?;
-    print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
-    let opts = gen_options(c);
-    let mut run_one = |prompt: &str| -> Result<GenFinish, Box<dyn std::error::Error>> {
-        let ids = nemotron35_render_ids(&runner, prompt, c.system.as_deref(), opts.reasoning_effort)?;
-        let mut cb = |ev: &GeneratedToken| -> bool {
-            if !ev.text.is_empty() {
-                print!("{}", ev.text);
-                let _ = std::io::stdout().flush();
-            }
-            true
-        };
-        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
-        println!();
-        let dec_tps = if g.decode_secs > 0.0 {
-            g.decode_tokens as f64 / g.decode_secs
-        } else {
-            0.0
-        };
-        println!(
-            "stats: prompt={} gen={} decode={:.2} tok/s spec={}",
-            g.prompt_tokens, g.tokens.len(), dec_tps, g.used_spec
-        );
-        Ok(g.finish)
-    };
-    if let Some(p) = &c.prompt {
-        run_one(p)?;
-        return Ok(());
-    }
-    let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-    for line in input.lines() {
-        let p = line.trim();
-        if p.is_empty() {
-            continue;
-        }
-        if run_one(p)? == GenFinish::Cancelled {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn cmd_nemotron35_bench(c: &Common) -> Result<(), Box<dyn std::error::Error>> {
-    let t_init = Instant::now();
-    let mut runner = Nemotron35Runner::load(nemotron35_runner_config(c))?;
-    print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
-    let opts = GenOptions {
-        use_mtp: Some(c.mtp),
-        ..gen_options(c)
-    };
-    let prompts: Vec<String> = match &c.prompt {
-        Some(p) => vec![p.clone()],
-        None => vec![PROMPT1.to_string(), PROMPT2.to_string()],
-    };
-    for (i, p) in prompts.iter().enumerate() {
-        let ids = nemotron35_render_ids(&runner, p, c.system.as_deref(), opts.reasoning_effort)?;
-        let mut cb = |_ev: &GeneratedToken| -> bool { true };
-        let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
-        print_nemotron35_summary(&format!("bench {}", i + 1), p, &g);
-    }
-    Ok(())
-}
-
 fn cmd_engine_verify(args: &[String], compare: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut c = parse_common(args)?;
     c.no_prefix_cache |= compare;
@@ -1723,7 +1518,6 @@ fn cmd_engine_verify(args: &[String], compare: bool) -> Result<(), Box<dyn std::
         Ok(ModelFamily::TernaryBonsai) => return cmd_bonsai_verify(&c, compare),
         Ok(ModelFamily::Inkling2Mini) => return cmd_inkling2_verify(&c, compare),
         Ok(ModelFamily::Qwen4Moe) => return cmd_qwen4_verify(&c, compare),
-        Ok(ModelFamily::Nemotron35Super) => return cmd_nemotron35_verify(&c, compare),
         _ => {}
     }
     let t_init = Instant::now();
@@ -1814,7 +1608,6 @@ fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Ok(ModelFamily::TernaryBonsai) => return cmd_bonsai_chat(&c),
         Ok(ModelFamily::Inkling2Mini) => return cmd_inkling2_chat(&c),
         Ok(ModelFamily::Qwen4Moe) => return cmd_qwen4_chat(&c),
-        Ok(ModelFamily::Nemotron35Super) => return cmd_nemotron35_chat(&c),
         _ => {}
     }
     let t_init = Instant::now();
@@ -1850,7 +1643,6 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Ok(ModelFamily::TernaryBonsai) => return cmd_bonsai_bench(&c),
         Ok(ModelFamily::Inkling2Mini) => return cmd_inkling2_bench(&c),
         Ok(ModelFamily::Qwen4Moe) => return cmd_qwen4_bench(&c),
-        Ok(ModelFamily::Nemotron35Super) => return cmd_nemotron35_bench(&c),
         _ => {}
     }
     let t_init = Instant::now();
@@ -2153,11 +1945,6 @@ fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Ok(ModelFamily::Qwen4Moe) => {
             let runner = Qwen4Runner::new(qwen4_runner_config(&c))?;
             print_qwen4_banner(&runner, t_init.elapsed().as_secs_f64());
-            Box::new(runner)
-        }
-        Ok(ModelFamily::Nemotron35Super) => {
-            let runner = Nemotron35Runner::load(nemotron35_runner_config(&c))?;
-            print_nemotron35_banner(&runner, t_init.elapsed().as_secs_f64());
             Box::new(runner)
         }
         _ => {

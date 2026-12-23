@@ -11,7 +11,11 @@ pub mod weights;
 pub use config::{BonsaiConfig, HadamardSpec};
 pub use gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue};
 pub use kernels::TernarySm120Kernels;
-pub use runner::{BonsaiRunnerConfig, TernaryBonsaiRunner};
+pub use runner::{
+    BonsaiR2Flags, BonsaiRunnerConfig, TernaryBonsaiRunner, BONSAI_GDN_PIN_SAVED_BYTES,
+    BONSAI_M1_EXACT_DRAM_BYTES, BONSAI_PEAK_DRAM_GBS, BONSAI_PEAK_HMMA_TF, BONSAI_PEAK_OMMA_TF,
+    BONSAI_PEAK_QMMA_TF,
+};
 pub use tokenizer::BonsaiTokenizer;
 pub use weights::{
     BonsaiWeights, FullAttnLayerWeights, GdnLayerWeights, MtpLayerWeights, TrunkLayerWeights,

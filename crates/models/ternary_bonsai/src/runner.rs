@@ -14,8 +14,8 @@
 use crate::config::BonsaiConfig;
 use crate::gguf::GgufFile;
 use crate::kernels::{
-    TernarySm120Kernels, ARGMAX_PROB_PARTS, ARGMAX_PROB_PART_BYTES, GDN_RING_SLOTS,
-    GQA_IMMA_TILE_BYTES, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS,
+    BonsaiLayerDesc, BonsaiMegaWork, TernarySm120Kernels, ARGMAX_PROB_PARTS,
+    ARGMAX_PROB_PART_BYTES, GDN_RING_SLOTS, GQA_IMMA_TILE_BYTES, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS,
 };
 use crate::tokenizer::BonsaiTokenizer;
 use crate::weights::{BonsaiWeights, FullAttnLayerWeights, GdnLayerWeights, TrunkLayerWeights};
@@ -46,6 +46,106 @@ const GRAPH_MTP_CHAIN: u8 = 4;
 const GRAPH_MTP_ROUND_GREEDY: u8 = 5;
 const GRAPH_MTP_REFRESH: u8 = 6;
 
+// Exact M=1 DRAM traffic for Ternary-Bonsai-2.5-27B (verified against GGUF tensor sizes).
+pub const BONSAI_M1_EXACT_DRAM_BYTES: f64 = 6_006_590_000.0; // 5,704.60 MB weights + 301.99 MB GDN S R+W
+pub const BONSAI_GDN_PIN_SAVED_BYTES: f64 = 56_623_104.0; // 9 layers x 3.00 MiB R+W pinned in 30 MiB L2
+pub const BONSAI_PEAK_OMMA_TF: f64 = 557.0;
+pub const BONSAI_PEAK_QMMA_TF: f64 = 281.2;
+pub const BONSAI_PEAK_HMMA_TF: f64 = 144.0;
+pub const BONSAI_PEAK_DRAM_GBS: f64 = 642.7;
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "on"),
+        Err(_) => default,
+    }
+}
+
+fn env_u8(name: &str, default: u8) -> u8 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(default)
+}
+
+/// Runtime A/B toggles for Ternary-Bonsai R2 kernels (env-configurable, defaults = R2 best).
+#[derive(Debug, Clone, Copy)]
+pub struct BonsaiR2Flags {
+    pub tma_v3: bool,
+    pub tma_v4: bool,
+    /// `0` = off (dual TMA + bf16 swiglu), `1` = fused TMA SwiGLU FP8, `2` = fused TMA SwiGLU BF16.
+    pub tma_swiglu_mode: u8,
+    pub fp8_fa2: bool,
+    pub efl2_decode: bool,
+    pub ld16_decode: bool,
+    pub splitk2_ffn_down: bool,
+    pub splitk3: bool,
+    pub nt8_decode: bool,
+    pub par5_norm: bool,
+    pub gdn_mega: bool,
+    pub gqa_single: bool,
+    pub triple_qkv: bool,
+    pub bf16tc_ab: bool,
+    pub gdn_prep_fast: bool,
+    pub q4_v2: bool,
+    pub q4_v3: bool,
+    pub persisting_l2: bool,
+    pub rep_4x: bool,
+    pub megakernel: bool,
+}
+
+impl BonsaiR2Flags {
+    pub fn from_env() -> Self {
+        BonsaiR2Flags {
+            tma_v3: env_flag("BONSAI_R2_TMA_V3", false),
+            tma_v4: env_flag("BONSAI_R2_TMA_V4", false),
+            tma_swiglu_mode: env_u8("BONSAI_R2_SWIGLU", 1).min(2),
+            fp8_fa2: env_flag("BONSAI_R2_FP8_FA2", false),
+            efl2_decode: env_flag("BONSAI_R2_EFL2", false),
+            ld16_decode: env_flag("BONSAI_R2_LD16", false),
+            splitk2_ffn_down: env_flag("BONSAI_R2_SPLITK2", false),
+            splitk3: env_flag("BONSAI_R2_SPLITK3", false),
+            nt8_decode: env_flag("BONSAI_R2_NT8", false),
+            par5_norm: env_flag("BONSAI_R2_PAR5_NORM", true),
+            gdn_mega: env_flag("BONSAI_R2_GDN_MEGA", false),
+            gqa_single: env_flag("BONSAI_R2_GQA_SINGLE", false),
+            triple_qkv: env_flag("BONSAI_R2_TRIPLE_QKV", true),
+            bf16tc_ab: env_flag("BONSAI_R2_BF16TC_AB", false),
+            gdn_prep_fast: env_flag("BONSAI_R2_GDN_PREP_FAST", true),
+            q4_v2: env_flag("BONSAI_R2_Q4_V2", false),
+            q4_v3: env_flag("BONSAI_R2_Q4_V3", false),
+            persisting_l2: env_flag("BONSAI_R2_L2_PIN", false),
+            rep_4x: env_flag("BONSAI_R2_REP4X", false),
+            megakernel: env_flag("BONSAI_R2_MEGAKERNEL", false),
+        }
+    }
+
+    pub fn r1_baseline() -> Self {
+        BonsaiR2Flags {
+            tma_v3: false,
+            tma_v4: false,
+            tma_swiglu_mode: 0,
+            fp8_fa2: false,
+            efl2_decode: false,
+            ld16_decode: false,
+            splitk2_ffn_down: false,
+            splitk3: false,
+            nt8_decode: false,
+            par5_norm: false,
+            gdn_mega: false,
+            gqa_single: false,
+            triple_qkv: false,
+            bf16tc_ab: false,
+            gdn_prep_fast: false,
+            q4_v2: false,
+            q4_v3: false,
+            persisting_l2: false,
+            rep_4x: false,
+            megakernel: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BonsaiRunnerConfig {
     pub gguf_path: PathBuf,
@@ -54,6 +154,7 @@ pub struct BonsaiRunnerConfig {
     pub mtp_draft_n_max: usize,
     pub mtp_draft_p_min: f32,
     pub use_ommasf_prefill: bool,
+    pub r2: BonsaiR2Flags,
 }
 
 impl BonsaiRunnerConfig {
@@ -66,6 +167,7 @@ impl BonsaiRunnerConfig {
             mtp_draft_n_max: 4,
             mtp_draft_p_min: 0.0,
             use_ommasf_prefill: true,
+            r2: BonsaiR2Flags::from_env(),
         })
     }
 }
@@ -245,6 +347,12 @@ struct ScratchArena {
     argmax_parts: DeviceBuf, // [ARGMAX_PROB_PARTS] ArgmaxProbPart
     argmax_id: DeviceBuf,    // [1] u32
     argmax_prob: DeviceBuf,  // [1] f32
+    // R2 Opus 5.6 scratch buffers (all tiny, zero alloc inside token loop!)
+    gqa_done_cnt: DeviceBuf, // [MAX_VERIFY_M * 4] u32 (zero-init once; self-resetting!)
+    splitk2_part: DeviceBuf, // [3 * MAX_VERIFY_M * 5120] F32 (supports Split-K=2 & Split-K=3!)
+    mega_layers: DeviceBuf,  // [64] BonsaiLayerDesc
+    mega_work: DeviceBuf,    // [1] BonsaiMegaWork
+    mega_bar_cnt: DeviceBuf, // [4 * 256] u32 (zero-init once; rolling L2 atomic barrier!)
 }
 
 impl ScratchArena {
@@ -303,7 +411,23 @@ impl ScratchArena {
             argmax_parts: DeviceBuf::alloc(ARGMAX_PROB_PARTS * ARGMAX_PROB_PART_BYTES)?,
             argmax_id: DeviceBuf::alloc(4)?,
             argmax_prob: DeviceBuf::alloc(4)?,
+            gqa_done_cnt: DeviceBuf::alloc(MAX_VERIFY_M * 4 * 4)?,
+            splitk2_part: DeviceBuf::alloc(3 * MAX_VERIFY_M * h * 4)?,
+            mega_layers: DeviceBuf::alloc(cfg.num_trunk_layers * std::mem::size_of::<BonsaiLayerDesc>())?,
+            mega_work: DeviceBuf::alloc(std::mem::size_of::<BonsaiMegaWork>())?,
+            mega_bar_cnt: DeviceBuf::alloc(4 * 256 * 4)?,
         })
+    }
+
+    /// Alias fused SwiGLU FP8 output directly inside unused `ffn_gate` buffer (`0` extra VRAM!).
+    #[inline]
+    fn ffn_mid_fp8_ptr(&self) -> u64 {
+        self.ffn_gate.ptr()
+    }
+
+    #[inline]
+    fn ffn_mid_sc16_ptr(&self, f: usize) -> u64 {
+        self.ffn_gate.ptr() + (PREFILL_CHUNK * f) as u64
     }
 }
 
@@ -321,9 +445,21 @@ pub struct TernaryBonsaiRunner {
     tokenizer: Arc<dyn Tokenizer>,
     pos: usize,
     gdn_slot: usize,
+    sm_count: i32,
+    l2_persisting_active: bool,
+    mega_bar_base: [u32; 4],
+    mega_bar_inc: [u32; 4],
     pub total_mtp_rounds: u64,
     pub total_mtp_drafts: u64,
     pub total_mtp_accepted: u64,
+}
+
+impl Drop for TernaryBonsaiRunner {
+    fn drop(&mut self) {
+        if self.l2_persisting_active && self.gpu.make_current().is_ok() {
+            let _ = cuda::reset_persisting_l2_cache();
+        }
+    }
 }
 
 // SAFETY: Every public entry point calls `self.gpu.make_current()?` to bind the
@@ -338,6 +474,14 @@ impl TernaryBonsaiRunner {
 
         let gpu = GpuContext::new()?;
         gpu.make_current()?;
+        let sm_count = cuda::Device::get(0)
+            .and_then(|d| d.attribute(cuda::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+            .unwrap_or(0);
+        let l2_persisting_active = if runner_cfg.r2.persisting_l2 {
+            cuda::set_persisting_l2_cache_size(30 << 20).is_ok()
+        } else {
+            false
+        };
         let kern = TernarySm120Kernels::load()?;
         let weights = BonsaiWeights::load_from_gguf(&gguf, &cfg, runner_cfg.use_mtp)?;
         let has_mtp = weights.mtp.is_some();
@@ -356,6 +500,86 @@ impl TernaryBonsaiRunner {
         }
         let kv = FullAttnKvCache::alloc(&cfg, runner_cfg.ctx, has_mtp)?;
 
+        // Zero-init self-resetting atomic counters ONCE at load (0 memsets inside decode!).
+        let z_done = [0u8; MAX_VERIFY_M * 4 * 4];
+        let z_bar = [0u8; 4 * 256 * 4];
+        cuda::memcpy_h2d_async(scratch.gqa_done_cnt.ptr(), z_done.as_ptr(), z_done.len(), Some(&gpu.compute))?;
+        cuda::memcpy_h2d_async(scratch.mega_bar_cnt.ptr(), z_bar.as_ptr(), z_bar.len(), Some(&gpu.compute))?;
+
+        // Build 64-layer descriptor table for `bonsai_decode_megakernel`.
+        let mut descs = Vec::with_capacity(cfg.num_trunk_layers);
+        let mut n_gdn = 0u32;
+        let mut n_attn = 0u32;
+        for (il, layer) in weights.layers.iter().enumerate() {
+            let mut d = BonsaiLayerDesc::default();
+            match layer {
+                TrunkLayerWeights::Gdn(lw) => {
+                    n_gdn += 1;
+                    let gslot = gdn.slot_idx[il];
+                    d.is_full_attn = 0;
+                    d.pin_l2 = i32::from(l2_persisting_active && gslot < 9);
+                    d.attn_norm = lw.attn_norm.ptr();
+                    d.post_attn_norm = lw.post_attn_norm.ptr();
+                    d.gdn_qkv = lw.attn_qkv.ptr();
+                    d.gdn_gate = lw.attn_gate.ptr();
+                    d.gdn_out = lw.ssm_out.ptr();
+                    d.ssm_alpha = lw.ssm_alpha.ptr();
+                    d.ssm_beta = lw.ssm_beta.ptr();
+                    d.ssm_conv1d = lw.ssm_conv1d.ptr();
+                    d.ssm_a = lw.ssm_a.ptr();
+                    d.ssm_dt_bias = lw.ssm_dt_bias.ptr();
+                    d.ssm_norm = lw.ssm_norm.ptr();
+                    d.conv_ring = gdn.conv_ring_ptr(gslot);
+                    d.ssm_ring = gdn.ssm_ring_ptr(gslot);
+                    d.ffn_gate = lw.ffn_gate.ptr();
+                    d.ffn_up = lw.ffn_up.ptr();
+                    d.ffn_down = lw.ffn_down.ptr();
+                }
+                TrunkLayerWeights::FullAttn(lw) => {
+                    n_attn += 1;
+                    let kslot = kv.slot_idx[il];
+                    d.is_full_attn = 1;
+                    d.pin_l2 = 0;
+                    d.attn_norm = lw.attn_norm.ptr();
+                    d.post_attn_norm = lw.post_attn_norm.ptr();
+                    d.attn_q = lw.attn_q.ptr();
+                    d.attn_k = lw.attn_k.ptr();
+                    d.attn_v = lw.attn_v.ptr();
+                    d.attn_output = lw.attn_output.ptr();
+                    d.attn_q_norm = lw.attn_q_norm.ptr();
+                    d.attn_k_norm = lw.attn_k_norm.ptr();
+                    d.k_cache = kv.k[kslot].ptr();
+                    d.v_cache = kv.v[kslot].ptr();
+                    d.ffn_gate = lw.ffn_gate.ptr();
+                    d.ffn_up = lw.ffn_up.ptr();
+                    d.ffn_down = lw.ffn_down.ptr();
+                }
+            }
+            descs.push(d);
+        }
+        let desc_bytes = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr().cast::<u8>(),
+                descs.len() * std::mem::size_of::<BonsaiLayerDesc>(),
+            )
+        };
+        cuda::memcpy_h2d_async(
+            scratch.mega_layers.ptr(),
+            desc_bytes.as_ptr(),
+            desc_bytes.len(),
+            Some(&gpu.compute),
+        )?;
+        gpu.compute.synchronize()?;
+
+        // Exact barrier count per megakernel invocation: 1 (embed) + 9*n_gdn + 11*n_attn + 2 (out_norm+lm_head).
+        let total_bars = 1u32 + 9 * n_gdn + 11 * n_attn + 2;
+        let mega_bar_inc = [
+            total_bars.div_ceil(4) * 48,
+            ((total_bars + 2) / 4) * 48,
+            ((total_bars + 1) / 4) * 48,
+            (total_bars / 4) * 48,
+        ];
+
         Ok(TernaryBonsaiRunner {
             cfg,
             runner_cfg,
@@ -369,6 +593,10 @@ impl TernaryBonsaiRunner {
             tokenizer,
             pos: 0,
             gdn_slot: 0,
+            sm_count,
+            l2_persisting_active,
+            mega_bar_base: [0; 4],
+            mega_bar_inc,
             total_mtp_rounds: 0,
             total_mtp_drafts: 0,
             total_mtp_accepted: 0,
@@ -393,6 +621,45 @@ impl TernaryBonsaiRunner {
 
     pub fn set_use_ommasf_prefill(&mut self, enable: bool) {
         self.runner_cfg.use_ommasf_prefill = enable;
+    }
+
+    pub fn set_r2_flags(&mut self, r2: BonsaiR2Flags) {
+        self.runner_cfg.r2 = r2;
+        self.graphs = DecodeGraphs::new();
+    }
+
+    pub fn r2_flags(&self) -> BonsaiR2Flags {
+        self.runner_cfg.r2
+    }
+
+    pub fn l2_persisting_active(&self) -> bool {
+        self.l2_persisting_active
+    }
+
+    #[inline]
+    fn gdn_pin_l2(&self, gslot: usize) -> bool {
+        self.l2_persisting_active && self.runner_cfg.r2.persisting_l2 && gslot < 9
+    }
+
+    #[inline]
+    fn rep_strides_u32(&self, m: usize, k: usize) -> (i32, i32) {
+        if !self.runner_cfg.r2.rep_4x || m > MAX_VERIFY_M {
+            return (0, 0);
+        }
+        let rc = ((m * (k / 8) + 1023) & !1023) as i32;
+        let rs = ((m * (k / 64) + 1023) & !1023) as i32;
+        (rc, rs)
+    }
+
+    #[inline]
+    fn rep_strides_bytes(&self, m: usize, k: usize) -> (i32, i32) {
+        let (rc, rs) = self.rep_strides_u32(m, k);
+        (rc * 4, rs * 4)
+    }
+
+    #[inline]
+    fn can_use_megakernel(&self) -> bool {
+        self.runner_cfg.r2.megakernel && self.sm_count == 48 && self.runner_cfg.use_ommasf_prefill
     }
 
     pub fn set_mtp_params(&mut self, n_max: usize, p_min: f32) {
@@ -437,7 +704,13 @@ impl TernaryBonsaiRunner {
         };
 
         for &m in &[1usize, 4, 512, 1024] {
-            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
+            let (rep_cb, rep_sb) = self.rep_strides_bytes(m, h);
+            let (rep_fcb, rep_fsb) = self.rep_strides_bytes(m, f);
+            let (rep_vcb, rep_vsb) = self.rep_strides_bytes(m, v_dim);
+            let use_swiglu =
+                m >= 64 && self.runner_cfg.r2.tma_swiglu_mode != 0 && self.runner_cfg.use_ommasf_prefill;
+            let swiglu_mode = self.runner_cfg.r2.tma_swiglu_mode;
+            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)?;
             self.ptq1_0_linear_prepared(gdn0.ffn_gate.ptr(), self.scratch.ffn_gate.ptr(), m, f, h)?;
             s.synchronize()?;
 
@@ -454,56 +727,125 @@ impl TernaryBonsaiRunner {
                 )
             })?;
             let t_rot_h = time_fn(&mut || {
-                self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)
+                self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)
             })?;
             let t_rot_f = time_fn(&mut || {
-                self.kern.swiglu_fwht1024_nvfp4(
-                    s,
-                    self.scratch.ffn_gate.ptr(),
-                    self.scratch.ffn_up.ptr(),
-                    self.weights.signs_17408.ptr(),
-                    self.scratch.x_fp4_codes.ptr(),
-                    self.scratch.x_fp4_scales.ptr(),
-                    m,
-                    f,
-                )
+                if use_swiglu && swiglu_mode == 1 {
+                    self.kern.fwht1024_nvfp4_fp8(
+                        s,
+                        self.scratch.ffn_mid_fp8_ptr(),
+                        self.scratch.ffn_mid_sc16_ptr(f),
+                        self.weights.signs_17408.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        m,
+                        f,
+                        m >= 64,
+                    )
+                } else {
+                    self.kern.swiglu_fwht1024_nvfp4(
+                        s,
+                        self.scratch.ffn_gate.ptr(),
+                        self.scratch.ffn_up.ptr(),
+                        self.weights.signs_17408.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        m,
+                        f,
+                        rep_fcb,
+                        rep_fsb,
+                        m >= 64,
+                    )
+                }
             })?;
             let t_ffn_gu = time_fn(&mut || {
-                self.ptq1_0_linear_prepared(
-                    gdn0.ffn_gate.ptr(),
-                    self.scratch.ffn_gate.ptr(),
-                    m,
-                    f,
-                    h,
-                )?;
-                self.ptq1_0_linear_prepared(gdn0.ffn_up.ptr(), self.scratch.ffn_up.ptr(), m, f, h)
+                if use_swiglu && swiglu_mode == 1 {
+                    self.kern.ptq1_0_prefill_tma_swiglu_fp8(
+                        s,
+                        gdn0.ffn_gate.ptr(),
+                        gdn0.ffn_up.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        self.scratch.ffn_mid_fp8_ptr(),
+                        self.scratch.ffn_mid_sc16_ptr(f),
+                        m,
+                        f,
+                        h,
+                        self.runner_cfg.r2.persisting_l2 && m <= 512,
+                        self.runner_cfg.r2.tma_v4,
+                    )
+                } else if use_swiglu && swiglu_mode == 2 {
+                    self.kern.ptq1_0_prefill_tma_swiglu_bf16(
+                        s,
+                        gdn0.ffn_gate.ptr(),
+                        gdn0.ffn_up.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        self.scratch.ffn_mid.ptr(),
+                        m,
+                        f,
+                        h,
+                        self.runner_cfg.r2.persisting_l2 && m <= 512,
+                        self.runner_cfg.r2.tma_v4,
+                    )
+                } else {
+                    self.ptq1_0_linear_prepared(
+                        gdn0.ffn_gate.ptr(),
+                        self.scratch.ffn_gate.ptr(),
+                        m,
+                        f,
+                        h,
+                    )?;
+                    self.ptq1_0_linear_prepared(
+                        gdn0.ffn_up.ptr(),
+                        self.scratch.ffn_up.ptr(),
+                        m,
+                        f,
+                        h,
+                    )
+                }
             })?;
             let t_ffn_down = time_fn(&mut || {
-                self.kern.swiglu_fwht1024_nvfp4(
-                    s,
-                    self.scratch.ffn_gate.ptr(),
-                    self.scratch.ffn_up.ptr(),
-                    self.weights.signs_17408.ptr(),
-                    self.scratch.x_fp4_codes.ptr(),
-                    self.scratch.x_fp4_scales.ptr(),
-                    m,
-                    f,
-                )?;
+                if use_swiglu && swiglu_mode == 1 {
+                    self.kern.fwht1024_nvfp4_fp8(
+                        s,
+                        self.scratch.ffn_mid_fp8_ptr(),
+                        self.scratch.ffn_mid_sc16_ptr(f),
+                        self.weights.signs_17408.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        m,
+                        f,
+                        m >= 64,
+                    )?;
+                } else if use_swiglu && swiglu_mode == 2 {
+                    self.prep_rotated_input(self.scratch.ffn_mid.ptr(), m, f, false, m >= 64)?;
+                } else {
+                    self.kern.swiglu_fwht1024_nvfp4(
+                        s,
+                        self.scratch.ffn_gate.ptr(),
+                        self.scratch.ffn_up.ptr(),
+                        self.weights.signs_17408.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        m,
+                        f,
+                        rep_fcb,
+                        rep_fsb,
+                        m >= 64,
+                    )?;
+                }
                 self.ptq1_0_linear_prepared(gdn0.ffn_down.ptr(), self.scratch.sub_out.ptr(), m, h, f)
             })?;
             let t_gdn_qkvg = time_fn(&mut || {
-                self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
-                self.ptq1_0_linear_prepared(
+                self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)?;
+                self.ptq1_0_linear_dual_prepared(
                     gdn0.attn_qkv.ptr(),
-                    self.scratch.gdn_qkv.ptr(),
-                    m,
-                    conv_dim,
-                    h,
-                )?;
-                self.ptq1_0_linear_prepared(
                     gdn0.attn_gate.ptr(),
+                    self.scratch.gdn_qkv.ptr(),
                     self.scratch.gdn_z.ptr(),
                     m,
+                    conv_dim,
                     v_dim,
                     h,
                 )
@@ -519,79 +861,122 @@ impl TernaryBonsaiRunner {
                     m,
                     48,
                     h,
+                    self.runner_cfg.r2.bf16tc_ab,
                 )
             })?;
             let t_gdn_rec = time_fn(&mut || {
-                self.kern.gdn_conv1d_silu(
-                    s,
-                    self.scratch.gdn_qkv.ptr(),
-                    gdn0.ssm_conv1d.ptr(),
-                    self.gdn.conv_ring_ptr(0),
-                    0,
-                    self.scratch.gdn_qkv_conv.ptr(),
-                    m,
-                    conv_dim,
-                    false,
-                    self.gdn.ring_slots,
-                    self.gdn.conv_ring_stride_elems(),
-                )?;
-                if m <= 8 {
-                    self.kern.gdn_fused_decode(
+                if m <= MAX_VERIFY_M && self.runner_cfg.r2.gdn_mega {
+                    self.kern.gdn_mega_decode(
                         s,
-                        self.scratch.gdn_qkv_conv.ptr(),
-                        self.scratch.gdn_alpha.ptr(),
-                        self.scratch.gdn_beta.ptr(),
+                        self.scratch.x_norm.ptr(),
+                        gdn0.ssm_alpha.ptr(),
+                        gdn0.ssm_beta.ptr(),
+                        self.scratch.gdn_qkv.ptr(),
+                        gdn0.ssm_conv1d.ptr(),
+                        self.gdn.conv_ring_ptr(0),
                         gdn0.ssm_a.ptr(),
                         gdn0.ssm_dt_bias.ptr(),
+                        gdn0.ssm_norm.ptr(),
+                        self.scratch.gdn_z.ptr(),
                         self.gdn.ssm_ring_ptr(0),
                         0,
-                        self.scratch.gdn_o.ptr(),
+                        self.scratch.gdn_o_gated.ptr(),
                         m,
                         false,
                         self.gdn.ring_slots,
+                        self.gdn.conv_ring_stride_elems(),
                         self.gdn.ssm_ring_stride_elems(),
+                        self.gdn_pin_l2(0),
                     )
                 } else {
-                    self.kern.gdn_prep_qkd(
+                    self.kern.gdn_conv1d_silu(
                         s,
-                        self.scratch.gdn_qkv_conv.ptr(),
-                        self.scratch.gdn_alpha.ptr(),
-                        self.scratch.gdn_beta.ptr(),
-                        gdn0.ssm_a.ptr(),
-                        gdn0.ssm_dt_bias.ptr(),
-                        self.scratch.gdn_qk_norm.ptr(),
-                        self.scratch.gdn_log_decay.ptr(),
-                        self.scratch.gdn_decay.ptr(),
-                        self.scratch.gdn_beta_act.ptr(),
-                        m,
-                    )?;
-                    self.kern.gdn_wy_prefill(
-                        s,
-                        self.scratch.gdn_qkv_conv.ptr(),
-                        self.scratch.gdn_qk_norm.ptr(),
-                        self.scratch.gdn_log_decay.ptr(),
-                        self.scratch.gdn_beta_act.ptr(),
-                        self.gdn.ssm_ring_ptr(0),
+                        self.scratch.gdn_qkv.ptr(),
+                        gdn0.ssm_conv1d.ptr(),
+                        self.gdn.conv_ring_ptr(0),
                         0,
-                        self.scratch.gdn_o.ptr(),
+                        self.scratch.gdn_qkv_conv.ptr(),
                         m,
-                        self.gdn.ssm_ring_stride_elems(),
-                    )
+                        conv_dim,
+                        false,
+                        self.gdn.ring_slots,
+                        self.gdn.conv_ring_stride_elems(),
+                    )?;
+                    if m <= 8 {
+                        self.kern.gdn_fused_decode(
+                            s,
+                            self.scratch.gdn_qkv_conv.ptr(),
+                            self.scratch.gdn_alpha.ptr(),
+                            self.scratch.gdn_beta.ptr(),
+                            gdn0.ssm_a.ptr(),
+                            gdn0.ssm_dt_bias.ptr(),
+                            self.gdn.ssm_ring_ptr(0),
+                            0,
+                            self.scratch.gdn_o.ptr(),
+                            m,
+                            false,
+                            self.gdn.ring_slots,
+                            self.gdn.ssm_ring_stride_elems(),
+                            self.gdn_pin_l2(0),
+                        )
+                    } else {
+                        self.kern.gdn_prep_qkd(
+                            s,
+                            self.scratch.gdn_qkv_conv.ptr(),
+                            self.scratch.gdn_alpha.ptr(),
+                            self.scratch.gdn_beta.ptr(),
+                            gdn0.ssm_a.ptr(),
+                            gdn0.ssm_dt_bias.ptr(),
+                            self.scratch.gdn_qk_norm.ptr(),
+                            self.scratch.gdn_log_decay.ptr(),
+                            self.scratch.gdn_decay.ptr(),
+                            self.scratch.gdn_beta_act.ptr(),
+                            m,
+                            self.runner_cfg.r2.gdn_prep_fast,
+                            true,
+                        )?;
+                        self.kern.gdn_wy_prefill(
+                            s,
+                            self.scratch.gdn_qkv_conv.ptr(),
+                            self.scratch.gdn_qk_norm.ptr(),
+                            self.scratch.gdn_log_decay.ptr(),
+                            self.scratch.gdn_beta_act.ptr(),
+                            self.gdn.ssm_ring_ptr(0),
+                            0,
+                            self.scratch.gdn_o.ptr(),
+                            m,
+                            self.gdn.ssm_ring_stride_elems(),
+                            self.gdn_pin_l2(0),
+                        )
+                    }
                 }
             })?;
             let t_gdn_out = time_fn(&mut || {
-                self.kern.gdn_silu_norm_fwht1024_nvfp4(
-                    s,
-                    self.scratch.gdn_o.ptr(),
-                    self.scratch.gdn_z.ptr(),
-                    gdn0.ssm_norm.ptr(),
-                    self.weights.signs_6144.ptr(),
-                    self.scratch.x_fp4_codes.ptr(),
-                    self.scratch.x_fp4_scales.ptr(),
-                    m,
-                    self.cfg.hadamard.gdn_v_grouped,
-                    self.cfg.rms_norm_eps,
-                )?;
+                if m <= MAX_VERIFY_M && self.runner_cfg.r2.gdn_mega {
+                    self.prep_rotated_input(
+                        self.scratch.gdn_o_gated.ptr(),
+                        m,
+                        v_dim,
+                        self.cfg.hadamard.gdn_v_grouped,
+                        false,
+                    )?;
+                } else {
+                    self.kern.gdn_silu_norm_fwht1024_nvfp4(
+                        s,
+                        self.scratch.gdn_o.ptr(),
+                        self.scratch.gdn_z.ptr(),
+                        gdn0.ssm_norm.ptr(),
+                        self.weights.signs_6144.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        m,
+                        self.cfg.hadamard.gdn_v_grouped,
+                        self.cfg.rms_norm_eps,
+                        rep_vcb,
+                        rep_vsb,
+                        m >= 64,
+                    )?;
+                }
                 self.ptq1_0_linear_prepared(
                     gdn0.ssm_out.ptr(),
                     self.scratch.sub_out.ptr(),
@@ -601,28 +986,48 @@ impl TernaryBonsaiRunner {
                 )
             })?;
             let t_attn_qkv = time_fn(&mut || {
-                self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
-                self.ptq1_0_linear_prepared(
-                    attn3.attn_q.ptr(),
-                    self.scratch.attn_qg.ptr(),
-                    m,
-                    q_dim * 2,
-                    h,
-                )?;
-                self.ptq1_0_linear_prepared(
-                    attn3.attn_k.ptr(),
-                    self.scratch.attn_k.ptr(),
-                    m,
-                    kv_dim,
-                    h,
-                )?;
-                self.ptq1_0_linear_prepared(
-                    attn3.attn_v.ptr(),
-                    self.scratch.attn_v.ptr(),
-                    m,
-                    kv_dim,
-                    h,
-                )
+                self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)?;
+                if m <= MAX_VERIFY_M && self.runner_cfg.r2.triple_qkv {
+                    let (rc, rs) = self.rep_strides_u32(m, h);
+                    self.kern.ptq1_0_decode_triple_k40(
+                        s,
+                        attn3.attn_q.ptr(),
+                        attn3.attn_k.ptr(),
+                        attn3.attn_v.ptr(),
+                        self.scratch.x_fp4_codes.ptr(),
+                        self.scratch.x_fp4_scales.ptr(),
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.attn_k.ptr(),
+                        self.scratch.attn_v.ptr(),
+                        m,
+                        q_dim * 2,
+                        kv_dim,
+                        kv_dim,
+                        rc,
+                        rs,
+                        self.runner_cfg.r2.efl2_decode,
+                        self.runner_cfg.r2.ld16_decode,
+                        self.runner_cfg.r2.nt8_decode,
+                    )
+                } else {
+                    self.ptq1_0_linear_prepared(
+                        attn3.attn_q.ptr(),
+                        self.scratch.attn_qg.ptr(),
+                        m,
+                        q_dim * 2,
+                        h,
+                    )?;
+                    self.ptq1_0_linear_dual_prepared(
+                        attn3.attn_k.ptr(),
+                        attn3.attn_v.ptr(),
+                        self.scratch.attn_k.ptr(),
+                        self.scratch.attn_v.ptr(),
+                        m,
+                        kv_dim,
+                        kv_dim,
+                        h,
+                    )
+                }
             })?;
             let t_attn_core = time_fn(&mut || {
                 self.kern.qk_prep_kv_store_d256(
@@ -642,21 +1047,40 @@ impl TernaryBonsaiRunner {
                     self.cfg.rope_freq_base,
                 )?;
                 if m <= MAX_VERIFY_M {
-                    self.kern.gqa_decode_split_merge_d256(
-                        s,
-                        self.scratch.attn_q.ptr(),
-                        self.kv.k[0].ptr(),
-                        self.kv.v[0].ptr(),
-                        self.scratch.attn_qg.ptr(),
-                        self.scratch.part_out.ptr(),
-                        self.scratch.part_m.ptr(),
-                        self.scratch.part_l.ptr(),
-                        self.scratch.attn_out.ptr(),
-                        m,
-                        0,
-                        ctx_pos,
-                        GQA_DECODE_SPLITS,
-                    )
+                    if self.runner_cfg.r2.gqa_single {
+                        self.kern.gqa_decode_single_d256(
+                            s,
+                            self.scratch.attn_q.ptr(),
+                            self.kv.k[0].ptr(),
+                            self.kv.v[0].ptr(),
+                            self.scratch.attn_qg.ptr(),
+                            self.scratch.part_out.ptr(),
+                            self.scratch.part_m.ptr(),
+                            self.scratch.part_l.ptr(),
+                            self.scratch.gqa_done_cnt.ptr(),
+                            self.scratch.attn_out.ptr(),
+                            m,
+                            0,
+                            ctx_pos,
+                            GQA_DECODE_SPLITS,
+                        )
+                    } else {
+                        self.kern.gqa_decode_split_merge_d256(
+                            s,
+                            self.scratch.attn_q.ptr(),
+                            self.kv.k[0].ptr(),
+                            self.kv.v[0].ptr(),
+                            self.scratch.attn_qg.ptr(),
+                            self.scratch.part_out.ptr(),
+                            self.scratch.part_m.ptr(),
+                            self.scratch.part_l.ptr(),
+                            self.scratch.attn_out.ptr(),
+                            m,
+                            0,
+                            ctx_pos,
+                            GQA_DECODE_SPLITS,
+                        )
+                    }
                 } else {
                     self.kern.gqa_prefill_d256(
                         s,
@@ -669,13 +1093,12 @@ impl TernaryBonsaiRunner {
                         m,
                         ctx_pos,
                         GQA_IMMA_MAX_TILES,
+                        self.runner_cfg.r2.fp8_fa2,
                     )
                 }
             })?;
             let t_lm = if m <= MAX_VERIFY_M {
-                time_fn(&mut || {
-                    self.ptq1_0_lm_head(self.scratch.x_norm.ptr(), m)
-                })?
+                time_fn(&mut || self.ptq1_0_lm_head(self.scratch.x_norm.ptr(), m))?
             } else {
                 0.0
             };
@@ -687,16 +1110,78 @@ impl TernaryBonsaiRunner {
             } else {
                 0.0
             };
+            let _ = (rep_cb, rep_sb);
+            let ab_extra = if m <= MAX_VERIFY_M && self.runner_cfg.r2.gdn_mega {
+                0.0
+            } else {
+                t_gdn_ab
+            };
             let est_64 = 64.0 * (t_ffn_gu + t_ffn_down + 2.0 * t_norm)
-                + 48.0 * (t_gdn_qkvg + t_gdn_ab + t_gdn_rec + t_gdn_out)
+                + 48.0 * (t_gdn_qkvg + ab_extra + t_gdn_rec + t_gdn_out)
                 + 16.0 * (t_attn_qkv + t_attn_core + t_gdn_out)
                 + t_lm;
-            println!(
-                "[profile M={m:<3} pos={ctx_pos}] 64L_est={est_64:6.2}ms | 64*ffn_gu={:5.2} 64*ffn_dn={:5.2} 48*gdn_qkvg={:5.2} 48*gdn_ab={:4.2} 48*gdn_rec={:5.2} 48*gdn_out={:5.2} 16*attn_qkv={:4.2} 16*attn_core={:5.2} lm={:4.2} mtp_1call={:5.2} | rot_h={:.3} rot_f={:.3}",
-                64.0 * t_ffn_gu, 64.0 * t_ffn_down, 48.0 * t_gdn_qkvg, 48.0 * t_gdn_ab,
-                48.0 * t_gdn_rec, 48.0 * t_gdn_out, 16.0 * t_attn_qkv, 16.0 * t_attn_core,
-                t_lm, t_mtp, t_rot_h, t_rot_f
-            );
+            if m >= 64 {
+                let fl_gu = 64.0 * 4.0 * (m as f64) * (f as f64) * (h as f64) / 1e12;
+                let fl_dn = 64.0 * 2.0 * (m as f64) * (h as f64) * (f as f64) / 1e12;
+                let fl_gqkvg = 48.0 * 2.0 * (m as f64) * ((conv_dim + v_dim) as f64) * (h as f64) / 1e12;
+                let fl_gout = 48.0 * 2.0 * (m as f64) * (h as f64) * (v_dim as f64) / 1e12;
+                let fl_aqkv = 16.0 * 2.0 * (m as f64) * ((q_dim * 2 + kv_dim * 2) as f64) * (h as f64) / 1e12;
+                let fl_gab = 48.0 * 4.0 * (m as f64) * 48.0 * (h as f64) / 1e12;
+                let fl_attn = 16.0
+                    * 24.0
+                    * 256.0
+                    * 4.0
+                    * ((m * ctx_pos + m * (m + 1) / 2) as f64)
+                    / 1e12;
+                let tf_gu = fl_gu / (64.0 * t_ffn_gu / 1e3);
+                let tf_dn = fl_dn / (64.0 * t_ffn_down / 1e3);
+                let tf_gqkvg = fl_gqkvg / (48.0 * t_gdn_qkvg / 1e3);
+                let tf_gout = fl_gout / (48.0 * t_gdn_out / 1e3);
+                let tf_aqkv = fl_aqkv / (16.0 * t_attn_qkv / 1e3);
+                let tf_gab = fl_gab / (48.0 * t_gdn_ab / 1e3);
+                let tf_attn = fl_attn / (16.0 * t_attn_core / 1e3);
+                let fl_tot = fl_gu + fl_dn + fl_gqkvg + fl_gout + fl_aqkv + fl_gab + fl_attn;
+                let tf_tot = fl_tot / (est_64 / 1e3);
+                let attn_peak = if self.runner_cfg.r2.fp8_fa2 {
+                    BONSAI_PEAK_QMMA_TF
+                } else {
+                    BONSAI_PEAK_OMMA_TF * 0.509
+                };
+                println!(
+                    "[profile M={m:<4} pos={ctx_pos}] est={est_64:6.2}ms ({tf_tot:5.1} TF = {:4.1}% OMMA557) | gu={:5.2}ms ({tf_gu:5.1}TF {:4.1}%) dn={:5.2}ms ({tf_dn:5.1}TF {:4.1}%) gqkvg={:5.2}ms ({tf_gqkvg:5.1}TF {:4.1}%) gout={:5.2}ms ({tf_gout:5.1}TF {:4.1}%) aqkv={:4.2}ms ({tf_aqkv:5.1}TF {:4.1}%) gab={:4.2}ms ({tf_gab:4.1}TF {:4.1}% H) rec={:5.2}ms attn={:5.2}ms ({tf_attn:5.1}TF {:4.1}% Q) mtp={:4.2}ms",
+                    100.0 * tf_tot / BONSAI_PEAK_OMMA_TF,
+                    64.0 * t_ffn_gu, 100.0 * tf_gu / BONSAI_PEAK_OMMA_TF,
+                    64.0 * t_ffn_down, 100.0 * tf_dn / BONSAI_PEAK_OMMA_TF,
+                    48.0 * t_gdn_qkvg, 100.0 * tf_gqkvg / BONSAI_PEAK_OMMA_TF,
+                    48.0 * t_gdn_out, 100.0 * tf_gout / BONSAI_PEAK_OMMA_TF,
+                    16.0 * t_attn_qkv, 100.0 * tf_aqkv / BONSAI_PEAK_OMMA_TF,
+                    48.0 * t_gdn_ab, 100.0 * tf_gab / BONSAI_PEAK_HMMA_TF,
+                    48.0 * t_gdn_rec,
+                    16.0 * t_attn_core, 100.0 * tf_attn / attn_peak,
+                    t_mtp
+                );
+            } else {
+                let lm_gbs = 278.12 / t_lm.max(1e-6);
+                let dram_mb = if m == 1 {
+                    let saved = if self.l2_persisting_active {
+                        BONSAI_GDN_PIN_SAVED_BYTES
+                    } else {
+                        0.0
+                    };
+                    (BONSAI_M1_EXACT_DRAM_BYTES - saved) / 1e6
+                } else {
+                    BONSAI_M1_EXACT_DRAM_BYTES / 1e6
+                };
+                let est_gbs = dram_mb / est_64.max(1e-6);
+                println!(
+                    "[profile M={m:<4} pos={ctx_pos}] est={est_64:5.2}ms ({:5.1} GB/s = {:4.1}% MBU) | gu={:4.2} dn={:4.2} gqkvg={:4.2} ab={:4.2} rec={:4.2} gout={:4.2} aqkv={:4.2} attn={:4.2} lm={:4.2} ({lm_gbs:5.1} GB/s = {:4.1}%) mtp={:4.2} | rot_h={:.3} rot_f={:.3}",
+                    est_gbs,
+                    100.0 * est_gbs / BONSAI_PEAK_DRAM_GBS,
+                    64.0 * t_ffn_gu, 64.0 * t_ffn_down, 48.0 * t_gdn_qkvg, 48.0 * ab_extra,
+                    48.0 * t_gdn_rec, 48.0 * t_gdn_out, 16.0 * t_attn_qkv, 16.0 * t_attn_core,
+                    t_lm, 100.0 * lm_gbs / BONSAI_PEAK_DRAM_GBS, t_mtp, t_rot_h, t_rot_f
+                );
+            }
         }
         Ok(())
     }
@@ -832,13 +1317,21 @@ impl TernaryBonsaiRunner {
     }
 
     /// 1-pass `FWHT_1024 -> NVFP4` (or `Q8_1` if `m == 1 && !use_ommasf_prefill` for Q8 probe).
-    fn prep_rotated_input(&self, x_bf16: u64, m: usize, k: usize, gdn_v_perm: bool) -> EResult<()> {
+    fn prep_rotated_input(
+        &self,
+        x_bf16: u64,
+        m: usize,
+        k: usize,
+        gdn_v_perm: bool,
+        discard_in: bool,
+    ) -> EResult<()> {
         let s = &self.gpu.compute;
         let signs = self.signs_ptr(k)?;
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
             self.kern
                 .fwht1024_q8_1(s, x_bf16, signs, self.scratch.x_q8.ptr(), 1, k, gdn_v_perm)
         } else {
+            let (rc, rs) = self.rep_strides_bytes(m, k);
             self.kern.fwht1024_nvfp4(
                 s,
                 x_bf16,
@@ -848,6 +1341,9 @@ impl TernaryBonsaiRunner {
                 m,
                 k,
                 gdn_v_perm,
+                rc,
+                rs,
+                discard_in,
             )
         }
     }
@@ -865,18 +1361,51 @@ impl TernaryBonsaiRunner {
             self.kern
                 .ptq1_0_gemv_m1_q8(s, w_ptq, self.scratch.x_q8.ptr(), y_bf16, n, k)
         } else if m <= 8 {
-            self.kern.ptq1_0_decode_ommasf(
-                s,
-                w_ptq,
-                self.scratch.x_fp4_codes.ptr(),
-                self.scratch.x_fp4_scales.ptr(),
-                y_bf16,
-                m,
-                n,
-                k,
-                false,
-            )
+            let (rc, rs) = self.rep_strides_u32(m, k);
+            if k == 17408
+                && n == 5120
+                && self.runner_cfg.r2.splitk2_ffn_down
+                && self.runner_cfg.r2.efl2_decode
+            {
+                self.kern.ptq1_0_decode_efl2_k136_splitk2(
+                    s,
+                    w_ptq,
+                    self.scratch.x_fp4_codes.ptr(),
+                    self.scratch.x_fp4_scales.ptr(),
+                    self.scratch.splitk2_part.ptr(),
+                    y_bf16,
+                    m,
+                    n,
+                    rc,
+                    rs,
+                    self.runner_cfg.r2.ld16_decode,
+                )
+            } else {
+                self.kern.ptq1_0_decode_ommasf(
+                    s,
+                    w_ptq,
+                    self.scratch.x_fp4_codes.ptr(),
+                    self.scratch.x_fp4_scales.ptr(),
+                    y_bf16,
+                    m,
+                    n,
+                    k,
+                    false,
+                    rc,
+                    rs,
+                    self.runner_cfg.r2.efl2_decode,
+                    self.runner_cfg.r2.ld16_decode,
+                    self.runner_cfg.r2.nt8_decode,
+                )
+            }
         } else {
+            let tma_mode = if self.runner_cfg.r2.tma_v4 {
+                2
+            } else if self.runner_cfg.r2.tma_v3 {
+                1
+            } else {
+                0
+            };
             self.kern.ptq1_0_prefill_ommasf(
                 s,
                 w_ptq,
@@ -887,6 +1416,7 @@ impl TernaryBonsaiRunner {
                 n,
                 k,
                 false,
+                tma_mode,
             )
         }
     }
@@ -914,6 +1444,8 @@ impl TernaryBonsaiRunner {
                 h,
             )
         } else {
+            let (rc_b, rs_b) = self.rep_strides_bytes(m, h);
+            let (rc_u, rs_u) = self.rep_strides_u32(m, h);
             self.kern.fwht1024_nvfp4(
                 s,
                 x_norm_ptr,
@@ -923,6 +1455,9 @@ impl TernaryBonsaiRunner {
                 m,
                 h,
                 false,
+                rc_b,
+                rs_b,
+                false, // DO NOT discard x_norm (reused as MTP last_h_nextn / ver_h_nextn!)
             )?;
             self.kern.ptq1_0_decode_ommasf(
                 s,
@@ -934,6 +1469,11 @@ impl TernaryBonsaiRunner {
                 v,
                 h,
                 true,
+                rc_u,
+                rs_u,
+                self.runner_cfg.r2.efl2_decode,
+                self.runner_cfg.r2.ld16_decode,
+                false,
             )
         }
     }
@@ -957,6 +1497,7 @@ impl TernaryBonsaiRunner {
             && n_a.is_multiple_of(16)
             && n_b.is_multiple_of(16)
         {
+            let (rc, rs) = self.rep_strides_u32(m, k);
             self.kern.ptq1_0_decode_dual_k40(
                 s,
                 w_a,
@@ -968,6 +1509,11 @@ impl TernaryBonsaiRunner {
                 m,
                 n_a,
                 n_b,
+                rc,
+                rs,
+                self.runner_cfg.r2.efl2_decode,
+                self.runner_cfg.r2.ld16_decode,
+                self.runner_cfg.r2.nt8_decode,
             )
         } else {
             self.ptq1_0_linear_prepared(w_a, y_a, m, n_a, k)?;
@@ -1001,8 +1547,18 @@ impl TernaryBonsaiRunner {
                 self.kern
                     .quantize_bf16_to_mxfp8(s, x_bf16, x_e4m3, x_ue8m0, m, k)?;
             }
-            self.kern
-                .q4_0_prefill_qmmasf(s, w_q4, x_e4m3, x_ue8m0, y_bf16, m, n, k)
+            self.kern.q4_0_prefill_qmmasf(
+                s,
+                w_q4,
+                x_e4m3,
+                x_ue8m0,
+                y_bf16,
+                m,
+                n,
+                k,
+                self.runner_cfg.r2.q4_v2,
+                self.runner_cfg.r2.q4_v3,
+            )
         } else {
             self.kern
                 .q4_0_prefill_mma_bf16(s, w_q4, x_bf16, y_bf16, m, n, k)
@@ -1032,6 +1588,11 @@ impl TernaryBonsaiRunner {
             0
         };
 
+        let use_splitk3 = m <= MAX_VERIFY_M
+            && (self.runner_cfg.use_ommasf_prefill || m > 1)
+            && self.runner_cfg.r2.splitk3
+            && self.runner_cfg.r2.par5_norm
+            && h == 5120;
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
             self.kern.rmsnorm_f32w(
                 s,
@@ -1043,13 +1604,18 @@ impl TernaryBonsaiRunner {
                 h,
                 self.cfg.rms_norm_eps,
             )?;
-            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
+            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)?;
         } else {
-            // Fused 1-pass: (h += sub_in) -> RMSNorm -> x_norm (for alpha/beta) + *signs -> FWHT_1024 -> NVFP4!
+            let (rc_b, rs_b) = self.rep_strides_bytes(m, h);
+            let (in_bf16, sp_ptr, sk) = if has_pending_sub && use_splitk3 {
+                (0, self.scratch.splitk2_part.ptr(), 3)
+            } else {
+                (sub_in, 0, 0)
+            };
             self.kern.add_rmsnorm_fwht1024_nvfp4(
                 s,
                 self.scratch.h.ptr(),
-                sub_in,
+                in_bf16,
                 lw.attn_norm.ptr(),
                 self.weights.signs_5120.ptr(),
                 self.scratch.x_norm.ptr(),
@@ -1058,20 +1624,14 @@ impl TernaryBonsaiRunner {
                 m,
                 h,
                 self.cfg.rms_norm_eps,
+                rc_b,
+                rs_b,
+                has_pending_sub && m >= 64,
+                self.runner_cfg.r2.par5_norm,
+                sp_ptr,
+                sk,
             )?;
         }
-
-        self.kern.f32_linear_dual(
-            s,
-            lw.ssm_alpha.ptr(),
-            lw.ssm_beta.ptr(),
-            self.scratch.x_norm.ptr(),
-            self.scratch.gdn_alpha.ptr(),
-            self.scratch.gdn_beta.ptr(),
-            m,
-            self.cfg.ssm_num_v_heads,
-            h,
-        )?;
 
         self.ptq1_0_linear_dual_prepared(
             lw.attn_qkv.ptr(),
@@ -1084,70 +1644,72 @@ impl TernaryBonsaiRunner {
             h,
         )?;
 
-        self.kern.gdn_conv1d_silu(
-            s,
-            self.scratch.gdn_qkv.ptr(),
-            lw.ssm_conv1d.ptr(),
-            self.gdn.conv_ring_ptr(gslot),
-            gdn_slot_ptr,
-            self.scratch.gdn_qkv_conv.ptr(),
-            m,
-            conv_dim,
-            save_snaps,
-            self.gdn.ring_slots,
-            self.gdn.conv_ring_stride_elems(),
-        )?;
-
-        if m <= 8 {
-            self.kern.gdn_fused_decode(
+        if m <= MAX_VERIFY_M && self.runner_cfg.r2.gdn_mega && (self.runner_cfg.use_ommasf_prefill || m > 1) {
+            self.kern.gdn_mega_decode(
                 s,
-                self.scratch.gdn_qkv_conv.ptr(),
-                self.scratch.gdn_alpha.ptr(),
-                self.scratch.gdn_beta.ptr(),
+                self.scratch.x_norm.ptr(),
+                lw.ssm_alpha.ptr(),
+                lw.ssm_beta.ptr(),
+                self.scratch.gdn_qkv.ptr(),
+                lw.ssm_conv1d.ptr(),
+                self.gdn.conv_ring_ptr(gslot),
                 lw.ssm_a.ptr(),
                 lw.ssm_dt_bias.ptr(),
+                lw.ssm_norm.ptr(),
+                self.scratch.gdn_z.ptr(),
                 self.gdn.ssm_ring_ptr(gslot),
                 gdn_slot_ptr,
-                self.scratch.gdn_o.ptr(),
+                self.scratch.gdn_o_gated.ptr(),
                 m,
                 save_snaps,
                 self.gdn.ring_slots,
+                self.gdn.conv_ring_stride_elems(),
                 self.gdn.ssm_ring_stride_elems(),
+                self.gdn_pin_l2(gslot),
+            )?;
+            self.prep_rotated_input(
+                self.scratch.gdn_o_gated.ptr(),
+                m,
+                v_dim,
+                self.cfg.hadamard.gdn_v_grouped,
+                false,
             )?;
         } else {
-            self.kern.gdn_prep_qkd(
+            self.kern.f32_linear_dual(
                 s,
-                self.scratch.gdn_qkv_conv.ptr(),
+                lw.ssm_alpha.ptr(),
+                lw.ssm_beta.ptr(),
+                self.scratch.x_norm.ptr(),
                 self.scratch.gdn_alpha.ptr(),
                 self.scratch.gdn_beta.ptr(),
-                lw.ssm_a.ptr(),
-                lw.ssm_dt_bias.ptr(),
-                self.scratch.gdn_qk_norm.ptr(),
-                self.scratch.gdn_log_decay.ptr(),
-                self.scratch.gdn_decay.ptr(),
-                self.scratch.gdn_beta_act.ptr(),
                 m,
+                self.cfg.ssm_num_v_heads,
+                h,
+                self.runner_cfg.r2.bf16tc_ab,
             )?;
-            if m >= 32 && !save_snaps {
-                self.kern.gdn_wy_prefill(
+
+            self.kern.gdn_conv1d_silu(
+                s,
+                self.scratch.gdn_qkv.ptr(),
+                lw.ssm_conv1d.ptr(),
+                self.gdn.conv_ring_ptr(gslot),
+                gdn_slot_ptr,
+                self.scratch.gdn_qkv_conv.ptr(),
+                m,
+                conv_dim,
+                save_snaps,
+                self.gdn.ring_slots,
+                self.gdn.conv_ring_stride_elems(),
+            )?;
+
+            if m <= 8 {
+                self.kern.gdn_fused_decode(
                     s,
                     self.scratch.gdn_qkv_conv.ptr(),
-                    self.scratch.gdn_qk_norm.ptr(),
-                    self.scratch.gdn_log_decay.ptr(),
-                    self.scratch.gdn_beta_act.ptr(),
-                    self.gdn.ssm_ring_ptr(gslot),
-                    gdn_slot_ptr,
-                    self.scratch.gdn_o.ptr(),
-                    m,
-                    self.gdn.ssm_ring_stride_elems(),
-                )?;
-            } else {
-                self.kern.gdn_recurrence(
-                    s,
-                    self.scratch.gdn_qkv_conv.ptr(),
-                    self.scratch.gdn_qk_norm.ptr(),
-                    self.scratch.gdn_decay.ptr(),
-                    self.scratch.gdn_beta_act.ptr(),
+                    self.scratch.gdn_alpha.ptr(),
+                    self.scratch.gdn_beta.ptr(),
+                    lw.ssm_a.ptr(),
+                    lw.ssm_dt_bias.ptr(),
                     self.gdn.ssm_ring_ptr(gslot),
                     gdn_slot_ptr,
                     self.scratch.gdn_o.ptr(),
@@ -1155,41 +1717,110 @@ impl TernaryBonsaiRunner {
                     save_snaps,
                     self.gdn.ring_slots,
                     self.gdn.ssm_ring_stride_elems(),
+                    self.gdn_pin_l2(gslot),
+                )?;
+            } else {
+                let use_wy = m >= 32 && !save_snaps;
+                self.kern.gdn_prep_qkd(
+                    s,
+                    self.scratch.gdn_qkv_conv.ptr(),
+                    self.scratch.gdn_alpha.ptr(),
+                    self.scratch.gdn_beta.ptr(),
+                    lw.ssm_a.ptr(),
+                    lw.ssm_dt_bias.ptr(),
+                    self.scratch.gdn_qk_norm.ptr(),
+                    self.scratch.gdn_log_decay.ptr(),
+                    self.scratch.gdn_decay.ptr(),
+                    self.scratch.gdn_beta_act.ptr(),
+                    m,
+                    self.runner_cfg.r2.gdn_prep_fast,
+                    use_wy,
+                )?;
+                if use_wy {
+                    self.kern.gdn_wy_prefill(
+                        s,
+                        self.scratch.gdn_qkv_conv.ptr(),
+                        self.scratch.gdn_qk_norm.ptr(),
+                        self.scratch.gdn_log_decay.ptr(),
+                        self.scratch.gdn_beta_act.ptr(),
+                        self.gdn.ssm_ring_ptr(gslot),
+                        gdn_slot_ptr,
+                        self.scratch.gdn_o.ptr(),
+                        m,
+                        self.gdn.ssm_ring_stride_elems(),
+                        self.gdn_pin_l2(gslot),
+                    )?;
+                } else {
+                    self.kern.gdn_recurrence(
+                        s,
+                        self.scratch.gdn_qkv_conv.ptr(),
+                        self.scratch.gdn_qk_norm.ptr(),
+                        self.scratch.gdn_decay.ptr(),
+                        self.scratch.gdn_beta_act.ptr(),
+                        self.gdn.ssm_ring_ptr(gslot),
+                        gdn_slot_ptr,
+                        self.scratch.gdn_o.ptr(),
+                        m,
+                        save_snaps,
+                        self.gdn.ring_slots,
+                        self.gdn.ssm_ring_stride_elems(),
+                    )?;
+                }
+            }
+
+            if !self.runner_cfg.use_ommasf_prefill && m == 1 {
+                self.kern.gdn_silu_norm(
+                    s,
+                    self.scratch.gdn_o.ptr(),
+                    self.scratch.gdn_z.ptr(),
+                    lw.ssm_norm.ptr(),
+                    self.scratch.gdn_o_gated.ptr(),
+                    m,
+                    self.cfg.rms_norm_eps,
+                )?;
+                self.prep_rotated_input(
+                    self.scratch.gdn_o_gated.ptr(),
+                    m,
+                    v_dim,
+                    self.cfg.hadamard.gdn_v_grouped,
+                    false,
+                )?;
+            } else {
+                let (rc_b, rs_b) = self.rep_strides_bytes(m, v_dim);
+                self.kern.gdn_silu_norm_fwht1024_nvfp4(
+                    s,
+                    self.scratch.gdn_o.ptr(),
+                    self.scratch.gdn_z.ptr(),
+                    lw.ssm_norm.ptr(),
+                    self.weights.signs_6144.ptr(),
+                    self.scratch.x_fp4_codes.ptr(),
+                    self.scratch.x_fp4_scales.ptr(),
+                    m,
+                    self.cfg.hadamard.gdn_v_grouped,
+                    self.cfg.rms_norm_eps,
+                    rc_b,
+                    rs_b,
+                    m >= 64,
                 )?;
             }
         }
-
-        if !self.runner_cfg.use_ommasf_prefill && m == 1 {
-            self.kern.gdn_silu_norm(
+        if use_splitk3 && v_dim == 6144 {
+            let (rc, rs) = self.rep_strides_u32(m, v_dim);
+            self.kern.ptq1_0_decode_splitk3(
                 s,
-                self.scratch.gdn_o.ptr(),
-                self.scratch.gdn_z.ptr(),
-                lw.ssm_norm.ptr(),
-                self.scratch.gdn_o_gated.ptr(),
-                m,
-                self.cfg.rms_norm_eps,
-            )?;
-            self.prep_rotated_input(
-                self.scratch.gdn_o_gated.ptr(),
-                m,
-                v_dim,
-                self.cfg.hadamard.gdn_v_grouped,
-            )?;
-        } else {
-            self.kern.gdn_silu_norm_fwht1024_nvfp4(
-                s,
-                self.scratch.gdn_o.ptr(),
-                self.scratch.gdn_z.ptr(),
-                lw.ssm_norm.ptr(),
-                self.weights.signs_6144.ptr(),
+                lw.ssm_out.ptr(),
                 self.scratch.x_fp4_codes.ptr(),
                 self.scratch.x_fp4_scales.ptr(),
+                self.scratch.splitk2_part.ptr(),
                 m,
-                self.cfg.hadamard.gdn_v_grouped,
-                self.cfg.rms_norm_eps,
+                h,
+                v_dim,
+                rc,
+                rs,
             )?;
+        } else {
+            self.ptq1_0_linear_prepared(lw.ssm_out.ptr(), self.scratch.sub_out.ptr(), m, h, v_dim)?;
         }
-        self.ptq1_0_linear_prepared(lw.ssm_out.ptr(), self.scratch.sub_out.ptr(), m, h, v_dim)?;
 
         self.forward_trunk_ffn_after_sub(
             &lw.post_attn_norm,
@@ -1226,6 +1857,11 @@ impl TernaryBonsaiRunner {
             0
         };
 
+        let use_splitk3 = m <= MAX_VERIFY_M
+            && (self.runner_cfg.use_ommasf_prefill || m > 1)
+            && self.runner_cfg.r2.splitk3
+            && self.runner_cfg.r2.par5_norm
+            && h == 5120;
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
             self.kern.rmsnorm_f32w(
                 s,
@@ -1237,12 +1873,18 @@ impl TernaryBonsaiRunner {
                 h,
                 self.cfg.rms_norm_eps,
             )?;
-            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
+            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)?;
         } else {
+            let (rc_b, rs_b) = self.rep_strides_bytes(m, h);
+            let (in_bf16, sp_ptr, sk) = if has_pending_sub && use_splitk3 {
+                (0, self.scratch.splitk2_part.ptr(), 3)
+            } else {
+                (sub_in, 0, 0)
+            };
             self.kern.add_rmsnorm_fwht1024_nvfp4(
                 s,
                 self.scratch.h.ptr(),
-                sub_in,
+                in_bf16,
                 lw.attn_norm.ptr(),
                 self.weights.signs_5120.ptr(),
                 0,
@@ -1251,19 +1893,59 @@ impl TernaryBonsaiRunner {
                 m,
                 h,
                 self.cfg.rms_norm_eps,
+                rc_b,
+                rs_b,
+                has_pending_sub && m >= 64,
+                self.runner_cfg.r2.par5_norm,
+                sp_ptr,
+                sk,
             )?;
         }
-        self.ptq1_0_linear_prepared(lw.attn_q.ptr(), self.scratch.attn_qg.ptr(), m, q_dim * 2, h)?;
-        self.ptq1_0_linear_dual_prepared(
-            lw.attn_k.ptr(),
-            lw.attn_v.ptr(),
-            self.scratch.attn_k.ptr(),
-            self.scratch.attn_v.ptr(),
-            m,
-            kv_dim,
-            kv_dim,
-            h,
-        )?;
+        if m <= MAX_VERIFY_M
+            && (self.runner_cfg.use_ommasf_prefill || m > 1)
+            && self.runner_cfg.r2.triple_qkv
+            && h == 5120
+        {
+            let (rc, rs) = self.rep_strides_u32(m, h);
+            self.kern.ptq1_0_decode_triple_k40(
+                s,
+                lw.attn_q.ptr(),
+                lw.attn_k.ptr(),
+                lw.attn_v.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                self.scratch.attn_qg.ptr(),
+                self.scratch.attn_k.ptr(),
+                self.scratch.attn_v.ptr(),
+                m,
+                q_dim * 2,
+                kv_dim,
+                kv_dim,
+                rc,
+                rs,
+                self.runner_cfg.r2.efl2_decode,
+                self.runner_cfg.r2.ld16_decode,
+                self.runner_cfg.r2.nt8_decode,
+            )?;
+        } else {
+            self.ptq1_0_linear_prepared(
+                lw.attn_q.ptr(),
+                self.scratch.attn_qg.ptr(),
+                m,
+                q_dim * 2,
+                h,
+            )?;
+            self.ptq1_0_linear_dual_prepared(
+                lw.attn_k.ptr(),
+                lw.attn_v.ptr(),
+                self.scratch.attn_k.ptr(),
+                self.scratch.attn_v.ptr(),
+                m,
+                kv_dim,
+                kv_dim,
+                h,
+            )?;
+        }
 
         self.kern.qk_prep_kv_store_d256(
             s,
@@ -1283,21 +1965,40 @@ impl TernaryBonsaiRunner {
         )?;
 
         if m <= MAX_VERIFY_M {
-            self.kern.gqa_decode_split_merge_d256(
-                s,
-                self.scratch.attn_q.ptr(),
-                self.kv.k[kslot].ptr(),
-                self.kv.v[kslot].ptr(),
-                self.scratch.attn_qg.ptr(),
-                self.scratch.part_out.ptr(),
-                self.scratch.part_m.ptr(),
-                self.scratch.part_l.ptr(),
-                self.scratch.attn_out.ptr(),
-                m,
-                pos_ptr,
-                pos_offset,
-                GQA_DECODE_SPLITS,
-            )?;
+            if self.runner_cfg.r2.gqa_single {
+                self.kern.gqa_decode_single_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    self.kv.k[kslot].ptr(),
+                    self.kv.v[kslot].ptr(),
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.part_out.ptr(),
+                    self.scratch.part_m.ptr(),
+                    self.scratch.part_l.ptr(),
+                    self.scratch.gqa_done_cnt.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_ptr,
+                    pos_offset,
+                    GQA_DECODE_SPLITS,
+                )?;
+            } else {
+                self.kern.gqa_decode_split_merge_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    self.kv.k[kslot].ptr(),
+                    self.kv.v[kslot].ptr(),
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.part_out.ptr(),
+                    self.scratch.part_m.ptr(),
+                    self.scratch.part_l.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_ptr,
+                    pos_offset,
+                    GQA_DECODE_SPLITS,
+                )?;
+            }
         } else {
             self.kern.gqa_prefill_d256(
                 s,
@@ -1310,11 +2011,28 @@ impl TernaryBonsaiRunner {
                 m,
                 pos_offset,
                 GQA_IMMA_MAX_TILES,
+                self.runner_cfg.r2.fp8_fa2,
             )?;
         }
 
-        self.prep_rotated_input(self.scratch.attn_out.ptr(), m, q_dim, false)?;
-        self.ptq1_0_linear_prepared(lw.attn_output.ptr(), self.scratch.sub_out.ptr(), m, h, q_dim)?;
+        self.prep_rotated_input(self.scratch.attn_out.ptr(), m, q_dim, false, m >= 64)?;
+        if use_splitk3 && q_dim == 6144 {
+            let (rc, rs) = self.rep_strides_u32(m, q_dim);
+            self.kern.ptq1_0_decode_splitk3(
+                s,
+                lw.attn_output.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                self.scratch.splitk2_part.ptr(),
+                m,
+                h,
+                q_dim,
+                rc,
+                rs,
+            )?;
+        } else {
+            self.ptq1_0_linear_prepared(lw.attn_output.ptr(), self.scratch.sub_out.ptr(), m, h, q_dim)?;
+        }
 
         self.forward_trunk_ffn_after_sub(
             &lw.post_attn_norm,
@@ -1341,6 +2059,11 @@ impl TernaryBonsaiRunner {
         defer_final_add: bool,
     ) -> EResult<()> {
         let s = &self.gpu.compute;
+        let use_splitk3 = m <= MAX_VERIFY_M
+            && (self.runner_cfg.use_ommasf_prefill || m > 1)
+            && self.runner_cfg.r2.splitk3
+            && self.runner_cfg.r2.par5_norm
+            && h == 5120;
         if !self.runner_cfg.use_ommasf_prefill && m == 1 {
             self.kern.rmsnorm_f32w(
                 s,
@@ -1352,13 +2075,18 @@ impl TernaryBonsaiRunner {
                 h,
                 self.cfg.rms_norm_eps,
             )?;
-            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false)?;
+            self.prep_rotated_input(self.scratch.x_norm.ptr(), m, h, false, false)?;
         } else {
-            // Fused 1-pass: (h += sub_out) -> RMSNorm -> *signs -> FWHT_1024 -> NVFP4!
+            let (rc_b, rs_b) = self.rep_strides_bytes(m, h);
+            let (in_bf16, sp_ptr, sk) = if use_splitk3 {
+                (0, self.scratch.splitk2_part.ptr(), 3)
+            } else {
+                (self.scratch.sub_out.ptr(), 0, 0)
+            };
             self.kern.add_rmsnorm_fwht1024_nvfp4(
                 s,
                 self.scratch.h.ptr(),
-                self.scratch.sub_out.ptr(),
+                in_bf16,
                 post_attn_norm.ptr(),
                 self.weights.signs_5120.ptr(),
                 0,
@@ -1367,44 +2095,124 @@ impl TernaryBonsaiRunner {
                 m,
                 h,
                 self.cfg.rms_norm_eps,
+                rc_b,
+                rs_b,
+                m >= 64,
+                self.runner_cfg.r2.par5_norm,
+                sp_ptr,
+                sk,
             )?;
         }
-        self.ptq1_0_linear_dual_prepared(
-            ffn_gate.ptr(),
-            ffn_up.ptr(),
-            self.scratch.ffn_gate.ptr(),
-            self.scratch.ffn_up.ptr(),
-            m,
-            f,
-            f,
-            h,
-        )?;
 
-        if !self.runner_cfg.use_ommasf_prefill && m == 1 {
-            self.kern.swiglu_sep_bf16(
+        let use_tma_swiglu = m >= 16
+            && self.runner_cfg.use_ommasf_prefill
+            && self.runner_cfg.r2.tma_swiglu_mode != 0
+            && f.is_multiple_of(64)
+            && h.is_multiple_of(512)
+            && (ffn_gate.ptr() | ffn_up.ptr() | self.scratch.x_fp4_codes.ptr() | self.scratch.x_fp4_scales.ptr())
+                .is_multiple_of(16);
+
+        if use_tma_swiglu && self.runner_cfg.r2.tma_swiglu_mode == 1 {
+            let fp8_ptr = self.scratch.ffn_mid_fp8_ptr();
+            let sc_ptr = self.scratch.ffn_mid_sc16_ptr(f);
+            self.kern.ptq1_0_prefill_tma_swiglu_fp8(
                 s,
-                self.scratch.ffn_gate.ptr(),
-                self.scratch.ffn_up.ptr(),
-                self.scratch.ffn_mid.ptr(),
-                m * f,
+                ffn_gate.ptr(),
+                ffn_up.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                fp8_ptr,
+                sc_ptr,
+                m,
+                f,
+                h,
+                self.runner_cfg.r2.persisting_l2 && m <= 512,
+                self.runner_cfg.r2.tma_v4,
             )?;
-            self.prep_rotated_input(self.scratch.ffn_mid.ptr(), m, f, false)?;
-        } else {
-            self.kern.swiglu_fwht1024_nvfp4(
+            self.kern.fwht1024_nvfp4_fp8(
                 s,
-                self.scratch.ffn_gate.ptr(),
-                self.scratch.ffn_up.ptr(),
+                fp8_ptr,
+                sc_ptr,
                 self.weights.signs_17408.ptr(),
                 self.scratch.x_fp4_codes.ptr(),
                 self.scratch.x_fp4_scales.ptr(),
                 m,
                 f,
+                true,
             )?;
+        } else if use_tma_swiglu && self.runner_cfg.r2.tma_swiglu_mode == 2 {
+            self.kern.ptq1_0_prefill_tma_swiglu_bf16(
+                s,
+                ffn_gate.ptr(),
+                ffn_up.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                self.scratch.ffn_mid.ptr(),
+                m,
+                f,
+                h,
+                self.runner_cfg.r2.persisting_l2 && m <= 512,
+                self.runner_cfg.r2.tma_v4,
+            )?;
+            self.prep_rotated_input(self.scratch.ffn_mid.ptr(), m, f, false, true)?;
+        } else {
+            self.ptq1_0_linear_dual_prepared(
+                ffn_gate.ptr(),
+                ffn_up.ptr(),
+                self.scratch.ffn_gate.ptr(),
+                self.scratch.ffn_up.ptr(),
+                m,
+                f,
+                f,
+                h,
+            )?;
+
+            if !self.runner_cfg.use_ommasf_prefill && m == 1 {
+                self.kern.swiglu_sep_bf16(
+                    s,
+                    self.scratch.ffn_gate.ptr(),
+                    self.scratch.ffn_up.ptr(),
+                    self.scratch.ffn_mid.ptr(),
+                    m * f,
+                )?;
+                self.prep_rotated_input(self.scratch.ffn_mid.ptr(), m, f, false, false)?;
+            } else {
+                let (rc_b, rs_b) = self.rep_strides_bytes(m, f);
+                self.kern.swiglu_fwht1024_nvfp4(
+                    s,
+                    self.scratch.ffn_gate.ptr(),
+                    self.scratch.ffn_up.ptr(),
+                    self.weights.signs_17408.ptr(),
+                    self.scratch.x_fp4_codes.ptr(),
+                    self.scratch.x_fp4_scales.ptr(),
+                    m,
+                    f,
+                    rc_b,
+                    rs_b,
+                    m >= 64,
+                )?;
+            }
         }
-        self.ptq1_0_linear_prepared(ffn_down.ptr(), self.scratch.sub_out.ptr(), m, h, f)?;
-        if !defer_final_add {
-            self.kern
-                .add_inplace_bf16(s, self.scratch.h.ptr(), self.scratch.sub_out.ptr(), m * h)?;
+        if use_splitk3 && defer_final_add && f == 17408 {
+            let (rc, rs) = self.rep_strides_u32(m, f);
+            self.kern.ptq1_0_decode_splitk3(
+                s,
+                ffn_down.ptr(),
+                self.scratch.x_fp4_codes.ptr(),
+                self.scratch.x_fp4_scales.ptr(),
+                self.scratch.splitk2_part.ptr(),
+                m,
+                h,
+                f,
+                rc,
+                rs,
+            )?;
+        } else {
+            self.ptq1_0_linear_prepared(ffn_down.ptr(), self.scratch.sub_out.ptr(), m, h, f)?;
+            if !defer_final_add {
+                self.kern
+                    .add_inplace_bf16(s, self.scratch.h.ptr(), self.scratch.sub_out.ptr(), m * h)?;
+            }
         }
         Ok(())
     }
@@ -1432,16 +2240,18 @@ impl TernaryBonsaiRunner {
         )?;
 
         let mut pending_sub = false;
+        let n_layers = self.weights.layers.len();
         for (il, layer) in self.weights.layers.iter().enumerate() {
+            let defer = il + 1 < n_layers;
             match layer {
                 TrunkLayerWeights::Gdn(lw) => {
-                    self.forward_gdn_layer(il, lw, m, save_gdn_snaps, gdn_slot_ptr, pending_sub, true)?;
+                    self.forward_gdn_layer(il, lw, m, save_gdn_snaps, gdn_slot_ptr, pending_sub, defer)?;
                 }
                 TrunkLayerWeights::FullAttn(lw) => {
-                    self.forward_full_attn_layer(il, lw, m, pos_ptr, pos_offset, pending_sub, true)?;
+                    self.forward_full_attn_layer(il, lw, m, pos_ptr, pos_offset, pending_sub, defer)?;
                 }
             }
-            pending_sub = true;
+            pending_sub = defer;
         }
 
         self.kern.rmsnorm_f32w(
@@ -1632,21 +2442,40 @@ impl TernaryBonsaiRunner {
             self.cfg.rope_freq_base,
         )?;
         if m <= MAX_VERIFY_M {
-            self.kern.gqa_decode_split_merge_d256(
-                s,
-                self.scratch.attn_q.ptr(),
-                mtp_k,
-                mtp_v,
-                self.scratch.attn_qg.ptr(),
-                self.scratch.part_out.ptr(),
-                self.scratch.part_m.ptr(),
-                self.scratch.part_l.ptr(),
-                self.scratch.attn_out.ptr(),
-                m,
-                pos_ptr,
-                pos_offset,
-                GQA_DECODE_SPLITS,
-            )?;
+            if self.runner_cfg.r2.gqa_single {
+                self.kern.gqa_decode_single_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    mtp_k,
+                    mtp_v,
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.part_out.ptr(),
+                    self.scratch.part_m.ptr(),
+                    self.scratch.part_l.ptr(),
+                    self.scratch.gqa_done_cnt.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_ptr,
+                    pos_offset,
+                    GQA_DECODE_SPLITS,
+                )?;
+            } else {
+                self.kern.gqa_decode_split_merge_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    mtp_k,
+                    mtp_v,
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.part_out.ptr(),
+                    self.scratch.part_m.ptr(),
+                    self.scratch.part_l.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_ptr,
+                    pos_offset,
+                    GQA_DECODE_SPLITS,
+                )?;
+            }
         } else {
             self.kern.gqa_prefill_d256(
                 s,
@@ -1659,6 +2488,7 @@ impl TernaryBonsaiRunner {
                 m,
                 pos_offset,
                 GQA_IMMA_MAX_TILES,
+                self.runner_cfg.r2.fp8_fa2,
             )?;
         }
         self.q4_0_linear(
@@ -1815,6 +2645,68 @@ impl TernaryBonsaiRunner {
         )
     }
 
+    /// Write `BonsaiMegaWork` and launch 1-shot persistent `bonsai_decode_megakernel` (`M in 1..=6`).
+    fn enqueue_decode_megakernel(&mut self, m: usize) -> EResult<()> {
+        let s = &self.gpu.compute;
+        let work = BonsaiMegaWork {
+            layers: self.scratch.mega_layers.ptr(),
+            tok_ids: self.scratch.tok_ids.ptr(),
+            d_pos: self.scratch.d_pos.ptr(),
+            d_gdn_slot: self.scratch.d_gdn_slot.ptr(),
+            out_ids: self.scratch.out_ids.ptr(),
+            token_embd: self.weights.token_embd.ptr(),
+            output_w: self.weights.output.ptr(),
+            output_norm: self.weights.output_norm.ptr(),
+            signs_5120: self.weights.signs_5120.ptr(),
+            signs_6144: self.weights.signs_6144.ptr(),
+            signs_17408: self.weights.signs_17408.ptr(),
+            h: self.scratch.h.ptr(),
+            x_norm: self.scratch.x_norm.ptr(),
+            sub_out: self.scratch.sub_out.ptr(),
+            x_fp4_codes: self.scratch.x_fp4_codes.ptr(),
+            x_fp4_scales: self.scratch.x_fp4_scales.ptr(),
+            gdn_qkv: self.scratch.gdn_qkv.ptr(),
+            gdn_z: self.scratch.gdn_z.ptr(),
+            gdn_o_gated: self.scratch.gdn_o_gated.ptr(),
+            attn_qg: self.scratch.attn_qg.ptr(),
+            attn_k: self.scratch.attn_k.ptr(),
+            attn_v: self.scratch.attn_v.ptr(),
+            attn_q: self.scratch.attn_q.ptr(),
+            attn_out: self.scratch.attn_out.ptr(),
+            ffn_gate: self.scratch.ffn_gate.ptr(),
+            ffn_up: self.scratch.ffn_up.ptr(),
+            part_out: self.scratch.part_out.ptr(),
+            part_m: self.scratch.part_m.ptr(),
+            part_l: self.scratch.part_l.ptr(),
+            logits_f32: self.scratch.logits_f32.ptr(),
+            bar_cnt: self.scratch.mega_bar_cnt.ptr(),
+            bar_base: self.mega_bar_base,
+            zero_arg: 0,
+            pad_align: 0,
+            conv_stride_elems: self.gdn.conv_ring_stride_elems(),
+            ssm_stride_elems: self.gdn.ssm_ring_stride_elems(),
+            m: m as i32,
+            vocab: self.cfg.vocab_size as i32,
+            ring_slots: self.gdn.ring_slots as i32,
+            num_splits: GQA_DECODE_SPLITS as i32,
+            num_layers: self.cfg.num_trunk_layers as i32,
+            pad0: 0,
+            rms_eps: self.cfg.rms_norm_eps,
+            rope_theta: self.cfg.rope_freq_base,
+        };
+        for i in 0..4 {
+            self.mega_bar_base[i] = self.mega_bar_base[i].wrapping_add(self.mega_bar_inc[i]);
+        }
+        let w_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&work as *const BonsaiMegaWork).cast::<u8>(),
+                std::mem::size_of::<BonsaiMegaWork>(),
+            )
+        };
+        self.gpu.h2d(self.scratch.mega_work.ptr(), w_bytes, s)?;
+        self.kern.decode_megakernel(s, self.scratch.mega_work.ptr())
+    }
+
     /// ZERO-SYNC Single-Graph Greedy MTP Round (`p_min == 0.0`):
     /// Executes `K` chained MTP draft steps -> `M = K+1` trunk verify -> `ver_h_nextn` copy ->
     /// `K+1` argmaxes in **ONE SINGLE CUDA GRAPH LAUNCH** + ONE `D2H` + ONE `sync`!
@@ -1825,87 +2717,113 @@ impl TernaryBonsaiRunner {
         k: usize,
     ) -> EResult<(Vec<u32>, Vec<u32>)> {
         let w = k + 1;
-        let s = &self.gpu.compute;
         let h_bytes = self.cfg.hidden_size * 2;
         let v_bytes = (self.cfg.vocab_size * 4) as u64;
-
         self.gpu
-            .h2d(self.scratch.tok_ids.ptr(), &cur_tok.to_le_bytes(), s)?;
+            .h2d(self.scratch.tok_ids.ptr(), &cur_tok.to_le_bytes(), &self.gpu.compute)?;
         let pos_i32 = cur_pos as i32;
         let mtp_pos_i32 = (cur_pos - 1) as i32;
         let slot_i32 = self.gdn_slot as i32;
         self.gpu
-            .h2d(self.scratch.d_pos.ptr(), &pos_i32.to_le_bytes(), s)?;
+            .h2d(self.scratch.d_pos.ptr(), &pos_i32.to_le_bytes(), &self.gpu.compute)?;
         self.gpu
-            .h2d(self.scratch.d_mtp_pos.ptr(), &mtp_pos_i32.to_le_bytes(), s)?;
+            .h2d(self.scratch.d_mtp_pos.ptr(), &mtp_pos_i32.to_le_bytes(), &self.gpu.compute)?;
         self.gpu
-            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), s)?;
+            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), &self.gpu.compute)?;
 
-        let key = (GRAPH_MTP_ROUND_GREEDY, k as u8, false, false);
-        let run_body = |this: &Self| -> EResult<()> {
-            let st = &this.gpu.compute;
+        if self.can_use_megakernel() {
             for step in 0..k {
                 let h_in = if step == 0 {
-                    this.scratch.last_h_nextn.ptr()
+                    self.scratch.last_h_nextn.ptr()
                 } else {
-                    this.scratch.mtp_h_norm.ptr()
+                    self.scratch.mtp_h_norm.ptr()
                 };
-                this.enqueue_mtp_body(
+                self.enqueue_mtp_body(
                     1,
-                    this.scratch.tok_ids.ptr() + (step * 4) as u64,
+                    self.scratch.tok_ids.ptr() + (step * 4) as u64,
                     h_in,
-                    this.scratch.d_mtp_pos.ptr(),
+                    self.scratch.d_mtp_pos.ptr(),
                     step,
                     true,
-                    this.scratch.tok_ids.ptr() + ((step + 1) * 4) as u64,
+                    self.scratch.tok_ids.ptr() + ((step + 1) * 4) as u64,
                 )?;
             }
-            this.enqueue_trunk_body(
-                w,
-                this.scratch.d_pos.ptr(),
-                0,
-                this.scratch.d_gdn_slot.ptr(),
-                w,
-                true,
-            )?;
-            this.gpu.d2d(
-                this.scratch.ver_h_nextn.ptr(),
-                this.scratch.x_norm.ptr(),
+            self.enqueue_decode_megakernel(w)?;
+            self.gpu.d2d(
+                self.scratch.ver_h_nextn.ptr(),
+                self.scratch.x_norm.ptr(),
                 w * h_bytes,
-                st,
+                &self.gpu.compute,
             )?;
-            for r in 0..w {
-                this.kern.argmax_prob_f32(
-                    st,
-                    this.scratch.logits_f32.ptr() + (r as u64) * v_bytes,
-                    this.scratch.argmax_parts.ptr(),
-                    this.scratch.out_ids.ptr() + (r as u64) * 4,
-                    this.scratch.argmax_prob.ptr(),
-                    this.cfg.vocab_size,
+        } else {
+            let s = &self.gpu.compute;
+            let key = (GRAPH_MTP_ROUND_GREEDY, k as u8, false, false);
+            let run_body = |this: &Self| -> EResult<()> {
+                let st = &this.gpu.compute;
+                for step in 0..k {
+                    let h_in = if step == 0 {
+                        this.scratch.last_h_nextn.ptr()
+                    } else {
+                        this.scratch.mtp_h_norm.ptr()
+                    };
+                    this.enqueue_mtp_body(
+                        1,
+                        this.scratch.tok_ids.ptr() + (step * 4) as u64,
+                        h_in,
+                        this.scratch.d_mtp_pos.ptr(),
+                        step,
+                        true,
+                        this.scratch.tok_ids.ptr() + ((step + 1) * 4) as u64,
+                    )?;
+                }
+                this.enqueue_trunk_body(
+                    w,
+                    this.scratch.d_pos.ptr(),
+                    0,
+                    this.scratch.d_gdn_slot.ptr(),
+                    w,
+                    true,
                 )?;
-            }
-            Ok(())
-        };
+                this.gpu.d2d(
+                    this.scratch.ver_h_nextn.ptr(),
+                    this.scratch.x_norm.ptr(),
+                    w * h_bytes,
+                    st,
+                )?;
+                for r in 0..w {
+                    this.kern.argmax_prob_f32(
+                        st,
+                        this.scratch.logits_f32.ptr() + (r as u64) * v_bytes,
+                        this.scratch.argmax_parts.ptr(),
+                        this.scratch.out_ids.ptr() + (r as u64) * 4,
+                        this.scratch.argmax_prob.ptr(),
+                        this.cfg.vocab_size,
+                    )?;
+                }
+                Ok(())
+            };
 
-        if self.graphs.enabled() {
-            if let Some(exec) = self.graphs.get(&key) {
-                exec.launch(s)?;
-            } else if self.graphs.can_insert() {
-                s.begin_capture(CaptureMode::ThreadLocal)?;
-                let cap_res = run_body(self);
-                let graph = s.end_capture()?;
-                cap_res?;
-                let exec = graph.instantiate()?;
-                exec.upload(s)?;
-                exec.launch(s)?;
-                self.graphs.insert(key, exec);
+            if self.graphs.enabled() {
+                if let Some(exec) = self.graphs.get(&key) {
+                    exec.launch(s)?;
+                } else if self.graphs.can_insert() {
+                    s.begin_capture(CaptureMode::ThreadLocal)?;
+                    let cap_res = run_body(self);
+                    let graph = s.end_capture()?;
+                    cap_res?;
+                    let exec = graph.instantiate()?;
+                    exec.upload(s)?;
+                    exec.launch(s)?;
+                    self.graphs.insert(key, exec);
+                } else {
+                    run_body(self)?;
+                }
             } else {
                 run_body(self)?;
             }
-        } else {
-            run_body(self)?;
         }
 
+        let s = &self.gpu.compute;
         let mut drafts = vec![0u32; k];
         let mut target = vec![0u32; w];
         let d_dst =
@@ -1919,67 +2837,80 @@ impl TernaryBonsaiRunner {
         Ok((drafts, target))
     }
 
-    /// Graph-captured single-token greedy decode (`no-mtp`): trunk + argmax in ONE graph!
+    /// Graph-captured single-token greedy decode (`no-mtp`) or 1-launch persistent megakernel!
     fn decode_m1_greedy_graphed(&mut self, cur_tok: u32, cur_pos: usize, save_h: bool) -> EResult<u32> {
-        let s = &self.gpu.compute;
         let h_bytes = self.cfg.hidden_size * 2;
         self.gpu
-            .h2d(self.scratch.tok_ids.ptr(), &cur_tok.to_le_bytes(), s)?;
+            .h2d(self.scratch.tok_ids.ptr(), &cur_tok.to_le_bytes(), &self.gpu.compute)?;
         let pos_i32 = cur_pos as i32;
         let slot_i32 = self.gdn_slot as i32;
         self.gpu
-            .h2d(self.scratch.d_pos.ptr(), &pos_i32.to_le_bytes(), s)?;
+            .h2d(self.scratch.d_pos.ptr(), &pos_i32.to_le_bytes(), &self.gpu.compute)?;
         self.gpu
-            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), s)?;
+            .h2d(self.scratch.d_gdn_slot.ptr(), &slot_i32.to_le_bytes(), &self.gpu.compute)?;
 
-        let key = (GRAPH_TRUNK_GREEDY_M1, 1, save_h, false);
-        let run_body = |this: &Self| -> EResult<()> {
-            let st = &this.gpu.compute;
-            this.enqueue_trunk_body(
-                1,
-                this.scratch.d_pos.ptr(),
-                0,
-                this.scratch.d_gdn_slot.ptr(),
-                1,
-                false,
-            )?;
+        if self.can_use_megakernel() {
+            self.enqueue_decode_megakernel(1)?;
             if save_h {
-                this.gpu.d2d(
-                    this.scratch.last_h_nextn.ptr(),
-                    this.scratch.x_norm.ptr(),
+                self.gpu.d2d(
+                    self.scratch.last_h_nextn.ptr(),
+                    self.scratch.x_norm.ptr(),
                     h_bytes,
-                    st,
+                    &self.gpu.compute,
                 )?;
             }
-            this.kern.argmax_prob_f32(
-                st,
-                this.scratch.logits_f32.ptr(),
-                this.scratch.argmax_parts.ptr(),
-                this.scratch.out_ids.ptr(),
-                this.scratch.argmax_prob.ptr(),
-                this.cfg.vocab_size,
-            )
-        };
+        } else {
+            let s = &self.gpu.compute;
+            let key = (GRAPH_TRUNK_GREEDY_M1, 1, save_h, false);
+            let run_body = |this: &Self| -> EResult<()> {
+                let st = &this.gpu.compute;
+                this.enqueue_trunk_body(
+                    1,
+                    this.scratch.d_pos.ptr(),
+                    0,
+                    this.scratch.d_gdn_slot.ptr(),
+                    1,
+                    false,
+                )?;
+                if save_h {
+                    this.gpu.d2d(
+                        this.scratch.last_h_nextn.ptr(),
+                        this.scratch.x_norm.ptr(),
+                        h_bytes,
+                        st,
+                    )?;
+                }
+                this.kern.argmax_prob_f32(
+                    st,
+                    this.scratch.logits_f32.ptr(),
+                    this.scratch.argmax_parts.ptr(),
+                    this.scratch.out_ids.ptr(),
+                    this.scratch.argmax_prob.ptr(),
+                    this.cfg.vocab_size,
+                )
+            };
 
-        if self.graphs.enabled() && self.runner_cfg.use_ommasf_prefill {
-            if let Some(exec) = self.graphs.get(&key) {
-                exec.launch(s)?;
-            } else if self.graphs.can_insert() {
-                s.begin_capture(CaptureMode::ThreadLocal)?;
-                let cap_res = run_body(self);
-                let graph = s.end_capture()?;
-                cap_res?;
-                let exec = graph.instantiate()?;
-                exec.upload(s)?;
-                exec.launch(s)?;
-                self.graphs.insert(key, exec);
+            if self.graphs.enabled() && self.runner_cfg.use_ommasf_prefill {
+                if let Some(exec) = self.graphs.get(&key) {
+                    exec.launch(s)?;
+                } else if self.graphs.can_insert() {
+                    s.begin_capture(CaptureMode::ThreadLocal)?;
+                    let cap_res = run_body(self);
+                    let graph = s.end_capture()?;
+                    cap_res?;
+                    let exec = graph.instantiate()?;
+                    exec.upload(s)?;
+                    exec.launch(s)?;
+                    self.graphs.insert(key, exec);
+                } else {
+                    run_body(self)?;
+                }
             } else {
                 run_body(self)?;
             }
-        } else {
-            run_body(self)?;
         }
 
+        let s = &self.gpu.compute;
         let mut id_bytes = [0u8; 4];
         self.gpu.d2h(&mut id_bytes, self.scratch.out_ids.ptr(), s)?;
         s.synchronize()?;
@@ -2046,6 +2977,7 @@ impl TernaryBonsaiRunner {
             )?;
         }
 
+        let s = &self.gpu.compute;
         let mut id_bytes = [0u8; 4];
         let mut prob_bytes = [0u8; 4];
         self.gpu.d2h(&mut id_bytes, self.scratch.argmax_id.ptr(), s)?;

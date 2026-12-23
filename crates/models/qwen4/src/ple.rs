@@ -458,24 +458,198 @@ struct PleRequest {
     reply: Sender<std::io::Result<Vec<u16>>>,
 }
 
-/// Asynchronous background NVMe PLE reader so `2 KiB/tok` `O_DIRECT`/`pread`
-/// completes completely overlapped behind Layer 0 GDN + MoE!
+/// Precomputed base-3 decode table for 5 packed trits per byte (0..=242 -> {-1,0,+1}^5).
+const PUPS_DIGIT5_LUT: [[i8; 5]; 256] = {
+    let mut lut = [[0i8; 5]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut v = if b < 243 { b } else { 0 };
+        let mut d = 0usize;
+        while d < 5 {
+            lut[b][d] = (v % 3) as i8 - 1;
+            v /= 3;
+            d += 1;
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// Read-only `mmap` backing for one Pack-of-Pups `.tern` shard (immutable after `open`).
+struct MmapShard {
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for MmapShard {}
+unsafe impl Sync for MmapShard {}
+
+impl MmapShard {
+    fn open_populate(path: &Path) -> std::io::Result<Self> {
+        let cpath = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in lookup path"))?;
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        let len = st.st_size as usize;
+        if len == 0 {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty .tern shard"));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_POPULATE,
+                fd,
+                0,
+            )
+        };
+        unsafe { libc::close(fd) };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_RANDOM);
+        }
+        Ok(MmapShard {
+            ptr: ptr as *const u8,
+            len,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MmapShard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// 100% RAM-resident Pack-of-Pups `.tern` lookup table (`4.113 GiB`, ZERO NVMe reads during inference!).
+struct PupsRamPle {
+    shards: [MmapShard; PLE_NUM_SHARDS],
+    codes_bytes: usize,
+    total_bytes: usize,
+}
+
+impl PupsRamPle {
+    #[inline]
+    fn decode_head_bf16(&self, shard: usize, row: usize, dst_bf16: &mut [u16]) {
+        debug_assert_eq!(dst_bf16.len(), PLE_HEAD_DIM);
+        let data = self.shards[shard].as_slice();
+        let trit_start = row * PLE_HEAD_DIM;
+        let byte_start = trit_start / 5;
+        let rem = trit_start % 5;
+        let byte_end = (trit_start + PLE_HEAD_DIM).div_ceil(5);
+        let sc_off = self.codes_bytes + row * 2;
+        let sc_bits = u16::from_le_bytes([data[sc_off], data[sc_off + 1]]);
+        let scale = f16_bits_to_f32(sc_bits).max(1e-8);
+        let neg_bf = f32_to_bf16_rn(-scale);
+        let pos_bf = f32_to_bf16_rn(scale);
+
+        let mut out_idx = 0usize;
+        for (bi, &b) in data[byte_start..byte_end].iter().enumerate() {
+            let digits = PUPS_DIGIT5_LUT[b as usize];
+            let d0 = if bi == 0 { rem } else { 0 };
+            for &dg in &digits[d0..] {
+                if out_idx < PLE_HEAD_DIM {
+                    dst_bf16[out_idx] = match dg {
+                        1 => pos_bf,
+                        -1 => neg_bf,
+                        _ => 0u16,
+                    };
+                    out_idx += 1;
+                }
+            }
+        }
+        debug_assert_eq!(out_idx, PLE_HEAD_DIM);
+    }
+
+    fn decode_rows(&self, rows: &[[(usize, usize); PLE_NUM_HEADS]]) -> Vec<u16> {
+        let t_len = rows.len();
+        let mut out = vec![0u16; t_len * PLE_EMBED_DIM];
+        if t_len <= 16 {
+            for (t, head_rows) in rows.iter().enumerate() {
+                for (h, &(shard, row)) in head_rows.iter().enumerate() {
+                    let dst_off = t * PLE_EMBED_DIM + h * PLE_HEAD_DIM;
+                    self.decode_head_bf16(shard, row, &mut out[dst_off..dst_off + PLE_HEAD_DIM]);
+                }
+            }
+            return out;
+        }
+        let n_threads = t_len.div_ceil(256).min(8);
+        let chunk_t = t_len.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (rc, oc) in rows.chunks(chunk_t).zip(out.chunks_mut(chunk_t * PLE_EMBED_DIM)) {
+                s.spawn(move || {
+                    for (t, head_rows) in rc.iter().enumerate() {
+                        for (h, &(shard, row)) in head_rows.iter().enumerate() {
+                            let dst_off = t * PLE_EMBED_DIM + h * PLE_HEAD_DIM;
+                            self.decode_head_bf16(
+                                shard,
+                                row,
+                                &mut oc[dst_off..dst_off + PLE_HEAD_DIM],
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        out
+    }
+}
+
+fn read_mem_available_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+/// Asynchronous background NVMe PLE reader (or 100% RAM-resident `mmap` reader for Pack-of-Pups!).
 pub struct AsyncPleReader {
     params: PleHashParams,
     tx: Option<Sender<PleRequest>>,
     worker: Option<JoinHandle<()>>,
+    pups_ram: Option<Arc<PupsRamPle>>,
 }
 
-/// Handle to an in-flight async PLE lookup launched before Layer 0.
+/// Handle to an in-flight async PLE lookup (or immediate ready vector when RAM-resident).
 pub struct PlePrefetchHandle {
-    rx: Receiver<std::io::Result<Vec<u16>>>,
+    rx: Option<Receiver<std::io::Result<Vec<u16>>>>,
+    ready: Option<Vec<u16>>,
 }
 
 impl PlePrefetchHandle {
-    /// Wait for the background NVMe reads to finish and return `[T, 2048]` BF16 embeddings.
+    /// Wait for the lookup to finish and return `[T, 2048]` BF16 embeddings.
     pub fn wait(self) -> Result<Vec<u16>> {
+        if let Some(v) = self.ready {
+            return Ok(v);
+        }
         let res = self
             .rx
+            .ok_or_else(|| ModelError::Invalid("PLE handle missing receiver".into()))?
             .recv()
             .map_err(|_| ModelError::Invalid("PLE worker channel closed".into()))?;
         res.map_err(ModelError::Io)
@@ -589,6 +763,7 @@ impl AsyncPleReader {
             params,
             tx: Some(tx),
             worker: Some(worker),
+            pups_ram: None,
         })
     }
 
@@ -780,11 +955,13 @@ impl AsyncPleReader {
             params,
             tx: Some(tx),
             worker: Some(worker),
+            pups_ram: None,
         })
     }
 
-    /// Open `LoyalAI/Pack-of-Pups/lookup/{000..127}.tern` (`4.42 GB` ternary Engram,
-    /// `16 * (27 + 2) = 464 B/tok` via async `pread` + `POSIX_FADV_RANDOM`!).
+    /// Open `LoyalAI/Pack-of-Pups/lookup/{000..127}.tern` (`4.113 GiB` ternary Engram).
+    /// When `MemAvailable >= total_bytes + 4 GiB`, `mmap`s & pre-populates all 128 shards into RAM
+    /// (ZERO NVMe reads during inference!); otherwise transparently falls back to async `pread`.
     pub fn open_pups(model_dir: impl AsRef<Path>, mut params: PleHashParams) -> Result<Self> {
         let dir = model_dir.as_ref();
         let pack_text = std::fs::read_to_string(dir.join("pack.json"))?;
@@ -808,6 +985,53 @@ impl AsyncPleReader {
             .and_then(|v| v.as_object())
             .ok_or_else(|| ModelError::Invalid("missing lookup map in pack.json".into()))?;
 
+        let mut paths = Vec::with_capacity(PLE_NUM_SHARDS);
+        let mut total_bytes = 0u64;
+        for i in 0..PLE_NUM_SHARDS {
+            let key = format!(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
+            );
+            let rel = lookup_map
+                .get(&key)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ModelError::NotFound(format!("pack.json lookup {key}")))?;
+            let p = dir.join(rel);
+            total_bytes += std::fs::metadata(&p)?.len();
+            paths.push(p);
+        }
+
+        const RAM_HEADROOM_FLOOR: u64 = 4 * (1u64 << 30);
+        let force_ssd = std::env::var("PUPS_PLE_SSD").as_deref() == Ok("1");
+        let mem_avail = read_mem_available_bytes().unwrap_or(0);
+        if !force_ssd && mem_avail >= total_bytes.saturating_add(RAM_HEADROOM_FLOOR) {
+            let mut shards_vec = Vec::with_capacity(PLE_NUM_SHARDS);
+            let mut ok = true;
+            for p in &paths {
+                match MmapShard::open_populate(p) {
+                    Ok(m) => shards_vec.push(m),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let shards: [MmapShard; PLE_NUM_SHARDS] = shards_vec
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!());
+                return Ok(AsyncPleReader {
+                    params,
+                    tx: None,
+                    worker: None,
+                    pups_ram: Some(Arc::new(PupsRamPle {
+                        shards,
+                        codes_bytes: codes_bytes as usize,
+                        total_bytes: total_bytes as usize,
+                    })),
+                });
+            }
+        }
+
         struct PupsFds([libc::c_int; PLE_NUM_SHARDS]);
         impl Drop for PupsFds {
             fn drop(&mut self) {
@@ -820,19 +1044,10 @@ impl AsyncPleReader {
         }
         let mut fds = [-1 as libc::c_int; PLE_NUM_SHARDS];
         for (i, slot) in fds.iter_mut().enumerate() {
-            let key = format!(
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
-            );
-            let rel = lookup_map
-                .get(&key)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ModelError::NotFound(format!("pack.json lookup {key}")))?;
-            let p = dir.join(rel);
-            let cpath = CString::new(p.as_os_str().as_bytes())
+            let cpath = CString::new(paths[i].as_os_str().as_bytes())
                 .map_err(|_| ModelError::Invalid("NUL in lookup path".into()))?;
             let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if fd < 0 {
-                // Close already opened fds before returning error
                 let _guard = PupsFds(fds);
                 return Err(ModelError::Io(std::io::Error::last_os_error()));
             }
@@ -936,14 +1151,23 @@ impl AsyncPleReader {
             params,
             tx: Some(tx),
             worker: Some(worker),
+            pups_ram: None,
         })
+    }
+
+    pub fn is_ram_resident(&self) -> bool {
+        self.pups_ram.is_some()
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.pups_ram.as_ref().map_or(0, |r| r.total_bytes)
     }
 
     pub fn params(&self) -> &PleHashParams {
         &self.params
     }
 
-    /// Launch non-blocking NVMe lookup for `tokens`, advancing `state` with EOS reset.
+    /// Launch non-blocking lookup for `tokens` (inline/parallel RAM decode when RAM-resident!).
     pub fn prefetch_async(
         &self,
         tokens: &[u32],
@@ -954,6 +1178,13 @@ impl AsyncPleReader {
             let (t0, t1, t2) = state.step(tok, self.params.eos_reset_token);
             rows.push(self.params.compute_rows(t0, t1, t2));
         }
+        if let Some(ram) = &self.pups_ram {
+            let decoded = ram.decode_rows(&rows);
+            return Ok(PlePrefetchHandle {
+                rx: None,
+                ready: Some(decoded),
+            });
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .as_ref()
@@ -963,7 +1194,10 @@ impl AsyncPleReader {
                 reply: reply_tx,
             })
             .map_err(|_| ModelError::Invalid("PLE worker send failed".into()))?;
-        Ok(PlePrefetchHandle { rx: reply_rx })
+        Ok(PlePrefetchHandle {
+            rx: Some(reply_rx),
+            ready: None,
+        })
     }
 }
 
@@ -1139,6 +1373,37 @@ mod tests {
             }
         }
         unsafe { libc::close(fd) };
+        // Also verify MmapShard + PUPS_DIGIT5_LUT RAM decode matches DirectPleFd bit-for-bit!
+        let mmap_shard = MmapShard::open_populate(&path).unwrap();
+        let mut dst_ram = [0u16; PLE_HEAD_DIM];
+        for r in 0..rows {
+            let mut dst_fd = [0u16; PLE_HEAD_DIM];
+            let fd2 = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+            DirectPleFd::read_pups_head_bf16(fd2, codes_bytes as u64, r, &mut dst_fd).unwrap();
+            unsafe { libc::close(fd2) };
+
+            let data = mmap_shard.as_slice();
+            let trit_start = r * PLE_HEAD_DIM;
+            let byte_start = trit_start / 5;
+            let rem = trit_start % 5;
+            let byte_end = (trit_start + PLE_HEAD_DIM).div_ceil(5);
+            let sc_off = codes_bytes + r * 2;
+            let scale = f16_bits_to_f32(u16::from_le_bytes([data[sc_off], data[sc_off + 1]])).max(1e-8);
+            let pos_bf = f32_to_bf16_rn(scale);
+            let neg_bf = f32_to_bf16_rn(-scale);
+            let mut oi = 0usize;
+            for (bi, &b) in data[byte_start..byte_end].iter().enumerate() {
+                let d0 = if bi == 0 { rem } else { 0 };
+                for &dg in &PUPS_DIGIT5_LUT[b as usize][d0..] {
+                    if oi < PLE_HEAD_DIM {
+                        dst_ram[oi] = match dg { 1 => pos_bf, -1 => neg_bf, _ => 0u16 };
+                        oi += 1;
+                    }
+                }
+            }
+            assert_eq!(dst_ram, dst_fd, "RAM vs pread mismatch at row={r}");
+        }
+        drop(mmap_shard);
         let _ = std::fs::remove_file(&path);
     }
 }

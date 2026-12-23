@@ -510,6 +510,8 @@ struct TargetScratch {
     x_mxfp8_scales: AliasedBuf,   // [M, H/32] u8
     mid_mxfp8_fp8: AliasedBuf,    // [M*8, F] u8
     mid_mxfp8_scales: AliasedBuf, // [M*8, F/32] u8
+    #[allow(dead_code)]
+    fp8_w_scratch: AliasedBuf,    // unused legacy slot (dedicated buffer lives in LamqScratch)
     // Grouped tile metadata on GPU (max M*8 tiles/routes across all waves, disjoint per wave!)
     d_tiles: DeviceBuf,
     d_w13_src: DeviceBuf,
@@ -538,7 +540,11 @@ struct LamqScratch {
     head_bucket_out: DeviceBuf, // [MAX_VERIFY_COLS, max_bucket_rows] BF16
     moe_x_rot: AliasedBuf,      // [max_m, H] BF16 (Phase B aliased!)
     moe_mid_rot: AliasedBuf,    // [max_m * 8, F] BF16 (Phase B aliased!)
+    lin_x_mxfp8_fp8: DeviceBuf,    // [max_m, max_lin] u8 (dedicated: used during Phase A dense QMMA!)
+    lin_x_mxfp8_scales: DeviceBuf, // [max_m, max_lin/32] u8 (dedicated!)
+    lin_fp8_w_scratch: DeviceBuf,  // [3072 * 2304] u8 (dedicated: L2-hot FP8 scratch, never aliases Phase A!)
     moe_direct_rot: DeviceBuf,  // [MAX_VERIFY_COLS * 8, 2*F] BF16 (288 KiB, zero-sync decode/verify!)
+    combine_done_cnt: DeviceBuf,// [MAX_VERIFY_COLS] u32 zero-init last-finisher counter
 }
 
 impl TargetScratch {
@@ -597,17 +603,18 @@ impl TargetScratch {
         let off_w13_out = next_b(max_routes * (2 * f) * 2);
         let off_mid_bf16 = next_b(max_routes * f * 2);
         let off_w2_out = next_b(max_routes * h * 2);
-        let off_x_q_codes = next_b(if is_native { max_m * (h / 2) } else { 64 });
-        let off_x_q_scales = next_b(if is_native { max_m * (h / 16) } else { 64 });
-        let off_x_q_amax = next_b(if is_native { max_m * 4 } else { 64 });
-        let off_mid_codes = next_b(if is_native { max_routes * (f / 2) } else { 64 });
-        let off_mid_scales = next_b(if is_native { max_routes * (f / 16) } else { 64 });
-        let off_mid_amax = next_b(if is_native { max_routes * 4 } else { 64 });
+        let off_x_q_codes = next_b(max_m * (h / 2));
+        let off_x_q_scales = next_b(max_m * (h / 16));
+        let off_x_q_amax = next_b(max_m * 4);
+        let off_mid_codes = next_b(max_routes * (f / 2));
+        let off_mid_scales = next_b(max_routes * (f / 16));
+        let off_mid_amax = next_b(max_routes * 4);
         let off_mlp_raw_f32 = next_b(if is_native { max_m * h * 4 } else { 64 });
-        let off_x_mxfp8_fp8 = next_b(if is_native { max_m * h } else { 64 });
-        let off_x_mxfp8_scales = next_b(if is_native { max_m * (h / 32) } else { 64 });
-        let off_mid_mxfp8_fp8 = next_b(if is_native { max_routes * f } else { 64 });
-        let off_mid_mxfp8_scales = next_b(if is_native { max_routes * (f / 32) } else { 64 });
+        let off_x_mxfp8_fp8 = next_b(max_m * h);
+        let off_x_mxfp8_scales = next_b(max_m * (h / 32));
+        let off_mid_mxfp8_fp8 = next_b(max_routes * f);
+        let off_mid_mxfp8_scales = next_b(max_routes * (f / 32));
+        let off_fp8_w_scratch = next_b(64);
         let off_lamq_moe_x_rot = next_b(if is_lamq { max_m * h * 2 } else { 64 });
         let off_lamq_moe_mid_rot = next_b(if is_lamq { max_routes * f * 2 } else { 64 });
 
@@ -634,9 +641,17 @@ impl TargetScratch {
                 head_bucket_out: DeviceBuf::alloc(MAX_VERIFY_COLS * lamq_max_bucket_rows.max(1) * 2)?,
                 moe_x_rot: ab(off_lamq_moe_x_rot),
                 moe_mid_rot: ab(off_lamq_moe_mid_rot),
+                lin_x_mxfp8_fp8: DeviceBuf::alloc(max_m * max_lin)?,
+                lin_x_mxfp8_scales: DeviceBuf::alloc(max_m * (max_lin / 32))?,
+                lin_fp8_w_scratch: DeviceBuf::alloc(3072 * 2304)?,
                 moe_direct_rot: DeviceBuf::alloc(
                     MAX_VERIFY_COLS * cfg.experts_per_token * (2 * f).max(h) * 2,
                 )?,
+                combine_done_cnt: {
+                    let b = DeviceBuf::alloc(MAX_VERIFY_COLS * 4)?;
+                    zero_device_buf(&b)?;
+                    b
+                },
             })
         } else {
             None
@@ -696,6 +711,7 @@ impl TargetScratch {
             x_mxfp8_scales: ab(off_x_mxfp8_scales),
             mid_mxfp8_fp8: ab(off_mid_mxfp8_fp8),
             mid_mxfp8_scales: ab(off_mid_mxfp8_scales),
+            fp8_w_scratch: ab(off_fp8_w_scratch),
             d_tiles: DeviceBuf::alloc(max_routes * std::mem::size_of::<MoeTile>())?,
             d_w13_src: DeviceBuf::alloc(max_routes * 4)?,
             d_w13_dst: DeviceBuf::alloc(max_routes * 4)?,
@@ -863,6 +879,8 @@ fn lamq_rht_in(
     let (a, b) = hadamard_factors(n)?;
     if b == 1 {
         lowbit.lamq_rht_sylvester(stream, x, signs_in, out, rows, n, true)
+    } else if b == 72 && (a == 16 || a == 32) {
+        lowbit.lamq_rht_kronecker_p72(stream, x, signs_in, lw.paley72_bf16_ptr(), out, rows, a, false)
     } else {
         lowbit.lamq_rht_kronecker(stream, x, signs_in, lw.paley_ptr(b)?, out, rows, a, b, false)
     }
@@ -881,9 +899,20 @@ fn lamq_rht_out(
     let (a, b) = hadamard_factors(m)?;
     if b == 1 {
         lowbit.lamq_rht_sylvester(stream, u, signs_out, out, rows, m, false)
+    } else if b == 72 && (a == 16 || a == 32) {
+        lowbit.lamq_rht_kronecker_p72(stream, u, signs_out, lw.paley72_t_bf16_ptr(), out, rows, a, true)
     } else {
         lowbit.lamq_rht_kronecker(stream, u, signs_out, lw.paley_ptr(b)?, out, rows, a, b, true)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LamqExecCtx {
+    r2_decode: bool,
+    qmma_prefill: bool,
+    x_mxfp8_fp8: u64,
+    x_mxfp8_scales: u64,
+    fp8_w_scratch: u64,
 }
 
 fn lamq_gemv_only(
@@ -894,7 +923,153 @@ fn lamq_gemv_only(
     x_rot: u64,
     dst: u64,
     rows: usize,
+    ctx: LamqExecCtx,
 ) -> EResult<()> {
+    // R2 Prefill: L2-hot E4M3 unpack + BK=128 SWIZZLE_128B QMMA.SF (281.2 TF!) + discard.global.L2!
+    if ctx.qmma_prefill
+        && rows >= 32
+        && lin.n.is_multiple_of(128)
+        && lin.n <= 3072
+        && lin.m <= 3072
+        && lin.m * lin.n <= 3072 * 2304
+    {
+        if let Some(spec) = lin.format.rtr_spec() {
+            if spec.wpr(lin.n) >= 36 && lin.codes.ptr().is_multiple_of(32) {
+                lowbit.lamq_unpack_rtr_to_e4m3(
+                    stream,
+                    lin.codes.ptr(),
+                    lw.lut_e4m3_ptr(lin.format)?,
+                    ctx.fp8_w_scratch,
+                    lin.m,
+                    lin.n,
+                    spec,
+                )?;
+                lowbit.lamq_mxfp8_quant_bf16(
+                    stream,
+                    x_rot,
+                    ctx.x_mxfp8_fp8,
+                    ctx.x_mxfp8_scales,
+                    rows,
+                    lin.n,
+                )?;
+                lowbit.lamq_mxfp8_gemm_qmma(
+                    stream,
+                    ctx.x_mxfp8_fp8,
+                    ctx.x_mxfp8_scales,
+                    ctx.fp8_w_scratch,
+                    lin.scales.ptr(),
+                    dst,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    rows,
+                    lin.m,
+                    lin.n,
+                )?;
+                return lowbit.lamq_discard_l2(stream, ctx.fp8_w_scratch, lin.m * lin.n);
+            }
+        } else if let Some(bits) = lin.format.lm_bits() {
+            let levels = lin
+                .levels
+                .as_ref()
+                .ok_or("missing Lloyd-Max levels in LamqLinear")?
+                .ptr();
+            lowbit.lamq_unpack_lm_to_e4m3(
+                stream,
+                lin.codes.ptr(),
+                levels,
+                ctx.fp8_w_scratch,
+                lin.m,
+                lin.n,
+                lin.row_bytes,
+                bits,
+            )?;
+            lowbit.lamq_mxfp8_quant_bf16(
+                stream,
+                x_rot,
+                ctx.x_mxfp8_fp8,
+                ctx.x_mxfp8_scales,
+                rows,
+                lin.n,
+            )?;
+            lowbit.lamq_mxfp8_gemm_qmma(
+                stream,
+                ctx.x_mxfp8_fp8,
+                ctx.x_mxfp8_scales,
+                ctx.fp8_w_scratch,
+                lin.scales.ptr(),
+                dst,
+                0,
+                0,
+                0,
+                0.0,
+                rows,
+                lin.m,
+                lin.n,
+            )?;
+            return lowbit.lamq_discard_l2(stream, ctx.fp8_w_scratch, lin.m * lin.n);
+        }
+    }
+
+    // R9 Decode: adaptive rpc (8/16/24/32 -> rpw=1/2/4/4, exact 2.0 waves on o_proj M=2304!)
+    if ctx.r2_decode && rows == 1 && lin.n <= 3072 && lin.codes.ptr().is_multiple_of(32) {
+        let rpc = if lin.m <= 512 {
+            8usize
+        } else if lin.m <= 1024 {
+            16usize
+        } else if lin.m == 2304 {
+            24usize
+        } else {
+            32usize
+        };
+        if let Some(spec) = lin.format.rtr_spec() {
+            if spec.wpr(lin.n) >= 36 {
+                return lowbit.lamq_rtr_gemv_r2(
+                    stream,
+                    x_rot,
+                    lin.codes.ptr(),
+                    lin.scales.ptr(),
+                    lw.lut_ptr(lin.format)?,
+                    dst,
+                    0,
+                    0,
+                    0.0,
+                    lin.m,
+                    lin.n,
+                    spec,
+                    rpc,
+                    0,
+                );
+            }
+        } else if let Some(bits) = lin.format.lm_bits() {
+            if lin.row_bytes.is_multiple_of(32) {
+                let levels = lin
+                    .levels
+                    .as_ref()
+                    .ok_or("missing Lloyd-Max levels in LamqLinear")?
+                    .ptr();
+                return lowbit.lamq_lm_gemv_r2(
+                    stream,
+                    x_rot,
+                    lin.codes.ptr(),
+                    lin.scales.ptr(),
+                    levels,
+                    dst,
+                    0,
+                    0,
+                    0.0,
+                    lin.m,
+                    lin.n,
+                    lin.row_bytes,
+                    bits,
+                    rpc,
+                    0,
+                );
+            }
+        }
+    }
+
     if let Some(spec) = lin.format.rtr_spec() {
         lowbit.lamq_rtr_gemv(
             stream,
@@ -942,9 +1117,10 @@ fn lamq_linear_from_rot(
     x_rot: u64,
     dst: u64,
     rows: usize,
+    ctx: LamqExecCtx,
 ) -> EResult<()> {
     let gemv_dst = if lin.out_rot { ls.lin_u_buf.ptr() } else { dst };
-    lamq_gemv_only(lowbit, stream, lw, lin, x_rot, gemv_dst, rows)?;
+    lamq_gemv_only(lowbit, stream, lw, lin, x_rot, gemv_dst, rows, ctx)?;
     if lin.out_rot {
         let s_out = lin
             .signs_out
@@ -965,9 +1141,85 @@ fn lamq_linear_exec(
     x: u64,
     dst: u64,
     rows: usize,
+    ctx: LamqExecCtx,
 ) -> EResult<()> {
     lamq_rht_in(lowbit, stream, lw, x, lin.signs_in.ptr(), ls.rht_in_buf.ptr(), rows, lin.n)?;
-    lamq_linear_from_rot(lowbit, stream, lw, ls, lin, ls.rht_in_buf.ptr(), dst, rows)
+    lamq_linear_from_rot(lowbit, stream, lw, ls, lin, ls.rht_in_buf.ptr(), dst, rows, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lamq_head_project_fused(
+    lowbit: &LowbitSm120Kernels,
+    k: &Inkling2Kernels,
+    stream: &Stream,
+    lw: &LamqInkling2Weights,
+    ls: &LamqScratch,
+    hidden_bf16: u64,
+    dst_f32: u64,
+    softcap: f32,
+) -> EResult<()> {
+    let h = lw.head.hidden_size;
+    debug_assert_eq!(lw.head.buckets.len(), 8);
+    let signs: [u64; 8] = [
+        lw.head.buckets[0].signs_in.ptr(),
+        lw.head.buckets[1].signs_in.ptr(),
+        lw.head.buckets[2].signs_in.ptr(),
+        lw.head.buckets[3].signs_in.ptr(),
+        lw.head.buckets[4].signs_in.ptr(),
+        lw.head.buckets[5].signs_in.ptr(),
+        lw.head.buckets[6].signs_in.ptr(),
+        lw.head.buckets[7].signs_in.ptr(),
+    ];
+    let rbuf = ls.rht_in_buf.ptr();
+    k.lamq_rht_in_batch8(stream, hidden_bf16, &signs, lw.paley72_bf16_ptr(), rbuf)?;
+    let h_bytes = (h * 2) as u64;
+    for (bi, b) in lw.head.buckets.iter().enumerate() {
+        let xr = rbuf + (bi as u64) * h_bytes;
+        if let Some(spec) = b.format.rtr_spec() {
+            lowbit.lamq_rtr_gemv_r2(
+                stream,
+                xr,
+                b.codes.ptr(),
+                b.scales.ptr(),
+                lw.lut_ptr(b.format)?,
+                0,
+                b.order.ptr(),
+                dst_f32,
+                softcap,
+                b.rows,
+                h,
+                spec,
+                32,
+                0,
+            )?;
+        } else if let Some(bits) = b.format.lm_bits() {
+            let levels = b
+                .levels
+                .as_ref()
+                .ok_or("missing levels in LamqHeadBucket")?
+                .ptr();
+            lowbit.lamq_lm_gemv_r2(
+                stream,
+                xr,
+                b.codes.ptr(),
+                b.scales.ptr(),
+                levels,
+                0,
+                b.order.ptr(),
+                dst_f32,
+                softcap,
+                b.rows,
+                h,
+                b.row_bytes,
+                bits,
+                32,
+                0,
+            )?;
+        } else {
+            return Err(format!("unsupported LamqHeadBucket format {:?}", b.format).into());
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1064,6 +1316,8 @@ pub struct Inkling2Runner {
     /// keyed by `(m, capture_taps, record_verify_sconv)` -> `(GraphExec, exit_blocks, exit_prelude, exit_msg)`.
     native_core_graphs: BTreeMap<NativeCoreGraphKey, NativeCoreGraphEntry>,
     graphs_enabled: bool,
+    lamq_r2_decode: bool,
+    lamq_qmma_prefill: bool,
     cpu_split_experts: usize,
     mxfp8_exact_prefill: bool,
     gpu: GpuContext,
@@ -1140,10 +1394,19 @@ impl Inkling2Runner {
             }
             Inkling2WeightsFormat::LamqTrellis => {
                 // 100% VRAM-resident on RTX 5070 12 GB (`~7.97 GiB` GPU weights, ZERO PCIe streaming!).
+                // Empirical winner across Locks #10-#15 (R4): default 0 MiB persisting L2!
+                let persist_mb = std::env::var("NEMOCHONK_LAMQ_PERSIST_L2_MB")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(30);
+                if persist_mb > 0 {
+                    let _ = cuda::set_persisting_l2_cache_size(persist_mb << 20);
+                }
                 let w = LamqInkling2Weights::load(&runner_cfg.model_dir, &cfg)?;
                 let (vfree_now, _) = cuda::mem_get_info().unwrap_or((0, 0));
                 let default_chunk = if vfree_now >= 1_230usize * (1 << 20) {
-                    320
+                    768
                 } else {
                     PREFILL_CHUNK_LAMQ
                 };
@@ -1258,6 +1521,8 @@ impl Inkling2Runner {
             lamq_decode_graph: None,
             native_core_graphs: BTreeMap::new(),
             graphs_enabled: std::env::var("NEMOCHONK_NO_GRAPHS").as_deref() != Ok("1"),
+            lamq_r2_decode: std::env::var("NEMOCHONK_LAMQ_R1_DECODE").as_deref() != Ok("1"),
+            lamq_qmma_prefill: std::env::var("NEMOCHONK_LAMQ_NO_QMMA").as_deref() != Ok("1"),
             cpu_split_experts: env_cpu_split_experts(),
             mxfp8_exact_prefill: std::env::var("NEMOCHONK_INKLING_MXFP8_EXACT").as_deref()
                 == Ok("1"),
@@ -1332,6 +1597,30 @@ impl Inkling2Runner {
         self.read_logits_rows(1)
     }
 
+    #[inline]
+    fn lamq_exec_ctx(&self) -> LamqExecCtx {
+        let ls = self.scratch.lamq.as_ref().expect("LamqScratch allocated");
+        LamqExecCtx {
+            r2_decode: self.lamq_r2_decode,
+            qmma_prefill: self.lamq_qmma_prefill,
+            x_mxfp8_fp8: ls.lin_x_mxfp8_fp8.ptr(),
+            x_mxfp8_scales: ls.lin_x_mxfp8_scales.ptr(),
+            fp8_w_scratch: ls.lin_fp8_w_scratch.ptr(),
+        }
+    }
+
+    pub fn lamq_r2_decode_enabled(&self) -> bool {
+        self.lamq_r2_decode
+    }
+
+    pub fn lamq_qmma_prefill_enabled(&self) -> bool {
+        self.lamq_qmma_prefill
+    }
+
+    pub fn prefill_chunk_size(&self) -> usize {
+        self.prefill_chunk
+    }
+
     /// Measure average wall & GPU decode latency per step (plus DSpark proposal latency if enabled).
     pub fn profile_decode_step(&mut self, tok: u32, iters: usize) -> EResult<String> {
         self.gpu.make_current()?;
@@ -1368,27 +1657,40 @@ impl Inkling2Runner {
             let ls = self.scratch.lamq.as_ref().unwrap();
             let th = Instant::now();
             for _ in 0..iters {
-                lamq_head_project(
-                    lb,
-                    &self.k,
-                    &self.gpu.compute,
-                    lw,
-                    ls,
-                    self.scratch.x_norm.ptr(),
-                    1,
-                    self.scratch.raw_logits.ptr(),
-                    0,
-                    1,
-                    0,
-                    0,
-                )?;
+                if self.lamq_r2_decode && lw.head.buckets.len() == 8 {
+                    lamq_head_project_fused(
+                        lb,
+                        &self.k,
+                        &self.gpu.compute,
+                        lw,
+                        ls,
+                        self.scratch.x_norm.ptr(),
+                        self.scratch.logits_f32.ptr(),
+                        self.cfg.final_logit_softcapping,
+                    )?;
+                } else {
+                    lamq_head_project(
+                        lb,
+                        &self.k,
+                        &self.gpu.compute,
+                        lw,
+                        ls,
+                        self.scratch.x_norm.ptr(),
+                        1,
+                        self.scratch.raw_logits.ptr(),
+                        0,
+                        1,
+                        0,
+                        0,
+                    )?;
+                }
             }
             self.gpu.compute.synchronize()?;
             let head_ms = th.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
             let td = Instant::now();
             let h_bytes = (self.cfg.hidden_size * 2) as u64;
-            let p72 = lw.paley_ptr(72)?;
+            let p72_in = lw.paley72_bf16_ptr();
             for _ in 0..iters {
                 for v in 0..n_visits {
                     let l = self.schedule[v].physical_layer;
@@ -1406,15 +1708,15 @@ impl Inkling2Runner {
                         a.gate_proj.signs_in.ptr(),
                         a.k_proj.signs_in.ptr(),
                         a.v_proj.signs_in.ptr(),
-                        p72,
+                        p72_in,
                         rbuf,
                     )?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.q_proj, rbuf, y, 1)?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.r_proj, rbuf + h_bytes, y, 1)?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.gate_proj, rbuf + 2 * h_bytes, y, 1)?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.k_proj, rbuf + 3 * h_bytes, y, 1)?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.v_proj, rbuf + 4 * h_bytes, y, 1)?;
-                    lamq_linear_exec(lb, &self.gpu.compute, lw, ls, &a.o_proj, self.scratch.attn_out.ptr(), self.scratch.attn_proj.ptr(), 1)?;
+                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.q_proj, rbuf, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.r_proj, rbuf + h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.gate_proj, rbuf + 2 * h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.k_proj, rbuf + 3 * h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.v_proj, rbuf + 4 * h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_exec(lb, &self.gpu.compute, lw, ls, &a.o_proj, self.scratch.attn_out.ptr(), self.scratch.attn_proj.ptr(), 1, self.lamq_exec_ctx())?;
                 }
             }
             self.gpu.compute.synchronize()?;
@@ -1437,7 +1739,7 @@ impl Inkling2Runner {
                         a.gate_proj.signs_in.ptr(),
                         a.k_proj.signs_in.ptr(),
                         a.v_proj.signs_in.ptr(),
-                        p72,
+                        p72_in,
                         o,
                     )?;
                     for lin in [&a.q_proj, &a.r_proj, &a.gate_proj, &a.k_proj, &a.v_proj] {
@@ -1552,6 +1854,87 @@ impl Inkling2Runner {
                     m,
                     h,
                 )?;
+                if self.lamq_r2_decode {
+                    self.k.lamq_moe_direct_gemv_r2(
+                        &self.gpu.compute,
+                        self.scratch.x_norm.ptr(),
+                        ls.moe_x_rot.ptr(),
+                        self.scratch.expert_ids.ptr(),
+                        moe.gu_map_gpu.ptr(),
+                        moe.gu_table_gpu.ptr(),
+                        ls.moe_direct_rot.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        routes,
+                        top_k,
+                        2 * f,
+                        h,
+                    )?;
+                    // Use 1 route/CTA (8 CTAs on 48 SMs!) for decode/verify, 4 routes/CTA only on large batches!
+                    if routes >= 32 {
+                        self.k.lamq_moe_mid_fused_r2(
+                            &self.gpu.compute,
+                            ls.moe_direct_rot.ptr(),
+                            self.scratch.w13_out.ptr(),
+                            moe.gu_signs_out.ptr(),
+                            moe.dn_signs_in.ptr(),
+                            lw.paley72_bf16_ptr(),
+                            self.scratch.expert_ids.ptr(),
+                            moe.gu_map_gpu.ptr(),
+                            moe.dn_map_gpu.ptr(),
+                            self.scratch.expert_weights.ptr(),
+                            self.scratch.mid_bf16.ptr(),
+                            ls.moe_mid_rot.ptr(),
+                            routes,
+                            self.cfg.mlp_gate_softcap,
+                            self.cfg.mlp_up_softcap,
+                        )?;
+                    } else {
+                        self.k.lamq_moe_mid_fused(
+                            &self.gpu.compute,
+                            ls.moe_direct_rot.ptr(),
+                            self.scratch.w13_out.ptr(),
+                            moe.gu_signs_out.ptr(),
+                            moe.dn_signs_in.ptr(),
+                            lw.paley72_bf16_ptr(),
+                            self.scratch.expert_ids.ptr(),
+                            moe.gu_map_gpu.ptr(),
+                            moe.dn_map_gpu.ptr(),
+                            self.scratch.expert_weights.ptr(),
+                            self.scratch.mid_bf16.ptr(),
+                            ls.moe_mid_rot.ptr(),
+                            routes,
+                            self.cfg.mlp_gate_softcap,
+                            self.cfg.mlp_up_softcap,
+                        )?;
+                    }
+                    self.k.lamq_moe_direct_gemv_r2(
+                        &self.gpu.compute,
+                        self.scratch.mid_bf16.ptr(),
+                        ls.moe_mid_rot.ptr(),
+                        self.scratch.expert_ids.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        moe.dn_table_gpu.ptr(),
+                        ls.moe_direct_rot.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        routes,
+                        1,
+                        h,
+                        f,
+                    )?;
+                    // FUSED rht_out_masked + last-finisher atomic moe_combine_top8 (-48 launches/tok!).
+                    return self.k.lamq_rht_out_combine_top8(
+                        &self.gpu.compute,
+                        ls.moe_direct_rot.ptr(),
+                        moe.dn_signs_out.ptr(),
+                        lw.paley72_t_bf16_ptr(),
+                        self.scratch.expert_ids.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        self.scratch.mlp_raw.ptr(),
+                        ls.combine_done_cnt.ptr(),
+                        routes,
+                    );
+                }
                 self.k.lamq_moe_direct_gemv(
                     &self.gpu.compute,
                     self.scratch.x_norm.ptr(),
@@ -1573,7 +1956,7 @@ impl Inkling2Runner {
                     self.scratch.w13_out.ptr(),
                     moe.gu_signs_out.ptr(),
                     moe.dn_signs_in.ptr(),
-                    lw.paley_ptr(72)?,
+                    lw.paley72_bf16_ptr(),
                     self.scratch.expert_ids.ptr(),
                     moe.gu_map_gpu.ptr(),
                     moe.dn_map_gpu.ptr(),
@@ -1598,11 +1981,12 @@ impl Inkling2Runner {
                     h,
                     f,
                 )?;
+                let p_dn = if db == 72 { lw.paley72_t_bf16_ptr() } else { lw.paley_ptr(db)? };
                 self.k.lamq_rht_out_masked(
                     &self.gpu.compute,
                     ls.moe_direct_rot.ptr(),
                     moe.dn_signs_out.ptr(),
-                    lw.paley_ptr(db)?,
+                    p_dn,
                     self.scratch.expert_ids.ptr(),
                     moe.dn_map_gpu.ptr(),
                     self.scratch.w2_out.ptr(),
@@ -1724,8 +2108,21 @@ impl Inkling2Runner {
                 let moe = &lw.layers[layer].moe;
                 let (da, db) = hadamard_factors(h)?;
 
+                let use_qmma = self.lamq_qmma_prefill
+                    && m >= 16
+                    && h.is_multiple_of(128)
+                    && f.is_multiple_of(128);
+                let tile_cap = if use_qmma {
+                    std::env::var("NEMOCHONK_LAMQ_TILE_CAP")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&v| v == 64 || v == 128)
+                        .unwrap_or(128)
+                } else {
+                    32
+                };
                 let (tiles, w13_src, w13_dst, w2_rows) =
-                    build_vram_moe_tiles_cap(&host_ids, top_k, 32);
+                    build_vram_moe_tiles_cap(&host_ids, top_k, tile_cap);
                 upload_tile_meta_async(
                     &self.gpu,
                     &mut self.scratch,
@@ -1747,70 +2144,178 @@ impl Inkling2Runner {
                     m,
                     h,
                 )?;
-                // Step B: ONE grouped TC launch for ALL 128 `gu` experts!
-                // Reuses `w2_out` ([routes, 2*F == routes, H] since 2*F == H == 2304!) for `gu_u_rot`!
-                self.k.lamq_moe_grouped_tc(
-                    &self.gpu.compute,
-                    self.scratch.x_norm.ptr(),
-                    ls.moe_x_rot.ptr(),
-                    moe.gu_map_gpu.ptr(),
-                    moe.gu_table_gpu.ptr(),
-                    self.scratch.d_tiles.ptr(),
-                    self.scratch.d_w13_src.ptr(),
-                    self.scratch.d_w13_dst.ptr(),
-                    self.scratch.w2_out.ptr(),
-                    self.scratch.w13_out.ptr(),
-                    2 * f,
-                    h,
-                    tiles.len(),
-                )?;
-                // Step C: FUSED mid-stage: rht_out_masked(gu) + capped_swiglu_split + rht_in(dn) in ONE launch!
-                self.k.lamq_moe_mid_fused(
-                    &self.gpu.compute,
-                    self.scratch.w2_out.ptr(),
-                    self.scratch.w13_out.ptr(),
-                    moe.gu_signs_out.ptr(),
-                    moe.dn_signs_in.ptr(),
-                    lw.paley_ptr(72)?,
-                    self.scratch.expert_ids.ptr(),
-                    moe.gu_map_gpu.ptr(),
-                    moe.dn_map_gpu.ptr(),
-                    self.scratch.expert_weights.ptr(),
-                    self.scratch.mid_bf16.ptr(),
-                    ls.moe_mid_rot.ptr(),
-                    routes,
-                    self.cfg.mlp_gate_softcap,
-                    self.cfg.mlp_up_softcap,
-                )?;
-                // Step D: ONE grouped TC launch for ALL 128 `dn` experts (reuses `w13_out` for `dn_u_rot`!)
-                self.k.lamq_moe_grouped_tc(
-                    &self.gpu.compute,
-                    self.scratch.mid_bf16.ptr(),
-                    ls.moe_mid_rot.ptr(),
-                    moe.dn_map_gpu.ptr(),
-                    moe.dn_table_gpu.ptr(),
-                    self.scratch.d_tiles.ptr(),
-                    self.scratch.d_w2_rows.ptr(),
-                    self.scratch.d_w2_rows.ptr(),
-                    self.scratch.w13_out.ptr(),
-                    self.scratch.w2_out.ptr(),
-                    h,
-                    f,
-                    tiles.len(),
-                )?;
-                // Step E: ONE masked output RHT for ALL `routes` rows (skips fid==7 already in w2_out!)
-                self.k.lamq_rht_out_masked(
-                    &self.gpu.compute,
-                    self.scratch.w13_out.ptr(),
-                    moe.dn_signs_out.ptr(),
-                    lw.paley_ptr(db)?,
-                    self.scratch.expert_ids.ptr(),
-                    moe.dn_map_gpu.ptr(),
-                    self.scratch.w2_out.ptr(),
-                    routes,
-                    da,
-                    db,
-                )?;
+                if use_qmma {
+                    // R2 Double-Rate Grouped QMMA.SF (281.2 TF!) + OMMA.SF (557 TF for fid==7!)
+                    if moe.has_nvfp4_gu {
+                        self.k.nvfp4_quant_fouroversix(
+                            &self.gpu.compute,
+                            self.scratch.x_norm.ptr(),
+                            self.scratch.x_q_codes.ptr(),
+                            self.scratch.x_q_scales.ptr(),
+                            self.scratch.x_q_amax.ptr(),
+                            m,
+                            h,
+                        )?;
+                    }
+                    lb.lamq_mxfp8_quant_bf16(
+                        &self.gpu.compute,
+                        ls.moe_x_rot.ptr(),
+                        self.scratch.x_mxfp8_fp8.ptr(),
+                        self.scratch.x_mxfp8_scales.ptr(),
+                        m,
+                        h,
+                    )?;
+                    self.k.lamq_moe_grouped_qmma(
+                        &self.gpu.compute,
+                        self.scratch.x_q_codes.ptr(),
+                        self.scratch.x_q_scales.ptr(),
+                        self.scratch.x_q_amax.ptr(),
+                        self.scratch.x_mxfp8_fp8.ptr(),
+                        self.scratch.x_mxfp8_scales.ptr(),
+                        moe.gu_map_gpu.ptr(),
+                        moe.gu_table_gpu.ptr(),
+                        lw.lut_e4m3_table_gpu.ptr(),
+                        self.scratch.d_tiles.ptr(),
+                        self.scratch.d_w13_src.ptr(),
+                        self.scratch.d_w13_dst.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        2 * f,
+                        h,
+                        tiles.len(),
+                    )?;
+                    // Batched R2 mid-stage (Paley-72 BF16 loaded via 3 uint4s once per 4 routes!)
+                    self.k.lamq_moe_mid_fused_r2(
+                        &self.gpu.compute,
+                        self.scratch.w2_out.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        moe.gu_signs_out.ptr(),
+                        moe.dn_signs_in.ptr(),
+                        lw.paley72_bf16_ptr(),
+                        self.scratch.expert_ids.ptr(),
+                        moe.gu_map_gpu.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        self.scratch.expert_weights.ptr(),
+                        self.scratch.mid_bf16.ptr(),
+                        ls.moe_mid_rot.ptr(),
+                        routes,
+                        self.cfg.mlp_gate_softcap,
+                        self.cfg.mlp_up_softcap,
+                    )?;
+                    if moe.has_nvfp4_dn {
+                        self.k.nvfp4_quant_fouroversix(
+                            &self.gpu.compute,
+                            self.scratch.mid_bf16.ptr(),
+                            self.scratch.mid_codes.ptr(),
+                            self.scratch.mid_scales.ptr(),
+                            self.scratch.mid_amax.ptr(),
+                            routes,
+                            f,
+                        )?;
+                    }
+                    lb.lamq_mxfp8_quant_bf16(
+                        &self.gpu.compute,
+                        ls.moe_mid_rot.ptr(),
+                        self.scratch.mid_mxfp8_fp8.ptr(),
+                        self.scratch.mid_mxfp8_scales.ptr(),
+                        routes,
+                        f,
+                    )?;
+                    self.k.lamq_moe_grouped_qmma(
+                        &self.gpu.compute,
+                        self.scratch.mid_codes.ptr(),
+                        self.scratch.mid_scales.ptr(),
+                        self.scratch.mid_amax.ptr(),
+                        self.scratch.mid_mxfp8_fp8.ptr(),
+                        self.scratch.mid_mxfp8_scales.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        moe.dn_table_gpu.ptr(),
+                        lw.lut_e4m3_table_gpu.ptr(),
+                        self.scratch.d_tiles.ptr(),
+                        self.scratch.d_w2_rows.ptr(),
+                        self.scratch.d_w2_rows.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        h,
+                        f,
+                        tiles.len(),
+                    )?;
+                    let p_dn = if db == 72 { lw.paley72_t_bf16_ptr() } else { lw.paley_ptr(db)? };
+                    self.k.lamq_rht_out_masked(
+                        &self.gpu.compute,
+                        self.scratch.w13_out.ptr(),
+                        moe.dn_signs_out.ptr(),
+                        p_dn,
+                        self.scratch.expert_ids.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        routes,
+                        da,
+                        db,
+                    )?;
+                } else {
+                    // Step B: ONE grouped TC launch for ALL 128 `gu` experts!
+                    self.k.lamq_moe_grouped_tc(
+                        &self.gpu.compute,
+                        self.scratch.x_norm.ptr(),
+                        ls.moe_x_rot.ptr(),
+                        moe.gu_map_gpu.ptr(),
+                        moe.gu_table_gpu.ptr(),
+                        self.scratch.d_tiles.ptr(),
+                        self.scratch.d_w13_src.ptr(),
+                        self.scratch.d_w13_dst.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        2 * f,
+                        h,
+                        tiles.len(),
+                    )?;
+                    self.k.lamq_moe_mid_fused(
+                        &self.gpu.compute,
+                        self.scratch.w2_out.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        moe.gu_signs_out.ptr(),
+                        moe.dn_signs_in.ptr(),
+                        lw.paley72_bf16_ptr(),
+                        self.scratch.expert_ids.ptr(),
+                        moe.gu_map_gpu.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        self.scratch.expert_weights.ptr(),
+                        self.scratch.mid_bf16.ptr(),
+                        ls.moe_mid_rot.ptr(),
+                        routes,
+                        self.cfg.mlp_gate_softcap,
+                        self.cfg.mlp_up_softcap,
+                    )?;
+                    self.k.lamq_moe_grouped_tc(
+                        &self.gpu.compute,
+                        self.scratch.mid_bf16.ptr(),
+                        ls.moe_mid_rot.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        moe.dn_table_gpu.ptr(),
+                        self.scratch.d_tiles.ptr(),
+                        self.scratch.d_w2_rows.ptr(),
+                        self.scratch.d_w2_rows.ptr(),
+                        self.scratch.w13_out.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        h,
+                        f,
+                        tiles.len(),
+                    )?;
+                    let p_dn = if db == 72 { lw.paley72_t_bf16_ptr() } else { lw.paley_ptr(db)? };
+                    self.k.lamq_rht_out_masked(
+                        &self.gpu.compute,
+                        self.scratch.w13_out.ptr(),
+                        moe.dn_signs_out.ptr(),
+                        p_dn,
+                        self.scratch.expert_ids.ptr(),
+                        moe.dn_map_gpu.ptr(),
+                        self.scratch.w2_out.ptr(),
+                        routes,
+                        da,
+                        db,
+                    )?;
+                }
             }
             WeightBackend::Native(nw) => match &nw.moe_layers[layer] {
             LayerMoEStorage::VramNvfp4 {
@@ -2908,6 +3413,7 @@ impl Inkling2Runner {
         } else {
             (1, self.scratch.x_norm.ptr() + ((m - 1) * h * 2) as u64)
         };
+        let mut fused_softcap = false;
         match &self.weights {
             WeightBackend::Native(nw) => {
                 self.bf16.linear(
@@ -2924,21 +3430,38 @@ impl Inkling2Runner {
             WeightBackend::Lamq(lw) => {
                 let lb = self.lowbit.as_ref().unwrap();
                 let ls = self.scratch.lamq.as_ref().unwrap();
-                lamq_head_project(
-                    lb,
-                    &self.k,
-                    &self.gpu.compute,
-                    lw,
-                    ls,
-                    hidden_ptr,
-                    logit_rows,
-                    self.scratch.raw_logits.ptr(),
-                    0,
-                    1,
-                    0,
-                    0,
-                )?;
+                if self.lamq_r2_decode && logit_rows == 1 && lw.head.buckets.len() == 8 {
+                    lamq_head_project_fused(
+                        lb,
+                        &self.k,
+                        &self.gpu.compute,
+                        lw,
+                        ls,
+                        hidden_ptr,
+                        self.scratch.logits_f32.ptr(),
+                        self.cfg.final_logit_softcapping,
+                    )?;
+                    fused_softcap = true;
+                } else {
+                    lamq_head_project(
+                        lb,
+                        &self.k,
+                        &self.gpu.compute,
+                        lw,
+                        ls,
+                        hidden_ptr,
+                        logit_rows,
+                        self.scratch.raw_logits.ptr(),
+                        0,
+                        1,
+                        0,
+                        0,
+                    )?;
+                }
             }
+        }
+        if fused_softcap {
+            return Ok(());
         }
         self.k.softcap_logits(
             &self.gpu.compute,
@@ -3516,7 +4039,7 @@ impl Inkling2Runner {
                             attn.gate_proj.signs_in.ptr(),
                             attn.k_proj.signs_in.ptr(),
                             attn.v_proj.signs_in.ptr(),
-                            lw.paley_ptr(72)?,
+                            lw.paley72_bf16_ptr(),
                             rbuf,
                         )?;
                         let qp = self.scratch.qkv_proj.ptr();
@@ -3524,11 +4047,12 @@ impl Inkling2Runner {
                         let gp = qp + (gate_col_off * 2) as u64;
                         let kp = self.scratch.k_proj_buf.ptr();
                         let vp = self.scratch.v_proj_buf.ptr();
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.q_proj, rbuf, qp, 1)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.r_proj, rbuf + h_bytes, rp, 1)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.gate_proj, rbuf + 2 * h_bytes, gp, 1)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.k_proj, rbuf + 3 * h_bytes, kp, 1)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.v_proj, rbuf + 4 * h_bytes, vp, 1)?;
+                        let lctx = self.lamq_exec_ctx();
+                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.q_proj, rbuf, qp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.r_proj, rbuf + h_bytes, rp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.gate_proj, rbuf + 2 * h_bytes, gp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.k_proj, rbuf + 3 * h_bytes, kp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.v_proj, rbuf + 4 * h_bytes, vp, 1, lctx)?;
                         self.k.lamq_rht_out_batch5(
                             &self.gpu.compute,
                             qp,
@@ -3564,11 +4088,12 @@ impl Inkling2Runner {
                             attn.gate_proj.signs_in.ptr(),
                             attn.k_proj.signs_in.ptr(),
                             attn.v_proj.signs_in.ptr(),
-                            lw.paley_ptr(72)?,
+                            lw.paley72_bf16_ptr(),
                             rbuf,
                         )?;
                         let qp = self.scratch.qkv_proj.ptr();
-                        lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &attn.q_proj, rbuf, qp, 1)?;
+                        let lctx = self.lamq_exec_ctx();
+                        lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &attn.q_proj, rbuf, qp, 1, lctx)?;
                         lamq_linear_from_rot(
                             lb,
                             &self.gpu.compute,
@@ -3578,6 +4103,7 @@ impl Inkling2Runner {
                             rbuf + h_bytes,
                             qp + (r_col_off * 2) as u64,
                             1,
+                            lctx,
                         )?;
                         lamq_linear_from_rot(
                             lb,
@@ -3588,6 +4114,7 @@ impl Inkling2Runner {
                             rbuf + 2 * h_bytes,
                             qp + (gate_col_off * 2) as u64,
                             1,
+                            lctx,
                         )?;
                         self.bf16.linear(
                             &self.gpu.compute,
@@ -3600,6 +4127,7 @@ impl Inkling2Runner {
                             false,
                         )?;
                     } else {
+                        let lctx = self.lamq_exec_ctx();
                         lamq_linear_exec(
                             lb,
                             &self.gpu.compute,
@@ -3609,6 +4137,7 @@ impl Inkling2Runner {
                             x_q,
                             ls.lin_y_buf.ptr(),
                             m,
+                            lctx,
                         )?;
                         self.k.copy_strided_bf16(
                             &self.gpu.compute,
@@ -3629,6 +4158,7 @@ impl Inkling2Runner {
                             x_q,
                             ls.lin_y_buf.ptr(),
                             m,
+                            lctx,
                         )?;
                         self.k.copy_strided_bf16(
                             &self.gpu.compute,
@@ -3649,6 +4179,7 @@ impl Inkling2Runner {
                             x_q,
                             ls.lin_y_buf.ptr(),
                             m,
+                            lctx,
                         )?;
                         self.k.copy_strided_bf16(
                             &self.gpu.compute,
@@ -3691,6 +4222,7 @@ impl Inkling2Runner {
                             if batched_m1 {
                                 // k_proj & v_proj already computed + RHT-out batched above!
                             } else if m == 1 {
+                                let lctx = self.lamq_exec_ctx();
                                 lamq_linear_from_rot(
                                     lb,
                                     &self.gpu.compute,
@@ -3700,6 +4232,7 @@ impl Inkling2Runner {
                                     rbuf + 3 * h_bytes,
                                     self.scratch.k_proj_buf.ptr(),
                                     1,
+                                    lctx,
                                 )?;
                                 lamq_linear_from_rot(
                                     lb,
@@ -3710,8 +4243,10 @@ impl Inkling2Runner {
                                     rbuf + 4 * h_bytes,
                                     self.scratch.v_proj_buf.ptr(),
                                     1,
+                                    lctx,
                                 )?;
                             } else {
+                                let lctx = self.lamq_exec_ctx();
                                 lamq_linear_exec(
                                     lb,
                                     &self.gpu.compute,
@@ -3721,6 +4256,7 @@ impl Inkling2Runner {
                                     x_k,
                                     self.scratch.k_proj_buf.ptr(),
                                     m,
+                                    lctx,
                                 )?;
                                 lamq_linear_exec(
                                     lb,
@@ -3731,6 +4267,7 @@ impl Inkling2Runner {
                                     x_v,
                                     self.scratch.v_proj_buf.ptr(),
                                     m,
+                                    lctx,
                                 )?;
                             }
                             self.k.sconv_static(
@@ -3802,6 +4339,7 @@ impl Inkling2Runner {
                             } else if m == 1 {
                                 let kp = self.scratch.k_proj_buf.ptr();
                                 let vp = self.scratch.v_proj_buf.ptr();
+                                let lctx = self.lamq_exec_ctx();
                                 lamq_linear_from_rot(
                                     lb,
                                     &self.gpu.compute,
@@ -3811,6 +4349,7 @@ impl Inkling2Runner {
                                     rbuf + 3 * h_bytes,
                                     kp,
                                     1,
+                                    lctx,
                                 )?;
                                 self.bf16.linear(
                                     &self.gpu.compute,
@@ -3831,6 +4370,7 @@ impl Inkling2Runner {
                                     rbuf + 4 * h_bytes,
                                     vp,
                                     1,
+                                    lctx,
                                 )?;
                                 self.bf16.linear(
                                     &self.gpu.compute,
@@ -3843,6 +4383,7 @@ impl Inkling2Runner {
                                     false,
                                 )?;
                             } else {
+                                let lctx = self.lamq_exec_ctx();
                                 lamq_linear_exec(
                                     lb,
                                     &self.gpu.compute,
@@ -3852,6 +4393,7 @@ impl Inkling2Runner {
                                     x_k,
                                     ls.lin_y_buf.ptr(),
                                     m,
+                                    lctx,
                                 )?;
                                 self.k.copy_strided_bf16(
                                     &self.gpu.compute,
@@ -3891,6 +4433,7 @@ impl Inkling2Runner {
                                     x_v,
                                     ls.lin_y_buf.ptr(),
                                     m,
+                                    lctx,
                                 )?;
                                 self.k.copy_strided_bf16(
                                     &self.gpu.compute,
@@ -4168,6 +4711,7 @@ impl Inkling2Runner {
                         self.scratch.attn_out.ptr(),
                         self.scratch.attn_proj.ptr(),
                         m,
+                        self.lamq_exec_ctx(),
                     )?;
                 }
             }

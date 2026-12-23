@@ -648,6 +648,8 @@ pub struct LamqLayerMoe {
     pub dn_table_gpu: DeviceBuf,
     pub gu_buckets: BTreeMap<i16, LamqExpertBucket>,
     pub dn_buckets: BTreeMap<i16, LamqExpertBucket>,
+    pub has_nvfp4_gu: bool,
+    pub has_nvfp4_dn: bool,
     pub gu_signs_in: DeviceBuf,  // [2304] i8
     pub gu_signs_out: DeviceBuf, // [2304] i8
     pub dn_signs_in: DeviceBuf,  // [1152] i8
@@ -704,8 +706,11 @@ pub struct LamqInkling2Weights {
     pub final_norm: DeviceBuf,
     pub head: LamqHead,
     pub luts_f16: HashMap<LamqFormat, DeviceBuf>,
+    pub luts_e4m3: HashMap<LamqFormat, DeviceBuf>,
+    pub lut_e4m3_table_gpu: DeviceBuf, // [14] u64 device ptrs indexed by fmt_id
     pub paley_12: DeviceBuf,
     pub paley_72: DeviceBuf,
+    pub paley_72_pair_bf16: DeviceBuf, // [2 * 72 * 80] exact BF16 ±1.0/0: [P at +0; P^T at +72*80]
     pub attn_res_attn_queries: Vec<DeviceBuf>,
     pub attn_res_mlp_queries: Vec<DeviceBuf>,
     pub attn_res_output_query: DeviceBuf,
@@ -839,17 +844,61 @@ impl LamqInkling2Weights {
         // 1. Host-RAM embed decoder (208.2 MiB RAM, 0 B VRAM)
         let host_embed = LamqHostEmbed::load(dir, cfg)?;
 
-        // 2. Shared F16 LUTs (10 * 8 KiB = 80 KiB) & Paley P_12 / P_72 matrices
+        // 2. Shared F16 LUTs (10 * 8 KiB = 80 KiB), E4M3FN LUTs (10 * 4 KiB = 40 KiB, 0.99964 cos!),
+        //    and Paley P_12 / P_72 matrices.
+        let f32_to_e4m3fn = |v: f32| -> u8 {
+            if !v.is_finite() || v == 0.0 {
+                return 0;
+            }
+            let sign = if v < 0.0 { 0x80u8 } else { 0u8 };
+            let av = v.abs().min(448.0);
+            if av < 2.0f32.powi(-6) {
+                let m = (av / 2.0f32.powi(-9)).round_ties_even() as i32;
+                return sign | (m.clamp(0, 7) as u8);
+            }
+            let mut e = av.log2().floor() as i32;
+            e = e.clamp(-6, 8);
+            let scale = 2.0f32.powi(e);
+            let mut m = ((av / scale - 1.0) * 8.0).round_ties_even() as i32;
+            if m == 8 {
+                e += 1;
+                m = 0;
+            }
+            if e > 8 || (e == 8 && m > 6) {
+                return sign | 0x7eu8; // max finite E4M3FN = 448.0
+            }
+            sign | (((e + 7) as u8) << 3) | (m as u8)
+        };
         let luts_ckpt = Checkpoint::open_file(dir.join("luts.safetensors"))?;
         let mut luts_f16 = HashMap::new();
+        let mut luts_e4m3 = HashMap::new();
+        let mut e4m3_ptrs = [0u64; 14];
         for name in [
             "rtr1", "rtr1p5", "rtr2", "rtr2p25", "rtr2p5", "rtr2p75", "rtr3", "rtr3p5", "rtr4",
             "rtr5",
         ] {
             if let Ok(t) = luts_ckpt.tensor(name) {
-                luts_f16.insert(LamqFormat::from_name(name)?, upload_slice(t.data)?);
+                let fmt = LamqFormat::from_name(name)?;
+                luts_f16.insert(fmt, upload_slice(t.data)?);
+                let lut_u8: Vec<u8> = read_u16_vec(t.data)
+                    .into_iter()
+                    .map(|u| f32_to_e4m3fn(f16_bits_to_f32(u)))
+                    .collect();
+                let d_e4 = upload_slice(&lut_u8)?;
+                if let Some(&fid) = manifest.fmt_ids.get(name) {
+                    if (0..14).contains(&fid) {
+                        e4m3_ptrs[fid as usize] = d_e4.ptr();
+                    }
+                }
+                luts_e4m3.insert(fmt, d_e4);
             }
         }
+        let lut_e4m3_table_gpu = upload_slice(unsafe {
+            std::slice::from_raw_parts(
+                e4m3_ptrs.as_ptr() as *const u8,
+                std::mem::size_of_val(&e4m3_ptrs),
+            )
+        })?;
         let p12 = paley_matrix_i8(12)?;
         let p72 = paley_matrix_i8(72)?;
         let paley_12 = upload_slice(unsafe {
@@ -857,6 +906,17 @@ impl LamqInkling2Weights {
         })?;
         let paley_72 = upload_slice(unsafe {
             std::slice::from_raw_parts(p72.as_ptr() as *const u8, p72.len())
+        })?;
+        // Precompute zero-padded [2, 72, 80] exact BF16 ±1.0/0 tables [P; P^T] (22.5 KiB total, 100% L1/L2 pinned!).
+        let mut p72_pair = vec![0u16; 2 * 72 * 80];
+        for c in 0..72 {
+            for k in 0..72 {
+                p72_pair[c * 80 + k] = if p72[c * 72 + k] < 0 { 0xBF80u16 } else { 0x3F80u16 };
+                p72_pair[72 * 80 + c * 80 + k] = if p72[k * 72 + c] < 0 { 0xBF80u16 } else { 0x3F80u16 };
+            }
+        }
+        let paley_72_pair_bf16 = upload_slice(unsafe {
+            std::slice::from_raw_parts(p72_pair.as_ptr() as *const u8, p72_pair.len() * 2)
         })?;
 
         // 3. VRAM-resident bucketed LM head (`head_packed.safetensors`, 221 MiB)
@@ -1103,6 +1163,12 @@ impl LamqInkling2Weights {
 
             let gu_table_gpu = build_table(&gu_buckets)?;
             let dn_table_gpu = build_table(&dn_buckets)?;
+            let has_nvfp4_gu = gu_buckets
+                .values()
+                .any(|b| matches!(b, LamqExpertBucket::Nvfp4 { .. }));
+            let has_nvfp4_dn = dn_buckets
+                .values()
+                .any(|b| matches!(b, LamqExpertBucket::Nvfp4 { .. }));
 
             let moe = LamqLayerMoe {
                 gu_map: read_i16_pairs(lckpt.tensor("gu_map")?.data),
@@ -1113,6 +1179,8 @@ impl LamqInkling2Weights {
                 dn_table_gpu,
                 gu_buckets,
                 dn_buckets,
+                has_nvfp4_gu,
+                has_nvfp4_dn,
                 gu_signs_in: upload_raw(&lckpt, "gu_signs_in")?,
                 gu_signs_out: upload_raw(&lckpt, "gu_signs_out")?,
                 dn_signs_in: upload_raw(&lckpt, "dn_signs_in")?,
@@ -1156,8 +1224,11 @@ impl LamqInkling2Weights {
             final_norm,
             head,
             luts_f16,
+            luts_e4m3,
+            lut_e4m3_table_gpu,
             paley_12,
             paley_72,
+            paley_72_pair_bf16,
             attn_res_attn_queries,
             attn_res_mlp_queries,
             attn_res_output_query,
@@ -1178,11 +1249,29 @@ impl LamqInkling2Weights {
     }
 
     #[inline]
+    pub fn paley72_bf16_ptr(&self) -> u64 {
+        self.paley_72_pair_bf16.ptr()
+    }
+
+    #[inline]
+    pub fn paley72_t_bf16_ptr(&self) -> u64 {
+        self.paley_72_pair_bf16.ptr() + (72 * 80 * 2) as u64
+    }
+
+    #[inline]
     pub fn lut_ptr(&self, fmt: LamqFormat) -> Result<u64> {
         self.luts_f16
             .get(&fmt)
             .map(DeviceBuf::ptr)
             .ok_or_else(|| ModelError::Invalid(format!("missing GPU LUT for {fmt:?}")))
+    }
+
+    #[inline]
+    pub fn lut_e4m3_ptr(&self, fmt: LamqFormat) -> Result<u64> {
+        self.luts_e4m3
+            .get(&fmt)
+            .map(DeviceBuf::ptr)
+            .ok_or_else(|| ModelError::Invalid(format!("missing GPU E4M3 LUT for {fmt:?}")))
     }
 }
 

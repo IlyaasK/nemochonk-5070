@@ -211,6 +211,23 @@ impl DecodedLevels2 {
         }
         lut8
     }
+
+    /// Build padded 8-entry EXACT IEEE-754 FP16 lookup table per row `[rows * 8]`
+    /// (zero lossy conversion; unlocks RTX 5070 GB205 full-rate 141.4 TF FP16-F32 HMMA!).
+    /// `[0, +l1, +l2, (+l3), -l1, -l2, (-l3), 0]`.
+    pub fn build_fp16_lut8(&self) -> Vec<u16> {
+        let k = self.num_levels;
+        let mut lut8 = vec![0u16; self.rows * 8];
+        for r in 0..self.rows {
+            let lev_row = &self.levels_f16[r * k..(r + 1) * k];
+            let dst = &mut lut8[r * 8..(r + 1) * 8];
+            for (i, &h) in lev_row.iter().enumerate() {
+                dst[1 + i] = h;
+                dst[1 + k + i] = h ^ 0x8000;
+            }
+        }
+        lut8
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -87,11 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
     let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
     println!(
-        "Loaded Qwen4 in {:.2}s | vram_e={} ram_e={} disk_e={} | VRAM free={:.3}/{:.3} GiB | MemAvail={:.3} GiB",
+        "Loaded Qwen4 in {:.2}s | vram_e={} ram_e={} disk_e={} | PLE={} ({:.3} GiB) | VRAM free={:.3}/{:.3} GiB | MemAvail={:.3} GiB",
         t0.elapsed().as_secs_f64(),
         runner.vram_hot_experts(),
         runner.ram_cold_experts(),
         runner.disk_cold_experts(),
+        if runner.ple_is_ram_resident() { "RAM-mmap" } else { "SSD-pread" },
+        runner.ple_ram_bytes() as f64 / (1u64 << 30) as f64,
         vfree as f64 / (1u64 << 30) as f64,
         vtot as f64 / (1u64 << 30) as f64,
         mavail as f64 / (1u64 << 30) as f64,
@@ -152,13 +154,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if mode == "all" || mode == "bench" {
+        // Exact Qwen4-35B-A3B / Pack-of-Pups active FLOPs/tok (40L dense + HC + 8E MoE + GDN/QSA) and decode bytes/tok:
+        //   Active FLOPs/tok (linear + MoE + HC, excl. quadratic QSA): ~11.15 GF/tok!
+        //   Decode active bytes/tok (Pack-of-Pups Q8 dense 1.807G + lm_head 0.516G + GDN state 0.120G + 8E*40L ternary 0.274G): 2.717 GB/tok!
+        let active_flops_per_tok = 11.15e9f64;
+        let is_pups = runner.weights_format() == nemochonk_qwen4::Qwen4WeightsFormat::PackOfPups;
+        let decode_bytes_per_tok = if is_pups { 2.717e9f64 } else { 3.5e9f64 };
+        let total_e = (runner.vram_hot_experts() + runner.ram_cold_experts() + runner.disk_cold_experts()).max(1);
+        let cold_frac = runner.ram_cold_experts() as f64 / total_e as f64;
+        let moe_bytes_per_tok = if is_pups { 40.0 * 8.0 * 856_064.0 } else { 40.0 * 8.0 * 1_769_472.0 };
+        let pcie_floor_ms = (moe_bytes_per_tok * cold_frac) / (76.5e9) * 1000.0;
+        let gddr_floor_ms = (decode_bytes_per_tok - moe_bytes_per_tok * cold_frac) / (642.7e9) * 1000.0;
+
         // Prefill pp512, pp2048 & pp4096
         for &plen in &[512usize, 2048, 4096] {
             let ids: Vec<u32> = (0..plen).map(|i| 100 + (i as u32 % 5000)).collect();
             let tp = Instant::now();
             runner.prefill_tokens(&ids)?;
             let dt = tp.elapsed().as_secs_f64();
-            println!("BENCH pp{plen}: {:.2} tok/s ({dt:.3}s)", plen as f64 / dt);
+            let tps = plen as f64 / dt;
+            // Include causal QSA attention FLOPs (~10L * 2 * 16 * 256 * plen/2 * 2)
+            let qsa_flops = 10.0 * (plen as f64) * (plen as f64) * 16.0 * 256.0 * 2.0;
+            let eff_tf = (active_flops_per_tok * plen as f64 + qsa_flops) / dt / 1e12;
+            println!(
+                "BENCH pp{plen}: {tps:.2} tok/s ({dt:.3}s) | eff={eff_tf:.1} TF | MFU: OMMA557={:.1}% QMMA281={:.1}% IMMA284={:.1}% BF16={:.1}%",
+                eff_tf / 557.0 * 100.0,
+                eff_tf / 281.2 * 100.0,
+                eff_tf / 284.0 * 100.0,
+                eff_tf / 140.6 * 100.0,
+            );
         }
         // tg64 & tg128 raw vs mtp
         let prompt = "<|im_start|>user\nWrite a Rust implementation of quicksort with comments.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
@@ -177,9 +201,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cb = |_: &GeneratedToken| true;
             let g = runner.generate_stream_summary(&ids, &opts, &mut cb)?;
             let tps = g.decode_tokens as f64 / g.decode_secs.max(1e-9);
+            let bw_gbs = (g.decode_tokens as f64 * decode_bytes_per_tok) / g.decode_secs.max(1e-9) / 1e9;
+            let tok_ms = 1000.0 / tps.max(1e-9);
             println!(
-                "BENCH tg{max_t} (mtp={use_mtp}): {tps:.2} tok/s ({:.3}s, {} toks, acc={}/{})",
-                g.decode_secs, g.decode_tokens, runner.total_accepted, runner.total_drafts
+                "BENCH tg{max_t} (mtp={use_mtp}): {tps:.2} tok/s ({:.3}s, {tok_ms:.2} ms/tok, {} toks, acc={}/{}) | eff={bw_gbs:.1} GB/s | MBU: GDDR7={:.1}% (floor={gddr_floor_ms:.2}ms+{pcie_floor_ms:.2}ms@76.5GB/s, cold={:.1}%, lru_prom={})",
+                g.decode_secs,
+                g.decode_tokens,
+                runner.total_accepted,
+                runner.total_drafts,
+                bw_gbs / 642.7 * 100.0,
+                cold_frac * 100.0,
+                runner.total_lru_promotions,
             );
         }
     }

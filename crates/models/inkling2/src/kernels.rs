@@ -113,6 +113,11 @@ pub struct Inkling2Kernels {
     lamq_rht_out_masked: Function,
     lamq_rht_in_batch5: Function,
     lamq_rht_out_batch5: Function,
+    lamq_moe_direct_gemv_r2: Function,
+    lamq_moe_grouped_qmma: Function,
+    lamq_rht_in_batch8: Function,
+    lamq_rht_out_combine_top8: Function,
+    lamq_moe_mid_fused_r2: Function,
     nvfp4_moe_omma: Function,
     mxfp8_quant: Function,
     mxfp8_moe_qmma: Function,
@@ -172,6 +177,12 @@ impl Inkling2Kernels {
             lamq_rht_out_masked: module.function("inkling2_lamq_rht_out_masked_kernel")?,
             lamq_rht_in_batch5: module.function("inkling2_lamq_rht_in_batch5_kernel")?,
             lamq_rht_out_batch5: module.function("inkling2_lamq_rht_out_batch5_kernel")?,
+            lamq_moe_direct_gemv_r2: module.function("inkling2_lamq_moe_direct_gemv_r2_kernel")?,
+            lamq_moe_grouped_qmma: module.function("inkling2_lamq_moe_grouped_qmma_kernel")?,
+            lamq_rht_in_batch8: module.function("inkling2_lamq_rht_in_batch8_kernel")?,
+            lamq_rht_out_combine_top8: module
+                .function("inkling2_lamq_rht_out_combine_top8_kernel")?,
+            lamq_moe_mid_fused_r2: module.function("inkling2_lamq_moe_mid_fused_r2_kernel")?,
             nvfp4_moe_omma: module.function("inkling2_nvfp4_moe_omma_kernel")?,
             mxfp8_quant: module.function("inkling2_mxfp8_quant_kernel")?,
             mxfp8_moe_qmma: module.function("inkling2_mxfp8_moe_qmma_kernel")?,
@@ -1511,7 +1522,7 @@ impl Inkling2Kernels {
                 &self.lamq_moe_mid_fused,
                 (routes as u32, 1, 1),
                 (256, 1, 1),
-                (2 * 2304 * 4) as u32,
+                ((2304 + 32 * 73) * 4) as u32,
                 stream,
             )
     }
@@ -1750,6 +1761,11 @@ impl Inkling2Kernels {
         b: usize,
     ) -> EResult<()> {
         let smem = (2 * a * b * 4) as u32;
+        let gx = if b == 72 && a == 32 {
+            ceil_div(routes, 4)
+        } else {
+            routes as u32
+        };
         KernelArgs::new()
             .p(u_rot)
             .p(signs_out)
@@ -1762,7 +1778,7 @@ impl Inkling2Kernels {
             .i(b as i32)
             .launch(
                 &self.lamq_rht_out_masked,
-                (routes as u32, 1, 1),
+                (gx, 1, 1),
                 (256, 1, 1),
                 smem,
                 stream,
@@ -1836,6 +1852,203 @@ impl Inkling2Kernels {
                 (5, 1, 1),
                 (256, 1, 1),
                 (2 * 3072 * 4) as u32,
+                stream,
+            )
+    }
+
+    // ------------------------------------------------------------------------
+    // R2 Superhuman sm_120a LAMQ Launchers
+    // ------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_direct_gemv_r2(
+        &self,
+        stream: &Stream,
+        x_unrot: u64,
+        x_rot: u64,
+        expert_ids: u64,
+        exp_map: u64,
+        table: u64,
+        y_rot: u64,
+        y_final: u64,
+        routes: usize,
+        src_div: usize,
+        m_out: usize,
+        n_in: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x_unrot)
+            .p(x_rot)
+            .p(expert_ids)
+            .p(exp_map)
+            .p(table)
+            .p(y_rot)
+            .p(y_final)
+            .i(routes as i32)
+            .i(src_div as i32)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .u(0u32)
+            .launch(
+                &self.lamq_moe_direct_gemv_r2,
+                (ceil_div(m_out, 32), routes as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_grouped_qmma(
+        &self,
+        stream: &Stream,
+        x_nvfp4_codes: u64,
+        x_nvfp4_scales: u64,
+        x_nvfp4_amax: u64,
+        x_mxfp8_fp8: u64,
+        x_mxfp8_scales: u64,
+        exp_map: u64,
+        table: u64,
+        lut_e4m3_ptrs: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_rows: u64,
+        y_rot: u64,
+        y_final: u64,
+        m_out: usize,
+        n_in: usize,
+        num_tiles: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_nvfp4_codes)
+            .p(x_nvfp4_scales)
+            .p(x_nvfp4_amax)
+            .p(x_mxfp8_fp8)
+            .p(x_mxfp8_scales)
+            .p(exp_map)
+            .p(table)
+            .p(lut_e4m3_ptrs)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_rows)
+            .p(y_rot)
+            .p(y_final)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .i(num_tiles as i32)
+            .launch(
+                &self.lamq_moe_grouped_qmma,
+                (ceil_div(m_out, 64), num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rht_in_batch8(
+        &self,
+        stream: &Stream,
+        x: u64,
+        signs: &[u64; 8],
+        paley72: u64,
+        out_8x2304: u64,
+    ) -> EResult<()> {
+        let mut p_x = x;
+        let mut sp = *signs;
+        let mut p_p = paley72;
+        let mut p_o = out_8x2304;
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_x as *mut u64).cast(),
+            (&mut sp as *mut [u64; 8]).cast(),
+            (&mut p_p as *mut u64).cast(),
+            (&mut p_o as *mut u64).cast(),
+        ];
+        self.lamq_rht_in_batch8.launch(
+            (8, 1, 1),
+            (256, 1, 1),
+            (2 * 2304 * 4) as u32,
+            Some(stream),
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rht_out_combine_top8(
+        &self,
+        stream: &Stream,
+        u_rot: u64,
+        signs_out: u64,
+        paley72: u64,
+        expert_ids: u64,
+        exp_map: u64,
+        y_final: u64,
+        mlp_raw: u64,
+        done_cnt: u64,
+        routes: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(u_rot)
+            .p(signs_out)
+            .p(paley72)
+            .p(expert_ids)
+            .p(exp_map)
+            .p(y_final)
+            .p(mlp_raw)
+            .p(done_cnt)
+            .i(routes as i32)
+            .launch(
+                &self.lamq_rht_out_combine_top8,
+                (routes as u32, 1, 1),
+                (256, 1, 1),
+                ((2304 + 32 * 73) * 4) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_mid_fused_r2(
+        &self,
+        stream: &Stream,
+        gu_u_rot: u64,
+        gu_y_nvfp4: u64,
+        gu_signs_out: u64,
+        dn_signs_in: u64,
+        paley72: u64,
+        expert_ids: u64,
+        gu_exp_map: u64,
+        dn_exp_map: u64,
+        gammas: u64,
+        mid_unrot_out: u64,
+        mid_rot_out: u64,
+        routes: usize,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(gu_u_rot)
+            .p(gu_y_nvfp4)
+            .p(gu_signs_out)
+            .p(dn_signs_in)
+            .p(paley72)
+            .p(expert_ids)
+            .p(gu_exp_map)
+            .p(dn_exp_map)
+            .p(gammas)
+            .p(mid_unrot_out)
+            .p(mid_rot_out)
+            .i(routes as i32)
+            .f(gate_cap)
+            .f(up_cap)
+            .launch(
+                &self.lamq_moe_mid_fused_r2,
+                (ceil_div(routes, 4), 1, 1),
+                (256, 1, 1),
+                ((2304 + 32 * 73) * 4) as u32,
                 stream,
             )
     }

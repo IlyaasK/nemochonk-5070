@@ -256,6 +256,16 @@ pub(crate) struct KvCache {
 }
 
 impl KvCache {
+    fn empty() -> Self {
+        KvCache {
+            swa_k: Vec::new(),
+            swa_v: Vec::new(),
+            full_k: Vec::new(),
+            full_v: Vec::new(),
+            slot_idx: Vec::new(),
+        }
+    }
+
     fn alloc(cfg: &MuseConfig, max_ctx: usize) -> EResult<Self> {
         let kv_width = cfg.num_kv_heads * cfg.head_dim * 2;
         let mut swa_k = Vec::new();
@@ -705,7 +715,12 @@ impl MuseRunner {
             None
         };
 
-        let kv = KvCache::alloc(&cfg, runner_cfg.ctx)?;
+        let is_puli = is_loyal_puli_dir(&runner_cfg.model_dir);
+        let kv = if is_puli {
+            KvCache::empty()
+        } else {
+            KvCache::alloc(&cfg, runner_cfg.ctx)?
+        };
         let model_id = runner_cfg
             .model_dir
             .file_name()
@@ -713,7 +728,7 @@ impl MuseRunner {
             .unwrap_or("Muse-Glimmer-1.5-30B-NVFP4")
             .to_string();
 
-        if is_loyal_puli_dir(&runner_cfg.model_dir) {
+        if is_puli {
             let pw = PuliWeights::load(&runner_cfg.model_dir, &cfg)?;
             let puli = PuliState::alloc(
                 pw,

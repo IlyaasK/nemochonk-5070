@@ -1,7 +1,7 @@
 //! Pure-Rust HuggingFace `tokenizer.json` Byte-Level BPE tokenizer.
 //!
-//! Supports `Muse-Glimmer-1.5` (o200k), `Inkling-2-Mini` (o200k), `Qwen4-35B-A3B`,
-//! and `Nemotron-3.5-Super-VL` with zero Python/C++ dependencies and fast
+//! Supports `Muse-Glimmer-1.5` (o200k), `Inkling-2-Mini` (o200k), and `Qwen4-35B-A3B`
+//! with zero Python/C++ dependencies and fast
 //! open-addressed vocab + merge lookup tables.
 
 use crate::chat::{ChatRender, RenderRequest};
@@ -24,7 +24,7 @@ pub enum SplitFlavor {
     O200k,
     /// Qwen2/3/4 pre-tokenizer regex.
     Qwen,
-    /// Nemotron / Llama-3 / GPT-4 cl100k style.
+    /// Llama-3 / GPT-4 cl100k style.
     Cl100k,
 }
 
@@ -574,7 +574,7 @@ pub fn split_hf_pieces(text: &str, flavor: SplitFlavor) -> Vec<&str> {
     out
 }
 
-/// Simple `<think>...</think>` streaming parser for ChatML-style models (Qwen4 / Nemotron / Inkling2).
+/// Simple `<think>...</think>` streaming parser for ChatML-style models (Qwen4 / Inkling2).
 pub struct ThinkTagParser {
     in_think: bool,
     pending: String,

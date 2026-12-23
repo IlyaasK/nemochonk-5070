@@ -3,7 +3,7 @@
 //! Inspired by `ekzhang/resin`'s `resin-recipe` boundary: the HTTP server and
 //! runtime engine interact exclusively with [`Tokenizer`] and [`OutputParser`],
 //! allowing Tekken v15 (NemoChonk-Nano), HuggingFace o200k BPE (Muse-Glimmer-1.5),
-//! Qwen4, Inkling-2-Mini, and Nemotron-3.5 to share the exact same OpenAI and
+//! Qwen4, and Inkling-2-Mini to share the exact same OpenAI and
 //! Anthropic endpoints without any hardcoded token IDs in the server crate.
 
 use crate::chat::{ChatRender, RenderRequest};

@@ -11,7 +11,6 @@ pub enum ModelFamily {
     TernaryBonsai,
     Inkling2Mini,
     Qwen4Moe,
-    Nemotron35Super,
 }
 
 impl fmt::Display for ModelFamily {
@@ -22,7 +21,6 @@ impl fmt::Display for ModelFamily {
             ModelFamily::TernaryBonsai => write!(f, "ternary-bonsai-2.5-27b"),
             ModelFamily::Inkling2Mini => write!(f, "inkling-2-mini"),
             ModelFamily::Qwen4Moe => write!(f, "qwen4-moe"),
-            ModelFamily::Nemotron35Super => write!(f, "nemotron-3.5-super"),
         }
     }
 }
@@ -89,9 +87,6 @@ pub fn detect_model_family(dir: impl AsRef<Path>) -> Result<ModelFamily> {
         }
         ("qwen4_moe", _, _) | (_, "qwen4_moe_text", _) | ("qwen4_moe_text", _, _) => {
             Ok(ModelFamily::Qwen4Moe)
-        }
-        ("nemotron_h_omni", _, _) | ("nemotron_h", _, _) | (_, _, "nemotron_h") => {
-            Ok(ModelFamily::Nemotron35Super)
         }
         _ => Err(ModelError::Invalid(format!(
             "unrecognized model_type={model_type:?} text_type={text_type:?} llm_type={llm_type:?} in {}",

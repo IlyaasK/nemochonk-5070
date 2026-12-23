@@ -241,6 +241,8 @@ pub struct Qwen4PupsWeights {
     /// Cold routed ternary experts in pinned DDR5 (`0` when 100% VRAM-resident!).
     pub ram_expert_pool: Option<PinnedBuf>,
     pub ram_cold_count: usize,
+    /// Extra zero-copy slack slots inside `ram_expert_pool` for batched post-prefill promotion (`0` CPU memcpy!).
+    pub ram_free_slots: Vec<u32>,
     /// Dynamic residence map per `(layer * 256 + expert)`.
     pub expert_locs: Vec<ExpertLoc>,
 }
@@ -673,8 +675,13 @@ impl Qwen4PupsWeights {
             ov.min(total_experts)
         } else {
             let (free, _) = cuda::mem_get_info()?;
-            // Reserve 1.0 GiB desktop floor + 720 MiB for GDN/16K-KV/2048-tok scratch/64-slot staging/IMMA/driver
-            let reserve = cuda::MIN_FREE_VRAM + 720 * (1 << 20);
+            // Exact `ctx=16384` budget: 160 MiB State + 368 MiB Scratch (zero_routed_dev dropped!) + ~64 MiB driver/cubin = ~592 MiB.
+            // Default 640 MiB cushion (override via PUPS_RESERVE_MIB) keeps >= 1.0 GiB desktop safety floor while adding +100 experts!
+            let reserve_mib: usize = std::env::var("PUPS_RESERVE_MIB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(640);
+            let reserve = cuda::MIN_FREE_VRAM + reserve_mib * (1 << 20);
             let avail = free.saturating_sub(reserve);
             (avail / rec_bytes).min(total_experts)
         };
@@ -685,11 +692,25 @@ impl Qwen4PupsWeights {
         } else {
             None
         };
+        let promo_slack = if ram_cold_count > 0 {
+            let want = (cfg.num_layers * 4).min(160);
+            let mavail = cuda::mem_available_bytes().unwrap_or(0);
+            if mavail >= ((ram_cold_count + want) * rec_bytes + (4usize << 30)) as u64 {
+                want
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let mut ram_expert_pool = if ram_cold_count > 0 {
-            Some(PinnedBuf::alloc(ram_cold_count * rec_bytes)?)
+            Some(PinnedBuf::alloc((ram_cold_count + promo_slack) * rec_bytes)?)
         } else {
             None
         };
+        let ram_free_slots: Vec<u32> = (ram_cold_count..ram_cold_count + promo_slack)
+            .map(|x| x as u32)
+            .collect();
 
         let per_layer_vram = vram_hot_count / cfg.num_layers;
         let extra_vram = vram_hot_count % cfg.num_layers;
@@ -756,6 +777,7 @@ impl Qwen4PupsWeights {
             expert_ptrs_dev,
             ram_expert_pool,
             ram_cold_count,
+            ram_free_slots,
             expert_locs,
         })
     }
@@ -812,6 +834,15 @@ mod tests {
         assert_eq!(lay.dn_trits_row_bytes, 104);
         assert_eq!(lay.total_bytes, 856_064); // 836.0 KiB, 256B aligned!
         assert_eq!(lay.total_bytes % 256, 0);
+        // Every region starts & ends on an exact 32-byte boundary -> LDG.E.NA.EFL2.256 is 100% in-bounds!
+        for off in [
+            lay.gate_trits, lay.gate_ratio, lay.gate_scale,
+            lay.up_trits, lay.up_ratio, lay.up_scale,
+            lay.down_trits, lay.down_ratio, lay.down_scale,
+            lay.total_bytes,
+        ] {
+            assert_eq!(off % 32, 0, "region offset {off} not 32B aligned");
+        }
         // 40 * 256 * 856,064 = 8,766,095,360 B = 8.164 GiB
         assert_eq!(40usize * 256 * lay.total_bytes, 8_766_095_360);
     }
