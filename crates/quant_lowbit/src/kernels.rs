@@ -46,8 +46,27 @@ pub struct LamqWaveUnpackItem {
     pub period_offs: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LamqFusedRtrMoeTile {
+    pub codes_ptr: u64,
+    pub w_scales: u64,
+    pub lut_e4m3_ptr: u64,
+    pub a_row_off: i32,
+    pub m_len: i32,
+    pub n_len: i32,
+    pub dst_off: i32,
+    pub wpr: i32,
+    pub period_len: i32,
+    pub bits_per_period: i32,
+    pub period_offs: u32,
+}
+
 pub const LAMQ_TMA_128X128_3S_SMEM: usize = 3 * (128 * 128 + 128 * 128);
 pub const LAMQ_TMA_64X128_3S_SMEM: usize = 3 * (64 * 128 + 128 * 128);
+pub const LAMQ_FUSED_RTR_128X128_2S_SMEM: usize = 2 * (128 * 128 + 128 * 128);
+pub const LAMQ_FUSED_RTR_128X64_3S_SMEM: usize = 3 * (128 * 128 + 64 * 128);
+pub const LAMQ_FUSED_RTR_64X128_3S_SMEM: usize = 3 * (64 * 128 + 128 * 128);
 
 pub struct LowbitSm120Kernels {
     _module: Module,
@@ -92,6 +111,15 @@ pub struct LowbitSm120Kernels {
     lamq_mxfp8_tma_moe_128x128_3s: Function,
     lamq_unpack_wave_rtr_to_e4m3: Function,
     lamq_mxfp8_quant_gather_bf16: Function,
+    // Wall #2A/2B fused RTR->E4M3 QMMA.SF MoE + V3 zero-IDIV / L1-LUT / multi-row GEMVs
+    lamq_mxfp8_fused_rtr_moe_128x128_2s: Function,
+    lamq_mxfp8_fused_rtr_moe_128x64_3s: Function,
+    lamq_mxfp8_fused_rtr_moe_64x128_3s: Function,
+    lamq_rtr_gemv_v3_f32_smem: Function,
+    lamq_rtr_gemv_v3_ldg_f16: Function,
+    lamq_rtr_gemv_v3_ldg_f32: Function,
+    lamq_rtr_gemv_mr: Function,
+    lamq_lm_gemv_mr: Function,
 }
 
 impl LowbitSm120Kernels {
@@ -116,6 +144,22 @@ impl LowbitSm120Kernels {
         let lamq_mxfp8_tma_moe_128x128_3s =
             module.function("lamq_mxfp8_tma_moe_128x128x128_3s_kernel")?;
         lamq_mxfp8_tma_moe_128x128_3s.set_max_dynamic_shared(LAMQ_TMA_128X128_3S_SMEM as i32)?;
+        let lamq_mxfp8_fused_rtr_moe_128x128_2s =
+            module.function("lamq_mxfp8_fused_rtr_moe_128x128x128_2s_kernel")?;
+        lamq_mxfp8_fused_rtr_moe_128x128_2s
+            .set_max_dynamic_shared(LAMQ_FUSED_RTR_128X128_2S_SMEM as i32)?;
+        let lamq_mxfp8_fused_rtr_moe_128x64_3s =
+            module.function("lamq_mxfp8_fused_rtr_moe_128x64x128_3s_kernel")?;
+        lamq_mxfp8_fused_rtr_moe_128x64_3s
+            .set_max_dynamic_shared(LAMQ_FUSED_RTR_128X64_3S_SMEM as i32)?;
+        let lamq_mxfp8_fused_rtr_moe_64x128_3s =
+            module.function("lamq_mxfp8_fused_rtr_moe_64x128x128_3s_kernel")?;
+        lamq_mxfp8_fused_rtr_moe_64x128_3s
+            .set_max_dynamic_shared(LAMQ_FUSED_RTR_64X128_3S_SMEM as i32)?;
+        let lamq_rtr_gemv_mr = module.function("lamq_rtr_gemv_mr_bf16_kernel")?;
+        lamq_rtr_gemv_mr.set_max_dynamic_shared(50_176)?;
+        let lamq_lm_gemv_mr = module.function("lamq_lm_gemv_mr_bf16_kernel")?;
+        lamq_lm_gemv_mr.set_max_dynamic_shared(50_176)?;
         Ok(LowbitSm120Kernels {
             lamq_rht_sylvester,
             lamq_rht_kronecker,
@@ -161,6 +205,14 @@ impl LowbitSm120Kernels {
                 .function("lamq_unpack_wave_rtr_to_e4m3_kernel")?,
             lamq_mxfp8_quant_gather_bf16: module
                 .function("lamq_mxfp8_quant_gather_bf16_kernel")?,
+            lamq_mxfp8_fused_rtr_moe_128x128_2s,
+            lamq_mxfp8_fused_rtr_moe_128x64_3s,
+            lamq_mxfp8_fused_rtr_moe_64x128_3s,
+            lamq_rtr_gemv_v3_f32_smem: module.function("lamq_rtr_gemv_v3_f32_smem_bf16_kernel")?,
+            lamq_rtr_gemv_v3_ldg_f16: module.function("lamq_rtr_gemv_v3_ldg_f16_bf16_kernel")?,
+            lamq_rtr_gemv_v3_ldg_f32: module.function("lamq_rtr_gemv_v3_ldg_f32_bf16_kernel")?,
+            lamq_rtr_gemv_mr,
+            lamq_lm_gemv_mr,
             _module: module,
         })
     }
@@ -1250,6 +1302,219 @@ impl LowbitSm120Kernels {
             .launch(
                 &self.lamq_rht_kronecker_p72,
                 (rows as u32, 1, 1),
+                (256, 1, 1),
+                smem,
+                stream,
+            )
+    }
+
+    /// Wall #2A: In-kernel fused RTR->E4M3 `SWIZZLE_128B` warp-specialized `QMMA.SF` MoE.
+    /// `mode`: `1` = `128x128x128_2s`, `2` = `128x64x128_3s`, `3` = `64x128x128_3s`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_mxfp8_fused_rtr_moe(
+        &self,
+        stream: &Stream,
+        a_wave_fp8: u64,
+        a_wave_scales: u64,
+        a_wave_rows: usize,
+        tiles_ptr: u64,
+        dst_rows_ptr: u64,
+        out_bf16: u64,
+        num_tiles: usize,
+        n_out: usize,
+        k: usize,
+        mode: u8,
+    ) -> EResult<()> {
+        if num_tiles == 0 || a_wave_rows == 0 {
+            return Ok(());
+        }
+        debug_assert!(k.is_multiple_of(128) && n_out.is_multiple_of(128));
+        let (bm, bn, func, smem) = match mode {
+            1 => (
+                128u32,
+                128usize,
+                &self.lamq_mxfp8_fused_rtr_moe_128x128_2s,
+                LAMQ_FUSED_RTR_128X128_2S_SMEM as u32,
+            ),
+            2 => (
+                128u32,
+                64usize,
+                &self.lamq_mxfp8_fused_rtr_moe_128x64_3s,
+                LAMQ_FUSED_RTR_128X64_3S_SMEM as u32,
+            ),
+            _ => (
+                64u32,
+                128usize,
+                &self.lamq_mxfp8_fused_rtr_moe_64x128_3s,
+                LAMQ_FUSED_RTR_64X128_3S_SMEM as u32,
+            ),
+        };
+        let mut a_map = nemochonk_cuda::encode_tensor_map_2d_u8(
+            a_wave_fp8,
+            a_wave_rows,
+            k,
+            bm,
+            128,
+            nemochonk_cuda::CU_TENSOR_MAP_SWIZZLE_128B,
+        )?;
+        let grid_n = n_out.div_ceil(bn);
+        let grid_x = (num_tiles * grid_n).min(48) as u32;
+        let mut a_wave_scales = a_wave_scales;
+        let mut tiles_ptr = tiles_ptr;
+        let mut dst_rows_ptr = dst_rows_ptr;
+        let mut out_bf16 = out_bf16;
+        let mut a_rows_i = a_wave_rows as i32;
+        let mut num_tiles_i = num_tiles as i32;
+        let mut n_out_i = n_out as i32;
+        let mut k_i = k as i32;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            (&mut a_map as *mut nemochonk_cuda::CUtensorMap).cast(),
+            (&mut a_wave_scales as *mut u64).cast(),
+            (&mut tiles_ptr as *mut u64).cast(),
+            (&mut dst_rows_ptr as *mut u64).cast(),
+            (&mut out_bf16 as *mut u64).cast(),
+            (&mut a_rows_i as *mut i32).cast(),
+            (&mut num_tiles_i as *mut i32).cast(),
+            (&mut n_out_i as *mut i32).cast(),
+            (&mut k_i as *mut i32).cast(),
+        ];
+        func.launch((grid_x, 1, 1), (384, 1, 1), smem, Some(stream), &mut params)?;
+        Ok(())
+    }
+
+    /// Wall #2B: V3 zero-IDIV RTR GEMV (`lut_mode`: `1` = `float s_lut`, `2` = `__ldg half`, `3` = `__ldg float`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rtr_gemv_v3(
+        &self,
+        stream: &Stream,
+        x: u64,
+        codes: u64,
+        scales: u64,
+        lut_f16: u64,
+        lut_f32: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        softcap: f32,
+        m: usize,
+        n: usize,
+        spec: RtrSpec,
+        rows_per_cta: usize,
+        lut_mode: u8,
+    ) -> EResult<()> {
+        let func = match lut_mode {
+            1 => &self.lamq_rtr_gemv_v3_f32_smem,
+            2 => &self.lamq_rtr_gemv_v3_ldg_f16,
+            _ => &self.lamq_rtr_gemv_v3_ldg_f32,
+        };
+        let rpc = rows_per_cta.max(1);
+        KernelArgs::new()
+            .p(x)
+            .p(codes)
+            .p(scales)
+            .p(lut_f16)
+            .p(lut_f32)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .f(softcap)
+            .i(m as i32)
+            .i(n as i32)
+            .i(spec.wpr(n) as i32)
+            .i(spec.period_len as i32)
+            .i(spec.bits_per_period as i32)
+            .u(spec.packed_period_offs())
+            .i(rpc as i32)
+            .launch(func, (ceil_div(m, rpc), 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    /// Wall #2B: Multi-row (`1..=8`) RTR GEMV decoding each weight & LUT once across all `t` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rtr_gemv_mr(
+        &self,
+        stream: &Stream,
+        x: u64,
+        codes: u64,
+        scales: u64,
+        lut_f32: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        vocab_stride: usize,
+        softcap: f32,
+        t_rows: usize,
+        m: usize,
+        n: usize,
+        spec: RtrSpec,
+    ) -> EResult<()> {
+        debug_assert!((1..=8).contains(&t_rows) && n <= 3072);
+        let smem = (n * if t_rows <= 4 { 8 } else { 16 }).next_multiple_of(16) as u32;
+        KernelArgs::new()
+            .p(x)
+            .p(codes)
+            .p(scales)
+            .p(lut_f32)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .i(vocab_stride as i32)
+            .f(softcap)
+            .i(t_rows as i32)
+            .i(m as i32)
+            .i(n as i32)
+            .i(spec.wpr(n) as i32)
+            .i(spec.period_len as i32)
+            .i(spec.bits_per_period as i32)
+            .u(spec.packed_period_offs())
+            .launch(
+                &self.lamq_rtr_gemv_mr,
+                (ceil_div(m, 16), 1, 1),
+                (256, 1, 1),
+                smem,
+                stream,
+            )
+    }
+
+    /// Wall #2B: Multi-row (`1..=8`) Lloyd-Max GEMV decoding each weight once across all `t` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_lm_gemv_mr(
+        &self,
+        stream: &Stream,
+        x: u64,
+        codes: u64,
+        scales: u64,
+        levels: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        vocab_stride: usize,
+        softcap: f32,
+        t_rows: usize,
+        m: usize,
+        n: usize,
+        row_bytes: usize,
+        bits: usize,
+    ) -> EResult<()> {
+        debug_assert!((1..=8).contains(&t_rows) && n <= 3072);
+        let smem = (t_rows * n * 2).next_multiple_of(16) as u32;
+        KernelArgs::new()
+            .p(x)
+            .p(codes)
+            .p(scales)
+            .p(levels)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .i(vocab_stride as i32)
+            .f(softcap)
+            .i(t_rows as i32)
+            .i(m as i32)
+            .i(n as i32)
+            .i(row_bytes as i32)
+            .i(bits as i32)
+            .launch(
+                &self.lamq_lm_gemv_mr,
+                (ceil_div(m, 16), 1, 1),
                 (256, 1, 1),
                 smem,
                 stream,

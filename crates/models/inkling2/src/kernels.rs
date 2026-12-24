@@ -133,6 +133,19 @@ pub struct Inkling2Kernels {
     f32_to_bf16_add: Function,
     add_f32_to_bf16_inplace: Function,
     zero_f32: Function,
+    // Wall #2A/2B: FP8 KV cache + FA4 QMMA.SF prefill attn + V3 MoE GEMV + Q4_G64 DSpark
+    attn_prep_kv_store_fp8: Function,
+    attn_decode_split_fp8: Function,
+    attn_prefill_fp8_qmma: Function,
+    dspark_rope_kv_store_fp8: Function,
+    dspark_noncausal_attn_fp8: Function,
+    lamq_moe_direct_gemv_v3_f32_smem: Function,
+    lamq_moe_direct_gemv_v3_ldg_f16: Function,
+    lamq_moe_direct_gemv_v3_ldg_f32: Function,
+    q4_g64_quant_bf16: Function,
+    q4_g64_gemm_bf16: Function,
+    q4_g64_gemm_hmma_m8_bf16: Function,
+    q4_g64_gemm_m32_bf16: Function,
 }
 
 impl Inkling2Kernels {
@@ -210,6 +223,24 @@ impl Inkling2Kernels {
             f32_to_bf16_add: module.function("inkling2_f32_to_bf16_add_kernel")?,
             add_f32_to_bf16_inplace: module.function("inkling2_add_f32_to_bf16_inplace_kernel")?,
             zero_f32: module.function("inkling2_zero_f32_kernel")?,
+            attn_prep_kv_store_fp8: module.function("inkling2_attn_prep_kv_store_fp8_kernel")?,
+            attn_decode_split_fp8: module.function("inkling2_attn_decode_split_fp8_kernel")?,
+            attn_prefill_fp8_qmma: module.function("inkling2_attn_prefill_fp8_qmma_kernel")?,
+            dspark_rope_kv_store_fp8: module
+                .function("inkling2_dspark_rope_kv_store_fp8_kernel")?,
+            dspark_noncausal_attn_fp8: module
+                .function("inkling2_dspark_noncausal_attn_fp8_kernel")?,
+            lamq_moe_direct_gemv_v3_f32_smem: module
+                .function("inkling2_lamq_moe_direct_gemv_v3_f32_smem_kernel")?,
+            lamq_moe_direct_gemv_v3_ldg_f16: module
+                .function("inkling2_lamq_moe_direct_gemv_v3_ldg_f16_kernel")?,
+            lamq_moe_direct_gemv_v3_ldg_f32: module
+                .function("inkling2_lamq_moe_direct_gemv_v3_ldg_f32_kernel")?,
+            q4_g64_quant_bf16: module.function("inkling2_q4_g64_quant_bf16_kernel")?,
+            q4_g64_gemm_bf16: module.function("inkling2_q4_g64_gemm_bf16_kernel")?,
+            q4_g64_gemm_hmma_m8_bf16: module
+                .function("inkling2_q4_g64_gemm_hmma_m8_bf16_kernel")?,
+            q4_g64_gemm_m32_bf16: module.function("inkling2_q4_g64_gemm_m32_bf16_kernel")?,
             _module: module,
         })
     }
@@ -2202,7 +2233,7 @@ impl Inkling2Kernels {
                 &self.lamq_rht_out_scatter_f32,
                 (ceil_div(routes, rb), 1, 1),
                 (256, 1, 1),
-                ((2304 + 32 * 73) * 4) as u32,
+                ((1280 + 32 * 73) * 4) as u32,
                 stream,
             )
     }
@@ -2283,6 +2314,449 @@ impl Inkling2Kernels {
                 (ceil_div(routes, 4), 1, 1),
                 (128, 1, 1),
                 (4 * 32 * 80 * 2) as u32,
+                stream,
+            )
+    }
+
+    // ------------------------------------------------------------------------
+    // Wall #2A/2B: FP8 KV Cache + FA4 QMMA.SF Prefill Attn + V3 GEMV + Q4 DSpark
+    // ------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_prep_kv_store_fp8(
+        &self,
+        stream: &Stream,
+        q_in: u64,
+        r_in: u64,
+        k_in: u64,
+        v_in: u64,
+        q_scale: u64,
+        rel_scale: u64,
+        q_out: u64,
+        r_out: u64,
+        k_fp8_cache: u64,
+        v_fp8_cache: u64,
+        k_scale_cache: u64,
+        v_scale_cache: u64,
+        tokens: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        q_stride: usize,
+        r_stride: usize,
+        q_col_off: usize,
+        r_col_off: usize,
+        qk_clip: f32,
+        rel_clip: f32,
+        eps: f32,
+        is_global: bool,
+        log_n_floor: f32,
+        log_alpha: f32,
+        ring_cap: usize,
+        pos_ptr: u64,
+    ) -> EResult<()> {
+        let mut vals: [u64; 28] = [
+            q_in,
+            r_in,
+            k_in,
+            v_in,
+            q_scale,
+            rel_scale,
+            q_out,
+            r_out,
+            k_fp8_cache,
+            v_fp8_cache,
+            k_scale_cache,
+            v_scale_cache,
+            tokens as i32 as u32 as u64,
+            start_pos as i32 as u32 as u64,
+            n_q as i32 as u32 as u64,
+            n_kv as i32 as u32 as u64,
+            q_stride as i32 as u32 as u64,
+            r_stride as i32 as u32 as u64,
+            q_col_off as i32 as u32 as u64,
+            r_col_off as i32 as u32 as u64,
+            qk_clip.to_bits() as u64,
+            rel_clip.to_bits() as u64,
+            eps.to_bits() as u64,
+            i32::from(is_global) as u32 as u64,
+            log_n_floor.to_bits() as u64,
+            log_alpha.to_bits() as u64,
+            ring_cap as i32 as u32 as u64,
+            pos_ptr,
+        ];
+        let mut ptrs: [*mut std::ffi::c_void; 28] = [std::ptr::null_mut(); 28];
+        for (p, v) in ptrs.iter_mut().zip(vals.iter_mut()) {
+            *p = (v as *mut u64).cast();
+        }
+        self.attn_prep_kv_store_fp8.launch(
+            ((2 * n_q + n_kv) as u32, tokens as u32, 1),
+            (32, 1, 1),
+            0,
+            Some(stream),
+            &mut ptrs,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_decode_split_merge_fp8(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_fp8_cache: u64,
+        v_fp8_cache: u64,
+        k_scale_cache: u64,
+        v_scale_cache: u64,
+        rel_logits: u64,
+        gate_buf: u64,
+        sink_buf: u64,
+        part_out: u64,
+        part_m: u64,
+        part_l: u64,
+        out: u64,
+        t: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        window_size: usize,
+        rel_extent: usize,
+        ring_cap: usize,
+        num_splits: usize,
+        gate_stride: usize,
+        gate_col_off: usize,
+        sink_stride: usize,
+        sink_col_off: usize,
+        pos_ptr: u64,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k_fp8_cache)
+            .p(v_fp8_cache)
+            .p(k_scale_cache)
+            .p(v_scale_cache)
+            .p(rel_logits)
+            .p(part_out)
+            .p(part_m)
+            .p(part_l)
+            .i(t as i32)
+            .i(start_pos as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(window_size as i32)
+            .i(rel_extent as i32)
+            .i(ring_cap as i32)
+            .i(num_splits as i32)
+            .p(pos_ptr)
+            .launch(
+                &self.attn_decode_split_fp8,
+                (num_splits as u32, n_kv as u32, ceil_div(t, 4)),
+                (96, 1, 1),
+                0,
+                stream,
+            )?;
+        KernelArgs::new()
+            .p(part_out)
+            .p(part_m)
+            .p(part_l)
+            .p(gate_buf)
+            .p(sink_buf)
+            .p(out)
+            .i(t as i32)
+            .i(n_q as i32)
+            .i(num_splits as i32)
+            .i(gate_stride as i32)
+            .i(gate_col_off as i32)
+            .i(sink_stride as i32)
+            .i(sink_col_off as i32)
+            .launch(
+                &self.attn_decode_merge_gate,
+                (n_q as u32, t as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_prefill_fp8_qmma(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_fp8: u64,
+        v_fp8: u64,
+        k_scale: u64,
+        v_scale: u64,
+        rel_logits: u64,
+        gate_buf: u64,
+        sink_buf: u64,
+        out: u64,
+        t_q: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        window_size: usize,
+        rel_extent: usize,
+        ring_cap: usize,
+        gate_stride: usize,
+        gate_col_off: usize,
+        sink_stride: usize,
+        sink_col_off: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k_fp8)
+            .p(v_fp8)
+            .p(k_scale)
+            .p(v_scale)
+            .p(rel_logits)
+            .p(gate_buf)
+            .p(sink_buf)
+            .p(out)
+            .i(t_q as i32)
+            .i(start_pos as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(window_size as i32)
+            .i(rel_extent as i32)
+            .i(ring_cap as i32)
+            .i(gate_stride as i32)
+            .i(gate_col_off as i32)
+            .i(sink_stride as i32)
+            .i(sink_col_off as i32)
+            .launch(
+                &self.attn_prefill_fp8_qmma,
+                (ceil_div(t_q, 64), n_q as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_rope_kv_store_fp8(
+        &self,
+        stream: &Stream,
+        in_buf: u64,
+        q_norm_w: u64,
+        k_norm_w: u64,
+        q_out: u64,
+        k_fp8_cache: u64,
+        v_fp8_cache: u64,
+        k_scale_cache: u64,
+        v_scale_cache: u64,
+        rows: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        ring_cap: usize,
+        mode: i32,
+        eps: f32,
+        rope_theta: f32,
+    ) -> EResult<()> {
+        let gx = if mode == 0 { n_kv } else { n_q + n_kv } as u32;
+        KernelArgs::new()
+            .p(in_buf)
+            .p(q_norm_w)
+            .p(k_norm_w)
+            .p(q_out)
+            .p(k_fp8_cache)
+            .p(v_fp8_cache)
+            .p(k_scale_cache)
+            .p(v_scale_cache)
+            .i(rows as i32)
+            .i(start_pos as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(ring_cap as i32)
+            .i(mode)
+            .f(eps)
+            .f(rope_theta)
+            .launch(
+                &self.dspark_rope_kv_store_fp8,
+                (gx, rows as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_noncausal_attn_fp8(
+        &self,
+        stream: &Stream,
+        q_blk: u64,
+        k_fp8_cache: u64,
+        v_fp8_cache: u64,
+        k_scale_cache: u64,
+        v_scale_cache: u64,
+        out: u64,
+        block_size: usize,
+        frontier: usize,
+        n_q: usize,
+        n_kv: usize,
+        window_size: usize,
+        ring_cap: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q_blk)
+            .p(k_fp8_cache)
+            .p(v_fp8_cache)
+            .p(k_scale_cache)
+            .p(v_scale_cache)
+            .p(out)
+            .i(block_size as i32)
+            .i(frontier as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(window_size as i32)
+            .i(ring_cap as i32)
+            .launch(
+                &self.dspark_noncausal_attn_fp8,
+                (n_q as u32, block_size as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_direct_gemv_v3(
+        &self,
+        stream: &Stream,
+        x_unrot: u64,
+        x_rot: u64,
+        expert_ids: u64,
+        exp_map: u64,
+        table: u64,
+        lut_f32_table: u64,
+        y_rot: u64,
+        y_final: u64,
+        routes: usize,
+        src_div: usize,
+        m_out: usize,
+        n_in: usize,
+        lut_mode: u8,
+    ) -> EResult<()> {
+        let func = match lut_mode {
+            1 => &self.lamq_moe_direct_gemv_v3_f32_smem,
+            2 => &self.lamq_moe_direct_gemv_v3_ldg_f16,
+            _ => &self.lamq_moe_direct_gemv_v3_ldg_f32,
+        };
+        KernelArgs::new()
+            .p(x_unrot)
+            .p(x_rot)
+            .p(expert_ids)
+            .p(exp_map)
+            .p(table)
+            .p(lut_f32_table)
+            .p(y_rot)
+            .p(y_final)
+            .i(routes as i32)
+            .i(src_div as i32)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .u(0u32)
+            .launch(
+                func,
+                (ceil_div(m_out, 32), routes as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn q4_g64_quant_bf16(
+        &self,
+        stream: &Stream,
+        src_bf16: u64,
+        codes_out: u64,
+        scales_out: u64,
+        rows: usize,
+        k_dim: usize,
+    ) -> EResult<()> {
+        debug_assert!(k_dim.is_multiple_of(64));
+        let total_groups = rows * (k_dim / 64);
+        KernelArgs::new()
+            .p(src_bf16)
+            .p(codes_out)
+            .p(scales_out)
+            .i(rows as i32)
+            .i(k_dim as i32)
+            .launch(
+                &self.q4_g64_quant_bf16,
+                (ceil_div(total_groups, 4), 1, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_g64_gemm_bf16(
+        &self,
+        stream: &Stream,
+        w_codes: u64,
+        w_scales: u64,
+        x_bf16: u64,
+        y_bf16: u64,
+        m_rows: usize,
+        n_out: usize,
+        k_in: usize,
+    ) -> EResult<()> {
+        debug_assert!(k_in.is_multiple_of(64));
+        if m_rows >= 16 && k_in.is_multiple_of(64) && k_in >= 512 && w_codes.is_multiple_of(16) {
+            return KernelArgs::new()
+                .p(w_codes)
+                .p(w_scales)
+                .p(x_bf16)
+                .p(y_bf16)
+                .i(m_rows as i32)
+                .i(n_out as i32)
+                .i(k_in as i32)
+                .launch(
+                    &self.q4_g64_gemm_m32_bf16,
+                    (ceil_div(n_out, 8), ceil_div(m_rows, 32), 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                );
+        }
+        if (2..=8).contains(&m_rows)
+            && k_in >= 512
+            && k_in.is_multiple_of(64)
+            && w_codes.is_multiple_of(16)
+            && x_bf16.is_multiple_of(16)
+        {
+            return KernelArgs::new()
+                .p(w_codes)
+                .p(w_scales)
+                .p(x_bf16)
+                .p(y_bf16)
+                .i(m_rows as i32)
+                .i(n_out as i32)
+                .i(k_in as i32)
+                .launch(
+                    &self.q4_g64_gemm_hmma_m8_bf16,
+                    (ceil_div(n_out, 32), 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
+        KernelArgs::new()
+            .p(w_codes)
+            .p(w_scales)
+            .p(x_bf16)
+            .p(y_bf16)
+            .i(m_rows as i32)
+            .i(n_out as i32)
+            .i(k_in as i32)
+            .launch(
+                &self.q4_g64_gemm_bf16,
+                (ceil_div(n_out, 8), ceil_div(m_rows, 8), 1),
+                (256, 1, 1),
+                0,
                 stream,
             )
     }

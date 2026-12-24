@@ -49,6 +49,7 @@ pub const ACT_NONE: i32 = 0;
 pub const ACT_SILU: i32 = 1;
 pub const ACT_BIAS: i32 = 2;
 pub const ACT_BIAS_SILU: i32 = 3;
+pub const ACT_BIAS_RELU: i32 = 4;
 
 #[inline]
 fn ceil_div(a: usize, b: usize) -> u32 {
@@ -60,6 +61,8 @@ pub struct BarkSm120Kernels {
     stft_mel: Function,
     mel_norm: Function,
     sub_conv0: Function,
+    sub_conv0_conv2_tfc: Function,
+    sub_conv5_tfc_dw: Function,
     sub_dw: Function,
     sub_pw: Function,
     tcf_to_tfc: Function,
@@ -108,6 +111,9 @@ pub struct BarkSm120Kernels {
     resid_ln_mxfp8_d1024: Function,
     ln_bf16_d1024_inplace: Function,
     glu_conv_dw_bn_silu_fused: Function,
+    glu_conv_dw_bn_silu_fused_v2: Function,
+    rel_flash_attn_fused_bd_bf16: Function,
+    rel_flash_attn_fused_bd_mxfp8: Function,
     // R2 Lossless Levels2 PRMT+v8.b32 (141.4 TF full-rate FP16-ACC!)
     bf16_to_fp16: Function,
     levels2_repack_bfrag: Function,
@@ -147,6 +153,12 @@ impl BarkSm120Kernels {
         mxfp8_gemm_64.set_max_dynamic_shared(MXFP8_GEMM_64_SMEM as i32)?;
         let rel_flash_attn = module.function("bark_rel_flash_attn_hmma_kernel")?;
         rel_flash_attn.set_max_dynamic_shared(FLASH_ATTN_SMEM as i32)?;
+        let rel_flash_attn_fused_bd_bf16 =
+            module.function("bark_rel_flash_attn_fused_bd_bf16_kernel")?;
+        rel_flash_attn_fused_bd_bf16.set_max_dynamic_shared(FLASH_ATTN_SMEM as i32)?;
+        let rel_flash_attn_fused_bd_mxfp8 =
+            module.function("bark_rel_flash_attn_fused_bd_mxfp8_kernel")?;
+        rel_flash_attn_fused_bd_mxfp8.set_max_dynamic_shared(FLASH_ATTN_SMEM as i32)?;
 
         let mxfp8_tma_128x128_3s_bf16 =
             module.function("bark_mxfp8_tma_128x128x128_3s_bf16_kernel")?;
@@ -208,6 +220,8 @@ impl BarkSm120Kernels {
             stft_mel: module.function("bark_stft_mel_kernel")?,
             mel_norm: module.function("bark_mel_norm_kernel")?,
             sub_conv0: module.function("bark_subsampling_conv0_relu_kernel")?,
+            sub_conv0_conv2_tfc: module.function("bark_subsampling_conv0_conv2_tfc_kernel")?,
+            sub_conv5_tfc_dw: module.function("bark_subsampling_conv5_tfc_dw_kernel")?,
             sub_dw: module.function("bark_subsampling_dw_conv_kernel")?,
             sub_pw: module.function("bark_subsampling_pw_relu_kernel")?,
             tcf_to_tfc: module.function("bark_tcf_to_tfc_bf16_kernel")?,
@@ -258,6 +272,10 @@ impl BarkSm120Kernels {
             ln_bf16_d1024_inplace: module.function("bark_layernorm_bf16_d1024_inplace_kernel")?,
             glu_conv_dw_bn_silu_fused: module
                 .function("bark_glu_conv_dw_bn_silu_fused_kernel")?,
+            glu_conv_dw_bn_silu_fused_v2: module
+                .function("bark_glu_conv_dw_bn_silu_fused_v2_kernel")?,
+            rel_flash_attn_fused_bd_bf16,
+            rel_flash_attn_fused_bd_mxfp8,
             bf16_to_fp16: module.function("bark_bf16_to_fp16_kernel")?,
             levels2_repack_bfrag: module.function("bark_levels2_repack_bfrag_kernel")?,
             levels2_lut_to_prmt: module.function("bark_levels2_lut_to_prmt_kernel")?,
@@ -1480,7 +1498,7 @@ impl BarkSm120Kernels {
             .p(out_s)
             .i(rows as i32)
             .f(eps)
-            .launch(&self.ln_mxfp8_d1024, (rows as u32, 1, 1), (256, 1, 1), 0, stream)
+            .launch(&self.ln_mxfp8_d1024, (rows as u32, 1, 1), (128, 1, 1), 0, stream)
     }
 
     pub fn residual_scale_layernorm_mxfp8_d1024(
@@ -1524,7 +1542,7 @@ impl BarkSm120Kernels {
             .p(beta)
             .i(rows as i32)
             .f(eps)
-            .launch(&self.ln_bf16_d1024_inplace, (rows as u32, 1, 1), (256, 1, 1), 0, stream)
+            .launch(&self.ln_bf16_d1024_inplace, (rows as u32, 1, 1), (128, 1, 1), 0, stream)
     }
 
     pub fn glu_conv_dw_bn_silu_fused(
@@ -1558,6 +1576,119 @@ impl BarkSm120Kernels {
                 (ceil_div(t, 8), ceil_div(c, 32), batch as u32),
                 (256, 1, 1),
                 0,
+                stream,
+            )
+    }
+
+    pub fn glu_conv_dw_bn_silu_fused_v2(
+        &self,
+        stream: &Stream,
+        u: u64,
+        dw_w: u64,
+        bn_scale: u64,
+        bn_bias: u64,
+        out_main: u64,
+        out_s: u64,
+        t: usize,
+        valid_t: usize,
+        c: usize,
+        k: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(u)
+            .p(dw_w)
+            .p(bn_scale)
+            .p(bn_bias)
+            .p(out_main)
+            .p(out_s)
+            .i(t as i32)
+            .i(valid_t as i32)
+            .i(c as i32)
+            .i(k as i32)
+            .launch(
+                &self.glu_conv_dw_bn_silu_fused_v2,
+                (ceil_div(t, 32), ceil_div(c, 32), batch as u32),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_flash_attn_fused_bd_bf16(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k: u64,
+        v: u64,
+        r: u64,
+        bias_u: u64,
+        bias_v: u64,
+        out: u64,
+        t: usize,
+        valid_t: usize,
+        h: usize,
+        scale_log2e: f32,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k)
+            .p(v)
+            .p(r)
+            .p(bias_u)
+            .p(bias_v)
+            .p(out)
+            .i(t as i32)
+            .i(valid_t as i32)
+            .i(h as i32)
+            .f(scale_log2e)
+            .launch(
+                &self.rel_flash_attn_fused_bd_bf16,
+                (ceil_div(valid_t, 64), h as u32, batch as u32),
+                (128, 1, 1),
+                FLASH_ATTN_SMEM,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_flash_attn_fused_bd_mxfp8(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k: u64,
+        v: u64,
+        r: u64,
+        bias_u: u64,
+        bias_v: u64,
+        out_q: u64,
+        out_s: u64,
+        t: usize,
+        valid_t: usize,
+        h: usize,
+        scale_log2e: f32,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k)
+            .p(v)
+            .p(r)
+            .p(bias_u)
+            .p(bias_v)
+            .p(out_q)
+            .p(out_s)
+            .i(t as i32)
+            .i(valid_t as i32)
+            .i(h as i32)
+            .f(scale_log2e)
+            .launch(
+                &self.rel_flash_attn_fused_bd_mxfp8,
+                (ceil_div(valid_t, 64), h as u32, batch as u32),
+                (128, 1, 1),
+                FLASH_ATTN_SMEM,
                 stream,
             )
     }
@@ -1668,6 +1799,66 @@ impl BarkSm120Kernels {
             .i(k as i32)
             .i(act)
             .launch(func, grid, (thr, 1, 1), smem, stream)
+    }
+
+    pub fn subsampling_conv0_conv2_tfc_b(
+        &self,
+        stream: &Stream,
+        mel: u64,
+        w0: u64,
+        b0: u64,
+        w2: u64,
+        b2: u64,
+        out: u64,
+        t_mel: usize,
+        valid_mel: usize,
+        t1: usize,
+        valid_t1: usize,
+        t2: usize,
+        valid_t2: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        let grid = (ceil_div(t2, 2), batch as u32, 1);
+        KernelArgs::new()
+            .p(mel)
+            .p(w0)
+            .p(b0)
+            .p(w2)
+            .p(b2)
+            .p(out)
+            .i(t_mel as i32)
+            .i(valid_mel as i32)
+            .i(t1 as i32)
+            .i(valid_t1 as i32)
+            .i(t2 as i32)
+            .i(valid_t2 as i32)
+            .launch(&self.sub_conv0_conv2_tfc, grid, (128, 1, 1), 0, stream)
+    }
+
+    pub fn subsampling_conv5_tfc_dw_b(
+        &self,
+        stream: &Stream,
+        inp: u64,
+        weight: u64,
+        bias: u64,
+        out: u64,
+        t2: usize,
+        valid_t2: usize,
+        t3: usize,
+        valid_t3: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        let grid = (t3 as u32, batch as u32, 1);
+        KernelArgs::new()
+            .p(inp)
+            .p(weight)
+            .p(bias)
+            .p(out)
+            .i(t2 as i32)
+            .i(valid_t2 as i32)
+            .i(t3 as i32)
+            .i(valid_t3 as i32)
+            .launch(&self.sub_conv5_tfc_dw, grid, (256, 1, 1), 0, stream)
     }
 
     pub fn mxfp8_gemm_128x128x128_cpasync(

@@ -553,6 +553,21 @@ pub struct PuliKernels {
     r7_q4_lmhead_ef_w8: Function,
     r8_kv_q4_sk4: Function,
     r8_kv_i8_sk4: Function,
+    // W1A: Bit-exact unified DP4A (M=1) + IMMA.s8 (M=2..16) + zero-SMEM lm_head + fused KV SK8
+    w1_ternary_m1_dp4a_exact: Function,
+    w1_qgate_m1_dp4a_exact: Function,
+    w1_swiglu_m1_dp4a_exact: Function,
+    w1_ternary_m16_imma_sk1: Function,
+    w1_ternary_m16_imma_sk8: Function,
+    w1_q4_lmhead_v8_m1: Function,
+    w1_q4_lmhead_v8_smx: Function,
+    w1_kv_q4_fused_sk8: Function,
+    w1_kv_i8_fused_sk8: Function,
+    w1_kv_q4i8_fused_sk8: Function,
+    w1b_fwht512_kv_i8_rx1: Function,
+    w1b_fwht512_gkv: Function,
+    w1b_q4_kv_imma_64x256_3s: Function,
+    w1b_i8_kv_imma_64x64_3s: Function,
 }
 
 impl PuliKernels {
@@ -667,6 +682,20 @@ impl PuliKernels {
             r7_q4_lmhead_ef_w8: module.function("puli_r7_q4_lmhead_ef_w8_kernel")?,
             r8_kv_q4_sk4: module.function("puli_r8_kv_q4_sk4_kernel")?,
             r8_kv_i8_sk4: module.function("puli_r8_kv_i8_sk4_kernel")?,
+            w1_ternary_m1_dp4a_exact: module.function("puli_w1_ternary_m1_dp4a_exact_kernel")?,
+            w1_qgate_m1_dp4a_exact: module.function("puli_w1_qgate_m1_dp4a_exact_kernel")?,
+            w1_swiglu_m1_dp4a_exact: module.function("puli_w1_swiglu_m1_dp4a_exact_kernel")?,
+            w1_ternary_m16_imma_sk1: module.function("puli_w1_ternary_m16_imma_sk1_kernel")?,
+            w1_ternary_m16_imma_sk8: module.function("puli_w1_ternary_m16_imma_sk8_kernel")?,
+            w1_q4_lmhead_v8_m1: module.function("puli_w1_q4_lmhead_v8_m1_kernel")?,
+            w1_q4_lmhead_v8_smx: module.function("puli_w1_q4_lmhead_v8_smx_kernel")?,
+            w1_kv_q4_fused_sk8: module.function("puli_w1_kv_q4_fused_sk8_kernel")?,
+            w1_kv_i8_fused_sk8: module.function("puli_w1_kv_i8_fused_sk8_kernel")?,
+            w1_kv_q4i8_fused_sk8: module.function("puli_w1_kv_q4i8_fused_sk8_kernel")?,
+            w1b_fwht512_kv_i8_rx1: module.function("puli_w1b_fwht512_kv_i8_rx1_kernel")?,
+            w1b_fwht512_gkv: module.function("puli_w1b_fwht512_gkv_kernel")?,
+            w1b_q4_kv_imma_64x256_3s: module.function("puli_w1b_q4_kv_imma_64x256_3s_kernel")?,
+            w1b_i8_kv_imma_64x64_3s: module.function("puli_w1b_i8_kv_imma_64x64_3s_kernel")?,
             _module: module,
         })
     }
@@ -3427,6 +3456,333 @@ impl PuliKernels {
             args.launch(&self.r7_q4_lmhead_ef_w8, grid, (256, 1, 1), 0, stream)
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_ternary_m1_dp4a_exact(
+        &self,
+        stream: &Stream,
+        xi: u64,
+        xs: u64,
+        xsum: u64,
+        w: &TernaryDev,
+        y: u64,
+        grid_cap: u32,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let smem = (w.k_pad + (w.k_pad >> 6) * 4 + (w.k_pad >> 4) * 2) as u32;
+        let max_g = ceil_div(w.n, 16);
+        let grid = (max_g.min(grid_cap.max(1)), 1, 1);
+        let mut args = KernelArgs::new();
+        args.p(xi).p(xs).p(xsum).p(w.q.ptr()).p(w.g.ptr()).p(w.s.ptr()).p(w.r.ptr()).p(y)
+            .i(w.n as i32).i(w.k_pad as i32).i(w.s_stride as i32).i(i32::from(use_pdl));
+        if use_pdl {
+            args.launch_pdl(&self.w1_ternary_m1_dp4a_exact, grid, (512, 1, 1), smem, stream)
+        } else {
+            args.launch(&self.w1_ternary_m1_dp4a_exact, grid, (512, 1, 1), smem, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_qgate_m1_dp4a_exact(
+        &self,
+        stream: &Stream,
+        xiq: u64,
+        xsq: u64,
+        xmq: u64,
+        xig: u64,
+        xsg: u64,
+        xmg: u64,
+        wq: &TernaryDev,
+        wg: &TernaryDev,
+        yq: u64,
+        yg: u64,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let k_pad = wq.k_pad;
+        let smem = (k_pad + (k_pad >> 6) * 4 + (k_pad >> 4) * 2) as u32;
+        let grid = (2 * ceil_div(wq.n, 16), 1, 1);
+        let mut args = BigKernelArgs::new();
+        args.p(xiq).p(xsq).p(xmq).p(xig).p(xsg).p(xmg)
+            .p(wq.q.ptr()).p(wq.g.ptr()).p(wq.s.ptr()).p(wq.r.ptr()).p(yq)
+            .p(wg.q.ptr()).p(wg.g.ptr()).p(wg.s.ptr()).p(wg.r.ptr()).p(yg)
+            .i(wq.n as i32).i(k_pad as i32).i(wq.s_stride as i32).i(i32::from(use_pdl));
+        if use_pdl {
+            args.launch_pdl(&self.w1_qgate_m1_dp4a_exact, grid, (512, 1, 1), smem, stream)
+        } else {
+            args.launch(&self.w1_qgate_m1_dp4a_exact, grid, (512, 1, 1), smem, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_swiglu_m1_dp4a_exact(
+        &self,
+        stream: &Stream,
+        xi_g: u64,
+        xs_g: u64,
+        xsm_g: u64,
+        xi_u: u64,
+        xs_u: u64,
+        xsm_u: u64,
+        wg: &TernaryDev,
+        wu: &TernaryDev,
+        out_mid: u64,
+        grid_cap: u32,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let h_pad = wg.k_pad;
+        let one = (h_pad + (h_pad >> 6) * 4 + (h_pad >> 4) * 2 + 15) & !15usize;
+        let smem = (2 * one) as u32;
+        let max_g = ceil_div(wg.n, 16);
+        let grid = (max_g.min(grid_cap.max(1)), 1, 1);
+        let mut args = BigKernelArgs::new();
+        args.p(xi_g).p(xs_g).p(xsm_g).p(xi_u).p(xs_u).p(xsm_u)
+            .p(wg.q.ptr()).p(wg.g.ptr()).p(wg.s.ptr()).p(wg.r.ptr())
+            .p(wu.q.ptr()).p(wu.g.ptr()).p(wu.s.ptr()).p(wu.r.ptr())
+            .p(out_mid).i(wg.n as i32).i(h_pad as i32).i(wg.s_stride as i32).i(i32::from(use_pdl));
+        if use_pdl {
+            args.launch_pdl(&self.w1_swiglu_m1_dp4a_exact, grid, (512, 1, 1), smem, stream)
+        } else {
+            args.launch(&self.w1_swiglu_m1_dp4a_exact, grid, (512, 1, 1), smem, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_ternary_m16_imma(
+        &self,
+        stream: &Stream,
+        xi: u64,
+        xs: u64,
+        w: &TernaryDev,
+        part: u64,
+        part_bytes: usize,
+        counters: u64,
+        y: u64,
+        m: usize,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let grid_x_sk8 = ceil_div(w.n, 128);
+        let need_part = 8 * m * w.n * 4;
+        if need_part <= part_bytes && grid_x_sk8 <= 1024 {
+            let mut args = KernelArgs::new();
+            args.p(xi).p(xs).p(w.q.ptr()).p(w.g.ptr()).p(w.s.ptr()).p(w.r.ptr())
+                .p(part).p(counters).p(y)
+                .i(m as i32).i(w.n as i32).i(w.k_pad as i32).i(w.s_stride as i32).i(i32::from(use_pdl));
+            if use_pdl {
+                args.launch_pdl(&self.w1_ternary_m16_imma_sk8, (grid_x_sk8, 8, 1), (256, 1, 1), 0, stream)
+            } else {
+                args.launch(&self.w1_ternary_m16_imma_sk8, (grid_x_sk8, 8, 1), (256, 1, 1), 0, stream)
+            }
+        } else {
+            let grid_x = ceil_div(w.n, 32);
+            let mut args = KernelArgs::new();
+            args.p(xi).p(xs).p(w.q.ptr()).p(w.g.ptr()).p(w.s.ptr()).p(w.r.ptr()).p(y)
+                .i(m as i32).i(w.n as i32).i(w.k_pad as i32).i(w.s_stride as i32).i(i32::from(use_pdl));
+            if use_pdl {
+                args.launch_pdl(&self.w1_ternary_m16_imma_sk1, (grid_x, 1, 1), (128, 1, 1), 0, stream)
+            } else {
+                args.launch(&self.w1_ternary_m16_imma_sk1, (grid_x, 1, 1), (128, 1, 1), 0, stream)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_q4_lmhead_v8(
+        &self,
+        stream: &Stream,
+        x: u64,
+        q4: u64,
+        scales: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_mult: f32,
+        softcap: f32,
+        out_mode: i32,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(x).p(q4).p(scales).p(y)
+            .i(m as i32).i(n as i32).i(k as i32)
+            .f(out_mult).f(softcap).i(out_mode).i(i32::from(use_pdl));
+        let grid = (ceil_div(n, 128).min(96), 1, 1);
+        let func = if m == 1 { &self.w1_q4_lmhead_v8_m1 } else { &self.w1_q4_lmhead_v8_smx };
+        if use_pdl {
+            args.launch_pdl(func, grid, (512, 1, 1), 0, stream)
+        } else {
+            args.launch(func, grid, (512, 1, 1), 0, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_kv_q4_fused_sk8(
+        &self,
+        stream: &Stream,
+        xk: u64,
+        qk: u64,
+        sk: u64,
+        yk: u64,
+        xv: u64,
+        qv: u64,
+        sv: u64,
+        yv: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(xk).p(qk).p(sk).p(yk).p(xv).p(qv).p(sv).p(yv)
+            .i(m as i32).i(n as i32).i(k as i32).i(i32::from(use_pdl));
+        let grid = (2 * ceil_div(n, 8), 1, 1);
+        if use_pdl {
+            args.launch_pdl(&self.w1_kv_q4_fused_sk8, grid, (256, 1, 1), 0, stream)
+        } else {
+            args.launch(&self.w1_kv_q4_fused_sk8, grid, (256, 1, 1), 0, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_kv_i8_fused_sk8(
+        &self,
+        stream: &Stream,
+        xk: u64,
+        wk: u64,
+        sk: u64,
+        yk: u64,
+        xv: u64,
+        wv: u64,
+        sv: u64,
+        yv: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(xk).p(wk).p(sk).p(yk).p(xv).p(wv).p(sv).p(yv)
+            .i(m as i32).i(n as i32).i(k as i32).i(i32::from(use_pdl));
+        let grid = (2 * ceil_div(n, 8), 1, 1);
+        if use_pdl {
+            args.launch_pdl(&self.w1_kv_i8_fused_sk8, grid, (256, 1, 1), 0, stream)
+        } else {
+            args.launch(&self.w1_kv_i8_fused_sk8, grid, (256, 1, 1), 0, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1_kv_q4i8_fused_sk8(
+        &self,
+        stream: &Stream,
+        x_q4: u64,
+        w_q4: u64,
+        s_q4: u64,
+        y_q4: u64,
+        x_i8: u64,
+        w_i8: u64,
+        s_i8: u64,
+        y_i8: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        use_pdl: bool,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(x_q4).p(w_q4).p(s_q4).p(y_q4).p(x_i8).p(w_i8).p(s_i8).p(y_i8)
+            .i(m as i32).i(n as i32).i(k as i32).i(i32::from(use_pdl));
+        let grid = (2 * ceil_div(n, 8), 1, 1);
+        if use_pdl {
+            args.launch_pdl(&self.w1_kv_q4i8_fused_sk8, grid, (256, 1, 1), 0, stream)
+        } else {
+            args.launch(&self.w1_kv_q4i8_fused_sk8, grid, (256, 1, 1), 0, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1b_fwht512_kv_i8_rx1(
+        &self,
+        stream: &Stream,
+        x: u64,
+        dk: u64,
+        dv: u64,
+        ok: u64,
+        sk: u64,
+        ov: u64,
+        sv: u64,
+        m: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(x).p(dk).p(dv).p(ok).p(sk).p(ov).p(sv).i(m as i32).i(k as i32);
+        args.launch(&self.w1b_fwht512_kv_i8_rx1, (m as u32, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1b_fwht512_gkv(
+        &self,
+        stream: &Stream,
+        x: u64,
+        dg: u64,
+        dk: u64,
+        dv: u64,
+        out_codes: u64,
+        out_sc_swiz: u64,
+        row_inv_dx: u64,
+        ok: u64,
+        sk: u64,
+        ov: u64,
+        sv: u64,
+        m: usize,
+        k: usize,
+        k_pad: usize,
+    ) -> EResult<()> {
+        let m_pad = m.next_multiple_of(128) as u32;
+        let smem = (k * 2) as u32;
+        let mut args = BigKernelArgs::new();
+        args.p(x).p(dg).p(dk).p(dv)
+            .p(out_codes).p(out_sc_swiz).p(row_inv_dx)
+            .p(ok).p(sk).p(ov).p(sv)
+            .i(m as i32).i(k as i32).i(k_pad as i32);
+        args.launch(&self.w1b_fwht512_gkv, (m_pad, 1, 1), (256, 1, 1), smem, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1b_q4_kv_imma_64x256_3s(
+        &self,
+        stream: &Stream,
+        xi: u64,
+        xs: u64,
+        w: u64,
+        ws: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(xi).p(xs).p(w).p(ws).p(y).i(m as i32).i(n as i32).i(k as i32);
+        let grid = (ceil_div(n, 256), ceil_div(m, 64), 1);
+        args.launch(&self.w1b_q4_kv_imma_64x256_3s, grid, (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn w1b_i8_kv_imma_64x64_3s(
+        &self,
+        stream: &Stream,
+        xi: u64,
+        xs: u64,
+        w: u64,
+        ws: u64,
+        y: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let mut args = KernelArgs::new();
+        args.p(xi).p(xs).p(w).p(ws).p(y).i(m as i32).i(n as i32).i(k as i32);
+        let grid = (ceil_div(n, 64), ceil_div(m, 64), 1);
+        args.launch(&self.w1b_i8_kv_imma_64x64_3s, grid, (256, 1, 1), 0, stream)
+    }
 }
 
 pub struct TernaryDev {
@@ -3747,6 +4103,8 @@ pub struct PuliState {
     pub r6_mode: u8,
     pub r6_exact_kvlm: bool,
     pub use_r7_decode: bool,
+    pub use_w1_exact: bool,
+    pub use_w1b_kv_imma: bool,
     pub m1_grid_cap: u32,
     pub gqa_splits: usize,
     q_bytes: usize,
@@ -3785,6 +4143,7 @@ pub struct PuliState {
     pub part_m: DeviceBuf,
     pub part_l: DeviceBuf,
     pub gqa_counters: DeviceBuf,
+    pub w1_sk_counters: DeviceBuf,
     pub logits_f32: DeviceBuf,
     pub argmax_ids: DeviceBuf,
     pub tap_pack_buf: DeviceBuf,
@@ -3922,6 +4281,8 @@ impl PuliState {
         let cnt_bytes = (max_verify_cols.max(64) / 4) * cfg.num_kv_heads * 4;
         let gqa_counters = DeviceBuf::alloc(cnt_bytes)?;
         gqa_counters.copy_from_host(&vec![0u8; cnt_bytes])?;
+        let w1_sk_counters = DeviceBuf::alloc(4096)?;
+        w1_sk_counters.copy_from_host(&[0u8; 4096])?;
         let use_ws512_m1 = std::env::var("PULI_M1_WS512")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -3961,6 +4322,12 @@ impl PuliState {
         let use_r7_decode = std::env::var("PULI_R7_DECODE")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let use_w1_exact = std::env::var("PULI_W1_EXACT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let use_w1b_kv_imma = std::env::var("PULI_W1B_KV_IMMA")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let m1_grid_cap: u32 = std::env::var("PULI_M1_GRID")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -3968,7 +4335,7 @@ impl PuliState {
         let gqa_splits: usize = std::env::var("PULI_GQA_SPLITS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
+            .unwrap_or(24)
             .clamp(1, decode_splits);
         Ok(PuliState {
             weights,
@@ -3984,6 +4351,8 @@ impl PuliState {
             r6_mode,
             r6_exact_kvlm,
             use_r7_decode,
+            use_w1_exact,
+            use_w1b_kv_imma,
             m1_grid_cap,
             gqa_splits,
             q_bytes,
@@ -4024,6 +4393,7 @@ impl PuliState {
             part_m: DeviceBuf::alloc(max_verify_cols.max(64) * cfg.num_q_heads * decode_splits * 4)?,
             part_l: DeviceBuf::alloc(max_verify_cols.max(64) * cfg.num_q_heads * decode_splits * 4)?,
             gqa_counters,
+            w1_sk_counters,
             logits_f32: DeviceBuf::alloc(max_verify_cols * cfg.vocab_size * 4)?,
             argmax_ids: DeviceBuf::alloc(max_verify_cols * 4)?,
             tap_pack_buf: DeviceBuf::alloc(max_verify_cols * 5 * h * 2)?,

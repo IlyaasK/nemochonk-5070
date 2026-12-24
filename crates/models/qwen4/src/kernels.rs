@@ -96,8 +96,13 @@ pub struct Qwen4Sm120Kernels {
     pups_moe_s8_grouped_gate_up_swiglu: Function,
     pups_moe_s8_grouped_down_accum: Function,
     pups_unpack_experts_to_nvfp4: Function,
+    pups_unpack_experts_to_nvfp4_opt: Function,
+    pups_q8_gemm_tma_128_bf16: Function,
+    pups_q8_gemm_tma_128_f32: Function,
     pups_moe_omma_gu_v2: Function,
     pups_moe_omma_dn_v2: Function,
+    pups_moe_omma_gu_v3: Function,
+    pups_moe_omma_dn_v3: Function,
     pups_gdn_wy_prefill_v2: Function,
     pups_gdn_wy_prefill_v3: Function,
     pups_gdn_sigmoid_norm: Function,
@@ -126,6 +131,12 @@ impl Qwen4Sm120Kernels {
         let pups_q8_gemm_imma_bm64_bn128_bk128 =
             module.function("qwen4_pups_q8_gemm_imma_bm64_bn128_bk128_kernel")?;
         pups_q8_gemm_imma_bm64_bn128_bk128.set_max_dynamic_shared(50_176)?;
+        let pups_q8_gemm_tma_128_bf16 =
+            module.function("qwen4_pups_q8_gemm_tma_128x128x128_3s_bf16_kernel")?;
+        pups_q8_gemm_tma_128_bf16.set_max_dynamic_shared(98_304)?;
+        let pups_q8_gemm_tma_128_f32 =
+            module.function("qwen4_pups_q8_gemm_tma_128x128x128_3s_f32_kernel")?;
+        pups_q8_gemm_tma_128_f32.set_max_dynamic_shared(98_304)?;
         let pups_moe_s8_grouped_gate_up_swiglu =
             module.function("qwen4_pups_moe_s8_grouped_gate_up_swiglu_kernel")?;
         pups_moe_s8_grouped_gate_up_swiglu.set_max_dynamic_shared(50_432)?;
@@ -219,8 +230,14 @@ impl Qwen4Sm120Kernels {
                 .function("qwen4_pups_moe_s8_grouped_down_accum_kernel")?,
             pups_unpack_experts_to_nvfp4: module
                 .function("qwen4_pups_unpack_experts_to_nvfp4_kernel")?,
+            pups_unpack_experts_to_nvfp4_opt: module
+                .function("qwen4_pups_unpack_experts_to_nvfp4_opt_kernel")?,
+            pups_q8_gemm_tma_128_bf16,
+            pups_q8_gemm_tma_128_f32,
             pups_moe_omma_gu_v2: module.function("qwen4_pups_moe_omma_gu_v2_kernel")?,
             pups_moe_omma_dn_v2: module.function("qwen4_pups_moe_omma_dn_v2_kernel")?,
+            pups_moe_omma_gu_v3: module.function("qwen4_pups_moe_omma_gu_v3_kernel")?,
+            pups_moe_omma_dn_v3: module.function("qwen4_pups_moe_omma_dn_v3_kernel")?,
             pups_gdn_wy_prefill_v2: module.function("qwen4_pups_gdn_wy_prefill_v2_kernel")?,
             pups_gdn_wy_prefill_v3: module.function("qwen4_pups_gdn_wy_prefill_v3_kernel")?,
             pups_gdn_sigmoid_norm: module.function("qwen4_pups_gdn_sigmoid_norm_kernel")?,
@@ -2160,6 +2177,167 @@ impl Qwen4Sm120Kernels {
             .launch(
                 &self.pups_unpack_experts_to_nvfp4,
                 (64, num_wave_experts as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn pups_unpack_experts_to_nvfp4_opt(
+        &self,
+        stream: &Stream,
+        rec_ptrs: u64,
+        wave_nvfp4_buf: u64,
+        step_lut: u64,
+        num_wave_experts: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_wave_experts == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(rec_ptrs)
+            .p(wave_nvfp4_buf)
+            .p(step_lut)
+            .i(num_wave_experts as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_unpack_experts_to_nvfp4_opt,
+                (64, num_wave_experts as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemm_tma_128_3s(
+        &self,
+        stream: &Stream,
+        b_map: &nemochonk_cuda::CUtensorMap,
+        s_w: u64,
+        x_s8: u64,
+        x_sc: u64,
+        x_sum: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let mut a_m = nemochonk_cuda::encode_tensor_map_2d_u8(
+            x_s8,
+            m,
+            k,
+            128,
+            128,
+            nemochonk_cuda::CU_TENSOR_MAP_SWIZZLE_128B,
+        )?;
+        let mut b_m = *b_map;
+        let mut p_sw = s_w;
+        let mut p_xs = x_sc;
+        let mut p_xm = x_sum;
+        let out_is_f32 = out_f32 != 0;
+        let mut p_out = if out_is_f32 { out_f32 } else { out_bf16 };
+        let mut mi = m as i32;
+        let mut ni = n as i32;
+        let mut ki = k as i32;
+        let func = if out_is_f32 {
+            &self.pups_q8_gemm_tma_128_f32
+        } else {
+            &self.pups_q8_gemm_tma_128_bf16
+        };
+        let total_tiles = ceil_div(m, 128) * ceil_div(n, 128);
+        let grid_x = total_tiles.min(48);
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            (&mut a_m as *mut nemochonk_cuda::CUtensorMap).cast(),
+            (&mut b_m as *mut nemochonk_cuda::CUtensorMap).cast(),
+            (&mut p_sw as *mut u64).cast(),
+            (&mut p_xs as *mut u64).cast(),
+            (&mut p_xm as *mut u64).cast(),
+            (&mut p_out as *mut u64).cast(),
+            (&mut mi as *mut i32).cast(),
+            (&mut ni as *mut i32).cast(),
+            (&mut ki as *mut i32).cast(),
+        ];
+        func.launch((grid_x, 1, 1), (384, 1, 1), 98_304, Some(stream), &mut params)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_omma_gu_v3(
+        &self,
+        stream: &Stream,
+        x_codes: u64,
+        x_scales: u64,
+        x_s2: u64,
+        tiles: u64,
+        src_toks: u64,
+        dst_rows: u64,
+        mid_bf16: u64,
+        num_tiles: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_codes)
+            .p(x_scales)
+            .p(x_s2)
+            .p(tiles)
+            .p(src_toks)
+            .p(dst_rows)
+            .p(mid_bf16)
+            .i(num_tiles as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_moe_omma_gu_v3,
+                ((i / 64) as u32, num_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_omma_dn_v3(
+        &self,
+        stream: &Stream,
+        mid_codes: u64,
+        mid_scales: u64,
+        mid_s2: u64,
+        tiles: u64,
+        src_rows: u64,
+        dst_toks: u64,
+        route_weights: u64,
+        out_f32: u64,
+        num_tiles: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_codes)
+            .p(mid_scales)
+            .p(mid_s2)
+            .p(tiles)
+            .p(src_rows)
+            .p(dst_toks)
+            .p(route_weights)
+            .p(out_f32)
+            .i(num_tiles as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_moe_omma_dn_v3,
+                ((h / 64) as u32, num_tiles as u32, 1),
                 (128, 1, 1),
                 0,
                 stream,

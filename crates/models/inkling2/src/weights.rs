@@ -673,7 +673,18 @@ impl Inkling2Weights {
     }
 }
 
-/// VRAM-resident 3-layer DSpark drafter weights (`~0.69 GiB` including folded Markov head).
+/// DSpark linear weight matrix: native BF16 OR on-the-fly quantized Q4_G64 (saves 444+ MiB VRAM!).
+pub enum DSparkMat {
+    Bf16(DeviceBuf),
+    Q4G64 {
+        codes: DeviceBuf,
+        scales: DeviceBuf,
+        m: usize,
+        k: usize,
+    },
+}
+
+/// VRAM-resident 3-layer DSpark drafter weights (`~605 MiB` BF16 or `~161 MiB` Q4_G64!).
 pub struct DSparkLayerWeights {
     pub dflare_norm: DeviceBuf,
     pub input_layernorm: DeviceBuf,
@@ -681,14 +692,14 @@ pub struct DSparkLayerWeights {
     pub q_norm: DeviceBuf,
     pub k_norm: DeviceBuf,
     pub k_norm_ctx: DeviceBuf,
-    /// Stacked `[q_proj(3072), k_proj(1024), v_proj(1024)]` = `[5120, 2304]` BF16.
-    pub qkv_proj: DeviceBuf,
-    /// Stacked `[k_proj_ctx(1024), v_proj_ctx(1024)]` = `[2048, 2304]` BF16.
-    pub kv_proj_ctx: DeviceBuf,
-    pub o_proj: DeviceBuf,
-    /// Stacked `[gate_proj(9216), up_proj(9216)]` = `[18432, 2304]` BF16.
-    pub gate_up_proj: DeviceBuf,
-    pub down_proj: DeviceBuf,
+    /// Stacked `[q_proj(3072), k_proj(1024), v_proj(1024)]` = `[5120, 2304]`.
+    pub qkv_proj: DSparkMat,
+    /// Stacked `[k_proj_ctx(1024), v_proj_ctx(1024)]` = `[2048, 2304]`.
+    pub kv_proj_ctx: DSparkMat,
+    pub o_proj: DSparkMat,
+    /// Stacked `[gate_proj(9216), up_proj(9216)]` = `[18432, 2304]`.
+    pub gate_up_proj: DSparkMat,
+    pub down_proj: DSparkMat,
 }
 
 pub struct DSparkWeights {
@@ -700,14 +711,56 @@ pub struct DSparkWeights {
     pub mask_embed: DeviceBuf,
     /// Host-resident `[vocab_size, 256]` BF16 Markov input embedding (`98.2 MiB` saved in VRAM!).
     pub markov_w1_host: Vec<u16>,
-    pub rnn_proj_w: DeviceBuf,     // [768, 5120] BF16
-    pub rnn_proj_b: DeviceBuf,     // [768] BF16
+    pub rnn_proj_w: DSparkMat,         // [768, 5120]
+    pub rnn_proj_b: DeviceBuf,         // [768] BF16
     pub markov_dflare_norm: DeviceBuf, // [2304] BF16
-    /// Pre-folded `unembed[0..unpadded_vocab] @ hidden_out.weight`: `[200058, 256]` BF16.
-    pub fold_weight: DeviceBuf,
+    /// Pre-folded `unembed[0..unpadded_vocab] @ hidden_out.weight`: `[200058, 256]`.
+    pub fold_weight: DSparkMat,
     /// Pre-folded `unembed[0..unpadded_vocab] @ hidden_out.bias`: `[200058]` BF16.
     pub fold_bias: DeviceBuf,
     pub layers: Vec<DSparkLayerWeights>,
+}
+
+fn quantize_bf16_buf_q4_g64(
+    src: &DeviceBuf,
+    rows: usize,
+    k: usize,
+    ink_k: &crate::kernels::Inkling2Kernels,
+    gpu: &GpuContext,
+) -> std::result::Result<DSparkMat, Box<dyn std::error::Error>> {
+    let codes = DeviceBuf::alloc(rows * (k / 2))?;
+    let scales = DeviceBuf::alloc(rows * (k / 64) * 2)?;
+    ink_k.q4_g64_quant_bf16(&gpu.compute, src.ptr(), codes.ptr(), scales.ptr(), rows, k)?;
+    gpu.compute.synchronize()?;
+    Ok(DSparkMat::Q4G64 {
+        codes,
+        scales,
+        m: rows,
+        k,
+    })
+}
+
+fn load_dspark_mat(
+    ckpt: &Checkpoint,
+    names: &[String],
+    rows: usize,
+    k: usize,
+    q4: bool,
+    ink_k: Option<&crate::kernels::Inkling2Kernels>,
+    gpu: Option<&GpuContext>,
+) -> std::result::Result<DSparkMat, Box<dyn std::error::Error>> {
+    let raw = if names.len() == 1 {
+        upload_raw(ckpt, &names[0])?
+    } else {
+        upload_stacked_bf16(ckpt, names)?
+    };
+    if q4 {
+        let ik = ink_k.ok_or("missing Inkling2Kernels for Q4 DSpark quantization")?;
+        let g = gpu.ok_or("missing GpuContext for Q4 DSpark quantization")?;
+        quantize_bf16_buf_q4_g64(&raw, rows, k, ik, g)
+    } else {
+        Ok(DSparkMat::Bf16(raw))
+    }
 }
 
 impl DSparkWeights {
@@ -724,29 +777,40 @@ impl DSparkWeights {
         let mtp_path = model_dir.as_ref().join("mtp.safetensors");
         let h = cfg.hidden_size;
         let r = cfg.markov_rank;
-        Self::load_with_folder(&mtp_path, cfg, unpadded_vocab_size, |d_ho_t, d_ho_b, fold_weight, fold_bias| {
-            let chunk = 4096usize;
-            let mut start = 0usize;
-            while start < unpadded_vocab_size {
-                let rows = (unpadded_vocab_size - start).min(chunk);
-                let un_ptr = target_unembed.ptr() + (start * h * 2) as u64;
-                let fw_ptr = fold_weight.ptr() + (start * r * 2) as u64;
-                let fb_ptr = fold_bias.ptr() + (start * 2) as u64;
-                bf16.linear(&gpu.compute, d_ho_t.ptr(), un_ptr, fw_ptr, rows, r, h, false)?;
-                bf16.linear(&gpu.compute, un_ptr, d_ho_b.ptr(), fb_ptr, 1, rows, h, false)?;
-                start += rows;
-            }
-            gpu.compute.synchronize()?;
-            Ok(())
-        })
+        Self::load_with_folder_opt(
+            &mtp_path,
+            cfg,
+            unpadded_vocab_size,
+            false,
+            None,
+            None,
+            |d_ho_t, d_ho_b, fold_bias, _q4| {
+                let fold_weight = DeviceBuf::alloc(unpadded_vocab_size * r * 2)?;
+                let chunk = 4096usize;
+                let mut start = 0usize;
+                while start < unpadded_vocab_size {
+                    let rows = (unpadded_vocab_size - start).min(chunk);
+                    let un_ptr = target_unembed.ptr() + (start * h * 2) as u64;
+                    let fw_ptr = fold_weight.ptr() + (start * r * 2) as u64;
+                    let fb_ptr = fold_bias.ptr() + (start * 2) as u64;
+                    bf16.linear(&gpu.compute, d_ho_t.ptr(), un_ptr, fw_ptr, rows, r, h, false)?;
+                    bf16.linear(&gpu.compute, un_ptr, d_ho_b.ptr(), fb_ptr, 1, rows, h, false)?;
+                    start += rows;
+                }
+                gpu.compute.synchronize()?;
+                Ok(DSparkMat::Bf16(fold_weight))
+            },
+        )
     }
 
-    /// Load `mtp.safetensors` using a custom folding closure `fold_fn(d_ho_t [R,H], d_ho_b [H], fold_weight [V,R], fold_bias [V])`
-    /// so both native BF16 `unembed` and LookAtMyQuant `LamqHead` fold cleanly into identical `DSparkWeights`!
-    pub fn load_with_folder<F>(
+    /// Load `mtp.safetensors` with optional on-the-fly Q4_G64 quantization (`~161 MiB` total vs `605 MiB`!).
+    pub fn load_with_folder_opt<F>(
         mtp_path: impl AsRef<Path>,
         cfg: &DSparkConfig,
         unpadded_vocab_size: usize,
+        quant_q4: bool,
+        ink_k: Option<&crate::kernels::Inkling2Kernels>,
+        gpu: Option<&GpuContext>,
         fold_fn: F,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>>
     where
@@ -754,8 +818,8 @@ impl DSparkWeights {
             &DeviceBuf,
             &DeviceBuf,
             &mut DeviceBuf,
-            &mut DeviceBuf,
-        ) -> std::result::Result<(), Box<dyn std::error::Error>>,
+            bool,
+        ) -> std::result::Result<DSparkMat, Box<dyn std::error::Error>>,
     {
         let ckpt = Checkpoint::open_file(mtp_path.as_ref())?;
 
@@ -796,13 +860,25 @@ impl DSparkWeights {
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        let rnn_proj_w = upload_raw(&ckpt, "markov_head.rnn_proj.weight")?;
+        let h = cfg.hidden_size;
+        let r = cfg.markov_rank;
+        let f = cfg.intermediate_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+        let rnn_proj_w = load_dspark_mat(
+            &ckpt,
+            &["markov_head.rnn_proj.weight".to_string()],
+            3 * r,
+            2 * r + 2 * h,
+            quant_q4,
+            ink_k,
+            gpu,
+        )?;
         let rnn_proj_b = upload_raw(&ckpt, "markov_head.rnn_proj.bias")?;
         let markov_dflare_norm = upload_raw(&ckpt, "markov_head.dflare_norm.weight")?;
 
         // Fold hidden_out ([H, R] weight, [H] bias) with target head on GPU.
-        let h = cfg.hidden_size;
-        let r = cfg.markov_rank;
         let ho_w_t = ckpt.tensor("markov_head.hidden_out.weight")?;
         let ho_b_t = ckpt.tensor("markov_head.hidden_out.bias")?;
         let ho_u16: Vec<u16> = ho_w_t
@@ -823,9 +899,8 @@ impl DSparkWeights {
         let d_ho_b = DeviceBuf::alloc(ho_b_t.data.len())?;
         d_ho_b.copy_from_host(ho_b_t.data)?;
 
-        let mut fold_weight = DeviceBuf::alloc(unpadded_vocab_size * r * 2)?;
         let mut fold_bias = DeviceBuf::alloc(unpadded_vocab_size * 2)?;
-        fold_fn(&d_ho_t, &d_ho_b, &mut fold_weight, &mut fold_bias)?;
+        let fold_weight = fold_fn(&d_ho_t, &d_ho_b, &mut fold_bias, quant_q4)?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
@@ -840,30 +915,61 @@ impl DSparkWeights {
                 q_norm: upload_raw(&ckpt, &format!("{p}.self_attn.q_norm.weight"))?,
                 k_norm: upload_raw(&ckpt, &format!("{p}.self_attn.k_norm.weight"))?,
                 k_norm_ctx: upload_raw(&ckpt, &format!("{p}.self_attn.k_norm_ctx.weight"))?,
-                qkv_proj: upload_stacked_bf16(
+                qkv_proj: load_dspark_mat(
                     &ckpt,
                     &[
                         format!("{p}.self_attn.q_proj.weight"),
                         format!("{p}.self_attn.k_proj.weight"),
                         format!("{p}.self_attn.v_proj.weight"),
                     ],
+                    q_dim + 2 * kv_dim,
+                    h,
+                    quant_q4,
+                    ink_k,
+                    gpu,
                 )?,
-                kv_proj_ctx: upload_stacked_bf16(
+                kv_proj_ctx: load_dspark_mat(
                     &ckpt,
                     &[
                         format!("{p}.self_attn.k_proj_ctx.weight"),
                         format!("{p}.self_attn.v_proj_ctx.weight"),
                     ],
+                    2 * kv_dim,
+                    h,
+                    quant_q4,
+                    ink_k,
+                    gpu,
                 )?,
-                o_proj: upload_raw(&ckpt, &format!("{p}.self_attn.o_proj.weight"))?,
-                gate_up_proj: upload_stacked_bf16(
+                o_proj: load_dspark_mat(
+                    &ckpt,
+                    &[format!("{p}.self_attn.o_proj.weight")],
+                    h,
+                    q_dim,
+                    quant_q4,
+                    ink_k,
+                    gpu,
+                )?,
+                gate_up_proj: load_dspark_mat(
                     &ckpt,
                     &[
                         format!("{p}.mlp.gate_proj.weight"),
                         format!("{p}.mlp.up_proj.weight"),
                     ],
+                    2 * f,
+                    h,
+                    quant_q4,
+                    ink_k,
+                    gpu,
                 )?,
-                down_proj: upload_raw(&ckpt, &format!("{p}.mlp.down_proj.weight"))?,
+                down_proj: load_dspark_mat(
+                    &ckpt,
+                    &[format!("{p}.mlp.down_proj.weight")],
+                    h,
+                    f,
+                    quant_q4,
+                    ink_k,
+                    gpu,
+                )?,
             });
         }
 
@@ -881,6 +987,37 @@ impl DSparkWeights {
             fold_bias,
             layers,
         })
+    }
+
+    /// Backwards-compatible BF16 loader wrapper.
+    pub fn load_with_folder<F>(
+        mtp_path: impl AsRef<Path>,
+        cfg: &DSparkConfig,
+        unpadded_vocab_size: usize,
+        fold_fn: F,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>>
+    where
+        F: FnOnce(
+            &DeviceBuf,
+            &DeviceBuf,
+            &mut DeviceBuf,
+            &mut DeviceBuf,
+        ) -> std::result::Result<(), Box<dyn std::error::Error>>,
+    {
+        let r = cfg.markov_rank;
+        Self::load_with_folder_opt(
+            mtp_path,
+            cfg,
+            unpadded_vocab_size,
+            false,
+            None,
+            None,
+            |d_ho_t, d_ho_b, fold_bias, _| {
+                let mut fw = DeviceBuf::alloc(unpadded_vocab_size * r * 2)?;
+                fold_fn(d_ho_t, d_ho_b, &mut fw, fold_bias)?;
+                Ok(DSparkMat::Bf16(fw))
+            },
+        )
     }
 }
 

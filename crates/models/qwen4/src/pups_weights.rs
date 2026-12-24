@@ -154,6 +154,8 @@ pub struct PupsQ8Linear {
     pub s: DeviceBuf,
     pub k_dim: usize,
     pub n_dim: usize,
+    /// Optional 128B-swizzled TMA 2D descriptor `[N, K]` (box `128x128` U8) for `q8_gemm_tma_128x128x128_3s`.
+    pub tma_128: Option<Box<cuda::CUtensorMap>>,
 }
 
 pub struct Qwen4PupsGdnWeights {
@@ -417,7 +419,27 @@ fn load_q8_linear(
     q.copy_from_host(qt.data)?;
     let s = DeviceBuf::alloc(st.data.len())?;
     s.copy_from_host(st.data)?;
-    Ok(PupsQ8Linear { q, s, k_dim, n_dim })
+    let tma_128 = if n_dim >= 128 && k_dim >= 128 && k_dim.is_multiple_of(128) {
+        cuda::encode_tensor_map_2d_u8(
+            q.ptr(),
+            n_dim,
+            k_dim,
+            128,
+            128,
+            cuda::CU_TENSOR_MAP_SWIZZLE_128B,
+        )
+        .ok()
+        .map(Box::new)
+    } else {
+        None
+    };
+    Ok(PupsQ8Linear {
+        q,
+        s,
+        k_dim,
+        n_dim,
+        tma_128,
+    })
 }
 
 fn load_pups_hc(

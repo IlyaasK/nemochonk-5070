@@ -556,13 +556,57 @@ impl LamqHostEmbed {
     }
 
     /// Decode a batch of token IDs into contiguous BF16 `[tokens.len(), hidden_size]`.
+    /// Deduplicates unique IDs and decodes across up to 8 threads (100% bit-exact, 0 VRAM!).
     pub fn decode_tokens_bf16(&self, tokens: &[u32]) -> Vec<u16> {
-        let mut out = Vec::with_capacity(tokens.len() * self.hidden_size);
-        for &tid in tokens {
-            let row = self.decode_row_f32(tid);
-            for v in row {
-                out.push(f32_to_bf16(v));
+        let h = self.hidden_size;
+        let mut out = vec![0u16; tokens.len() * h];
+        if tokens.len() <= 2 {
+            for (i, &tid) in tokens.iter().enumerate() {
+                let row = self.decode_row_f32(tid);
+                let dst = &mut out[i * h..(i + 1) * h];
+                for (d, v) in dst.iter_mut().zip(row) {
+                    *d = f32_to_bf16(v);
+                }
             }
+            return out;
+        }
+        let mut uniq_pos: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut uniq_ids: Vec<u32> = Vec::new();
+        for &tid in tokens {
+            if let std::collections::hash_map::Entry::Vacant(e) = uniq_pos.entry(tid) {
+                e.insert(uniq_ids.len());
+                uniq_ids.push(tid);
+            }
+        }
+        let n_u = uniq_ids.len();
+        let mut uniq_buf = vec![0u16; n_u * h];
+        let n_threads = n_u.min(8);
+        let chunk = n_u.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            let mut rest = uniq_buf.as_mut_slice();
+            for ti in 0..n_threads {
+                let start = ti * chunk;
+                if start >= n_u {
+                    break;
+                }
+                let take = (n_u - start).min(chunk);
+                let (slice, tail) = rest.split_at_mut(take * h);
+                rest = tail;
+                let ids = &uniq_ids[start..start + take];
+                s.spawn(move || {
+                    for (j, &tid) in ids.iter().enumerate() {
+                        let row = self.decode_row_f32(tid);
+                        let dst = &mut slice[j * h..(j + 1) * h];
+                        for (d, v) in dst.iter_mut().zip(row) {
+                            *d = f32_to_bf16(v);
+                        }
+                    }
+                });
+            }
+        });
+        for (i, &tid) in tokens.iter().enumerate() {
+            let u = uniq_pos[&tid];
+            out[i * h..(i + 1) * h].copy_from_slice(&uniq_buf[u * h..(u + 1) * h]);
         }
         out
     }
@@ -706,6 +750,8 @@ pub struct LamqInkling2Weights {
     pub final_norm: DeviceBuf,
     pub head: LamqHead,
     pub luts_f16: HashMap<LamqFormat, DeviceBuf>,
+    pub luts_f32: HashMap<LamqFormat, DeviceBuf>,
+    pub lut_f32_table_gpu: DeviceBuf, // [14] u64 device ptrs indexed by fmt_id
     pub luts_e4m3: HashMap<LamqFormat, DeviceBuf>,
     pub lut_e4m3_table_gpu: DeviceBuf, // [14] u64 device ptrs indexed by fmt_id
     pub paley_12: DeviceBuf,
@@ -871,6 +917,8 @@ impl LamqInkling2Weights {
         };
         let luts_ckpt = Checkpoint::open_file(dir.join("luts.safetensors"))?;
         let mut luts_f16 = HashMap::new();
+        let mut luts_f32 = HashMap::new();
+        let mut f32_ptrs = [0u64; 14];
         let mut luts_e4m3 = HashMap::new();
         let mut e4m3_ptrs = [0u64; 14];
         for name in [
@@ -880,19 +928,31 @@ impl LamqInkling2Weights {
             if let Ok(t) = luts_ckpt.tensor(name) {
                 let fmt = LamqFormat::from_name(name)?;
                 luts_f16.insert(fmt, upload_slice(t.data)?);
-                let lut_u8: Vec<u8> = read_u16_vec(t.data)
+                let lut_f: Vec<f32> = read_u16_vec(t.data)
                     .into_iter()
-                    .map(|u| f32_to_e4m3fn(f16_bits_to_f32(u)))
+                    .map(f16_bits_to_f32)
                     .collect();
+                let d_f32 = upload_slice(unsafe {
+                    std::slice::from_raw_parts(lut_f.as_ptr() as *const u8, lut_f.len() * 4)
+                })?;
+                let lut_u8: Vec<u8> = lut_f.iter().copied().map(f32_to_e4m3fn).collect();
                 let d_e4 = upload_slice(&lut_u8)?;
                 if let Some(&fid) = manifest.fmt_ids.get(name) {
                     if (0..14).contains(&fid) {
+                        f32_ptrs[fid as usize] = d_f32.ptr();
                         e4m3_ptrs[fid as usize] = d_e4.ptr();
                     }
                 }
+                luts_f32.insert(fmt, d_f32);
                 luts_e4m3.insert(fmt, d_e4);
             }
         }
+        let lut_f32_table_gpu = upload_slice(unsafe {
+            std::slice::from_raw_parts(
+                f32_ptrs.as_ptr() as *const u8,
+                std::mem::size_of_val(&f32_ptrs),
+            )
+        })?;
         let lut_e4m3_table_gpu = upload_slice(unsafe {
             std::slice::from_raw_parts(
                 e4m3_ptrs.as_ptr() as *const u8,
@@ -1224,6 +1284,8 @@ impl LamqInkling2Weights {
             final_norm,
             head,
             luts_f16,
+            luts_f32,
+            lut_f32_table_gpu,
             luts_e4m3,
             lut_e4m3_table_gpu,
             paley_12,
@@ -1264,6 +1326,14 @@ impl LamqInkling2Weights {
             .get(&fmt)
             .map(DeviceBuf::ptr)
             .ok_or_else(|| ModelError::Invalid(format!("missing GPU LUT for {fmt:?}")))
+    }
+
+    #[inline]
+    pub fn lut_f32_ptr(&self, fmt: LamqFormat) -> Result<u64> {
+        self.luts_f32
+            .get(&fmt)
+            .map(DeviceBuf::ptr)
+            .ok_or_else(|| ModelError::Invalid(format!("missing GPU FP32 LUT for {fmt:?}")))
     }
 
     #[inline]

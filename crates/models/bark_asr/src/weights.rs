@@ -59,8 +59,33 @@ pub struct SubsamplingWeights {
     pub conv5_b: DeviceBuf,
     pub conv6_w: DeviceBuf, // [256, 256] bf16 (pw)
     pub conv6_b: DeviceBuf,
-    pub linear_w: DeviceBuf, // [1024, 4096] bf16
+    pub linear_w: DeviceBuf,     // [1024, 4096] bf16 (TCF input layout)
+    pub linear_w_tfc: DeviceBuf, // [1024, 4096] bf16 (TFC input layout: (c*16+f) -> (f*256+c))
     pub linear_b: DeviceBuf,
+}
+
+fn permute_linear_w_tcf_to_tfc(raw: &[u8]) -> Result<Vec<u8>, String> {
+    const N: usize = 1024;
+    const C: usize = 256;
+    const F: usize = 16;
+    const K: usize = C * F;
+    if raw.len() != N * K * 2 {
+        return Err(format!("subsampling.linear.weight expected {} B, got {} B", N * K * 2, raw.len()));
+    }
+    let mut out = vec![0u8; raw.len()];
+    for n in 0..N {
+        let src_row = &raw[n * K * 2..(n + 1) * K * 2];
+        let dst_row = &mut out[n * K * 2..(n + 1) * K * 2];
+        for c in 0..C {
+            for f in 0..F {
+                let s = (c * F + f) * 2;
+                let d = (f * C + c) * 2;
+                dst_row[d] = src_row[s];
+                dst_row[d + 1] = src_row[s + 1];
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub struct EncoderLayerWeights {
@@ -451,6 +476,12 @@ impl BarkWeights {
             conv6_w: get_bf16_buf("encoder.subsampling.layers.6.weight")?,
             conv6_b: get_bf16_buf("encoder.subsampling.layers.6.bias")?,
             linear_w: get_bf16_buf("encoder.subsampling.linear.weight")?,
+            linear_w_tfc: {
+                let v = ckpt.tensor("encoder.subsampling.linear.weight").map_err(|e| e.to_string())?;
+                let perm = permute_linear_w_tcf_to_tfc(v.data)?;
+                total.set(total.get() + perm.len());
+                upload_bytes(&perm)?
+            },
             linear_b: get_bf16_buf("encoder.subsampling.linear.bias")?,
         };
 
@@ -636,6 +667,22 @@ impl BarkWeights {
         total.set(total.get() + inv_freq_vec.len() * 4);
         let inv_freq = upload_f32(&inv_freq_vec)?;
 
+        let (sub_lin_w, sub_lin_w_tfc) = {
+            let name = "encoder.subsampling.linear.weight";
+            let raw = match map.remove(name).ok_or_else(|| format!("missing tensor {name}"))? {
+                DecodedTensor::F32(v) => {
+                    let mut b = Vec::with_capacity(v.len() * 2);
+                    for x in v {
+                        b.extend_from_slice(&f32_to_bf16(x).to_le_bytes());
+                    }
+                    b
+                }
+                other => return Err(format!("{name}: expected F32, got {other:?}")),
+            };
+            let perm = permute_linear_w_tcf_to_tfc(&raw)?;
+            total.set(total.get() + raw.len() + perm.len());
+            (upload_bytes(&raw)?, upload_bytes(&perm)?)
+        };
         let subsampling = SubsamplingWeights {
             conv0_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.0.weight")?,
             conv0_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.0.bias")?,
@@ -647,7 +694,8 @@ impl BarkWeights {
             conv5_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.5.bias")?,
             conv6_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.6.weight")?,
             conv6_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.6.bias")?,
-            linear_w: take_bf16_buf(&mut map, "encoder.subsampling.linear.weight")?,
+            linear_w: sub_lin_w,
+            linear_w_tfc: sub_lin_w_tfc,
             linear_b: take_bf16_buf(&mut map, "encoder.subsampling.linear.bias")?,
         };
 

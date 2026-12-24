@@ -5,7 +5,7 @@ use crate::audio::{
     HOP_LENGTH, SAMPLE_RATE,
 };
 use crate::config::{BarkAsrConfig, BarkFormat, BarkPrecision, BarkVocab};
-use crate::kernels::{BarkSm120Kernels, ACT_BIAS, ACT_NONE, ACT_SILU};
+use crate::kernels::{BarkSm120Kernels, ACT_BIAS, ACT_BIAS_RELU, ACT_NONE, ACT_SILU};
 use crate::weights::{BarkLinear, BarkWeights};
 use nemochonk_cuda::{CaptureMode, Context, Device, DeviceBuf, Event, GraphExec, PinnedBuf, Stream};
 use std::collections::HashMap;
@@ -372,6 +372,18 @@ impl BarkAsrEngine {
         }
     }
 
+    fn fa_fused_bd() -> bool {
+        std::env::var("BARK_FA_MODE").as_deref() == Ok("fused")
+    }
+
+    fn glu_v2() -> bool {
+        std::env::var("BARK_GLU_V2").as_deref() != Ok("0")
+    }
+
+    fn sub_v2() -> bool {
+        std::env::var("BARK_SUB_V2").as_deref() != Ok("0")
+    }
+
     fn pick_tma_variant(m: usize, n: usize, k: usize, mode: i32) -> i32 {
         if (1..=5).contains(&mode) {
             mode
@@ -479,6 +491,8 @@ impl BarkAsrEngine {
         let s = &self.weights.subsampling;
         let use_fused_fp8 = self.precision == BarkPrecision::Mxfp8 && Self::mxfp8_mode() >= 0;
         let fp8_mode = Self::mxfp8_mode();
+        let fa_fused = Self::fa_fused_bd();
+        let use_glu_v2 = Self::glu_v2();
 
         let ev0 = Event::new().map_err(|er| er.to_string())?;
         let ev1 = Event::new().map_err(|er| er.to_string())?;
@@ -491,18 +505,26 @@ impl BarkAsrEngine {
         };
 
         let sub_ms = time_op(&|| {
-            let pw3_elems = t2 * 256 * 32;
-            let pw3_tmp = sc.sub_b0.ptr() + (pw3_elems * 2) as u64;
-            self.kernels.subsampling_conv0_relu(&self.stream, sc.mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sc.sub_b0.ptr(), feats.n_frames, feats.valid_frames, t1, vt1).map_err(|er| er.to_string())?;
-            self.kernels.subsampling_dw_conv(&self.stream, sc.sub_b0.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sc.sub_b1.ptr(), 256, t1, vt1, 64, t2, vt2, 32).map_err(|er| er.to_string())?;
-            self.kernels.tcf_to_tfc(&self.stream, sc.sub_b1.ptr(), sc.sub_b0.ptr(), t2, 256, 32).map_err(|er| er.to_string())?;
-            self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.conv3_w.ptr(), 0, pw3_tmp, t2 * 32, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
-            self.kernels.tfc_to_tcf_bias_relu(&self.stream, pw3_tmp, s.conv3_b.ptr(), sc.sub_b0.ptr(), t2, vt2, 256, 32).map_err(|er| er.to_string())?;
-            self.kernels.subsampling_dw_conv(&self.stream, sc.sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sc.sub_b2.ptr(), 256, t2, vt2, 32, t3, vt3, 16).map_err(|er| er.to_string())?;
-            self.kernels.tcf_to_tfc(&self.stream, sc.sub_b2.ptr(), sc.sub_b1.ptr(), t3, 256, 16).map_err(|er| er.to_string())?;
-            self.kernels.bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.conv6_w.ptr(), 0, sc.sub_b2.ptr(), t3 * 16, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
-            self.kernels.tfc_to_tcf_bias_relu(&self.stream, sc.sub_b2.ptr(), s.conv6_b.ptr(), sc.sub_b0.ptr(), t3, vt3, 256, 16).map_err(|er| er.to_string())?;
-            self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), sc.x.ptr(), t3, h, 4096, ACT_BIAS).map_err(|er| er.to_string())?;
+            if Self::sub_v2() {
+                self.kernels.subsampling_conv0_conv2_tfc_b(&self.stream, sc.mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sc.sub_b1.ptr(), feats.n_frames, feats.valid_frames, t1, vt1, t2, vt2, 1).map_err(|er| er.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.conv3_w.ptr(), s.conv3_b.ptr(), sc.sub_b0.ptr(), t2 * 32, 256, 256, ACT_BIAS_RELU).map_err(|er| er.to_string())?;
+                self.kernels.subsampling_conv5_tfc_dw_b(&self.stream, sc.sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sc.sub_b2.ptr(), t2, vt2, t3, vt3, 1).map_err(|er| er.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sc.sub_b2.ptr(), s.conv6_w.ptr(), s.conv6_b.ptr(), sc.sub_b1.ptr(), t3 * 16, 256, 256, ACT_BIAS_RELU).map_err(|er| er.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.linear_w_tfc.ptr(), s.linear_b.ptr(), sc.x.ptr(), t3, h, 4096, ACT_BIAS).map_err(|er| er.to_string())?;
+            } else {
+                let pw3_elems = t2 * 256 * 32;
+                let pw3_tmp = sc.sub_b0.ptr() + (pw3_elems * 2) as u64;
+                self.kernels.subsampling_conv0_relu(&self.stream, sc.mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sc.sub_b0.ptr(), feats.n_frames, feats.valid_frames, t1, vt1).map_err(|er| er.to_string())?;
+                self.kernels.subsampling_dw_conv(&self.stream, sc.sub_b0.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sc.sub_b1.ptr(), 256, t1, vt1, 64, t2, vt2, 32).map_err(|er| er.to_string())?;
+                self.kernels.tcf_to_tfc(&self.stream, sc.sub_b1.ptr(), sc.sub_b0.ptr(), t2, 256, 32).map_err(|er| er.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.conv3_w.ptr(), 0, pw3_tmp, t2 * 32, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
+                self.kernels.tfc_to_tcf_bias_relu(&self.stream, pw3_tmp, s.conv3_b.ptr(), sc.sub_b0.ptr(), t2, vt2, 256, 32).map_err(|er| er.to_string())?;
+                self.kernels.subsampling_dw_conv(&self.stream, sc.sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sc.sub_b2.ptr(), 256, t2, vt2, 32, t3, vt3, 16).map_err(|er| er.to_string())?;
+                self.kernels.tcf_to_tfc(&self.stream, sc.sub_b2.ptr(), sc.sub_b1.ptr(), t3, 256, 16).map_err(|er| er.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.conv6_w.ptr(), 0, sc.sub_b2.ptr(), t3 * 16, 256, 256, ACT_NONE).map_err(|er| er.to_string())?;
+                self.kernels.tfc_to_tcf_bias_relu(&self.stream, sc.sub_b2.ptr(), s.conv6_b.ptr(), sc.sub_b0.ptr(), t3, vt3, 256, 16).map_err(|er| er.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sc.sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), sc.x.ptr(), t3, h, 4096, ACT_BIAS).map_err(|er| er.to_string())?;
+            }
             self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), sc.pos_emb.ptr(), t3, h).map_err(|er| er.to_string())?;
             if use_fused_fp8 {
                 self.kernels.mxfp8_quant(&self.stream, sc.pos_emb.ptr(), sc.pos_q.ptr(), sc.pos_s.ptr(), n_pos, h).map_err(|er| er.to_string())?;
@@ -537,15 +559,36 @@ impl BarkAsrEngine {
                     }
                     self.run_mxfp8_tma(&layer.rel_k_proj, &pm1024_128, &pm1024_64, sc.pos_s.ptr(), sc.rel_k.ptr(), n_pos, h, h, 0.0, fp8_mode)
                 })?;
-                t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
-                t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
-                t_o += time_op(&|| {
-                    self.kernels.mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h).map_err(|er| er.to_string())?;
-                    self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)
-                })?;
+                if fa_fused {
+                    t_fa += time_op(&|| {
+                        self.kernels
+                            .rel_flash_attn_fused_bd_mxfp8(
+                                &self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), sc.rel_k.ptr(),
+                                layer.bias_u.ptr(), layer.bias_v.ptr(), sc.act_q.ptr(), sc.act_s.ptr(),
+                                t3, vt3, nh, scale_log2e, 1,
+                            )
+                            .map_err(|er| er.to_string())
+                    })?;
+                    t_o += time_op(&|| {
+                        self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)
+                    })?;
+                } else {
+                    t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
+                    t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
+                    t_o += time_op(&|| {
+                        self.kernels.mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h).map_err(|er| er.to_string())?;
+                        self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)
+                    })?;
+                }
                 t_ln += time_op(&|| self.kernels.layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps).map_err(|er| er.to_string()))?;
                 t_conv_pw += time_op(&|| self.run_mxfp8_tma(&layer.conv_pw1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, 0.0, fp8_mode))?;
-                t_conv_dw += time_op(&|| self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1).map_err(|er| er.to_string()))?;
+                t_conv_dw += time_op(&|| {
+                    if use_glu_v2 {
+                        self.kernels.glu_conv_dw_bn_silu_fused_v2(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1).map_err(|er| er.to_string())
+                    } else {
+                        self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1).map_err(|er| er.to_string())
+                    }
+                })?;
                 t_conv_pw += time_op(&|| self.run_mxfp8_tma(&layer.conv_pw2, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode))?;
                 t_ln += time_op(&|| self.kernels.layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps).map_err(|er| er.to_string()))?;
                 t_ffn += time_op(&|| {
@@ -568,12 +611,22 @@ impl BarkAsrEngine {
                     self.run_linear(&layer.v_proj, sc.norm.ptr(), sc.v.ptr(), t3, h, h, ACT_NONE)?;
                     self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)
                 })?;
-                t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
-                t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
+                if fa_fused {
+                    t_fa += time_op(&|| self.kernels.rel_flash_attn_fused_bd_bf16(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), sc.rel_k.ptr(), layer.bias_u.ptr(), layer.bias_v.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e, 1).map_err(|er| er.to_string()))?;
+                } else {
+                    t_bd += time_op(&|| self.kernels.rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh).map_err(|er| er.to_string()))?;
+                    t_fa += time_op(&|| self.kernels.rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e).map_err(|er| er.to_string()))?;
+                }
                 t_o += time_op(&|| self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
                 t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
                 t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE))?;
-                t_conv_dw += time_op(&|| self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.norm.ptr(), 0, t3, vt3, h, conv_k, 1).map_err(|er| er.to_string()))?;
+                t_conv_dw += time_op(&|| {
+                    if use_glu_v2 {
+                        self.kernels.glu_conv_dw_bn_silu_fused_v2(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.norm.ptr(), 0, t3, vt3, h, conv_k, 1).map_err(|er| er.to_string())
+                    } else {
+                        self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.norm.ptr(), 0, t3, vt3, h, conv_k, 1).map_err(|er| er.to_string())
+                    }
+                })?;
                 t_conv_pw += time_op(&|| self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE))?;
                 t_ln += time_op(&|| self.kernels.residual_scale_layernorm(&self.stream, sc.x.ptr(), sc.tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), sc.norm.ptr(), t3, h, 1.0, eps).map_err(|er| er.to_string()))?;
                 t_ffn += time_op(&|| {
@@ -832,6 +885,23 @@ impl BarkAsrEngine {
 
         let s = &self.weights.subsampling;
         let sc = &self.scratch;
+        if Self::sub_v2() {
+            self.kernels
+                .subsampling_conv0_conv2_tfc_b(&self.stream, sc.mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sc.sub_b1.ptr(), n_frames, valid_mel, t1, vt1, t2, vt2, 1)
+                .map_err(|err| err.to_string())?;
+            self.kernels
+                .bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.conv3_w.ptr(), s.conv3_b.ptr(), sc.sub_b0.ptr(), t2 * 32, 256, 256, ACT_BIAS_RELU)
+                .map_err(|err| err.to_string())?;
+            self.kernels
+                .subsampling_conv5_tfc_dw_b(&self.stream, sc.sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sc.sub_b2.ptr(), t2, vt2, t3, vt3, 1)
+                .map_err(|err| err.to_string())?;
+            self.kernels
+                .bf16_gemm(&self.stream, sc.sub_b2.ptr(), s.conv6_w.ptr(), s.conv6_b.ptr(), sc.sub_b1.ptr(), t3 * 16, 256, 256, ACT_BIAS_RELU)
+                .map_err(|err| err.to_string())?;
+            self.kernels
+                .bf16_gemm(&self.stream, sc.sub_b1.ptr(), s.linear_w_tfc.ptr(), s.linear_b.ptr(), sc.x.ptr(), t3, h, 256 * 16, ACT_BIAS)
+                .map_err(|err| err.to_string())?;
+        } else {
         self.kernels
             .subsampling_conv0_relu(
                 &self.stream,
@@ -954,6 +1024,7 @@ impl BarkAsrEngine {
                 ACT_BIAS,
             )
             .map_err(|err| err.to_string())?;
+        }
 
         // Relative positional embedding: [2*t3 - 1, 1024]
         self.kernels
@@ -963,6 +1034,8 @@ impl BarkAsrEngine {
         let n_pos = 2 * t3 - 1;
         let scale_log2e = (1.0f32 / (self.config.head_dim() as f32).sqrt()) * std::f32::consts::LOG2_E;
         let fp8_mode = Self::mxfp8_mode();
+        let fa_fused = Self::fa_fused_bd();
+        let use_glu_v2 = Self::glu_v2();
 
         if self.precision == BarkPrecision::Mxfp8 && fp8_mode >= 0 && h == 1024 {
             // R2 Superhuman Fused BK=128 TMA QMMA.SF encoder (~11 launches fewer/layer = -264 launches!).
@@ -999,24 +1072,36 @@ impl BarkAsrEngine {
                         .map_err(|er| er.to_string())?;
                 }
                 self.run_mxfp8_tma(&layer.rel_k_proj, &pm1024_128, &pm1024_64, sc.pos_s.ptr(), sc.rel_k.ptr(), n_pos, h, h, 0.0, fp8_mode)?;
-                self.kernels
-                    .rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh)
-                    .map_err(|er| er.to_string())?;
-                self.kernels
-                    .rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e)
-                    .map_err(|er| er.to_string())?;
-                self.kernels
-                    .mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h)
-                    .map_err(|er| er.to_string())?;
+                if fa_fused {
+                    self.kernels
+                        .rel_flash_attn_fused_bd_mxfp8(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), sc.rel_k.ptr(), layer.bias_u.ptr(), layer.bias_v.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, nh, scale_log2e, 1)
+                        .map_err(|er| er.to_string())?;
+                } else {
+                    self.kernels
+                        .rel_bd_hmma(&self.stream, sc.q.ptr(), layer.bias_v.ptr(), sc.rel_k.ptr(), sc.bd_raw.ptr(), t3, vt3, nh)
+                        .map_err(|er| er.to_string())?;
+                    self.kernels
+                        .rel_flash_attn(&self.stream, sc.q.ptr(), sc.k.ptr(), sc.v.ptr(), layer.bias_u.ptr(), sc.bd_raw.ptr(), sc.norm.ptr(), t3, vt3, nh, scale_log2e)
+                        .map_err(|er| er.to_string())?;
+                    self.kernels
+                        .mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h)
+                        .map_err(|er| er.to_string())?;
+                }
                 self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)?;
 
                 self.kernels
                     .layernorm_mxfp8_d1024(&self.stream, sc.x.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, eps)
                     .map_err(|er| er.to_string())?;
                 self.run_mxfp8_tma(&layer.conv_pw1, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, 0.0, fp8_mode)?;
-                self.kernels
-                    .glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1)
-                    .map_err(|er| er.to_string())?;
+                if use_glu_v2 {
+                    self.kernels
+                        .glu_conv_dw_bn_silu_fused_v2(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1)
+                        .map_err(|er| er.to_string())?;
+                } else {
+                    self.kernels
+                        .glu_conv_dw_bn_silu_fused(&self.stream, sc.conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, vt3, h, conv_k, 1)
+                        .map_err(|er| er.to_string())?;
+                }
                 self.run_mxfp8_tma(&layer.conv_pw2, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.x.ptr(), t3, h, h, 1.0, fp8_mode)?;
 
                 self.kernels
@@ -1102,34 +1187,64 @@ impl BarkAsrEngine {
                 self.run_linear(&layer.rel_k_proj, sc.pos_emb.ptr(), sc.rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
             }
 
-            self.kernels
-                .rel_bd_hmma(
-                    &self.stream,
-                    sc.q.ptr(),
-                    layer.bias_v.ptr(),
-                    sc.rel_k.ptr(),
-                    sc.bd_raw.ptr(),
-                    t3,
-                    vt3,
-                    nh,
-                )
-                .map_err(|err| err.to_string())?;
-            self.kernels
-                .rel_flash_attn(
-                    &self.stream,
-                    sc.q.ptr(),
-                    sc.k.ptr(),
-                    sc.v.ptr(),
-                    layer.bias_u.ptr(),
-                    sc.bd_raw.ptr(),
-                    sc.norm.ptr(),
-                    t3,
-                    vt3,
-                    nh,
-                    scale_log2e,
-                )
-                .map_err(|err| err.to_string())?;
-            self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE)?;
+            if fa_fused {
+                self.kernels
+                    .rel_flash_attn_fused_bd_bf16(
+                        &self.stream,
+                        sc.q.ptr(),
+                        sc.k.ptr(),
+                        sc.v.ptr(),
+                        sc.rel_k.ptr(),
+                        layer.bias_u.ptr(),
+                        layer.bias_v.ptr(),
+                        sc.norm.ptr(),
+                        t3,
+                        vt3,
+                        nh,
+                        scale_log2e,
+                        1,
+                    )
+                    .map_err(|err| err.to_string())?;
+            } else {
+                self.kernels
+                    .rel_bd_hmma(
+                        &self.stream,
+                        sc.q.ptr(),
+                        layer.bias_v.ptr(),
+                        sc.rel_k.ptr(),
+                        sc.bd_raw.ptr(),
+                        t3,
+                        vt3,
+                        nh,
+                    )
+                    .map_err(|err| err.to_string())?;
+                self.kernels
+                    .rel_flash_attn(
+                        &self.stream,
+                        sc.q.ptr(),
+                        sc.k.ptr(),
+                        sc.v.ptr(),
+                        layer.bias_u.ptr(),
+                        sc.bd_raw.ptr(),
+                        sc.norm.ptr(),
+                        t3,
+                        vt3,
+                        nh,
+                        scale_log2e,
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+            if fp8_mode == -3 && self.precision == BarkPrecision::Mxfp8 && h == 1024 {
+                // tma_nofuse: run non-fused BF16 LN/SiLU/GLU + TMA GEMM to isolate mode=0 vs mode=old parity!
+                let am1024_128 = BarkSm120Kernels::encode_tma_map_128(sc.act_q.ptr(), t3, h, 128).map_err(|er| er.to_string())?;
+                let am1024_64 = BarkSm120Kernels::encode_tma_map_128(sc.act_q.ptr(), t3, h, 64).map_err(|er| er.to_string())?;
+                self.kernels
+                    .mxfp8_quant(&self.stream, sc.norm.ptr(), sc.act_q.ptr(), sc.act_s.ptr(), t3, h)
+                    .map_err(|er| er.to_string())?;
+                self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, sc.act_s.ptr(), sc.tmp_d.ptr(), t3, h, h, 0.0, 0)?;
+            } else {
+                self.run_linear(&layer.o_proj, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE)?;
+            }
 
             // Fused x += attn; norm = LN_conv(x)
             self.kernels
@@ -1149,22 +1264,41 @@ impl BarkAsrEngine {
 
             // 3) Convolution Module: pw1 -> fused GLU+dw_conv+BN+SiLU -> pw2
             self.run_linear(&layer.conv_pw1, sc.norm.ptr(), sc.conv_u.ptr(), t3, 2 * h, h, ACT_NONE)?;
-            self.kernels
-                .glu_conv_dw_bn_silu_fused(
-                    &self.stream,
-                    sc.conv_u.ptr(),
-                    layer.conv_dw.ptr(),
-                    layer.bn_scale.ptr(),
-                    layer.bn_bias.ptr(),
-                    sc.norm.ptr(),
-                    0,
-                    t3,
-                    vt3,
-                    h,
-                    conv_k,
-                    1,
-                )
-                .map_err(|err| err.to_string())?;
+            if use_glu_v2 {
+                self.kernels
+                    .glu_conv_dw_bn_silu_fused_v2(
+                        &self.stream,
+                        sc.conv_u.ptr(),
+                        layer.conv_dw.ptr(),
+                        layer.bn_scale.ptr(),
+                        layer.bn_bias.ptr(),
+                        sc.norm.ptr(),
+                        0,
+                        t3,
+                        vt3,
+                        h,
+                        conv_k,
+                        1,
+                    )
+                    .map_err(|err| err.to_string())?;
+            } else {
+                self.kernels
+                    .glu_conv_dw_bn_silu_fused(
+                        &self.stream,
+                        sc.conv_u.ptr(),
+                        layer.conv_dw.ptr(),
+                        layer.bn_scale.ptr(),
+                        layer.bn_bias.ptr(),
+                        sc.norm.ptr(),
+                        0,
+                        t3,
+                        vt3,
+                        h,
+                        conv_k,
+                        1,
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
             self.run_linear(&layer.conv_pw2, sc.norm.ptr(), sc.tmp_d.ptr(), t3, h, h, ACT_NONE)?;
 
             // Fused x += conv; norm = LN_ff2(x)
@@ -1663,6 +1797,8 @@ impl BarkAsrEngine {
         let l2_pos_f16 = a(n_pos * h * 2)?;
         let fp8_mode = Self::mxfp8_mode();
         let l2_mode = Self::levels2_mode();
+        let fa_fused = Self::fa_fused_bd();
+        let use_glu_v2 = Self::glu_v2();
 
         let pcm_bytes = unsafe {
             std::slice::from_raw_parts(pcm_16k.as_ptr() as *const u8, pcm_16k.len() * 4)
@@ -1740,24 +1876,33 @@ impl BarkAsrEngine {
             && self.weights.decoder.i8.is_some()
             && !matches!(dec_env.as_str(), "bf16" | "i8_bf16joint" | "i8_seq");
 
+        let use_sub_v2 = Self::sub_v2();
         for iter in 0..4 {
             let t_wall = Instant::now();
             self.kernels.stft_mel_b(&self.stream, pcm_f32.ptr(), pcm_16k.len(), self.leading_pad_samples, self.scratch.fe_window.ptr(), self.scratch.fe_tw_re.ptr(), self.scratch.fe_tw_im.ptr(), self.scratch.fe_mel.ptr(), mel_f32.ptr(), n_frames, valid_mel, batch).map_err(|err| err.to_string())?;
             self.kernels.mel_norm_b(&self.stream, mel_f32.ptr(), n_frames, valid_mel, batch).map_err(|err| err.to_string())?;
             self.ev_start.record(&self.stream).map_err(|err| err.to_string())?;
             let s = &self.weights.subsampling;
-            self.kernels.subsampling_conv0_relu_b(&self.stream, mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sub_b0.ptr(), n_frames, valid_mel, t1, vt1, batch).map_err(|err| err.to_string())?;
-            self.kernels.subsampling_dw_conv_b(&self.stream, sub_b0.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sub_b1.ptr(), 256, t1, vt1, 64, t2, vt2, 32, batch).map_err(|err| err.to_string())?;
-            let pw3_elems = batch * t2 * 256 * 32;
-            let pw3_tmp = sub_b0.ptr() + (pw3_elems * 2) as u64;
-            self.kernels.tcf_to_tfc(&self.stream, sub_b1.ptr(), sub_b0.ptr(), batch * t2, 256, 32).map_err(|err| err.to_string())?;
-            self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.conv3_w.ptr(), 0, pw3_tmp, batch * t2 * 32, 256, 256, ACT_NONE).map_err(|err| err.to_string())?;
-            self.kernels.tfc_to_tcf_bias_relu_b(&self.stream, pw3_tmp, s.conv3_b.ptr(), sub_b0.ptr(), t2, vt2, 256, 32, batch).map_err(|err| err.to_string())?;
-            self.kernels.subsampling_dw_conv_b(&self.stream, sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sub_b2.ptr(), 256, t2, vt2, 32, t3, vt3, 16, batch).map_err(|err| err.to_string())?;
-            self.kernels.tcf_to_tfc(&self.stream, sub_b2.ptr(), sub_b1.ptr(), batch * t3, 256, 16).map_err(|err| err.to_string())?;
-            self.kernels.bf16_gemm(&self.stream, sub_b1.ptr(), s.conv6_w.ptr(), 0, sub_b2.ptr(), batch * t3 * 16, 256, 256, ACT_NONE).map_err(|err| err.to_string())?;
-            self.kernels.tfc_to_tcf_bias_relu_b(&self.stream, sub_b2.ptr(), s.conv6_b.ptr(), sub_b0.ptr(), t3, vt3, 256, 16, batch).map_err(|err| err.to_string())?;
-            self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), x.ptr(), bt, h, 4096, ACT_BIAS).map_err(|err| err.to_string())?;
+            if use_sub_v2 {
+                self.kernels.subsampling_conv0_conv2_tfc_b(&self.stream, mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sub_b1.ptr(), n_frames, valid_mel, t1, vt1, t2, vt2, batch).map_err(|err| err.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sub_b1.ptr(), s.conv3_w.ptr(), s.conv3_b.ptr(), sub_b0.ptr(), batch * t2 * 32, 256, 256, ACT_BIAS_RELU).map_err(|err| err.to_string())?;
+                self.kernels.subsampling_conv5_tfc_dw_b(&self.stream, sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sub_b2.ptr(), t2, vt2, t3, vt3, batch).map_err(|err| err.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sub_b2.ptr(), s.conv6_w.ptr(), s.conv6_b.ptr(), sub_b1.ptr(), batch * t3 * 16, 256, 256, ACT_BIAS_RELU).map_err(|err| err.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sub_b1.ptr(), s.linear_w_tfc.ptr(), s.linear_b.ptr(), x.ptr(), bt, h, 4096, ACT_BIAS).map_err(|err| err.to_string())?;
+            } else {
+                let pw3_elems = batch * t2 * 256 * 32;
+                let pw3_tmp = sub_b0.ptr() + (pw3_elems * 2) as u64;
+                self.kernels.subsampling_conv0_relu_b(&self.stream, mel_f32.ptr(), s.conv0_w.ptr(), s.conv0_b.ptr(), sub_b0.ptr(), n_frames, valid_mel, t1, vt1, batch).map_err(|err| err.to_string())?;
+                self.kernels.subsampling_dw_conv_b(&self.stream, sub_b0.ptr(), s.conv2_w.ptr(), s.conv2_b.ptr(), sub_b1.ptr(), 256, t1, vt1, 64, t2, vt2, 32, batch).map_err(|err| err.to_string())?;
+                self.kernels.tcf_to_tfc(&self.stream, sub_b1.ptr(), sub_b0.ptr(), batch * t2, 256, 32).map_err(|err| err.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.conv3_w.ptr(), 0, pw3_tmp, batch * t2 * 32, 256, 256, ACT_NONE).map_err(|err| err.to_string())?;
+                self.kernels.tfc_to_tcf_bias_relu_b(&self.stream, pw3_tmp, s.conv3_b.ptr(), sub_b0.ptr(), t2, vt2, 256, 32, batch).map_err(|err| err.to_string())?;
+                self.kernels.subsampling_dw_conv_b(&self.stream, sub_b0.ptr(), s.conv5_w.ptr(), s.conv5_b.ptr(), sub_b2.ptr(), 256, t2, vt2, 32, t3, vt3, 16, batch).map_err(|err| err.to_string())?;
+                self.kernels.tcf_to_tfc(&self.stream, sub_b2.ptr(), sub_b1.ptr(), batch * t3, 256, 16).map_err(|err| err.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sub_b1.ptr(), s.conv6_w.ptr(), 0, sub_b2.ptr(), batch * t3 * 16, 256, 256, ACT_NONE).map_err(|err| err.to_string())?;
+                self.kernels.tfc_to_tcf_bias_relu_b(&self.stream, sub_b2.ptr(), s.conv6_b.ptr(), sub_b0.ptr(), t3, vt3, 256, 16, batch).map_err(|err| err.to_string())?;
+                self.kernels.bf16_gemm(&self.stream, sub_b0.ptr(), s.linear_w.ptr(), s.linear_b.ptr(), x.ptr(), bt, h, 4096, ACT_BIAS).map_err(|err| err.to_string())?;
+            }
             self.kernels.rel_pos_embed(&self.stream, self.weights.inv_freq.ptr(), pos_emb.ptr(), t3, h).map_err(|err| err.to_string())?;
 
             if self.precision == BarkPrecision::Mxfp8 && fp8_mode >= 0 && h == 1024 {
@@ -1778,14 +1923,22 @@ impl BarkAsrEngine {
                         self.kernels.mxfp8_tma_qkv(&self.stream, qp, am, bm, act_s.ptr(), qkv.s.ptr(), q.ptr(), k.ptr(), v.ptr(), bt, 3 * h, h).map_err(|err| err.to_string())?;
                     }
                     self.run_mxfp8_tma(&layer.rel_k_proj, &pm1024_128, &pm1024_64, pos_s.ptr(), rel_k.ptr(), n_pos, h, h, 0.0, fp8_mode)?;
-                    self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
-                    self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
-                    self.kernels.mxfp8_quant(&self.stream, norm.ptr(), act_q.ptr(), act_s.ptr(), bt, h).map_err(|err| err.to_string())?;
+                    if fa_fused {
+                        self.kernels.rel_flash_attn_fused_bd_mxfp8(&self.stream, q.ptr(), k.ptr(), v.ptr(), rel_k.ptr(), layer.bias_u.ptr(), layer.bias_v.ptr(), act_q.ptr(), act_s.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                    } else {
+                        self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
+                        self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                        self.kernels.mxfp8_quant(&self.stream, norm.ptr(), act_q.ptr(), act_s.ptr(), bt, h).map_err(|err| err.to_string())?;
+                    }
                     self.run_mxfp8_tma(&layer.o_proj, &am1024_128, &am1024_64, act_s.ptr(), x.ptr(), bt, h, h, 1.0, fp8_mode)?;
 
                     self.kernels.layernorm_mxfp8_d1024(&self.stream, x.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), act_q.ptr(), act_s.ptr(), bt, eps).map_err(|err| err.to_string())?;
                     self.run_mxfp8_tma(&layer.conv_pw1, &am1024_128, &am1024_64, act_s.ptr(), conv_u.ptr(), bt, 2 * h, h, 0.0, fp8_mode)?;
-                    self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), act_q.ptr(), act_s.ptr(), t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    if use_glu_v2 {
+                        self.kernels.glu_conv_dw_bn_silu_fused_v2(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), act_q.ptr(), act_s.ptr(), t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    } else {
+                        self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), act_q.ptr(), act_s.ptr(), t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    }
                     self.run_mxfp8_tma(&layer.conv_pw2, &am1024_128, &am1024_64, act_s.ptr(), x.ptr(), bt, h, h, 1.0, fp8_mode)?;
 
                     self.kernels.layernorm_mxfp8_d1024(&self.stream, x.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), act_q.ptr(), act_s.ptr(), bt, eps).map_err(|err| err.to_string())?;
@@ -1822,12 +1975,20 @@ impl BarkAsrEngine {
                     } else {
                         run_lin_b(&layer.rel_k_proj, pos_emb.ptr(), rel_k.ptr(), n_pos, h, h, ACT_NONE)?;
                     }
-                    self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
-                    self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                    if fa_fused {
+                        self.kernels.rel_flash_attn_fused_bd_bf16(&self.stream, q.ptr(), k.ptr(), v.ptr(), rel_k.ptr(), layer.bias_u.ptr(), layer.bias_v.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                    } else {
+                        self.kernels.rel_bd_hmma_b(&self.stream, q.ptr(), layer.bias_v.ptr(), rel_k.ptr(), bd_raw.ptr(), t3, vt3, nh, batch).map_err(|err| err.to_string())?;
+                        self.kernels.rel_flash_attn_b(&self.stream, q.ptr(), k.ptr(), v.ptr(), layer.bias_u.ptr(), bd_raw.ptr(), norm.ptr(), t3, vt3, nh, scale_log2e, batch).map_err(|err| err.to_string())?;
+                    }
                     run_lin_b(&layer.o_proj, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
                     self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_conv_w.ptr(), layer.norm_conv_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
                     run_lin_b(&layer.conv_pw1, norm.ptr(), conv_u.ptr(), bt, 2 * h, h, ACT_NONE)?;
-                    self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), norm.ptr(), 0, t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    if use_glu_v2 {
+                        self.kernels.glu_conv_dw_bn_silu_fused_v2(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), norm.ptr(), 0, t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    } else {
+                        self.kernels.glu_conv_dw_bn_silu_fused(&self.stream, conv_u.ptr(), layer.conv_dw.ptr(), layer.bn_scale.ptr(), layer.bn_bias.ptr(), norm.ptr(), 0, t3, vt3, h, conv_k, batch).map_err(|err| err.to_string())?;
+                    }
                     run_lin_b(&layer.conv_pw2, norm.ptr(), tmp_d.ptr(), bt, h, h, ACT_NONE)?;
                     self.kernels.residual_scale_layernorm(&self.stream, x.ptr(), tmp_d.ptr(), layer.norm_ff2_w.ptr(), layer.norm_ff2_b.ptr(), norm.ptr(), bt, h, 1.0, eps).map_err(|err| err.to_string())?;
                     run_lin_b(&layer.ff2_w1, norm.ptr(), ff_h.ptr(), bt, inter, h, ACT_SILU)?;
