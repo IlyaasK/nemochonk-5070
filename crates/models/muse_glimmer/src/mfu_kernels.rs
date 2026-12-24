@@ -1,11 +1,64 @@
 //! Muse-Glimmer-1.5 100%-MFU Blackwell `sm_120a` kernel bindings (`muse_mfu_sm120.cubin`).
 //!
-//! All 19 kernels compiled strictly with `-O3 -arch=sm_120a -cubin` (no fast-math),
+//! All 29 kernels compiled strictly with `-O3 -arch=sm_120a -cubin` (no fast-math),
 //! verified `STACK:0 LOCAL:0` (`BAD_SPILLS=0`).
 
 use nemochonk_cuda::{CUtensorMap, Function, Module, Stream, CU_TENSOR_MAP_SWIZZLE_64B};
 use nemochonk_kernels::{EResult, KernelArgs};
 use std::ffi::c_void;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy)]
+struct Fa4Config {
+    lpt_mode: i32, // 0=baseline, 1=interleaved reverse-LPT, 2=striped-16 reverse-LPT
+    tau8: bool,
+    fma_exp2: i32, // 0=MUFU, 1=25% FMA, 2=50% FMA
+    lsv: bool,     // log2(sv) folded into S + pow2 fast ring_cap
+    m32: bool,     // M=32 (2 query rows/warp = 8 rows/CTA x 2 CTAs/SM)
+}
+
+impl Fa4Config {
+    fn from_env() -> Self {
+        let parse_i32 = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        };
+        let base_override = parse_i32("FA4_BASE").unwrap_or(0) > 0;
+        if base_override {
+            return Self {
+                lpt_mode: 0,
+                tau8: false,
+                fma_exp2: 0,
+                lsv: false,
+                m32: false,
+            };
+        }
+        // Default: FA4 M=32 + LOG_SV + LPT=1 (12/12 exact=true, +19.5% attn @ 64K, +14.8% @ 8K).
+        // Set FA4_BASE=1 to restore the original M=16 baseline, or override individual flags.
+        let lpt_mode = parse_i32("FA4_LPT").unwrap_or(1).clamp(0, 2);
+        let tau8 = parse_i32("FA4_TAU8").unwrap_or(0) > 0 || parse_i32("FA4_TAU").unwrap_or(0) >= 8;
+        let fma_exp2 = parse_i32("FA4_FMA_EXP2").unwrap_or(0).clamp(0, 2);
+        let m32 = parse_i32("FA4_M32").unwrap_or(1) > 0;
+        let lsv = m32 || parse_i32("FA4_LSV").unwrap_or(1) > 0;
+        Self {
+            lpt_mode,
+            tau8,
+            fma_exp2,
+            lsv,
+            m32,
+        }
+    }
+
+    fn get() -> Self {
+        static CFG: OnceLock<Fa4Config> = OnceLock::new();
+        *CFG.get_or_init(Self::from_env)
+    }
+
+    fn is_baseline(self) -> bool {
+        self.lpt_mode == 0 && !self.tau8 && self.fma_exp2 == 0 && !self.lsv && !self.m32
+    }
+}
 
 pub const MUSE_MFU_SM120_CUBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/muse_mfu_sm120.cubin"));
@@ -30,6 +83,16 @@ pub struct MuseMfuKernels {
     w4a4_tma_swiglu_quant_4s: Function,
     kv_bf16_to_fp8: Function,
     gqa_prefill_fp8_qmma: Function,
+    gqa_prefill_fp8_qmma_fa4_lpt: Function,
+    gqa_prefill_fp8_qmma_fa4_tau8: Function,
+    gqa_prefill_fp8_qmma_fa4_fma25: Function,
+    gqa_prefill_fp8_qmma_fa4_fma50: Function,
+    gqa_prefill_fp8_qmma_fa4_lsv_tau0: Function,
+    gqa_prefill_fp8_qmma_fa4_lsv_tau8: Function,
+    gqa_prefill_fp8_qmma_fa4_m32_tau0: Function,
+    gqa_prefill_fp8_qmma_fa4_m32_tau8: Function,
+    gqa_prefill_fp8_qmma_fa4_m32_tau8_fma25: Function,
+    gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50: Function,
     gqa_split_bf16: Function,
     gqa_merge_split_gate: Function,
     norm_resid_norm_split: Function,
@@ -60,6 +123,26 @@ impl MuseMfuKernels {
             w4a4_tma_swiglu_quant_4s,
             kv_bf16_to_fp8: module.function("muse_kv_bf16_to_fp8_kernel")?,
             gqa_prefill_fp8_qmma: module.function("muse_gqa_prefill_fp8_qmma_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_lpt: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_lpt_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_tau8: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_tau8_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_fma25: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_fma25_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_fma50: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_fma50_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_lsv_tau0: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_lsv_tau0_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_lsv_tau8: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_lsv_tau8_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_m32_tau0: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_m32_tau0_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_m32_tau8: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_m32_tau8_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_m32_tau8_fma25: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_m32_tau8_fma25_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50: module
+                .function("muse_gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50_kernel")?,
             gqa_split_bf16: module.function("muse_gqa_split_bf16_kernel")?,
             gqa_merge_split_gate: module.function("muse_gqa_merge_split_gate_bf16_kernel")?,
             norm_resid_norm_split: module.function("muse_norm_resid_norm_split_bf16_kernel")?,
@@ -380,7 +463,58 @@ impl MuseMfuKernels {
         gate_stride: usize,
         gate_col_offset: usize,
     ) -> EResult<()> {
-        let col_groups = ceil_div(t_rows, 4);
+        let fa4 = Fa4Config::get();
+        if fa4.is_baseline() {
+            let col_groups = ceil_div(t_rows, 4);
+            return KernelArgs::new()
+                .p(q)
+                .p(k_fp8)
+                .p(v_fp8)
+                .p(k_scale)
+                .p(v_scale)
+                .p(gate_in)
+                .p(out)
+                .i(t_rows as i32)
+                .i(start_pos as i32)
+                .i(n_q as i32)
+                .i(n_kv as i32)
+                .i(window_size as i32)
+                .i(ring_cap as i32)
+                .i(gate_stride as i32)
+                .i(gate_col_offset as i32)
+                .launch(
+                    &self.gqa_prefill_fp8_qmma,
+                    (col_groups, n_kv as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
+        let (func, row_tile) = if fa4.m32 {
+            let f = match (fa4.tau8, fa4.fma_exp2) {
+                (false, _) => &self.gqa_prefill_fp8_qmma_fa4_m32_tau0,
+                (true, 0) => &self.gqa_prefill_fp8_qmma_fa4_m32_tau8,
+                (true, 1) => &self.gqa_prefill_fp8_qmma_fa4_m32_tau8_fma25,
+                (true, _) => &self.gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50,
+            };
+            (f, 8usize)
+        } else if fa4.lsv {
+            let f = if fa4.tau8 {
+                &self.gqa_prefill_fp8_qmma_fa4_lsv_tau8
+            } else {
+                &self.gqa_prefill_fp8_qmma_fa4_lsv_tau0
+            };
+            (f, 4usize)
+        } else {
+            let f = match (fa4.tau8, fa4.fma_exp2) {
+                (true, _) => &self.gqa_prefill_fp8_qmma_fa4_tau8,
+                (false, 1) => &self.gqa_prefill_fp8_qmma_fa4_fma25,
+                (false, 2) => &self.gqa_prefill_fp8_qmma_fa4_fma50,
+                _ => &self.gqa_prefill_fp8_qmma_fa4_lpt,
+            };
+            (f, 4usize)
+        };
+        let col_groups = ceil_div(t_rows, row_tile);
         KernelArgs::new()
             .p(q)
             .p(k_fp8)
@@ -397,13 +531,8 @@ impl MuseMfuKernels {
             .i(ring_cap as i32)
             .i(gate_stride as i32)
             .i(gate_col_offset as i32)
-            .launch(
-                &self.gqa_prefill_fp8_qmma,
-                (col_groups, n_kv as u32, 1),
-                (128, 1, 1),
-                0,
-                stream,
-            )
+            .i(fa4.lpt_mode)
+            .launch(func, (col_groups, n_kv as u32, 1), (128, 1, 1), 0, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
