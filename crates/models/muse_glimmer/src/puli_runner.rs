@@ -74,6 +74,13 @@ impl MuseRunner {
             self.cfg.rms_norm_eps,
             true,
         )?;
+        let fuse_nrn_fwht = is_prefill
+            && !is_ref_prefill
+            && !ps.use_r2_prefill
+            && std::env::var("PULI_FUSE_NRN_FWHT")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+        let mut q_fwht_ready = false;
 
         for l in 0..self.cfg.num_layers {
             let lw = &pw.layers[l];
@@ -138,10 +145,26 @@ impl MuseRunner {
                         KvProjDev::I8 { w, s, .. } => pk.r2_i8_linear(&self.gpu.compute, ps.x_rot_v_ptr(), w.ptr(), s.ptr(), ps.v_buf_ptr(), m, kv_dim, h, false)?,
                     }
                 } else {
-                    pk.fwht512_a4_tma(&self.gpu.compute, ps.x_norm.ptr(), lw.q_proj.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, h, lw.q_proj.k_pad)?;
-                    pk.ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.q_proj, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), 0, ps.q_buf_ptr(), m)?;
+                    let ov = if ps.use_2s_unpack {
+                        ps.w_fp4_ws2
+                            .as_ref()
+                            .zip(ps.sw_kmaj_ws2.as_ref())
+                            .map(|(w2, sw2)| (w2.ptr(), sw2.ptr()))
+                    } else {
+                        None
+                    };
+                    let (wf, swf, ov_ref) = if let Some((w2, sw2)) = ov {
+                        ([ps.w_fp4_ws.ptr(), w2], [ps.sw_kmaj_ws.ptr(), sw2], Some((&ps.unpack_stream, &ps.ev_unpack_start, &ps.ev_unpack_done, &ps.ev_gemm_done)))
+                    } else {
+                        ([ps.w_fp4_ws.ptr(), 0], [ps.sw_kmaj_ws.ptr(), 0], None)
+                    };
+                    if !q_fwht_ready {
+                        pk.fwht512_a4_tma(&self.gpu.compute, ps.x_norm.ptr(), lw.q_proj.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, h, lw.q_proj.k_pad)?;
+                    }
+                    q_fwht_ready = false;
+                    pk.ternary_w4a4_omma_prefill_opt(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.q_proj, wf, swf, ov_ref.as_ref(), ps.q_buf_ptr(), m)?;
                     pk.fwht512_a4_tma(&self.gpu.compute, ps.x_norm.ptr(), lw.gate_proj.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, h, lw.gate_proj.k_pad)?;
-                    pk.ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.gate_proj, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), 0, ps.g_buf_ptr(), m)?;
+                    pk.ternary_w4a4_omma_prefill_opt(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.gate_proj, wf, swf, ov_ref.as_ref(), ps.g_buf_ptr(), m)?;
                     pk.fwht512_batch(&self.gpu.compute, ps.x_norm.ptr(), [dk, dv, 0, 0], [ps.x_rot_k.ptr(), ps.x_rot_v_ptr(), 0, 0], m, h, 2, false)?;
                     match &lw.k_proj {
                         KvProjDev::Q4 { q, s, .. } => pk.q4_linear(&self.gpu.compute, ps.x_rot_k.ptr(), q.ptr(), s.ptr(), ps.k_buf_ptr(), m, kv_dim, h, 1.0, 0.0, 0, false)?,
@@ -545,7 +568,14 @@ impl MuseRunner {
                 if ps.use_r2_prefill {
                     pk.r2_ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.o_proj, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), ps.sub_out.ptr(), m, PULI_N_CHUNK_O)?;
                 } else {
-                    pk.ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.o_proj, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), 0, ps.sub_out.ptr(), m)?;
+                    let (wf, swf, ov_ref) = if let (true, Some(w2), Some(sw2)) =
+                        (ps.use_2s_unpack, ps.w_fp4_ws2.as_ref(), ps.sw_kmaj_ws2.as_ref())
+                    {
+                        ([ps.w_fp4_ws.ptr(), w2.ptr()], [ps.sw_kmaj_ws.ptr(), sw2.ptr()], Some((&ps.unpack_stream, &ps.ev_unpack_start, &ps.ev_unpack_done, &ps.ev_gemm_done)))
+                    } else {
+                        ([ps.w_fp4_ws.ptr(), 0], [ps.sw_kmaj_ws.ptr(), 0], None)
+                    };
+                    pk.ternary_w4a4_omma_prefill_opt(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.o_proj, wf, swf, ov_ref.as_ref(), ps.sub_out.ptr(), m)?;
                 }
             } else if m == 1 && (ps.r6_mode == 5 || ps.r6_mode == 6) {
                 pk.r2_fwht512_i8_xsum(&self.gpu.compute, ps.attn_out_ptr(), lw.o_proj.d.ptr(), ps.xi_buf.ptr(), ps.xs_buf.ptr(), ps.xsum_buf.ptr(), 1, q_dim, lw.o_proj.k_pad, use_pdl)?;
@@ -597,20 +627,41 @@ impl MuseRunner {
                 }
             }
 
-            self.attn.norm_resid_norm(
-                &self.gpu.compute,
-                ps.x_resid.ptr(),
-                ps.sub_out.ptr(),
-                lw.post_attn_norm.ptr(),
-                lw.pre_ffn_norm.ptr(),
-                ps.x_norm.ptr(),
-                0,
-                m,
-                h,
-                self.cfg.post_norm_eps,
-                self.cfg.rms_norm_eps,
-                true,
-            )?;
+            let mg_fwht_ready = fuse_nrn_fwht && h.is_multiple_of(512);
+            if mg_fwht_ready {
+                pk.norm_resid_norm_fwht512_a4_tma(
+                    &self.gpu.compute,
+                    ps.x_resid.ptr(),
+                    ps.sub_out.ptr(),
+                    lw.post_attn_norm.ptr(),
+                    lw.pre_ffn_norm.ptr(),
+                    ps.x_norm.ptr(),
+                    lw.mlp_gate.d.ptr(),
+                    ps.a_codes.ptr(),
+                    ps.a_scales_kmaj.ptr(),
+                    ps.row_scales.ptr(),
+                    m,
+                    h,
+                    lw.mlp_gate.k_pad,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_norm_eps,
+                )?;
+            } else {
+                self.attn.norm_resid_norm(
+                    &self.gpu.compute,
+                    ps.x_resid.ptr(),
+                    ps.sub_out.ptr(),
+                    lw.post_attn_norm.ptr(),
+                    lw.pre_ffn_norm.ptr(),
+                    ps.x_norm.ptr(),
+                    0,
+                    m,
+                    h,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_norm_eps,
+                    true,
+                )?;
+            }
 
             // 6. SwiGLU FFN
             if is_ref_prefill {
@@ -633,12 +684,21 @@ impl MuseRunner {
                 pk.fwht512_a4_tma(&self.gpu.compute, ps.gate_buf.ptr(), lw.mlp_down.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, f, lw.mlp_down.k_pad)?;
                 pk.r2_ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_down, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), ps.sub_out.ptr(), m, PULI_N_CHUNK_LARGE_K)?;
             } else if is_prefill {
-                pk.fwht512_a4_tma(&self.gpu.compute, ps.x_norm.ptr(), lw.mlp_gate.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, h, lw.mlp_gate.k_pad)?;
-                pk.ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_gate, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), 0, ps.gate_buf.ptr(), m)?;
+                let (wf, swf, ov_ref) = if let (true, Some(w2), Some(sw2)) =
+                    (ps.use_2s_unpack, ps.w_fp4_ws2.as_ref(), ps.sw_kmaj_ws2.as_ref())
+                {
+                    ([ps.w_fp4_ws.ptr(), w2.ptr()], [ps.sw_kmaj_ws.ptr(), sw2.ptr()], Some((&ps.unpack_stream, &ps.ev_unpack_start, &ps.ev_unpack_done, &ps.ev_gemm_done)))
+                } else {
+                    ([ps.w_fp4_ws.ptr(), 0], [ps.sw_kmaj_ws.ptr(), 0], None)
+                };
+                if !mg_fwht_ready {
+                    pk.fwht512_a4_tma(&self.gpu.compute, ps.x_norm.ptr(), lw.mlp_gate.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, h, lw.mlp_gate.k_pad)?;
+                }
+                pk.ternary_w4a4_omma_prefill_opt(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_gate, wf, swf, ov_ref.as_ref(), ps.gate_buf.ptr(), m)?;
                 pk.fwht512_a4_tma(&self.gpu.compute, ps.x_norm.ptr(), lw.mlp_up.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, h, lw.mlp_up.k_pad)?;
-                pk.ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_up, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), 0, ps.up_buf.ptr(), m)?;
+                pk.ternary_w4a4_omma_prefill_opt(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_up, wf, swf, ov_ref.as_ref(), ps.up_buf.ptr(), m)?;
                 pk.swiglu_sep_fwht512_a4_tma(&self.gpu.compute, ps.gate_buf.ptr(), ps.up_buf.ptr(), lw.mlp_down.d.ptr(), ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), m, f, lw.mlp_down.k_pad)?;
-                pk.ternary_w4a4_omma_prefill(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_down, ps.w_fp4_ws.ptr(), ps.sw_kmaj_ws.ptr(), 0, ps.sub_out.ptr(), m)?;
+                pk.ternary_w4a4_omma_prefill_opt(&self.gpu.compute, ps.a_codes.ptr(), ps.a_scales_kmaj.ptr(), ps.row_scales.ptr(), &lw.mlp_down, wf, swf, ov_ref.as_ref(), ps.sub_out.ptr(), m)?;
             } else if m == 1 && (ps.r6_mode == 5 || ps.r6_mode == 6) {
                 pk.r2_fwht512_gu_i8_xsum(
                     &self.gpu.compute, ps.x_norm.ptr(), lw.mlp_gate.d.ptr(), lw.mlp_up.d.ptr(),
@@ -794,20 +854,41 @@ impl MuseRunner {
             } else {
                 pw.layers[l + 1].in_norm.ptr()
             };
-            self.attn.norm_resid_norm(
-                &self.gpu.compute,
-                ps.x_resid.ptr(),
-                ps.sub_out.ptr(),
-                lw.post_ffn_norm.ptr(),
-                next_w,
-                ps.x_norm.ptr(),
-                tap_ptr,
-                m,
-                h,
-                self.cfg.post_norm_eps,
-                self.cfg.rms_norm_eps,
-                !next_is_last,
-            )?;
+            if fuse_nrn_fwht && !next_is_last && h.is_multiple_of(512) {
+                pk.norm_resid_norm_fwht512_a4_tma(
+                    &self.gpu.compute,
+                    ps.x_resid.ptr(),
+                    ps.sub_out.ptr(),
+                    lw.post_ffn_norm.ptr(),
+                    next_w,
+                    ps.x_norm.ptr(),
+                    pw.layers[l + 1].q_proj.d.ptr(),
+                    ps.a_codes.ptr(),
+                    ps.a_scales_kmaj.ptr(),
+                    ps.row_scales.ptr(),
+                    m,
+                    h,
+                    pw.layers[l + 1].q_proj.k_pad,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_norm_eps,
+                )?;
+                q_fwht_ready = true;
+            } else {
+                self.attn.norm_resid_norm(
+                    &self.gpu.compute,
+                    ps.x_resid.ptr(),
+                    ps.sub_out.ptr(),
+                    lw.post_ffn_norm.ptr(),
+                    next_w,
+                    ps.x_norm.ptr(),
+                    tap_ptr,
+                    m,
+                    h,
+                    self.cfg.post_norm_eps,
+                    self.cfg.rms_norm_eps,
+                    !next_is_last,
+                )?;
+            }
 
             if capture_taps && tap_stride_full > 0 {
                 if let (Some(ti), Some(df)) = (PULI_TAP_LAYERS.iter().position(|&id| id == l), &self.dflash) {

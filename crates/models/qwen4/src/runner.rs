@@ -42,13 +42,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const PREFILL_CHUNK: usize = 2048;
+const DEFAULT_PREFILL_CHUNK: usize = 2048;
 const QSA_SPARSE_CHUNK: usize = 128;
 const QSA_DECODE_SPLITS: usize = 8;
 const STAGE_EXPERT_SLOTS: usize = 32; // 32 * 1.6875 MiB = 54 MiB double-buffered PCIe staging
 const MAX_VERIFY_ROWS: usize = 4;
 const TC_ATTN_MIN_TOKENS: usize = 16;
 const MOE_GROUPED_MIN_TOKENS: usize = 64;
+const MAX_WAVE_SLOTS: usize = 4096;
+
+#[inline]
+fn env_prefill_chunk() -> usize {
+    std::env::var("PUPS_PREFILL_CHUNK")
+        .or_else(|_| std::env::var("QWEN4_PREFILL_CHUNK"))
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(512, 4096))
+        .unwrap_or(DEFAULT_PREFILL_CHUNK)
+}
+
+#[inline]
+fn env_pups_unpack_overlap() -> bool {
+    std::env::var("PUPS_UNPACK_OVERLAP").as_deref() == Ok("1")
+}
 
 /// Resolve Qwen4 `tokenizer.json`, checking root first and falling back to `tokenizer-compat/tokenizer.json`.
 pub fn resolve_qwen4_tokenizer_path(model_dir: &Path) -> PathBuf {
@@ -353,12 +369,23 @@ impl Qwen4State {
     }
 }
 
-/// Aliased compact scratch for `PREFILL_CHUNK = 2048` (`~225 MiB` total VRAM including 54 MiB PCIe staging!).
+/// Zero-overhead aliased pointer view inside `Scratch::streams_norm`.
+#[derive(Debug, Clone, Copy)]
+struct AliasedPtr(u64);
+
+impl AliasedPtr {
+    #[inline]
+    fn ptr(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Aliased compact scratch (`streams_norm` aliases `work_4096_{a,b}`, wave-bounded MoE scratch!).
 struct Scratch {
-    emb_bf16: DeviceBuf,       // [M, H] (8 MiB)
-    streams: DeviceBuf,        // [M, 4*H] (32 MiB)
-    streams_norm: DeviceBuf,   // [M, 4*H] (32 MiB)
-    /// Aliased [M, 8192] BF16 buffers (32 MiB each): reused across HC, GDN, QSA, PLE, EXL3!
+    emb_bf16: DeviceBuf,       // [M, H] (8 MiB at 2048)
+    streams: DeviceBuf,        // [M, 4*H] (32 MiB at 2048)
+    streams_norm: DeviceBuf,   // [M, 4*H] (32 MiB at 2048; aliases work_4096_{a,b} & MoE wave_buf!)
+    /// Aliased [M, 8192] BF16 buffers (32 MiB each at 2048): reused across HC, GDN, QSA, PLE, EXL3!
     work_8192_a: DeviceBuf,
     work_8192_b: DeviceBuf,
     hc_lowrank: DeviceBuf,     // [M, 256] (1 MiB)
@@ -366,9 +393,9 @@ struct Scratch {
     hc_inject_gates: DeviceBuf,// [M, 4] F32
     sub_in: DeviceBuf,         // [M, H] (8 MiB)
     sub_out: DeviceBuf,        // [M, H] (8 MiB)
-    // GDN / QSA shared [M, 4096] buffers (16 MiB each)
-    work_4096_a: DeviceBuf,    // gdn_z / qsa_q
-    work_4096_b: DeviceBuf,    // gdn_o / qsa_gate
+    // GDN / QSA shared [M, 4096] buffers (a+b alias `streams_norm`, saving 32 MiB @ 2K / 64 MiB @ 4K!)
+    work_4096_a: AliasedPtr,   // gdn_z / qsa_q
+    work_4096_b: AliasedPtr,   // gdn_o / qsa_gate
     work_4096_c: DeviceBuf,    // qsa_attn_out / exl3_xh
     gdn_a: DeviceBuf,          // [M, 32]
     gdn_b: DeviceBuf,          // [M, 32]
@@ -463,6 +490,11 @@ impl Scratch {
         let i = cfg.moe_intermediate_size;
         let max_blocks = max_ctx.div_ceil(4).max(1);
         let max_slots = max_chunk * cfg.num_experts_per_tok;
+        let max_wave_slots = if is_exl3 {
+            max_slots
+        } else {
+            max_slots.min(MAX_WAVE_SLOTS)
+        };
         let max_decode_slots = MAX_VERIFY_ROWS * cfg.num_experts_per_tok;
         let max_omma_tiles = cfg.num_experts + max_slots.div_ceil(64) + 64;
         let omma_tile_sz = std::mem::size_of::<Qwen4OmmaTile>();
@@ -480,11 +512,14 @@ impl Scratch {
             Some(n) => n * rec_bytes,
             None => STAGE_EXPERT_SLOTS * rec_bytes,
         };
+        let streams_norm = DeviceBuf::alloc(max_chunk * hc * 2)?;
+        let work_4096_a = AliasedPtr(streams_norm.ptr());
+        let work_4096_b = AliasedPtr(streams_norm.ptr() + (max_chunk * 4096 * 2) as u64);
 
         Ok(Scratch {
             emb_bf16: DeviceBuf::alloc(max_chunk * h * 2)?,
             streams: DeviceBuf::alloc(max_chunk * hc * 2)?,
-            streams_norm: DeviceBuf::alloc(max_chunk * hc * 2)?,
+            streams_norm,
             work_8192_a: DeviceBuf::alloc(max_chunk * hc * 2)?,
             work_8192_b: DeviceBuf::alloc(max_chunk * hc * 2)?,
             hc_lowrank: DeviceBuf::alloc(max_chunk * cfg.hc_lowrank * 2)?,
@@ -492,8 +527,8 @@ impl Scratch {
             hc_inject_gates: DeviceBuf::alloc(max_chunk * cfg.hc_count * 4)?,
             sub_in: DeviceBuf::alloc(max_chunk * h * 2)?,
             sub_out: DeviceBuf::alloc(max_chunk * h * 2)?,
-            work_4096_a: DeviceBuf::alloc(max_chunk * 4096 * 2)?,
-            work_4096_b: DeviceBuf::alloc(max_chunk * 4096 * 2)?,
+            work_4096_a,
+            work_4096_b,
             work_4096_c: DeviceBuf::alloc(max_chunk * 4096 * 2)?,
             gdn_a: DeviceBuf::alloc(max_chunk * 32 * 2)?,
             gdn_b: DeviceBuf::alloc(max_chunk * 32 * 2)?,
@@ -531,13 +566,13 @@ impl Scratch {
             router_pin: PinnedBuf::alloc((max_slots * 8).next_multiple_of(4096))?,
             router_done: nemochonk_cuda::Event::new()?,
             emb_pin: PinnedBuf::alloc((max_chunk * h * 2).next_multiple_of(4096))?,
-            moe_mid: DeviceBuf::alloc(max_slots * i * 2)?,
+            moe_mid: DeviceBuf::alloc(max_wave_slots * i * 2)?,
             x_q_codes: DeviceBuf::alloc(max_chunk * (h / 2))?,
             x_q_scales: DeviceBuf::alloc(max_chunk * (h / 16))?,
             x_q_s2: DeviceBuf::alloc(max_chunk * 4)?,
-            mid_q_codes: DeviceBuf::alloc(max_slots * (i / 2))?,
-            mid_q_scales: DeviceBuf::alloc(max_slots * (i / 16))?,
-            mid_q_s2: DeviceBuf::alloc(max_slots * 4)?,
+            mid_q_codes: DeviceBuf::alloc(max_wave_slots * (i / 2))?,
+            mid_q_scales: DeviceBuf::alloc(max_wave_slots * (i / 16))?,
+            mid_q_s2: DeviceBuf::alloc(max_wave_slots * 4)?,
             omma_tiles: [
                 DeviceBuf::alloc(max_omma_tiles * omma_tile_sz)?,
                 DeviceBuf::alloc(max_omma_tiles * omma_tile_sz)?,
@@ -610,12 +645,12 @@ impl Scratch {
                 None
             },
             pups_mid_s8: if is_pups {
-                Some(DeviceBuf::alloc(max_slots * i)?)
+                Some(DeviceBuf::alloc(max_wave_slots * i)?)
             } else {
                 None
             },
             pups_mid_sc: if is_pups {
-                Some(DeviceBuf::alloc(max_slots * (i / 128) * 4)?)
+                Some(DeviceBuf::alloc(max_wave_slots * (i / 128) * 4)?)
             } else {
                 None
             },
@@ -669,12 +704,17 @@ pub struct Qwen4Runner {
     bf16: Bf16GemmKernels,
     lowbit: Option<LowbitSm120Kernels>,
     _sample: SampleKernels,
+    unpack_stream: nemochonk_cuda::Stream,
+    unpack_done: [nemochonk_cuda::Event; 2],
+    unpack_use_done: [nemochonk_cuda::Event; 2],
     gpu: GpuContext,
     model_id: String,
+    prefill_chunk: usize,
     pos: usize,
     mtp_last_row: usize,
     pups_graph_l0: Option<nemochonk_cuda::GraphExec>,
     pups_graph_l1_39: Option<nemochonk_cuda::GraphExec>,
+    pups_unpack_overlap: bool,
     pups_r2: bool,
     pups_moe_omma: bool,
     pups_gemv_r1: bool,
@@ -824,10 +864,11 @@ impl Qwen4Runner {
         let has_mtp = weights.mtp.is_some();
         let is_exl3 = format == Qwen4WeightsFormat::Exl3;
         let is_pups = format == Qwen4WeightsFormat::PackOfPups;
+        let prefill_chunk = env_prefill_chunk();
         let mut state = Qwen4State::alloc(&cfg, runner_cfg.ctx, has_mtp)?;
         let scratch = Scratch::alloc(
             &cfg,
-            PREFILL_CHUNK,
+            prefill_chunk,
             runner_cfg.ctx,
             rec_bytes,
             has_mtp,
@@ -849,7 +890,7 @@ impl Qwen4Runner {
                 let _ = nemochonk_cuda::reset_persisting_l2_cache();
                 let _ = nemochonk_cuda::set_persisting_l2_cache_size(0);
             }
-            qwen4_k.pups_zero_f32(&gpu.compute, scratch.routed_f32.ptr(), PREFILL_CHUNK * cfg.hidden_size)?;
+            qwen4_k.pups_zero_f32(&gpu.compute, scratch.routed_f32.ptr(), prefill_chunk * cfg.hidden_size)?;
             for g in &state.gdn {
                 qwen4_k.pups_zero_f32(&gpu.compute, g.conv_state.ptr(), g.conv_state.len() / 4)?;
                 qwen4_k.pups_zero_f32(&gpu.compute, g.ssm_state.ptr(), g.ssm_state.len() / 4)?;
@@ -904,10 +945,15 @@ impl Qwen4Runner {
             _sample: sample,
             gpu,
             model_id,
+            prefill_chunk,
             pos: 0,
             mtp_last_row: 0,
             pups_graph_l0: None,
             pups_graph_l1_39: None,
+            unpack_stream: nemochonk_cuda::Stream::new(1)?,
+            unpack_done: [nemochonk_cuda::Event::new()?, nemochonk_cuda::Event::new()?],
+            unpack_use_done: [nemochonk_cuda::Event::new()?, nemochonk_cuda::Event::new()?],
+            pups_unpack_overlap: env_pups_unpack_overlap(),
             pups_r2,
             pups_moe_omma,
             pups_gemv_r1,
@@ -1477,7 +1523,7 @@ impl Qwen4Runner {
         let prep_cpu_split = self.runner_cfg.use_cpu_f_split && m <= MAX_VERIFY_ROWS;
         // Deterministic rank-ordered slot stores (ZERO atomicAdd!) for ALL non-OMMA calls (m < 64,
         // fitting directly inside scratch.routed_f32 [PREFILL_CHUNK, H] with ZERO extra VRAM!).
-        let use_det_slots = !use_omma && total_slots <= PREFILL_CHUNK && !prep_cpu_split;
+        let use_det_slots = !use_omma && total_slots <= self.prefill_chunk && !prep_cpu_split;
         if prep_cpu_split {
             let sub_pin = self.scratch.cpu_sub_in_pin.as_mut_slice();
             self.gpu.d2h(&mut sub_pin[..m * h * 2], self.scratch.sub_in.ptr(), &self.gpu.compute)?;
@@ -1655,17 +1701,26 @@ impl Qwen4Runner {
                 gpu.compute_done[bank].synchronize()?;
             }
             if use_omma {
-                // Build compact Qwen4OmmaTiles (up to 64 tokens/tile) in pinned memory -> launch OMMA.SF!
+                // Build compact Qwen4OmmaTiles (up to 64 tokens/tile) in pinned memory,
+                // sliced into sub-waves of `<= MAX_WAVE_SLOTS` routes so `moe_mid`/`mid_q_*` stay compact!
                 let mut tiles = Vec::with_capacity(entries.len() * 2);
                 let mut src_toks = Vec::new();
                 let mut compact_rows = Vec::new();
                 let mut wts = Vec::new();
+                let mut subwaves: Vec<(usize, usize, usize, usize)> = Vec::new();
+                let mut w_t0 = 0usize;
+                let mut w_r0 = 0usize;
                 for &(eid, rec_ptr, hits) in entries {
                     let sc = scales_ref[layer * num_e + eid];
                     for chunk in hits.chunks(64) {
-                        let start = src_toks.len() as i32;
+                        if src_toks.len() - w_r0 + chunk.len() > MAX_WAVE_SLOTS && src_toks.len() > w_r0 {
+                            subwaves.push((w_t0, tiles.len() - w_t0, w_r0, src_toks.len() - w_r0));
+                            w_t0 = tiles.len();
+                            w_r0 = src_toks.len();
+                        }
+                        let start = (src_toks.len() - w_r0) as i32;
                         for &(tok, wt, _r) in chunk {
-                            compact_rows.push(src_toks.len() as i32);
+                            compact_rows.push((src_toks.len() - w_r0) as i32);
                             src_toks.push(tok as i32);
                             wts.push(wt);
                         }
@@ -1679,72 +1734,76 @@ impl Qwen4Runner {
                         });
                     }
                 }
-                let n_tiles = tiles.len();
-                let n_routes = src_toks.len();
-                let t_bytes = std::mem::size_of_val(tiles.as_slice());
-                let s_bytes = n_routes * 4;
+                if tiles.len() > w_t0 {
+                    subwaves.push((w_t0, tiles.len() - w_t0, w_r0, src_toks.len() - w_r0));
+                }
+                let t_sz = std::mem::size_of::<Qwen4OmmaTile>();
+                let t_bytes = tiles.len() * t_sz;
+                let s_bytes = src_toks.len() * 4;
                 let pin = scratch.omma_meta_pin[bank].as_mut_slice();
-                let t_raw = unsafe {
-                    std::slice::from_raw_parts(tiles.as_ptr() as *const u8, t_bytes)
-                };
-                let s_raw = unsafe {
-                    std::slice::from_raw_parts(src_toks.as_ptr() as *const u8, s_bytes)
-                };
-                let c_raw = unsafe {
-                    std::slice::from_raw_parts(compact_rows.as_ptr() as *const u8, s_bytes)
-                };
-                let w_raw = unsafe {
-                    std::slice::from_raw_parts(wts.as_ptr() as *const u8, s_bytes)
-                };
                 let o1 = t_bytes;
                 let o2 = o1 + s_bytes;
                 let o3 = o2 + s_bytes;
-                pin[..o1].copy_from_slice(t_raw);
-                pin[o1..o2].copy_from_slice(s_raw);
-                pin[o2..o3].copy_from_slice(c_raw);
-                pin[o3..o3 + s_bytes].copy_from_slice(w_raw);
+                pin[..o1].copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(tiles.as_ptr() as *const u8, t_bytes)
+                });
+                pin[o1..o2].copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(src_toks.as_ptr() as *const u8, s_bytes)
+                });
+                pin[o2..o3].copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(compact_rows.as_ptr() as *const u8, s_bytes)
+                });
+                pin[o3..o3 + s_bytes].copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(wts.as_ptr() as *const u8, s_bytes)
+                });
                 let pin_ro = scratch.omma_meta_pin[bank].as_slice();
                 gpu.h2d(scratch.omma_tiles[bank].ptr(), &pin_ro[..o1], &gpu.compute)?;
                 gpu.h2d(scratch.omma_src[bank].ptr(), &pin_ro[o1..o2], &gpu.compute)?;
                 gpu.h2d(scratch.omma_dst[bank].ptr(), &pin_ro[o2..o3], &gpu.compute)?;
                 gpu.h2d(scratch.omma_wts[bank].ptr(), &pin_ro[o3..o3 + s_bytes], &gpu.compute)?;
 
-                qwen4_k.moe_nvfp4_omma_gate_up_swiglu(
-                    &gpu.compute,
-                    scratch.x_q_codes.ptr(),
-                    scratch.x_q_scales.ptr(),
-                    scratch.x_q_s2.ptr(),
-                    scratch.omma_tiles[bank].ptr(),
-                    scratch.omma_src[bank].ptr(),
-                    scratch.omma_dst[bank].ptr(),
-                    scratch.moe_mid.ptr(),
-                    n_tiles,
-                    h,
-                    i,
-                )?;
-                qwen4_k.quant_bf16_to_nvfp4_rowmajor(
-                    &gpu.compute,
-                    scratch.moe_mid.ptr(),
-                    scratch.mid_q_codes.ptr(),
-                    scratch.mid_q_scales.ptr(),
-                    scratch.mid_q_s2.ptr(),
-                    n_routes,
-                    i,
-                )?;
-                qwen4_k.moe_nvfp4_omma_down_accum(
-                    &gpu.compute,
-                    scratch.mid_q_codes.ptr(),
-                    scratch.mid_q_scales.ptr(),
-                    scratch.mid_q_s2.ptr(),
-                    scratch.omma_tiles[bank].ptr(),
-                    scratch.omma_dst[bank].ptr(),
-                    scratch.omma_src[bank].ptr(),
-                    scratch.omma_wts[bank].ptr(),
-                    scratch.routed_f32.ptr(),
-                    n_tiles,
-                    h,
-                    i,
-                )?;
+                for (t_off, n_tiles, r_off, n_routes) in subwaves {
+                    let tp = scratch.omma_tiles[bank].ptr() + (t_off * t_sz) as u64;
+                    let sp = scratch.omma_src[bank].ptr() + (r_off * 4) as u64;
+                    let dp = scratch.omma_dst[bank].ptr() + (r_off * 4) as u64;
+                    let wtp = scratch.omma_wts[bank].ptr() + (r_off * 4) as u64;
+                    qwen4_k.moe_nvfp4_omma_gate_up_swiglu(
+                        &gpu.compute,
+                        scratch.x_q_codes.ptr(),
+                        scratch.x_q_scales.ptr(),
+                        scratch.x_q_s2.ptr(),
+                        tp,
+                        sp,
+                        dp,
+                        scratch.moe_mid.ptr(),
+                        n_tiles,
+                        h,
+                        i,
+                    )?;
+                    qwen4_k.quant_bf16_to_nvfp4_rowmajor(
+                        &gpu.compute,
+                        scratch.moe_mid.ptr(),
+                        scratch.mid_q_codes.ptr(),
+                        scratch.mid_q_scales.ptr(),
+                        scratch.mid_q_s2.ptr(),
+                        n_routes,
+                        i,
+                    )?;
+                    qwen4_k.moe_nvfp4_omma_down_accum(
+                        &gpu.compute,
+                        scratch.mid_q_codes.ptr(),
+                        scratch.mid_q_scales.ptr(),
+                        scratch.mid_q_s2.ptr(),
+                        tp,
+                        dp,
+                        sp,
+                        wtp,
+                        scratch.routed_f32.ptr(),
+                        n_tiles,
+                        h,
+                        i,
+                    )?;
+                }
             } else {
                 // Fast decode path (M < 64): deterministic slot stores on M <= MAX_VERIFY_ROWS!
                 let mut flat = Vec::new();
@@ -1839,6 +1898,39 @@ impl Qwen4Runner {
             let qwen4_k_ref = &self.qwen4_k;
             let expert_hits_ref = &self.expert_hits;
 
+            // Overlap wave-0 cold RAM PCIe DMA (bank 1) directly behind `vram_batch` (bank 0)!
+            let mut wave0_ram_entries: Vec<GroupedLaunchEntry<'_>> = Vec::new();
+            let wave0_is_ram_only = !unique_cold.is_empty()
+                && ram_slice_opt.is_some()
+                && unique_cold
+                    .iter()
+                    .take(half_stage)
+                    .all(|x| matches!(x.1, ColdSrc::Ram(_)));
+            if wave0_is_ram_only {
+                let ram_pool = ram_slice_opt.expect("ram_expert_pool");
+                let chunk0 = &unique_cold[..unique_cold.len().min(half_stage)];
+                let bank_base =
+                    scratch_ref.stage_experts.ptr() + (half_stage * rec_bytes) as u64;
+                wave0_ram_entries.reserve(chunk0.len());
+                for (j, (eid, src, hits)) in chunk0.iter().enumerate() {
+                    let dst = bank_base + (j * rec_bytes) as u64;
+                    if let ColdSrc::Ram(rslot) = *src {
+                        let off = (rslot as usize) * rec_bytes;
+                        gpu_ref.h2d(dst, &ram_pool[off..off + rec_bytes], &gpu_ref.dma)?;
+                        if m <= MAX_VERIFY_ROWS && unique_cold.len() <= half_stage {
+                            let gh = expert_hits_ref[layer * num_e + *eid];
+                            if promo_candidate.is_none_or(|(pe, _, _)| {
+                                gh > expert_hits_ref[layer * num_e + pe]
+                            }) {
+                                promo_candidate = Some((*eid, rslot, dst));
+                            }
+                        }
+                    }
+                    wave0_ram_entries.push((*eid, dst, hits.as_slice()));
+                }
+                gpu_ref.stage_done[1].record(&gpu_ref.dma)?;
+            }
+
             // Launch VRAM hot experts immediately on bank 0!
             if !vram_by_e.is_empty() {
                 let entries: Vec<_> = vram_by_e
@@ -1888,6 +1980,19 @@ impl Qwen4Runner {
 
                 for (wave_idx, chunk) in unique_cold.chunks(half_stage).enumerate() {
                     let bank = (wave_idx + 1) & 1;
+                    if wave_idx == 0 && wave0_is_ram_only {
+                        gpu_ref.compute.wait_event(&gpu_ref.stage_done[1])?;
+                        launch_grouped_batch(
+                            1,
+                            &mut bank_in_flight,
+                            scratch_ref,
+                            gpu_ref,
+                            qwen4_k_ref,
+                            scales_ref,
+                            &wave0_ram_entries,
+                        )?;
+                        continue;
+                    }
                     let has_disk = chunk.iter().any(|x| matches!(x.1, ColdSrc::Disk(_)));
                     if bank_in_flight[bank] {
                         if has_disk {
@@ -2671,8 +2776,8 @@ impl Qwen4Runner {
 
         // 2. Quantize `hc_lowrank [M, 256]` into `work_8192_b` (keeps `norm_s8` intact for `mix_up_split`!)
         let lr_s8 = self.scratch.work_8192_b.ptr();
-        let lr_sc = lr_s8 + (PREFILL_CHUNK * lr) as u64;
-        let lr_sum = lr_sc + (PREFILL_CHUNK * (lr / 128) * 4) as u64;
+        let lr_sc = lr_s8 + (self.prefill_chunk * lr) as u64;
+        let lr_sum = lr_sc + (self.prefill_chunk * (lr / 128) * 4) as u64;
         self.qwen4_k.pups_quant_to_s8_k128(
             &self.gpu.compute,
             self.scratch.hc_lowrank.ptr(),
@@ -2877,9 +2982,9 @@ impl Qwen4Runner {
 
         let use_indirect = m < MOE_GROUPED_MIN_TOKENS
             && expert_table_base.is_some()
-            && total_slots <= PREFILL_CHUNK;
+            && total_slots <= self.prefill_chunk;
         let use_grouped = m >= MOE_GROUPED_MIN_TOKENS;
-        let use_det_slots = !use_grouped && total_slots <= PREFILL_CHUNK;
+        let use_det_slots = !use_grouped && total_slots <= self.prefill_chunk;
 
         // If NOT indirect, queue async pinned D2H of top-8 decisions overlapped with shared expert!
         let ids_bytes = total_slots * 4;
@@ -3174,6 +3279,10 @@ impl Qwen4Runner {
         let mut bank_in_flight = [false, false];
         let pups_moe_dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1;
         let pups_moe_dec_v2 = self.pups_r2 && !self.pups_moe_dec_r1 && !self.pups_moe_dec_v3;
+        let pups_unpack_overlap = self.pups_unpack_overlap;
+        let unpack_stream = &self.unpack_stream;
+        let unpack_done = &self.unpack_done;
+        let unpack_use_done = &self.unpack_use_done;
         let launch_pups_batch = |bank: usize,
                                  bank_in_flight: &mut [bool; 2],
                                  scratch: &mut Scratch,
@@ -3188,11 +3297,14 @@ impl Qwen4Runner {
                 gpu.compute_done[bank].synchronize()?;
             }
             if use_r2_grouped {
-                // 2-Phase L2-Hot Waves (8 INT8 experts = 24.2 MiB OR 12 NVFP4 experts = 20.25 MiB in `streams_norm`!)
-                // Build ALL sub-wave metadata upfront -> ONE h2d per bank (zero async overwrite race!).
+                // 2-Phase L2-Hot Waves inside `streams_norm`:
+                //   overlap=1: 2x double-buffered banks (`8` NVFP4 = 27.0 MiB OR `4` INT8 = 24.25 MiB)
+                //              on dedicated `unpack_stream` overlapping `unpack(w+1) || OMMA/IMMA(w) || PCIe`!
+                //   overlap=0: single bank (`16` NVFP4 = 27.0 MiB OR `8` INT8 = 24.25 MiB).
                 let wave_buf = scratch.streams_norm.ptr();
-                let wave_sz = if use_r2_omma {
-                    // 16 NVFP4 experts = 27.0 MiB (fits 32 MiB streams_norm & 30 MiB persisting / 48 MiB L2!)
+                let wave_sz = if pups_unpack_overlap {
+                    if use_r2_omma { 8usize } else { 4usize }
+                } else if use_r2_omma {
                     16usize
                 } else {
                     8usize
@@ -3202,6 +3314,7 @@ impl Qwen4Runner {
                 } else {
                     2 * (i * h + i * (h / 256) * 2) + h * i + h * (i / 256) * 2
                 };
+                let bank_stride_bytes = wave_sz * unpacked_exp_bytes;
                 let total_hits: usize = entries.iter().map(|e| e.2.len()).sum();
                 let est_tiles = entries.iter().map(|e| e.2.len().div_ceil(64)).sum::<usize>();
                 let mut all_ptrs: Vec<u64> = Vec::with_capacity(entries.len());
@@ -3210,17 +3323,62 @@ impl Qwen4Runner {
                 let mut src_toks: Vec<i32> = Vec::with_capacity(total_hits);
                 let mut compact_rows: Vec<i32> = Vec::with_capacity(total_hits);
                 let mut wts: Vec<f32> = Vec::with_capacity(total_hits);
-                // (ptr_off, ptr_cnt, tile_off, tile_cnt, route_off, route_cnt)
-                let mut waves: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::with_capacity(entries.len().div_ceil(wave_sz));
+                // (ptr_off, ptr_cnt, tile_off, tile_cnt, route_off, route_cnt, ubank_ptr)
+                let mut waves: Vec<(usize, usize, usize, usize, usize, usize, u64)> =
+                    Vec::with_capacity(entries.len().div_ceil(wave_sz));
 
-                for wchunk in entries.chunks(wave_sz) {
-                    let p_off = all_ptrs.len();
-                    let t_off = if use_r2_omma { om_tiles.len() } else { s8_tiles.len() };
-                    let r_off = src_toks.len();
-                    for (j, &(_eid, rec_ptr, hits)) in wchunk.iter().enumerate() {
+                let mut cur_ptrs = 0usize;
+                let mut cur_r = 0usize;
+                let mut p_off = 0usize;
+                let mut t_off = 0usize;
+                let mut r_off = 0usize;
+                let mut w_idx = 0usize;
+                let flush_wave = |waves: &mut Vec<(usize, usize, usize, usize, usize, usize, u64)>,
+                                  all_ptrs: &[u64],
+                                  om_tiles: &[Qwen4OmmaTile],
+                                  s8_tiles: &[Qwen4PupsMoeTile],
+                                  src_toks: &[i32],
+                                  p_off: &mut usize,
+                                  t_off: &mut usize,
+                                  r_off: &mut usize,
+                                  cur_ptrs: &mut usize,
+                                  cur_r: &mut usize,
+                                  w_idx: &mut usize| {
+                    let t_now = if use_r2_omma { om_tiles.len() } else { s8_tiles.len() };
+                    if t_now > *t_off {
+                        let ub = if pups_unpack_overlap {
+                            wave_buf + (((*w_idx) & 1) * bank_stride_bytes) as u64
+                        } else {
+                            wave_buf
+                        };
+                        waves.push((*p_off, all_ptrs.len() - *p_off, *t_off, t_now - *t_off, *r_off, src_toks.len() - *r_off, ub));
+                        *w_idx += 1;
+                    }
+                    *p_off = all_ptrs.len();
+                    *t_off = t_now;
+                    *r_off = src_toks.len();
+                    *cur_ptrs = 0;
+                    *cur_r = 0;
+                };
+
+                for &(_eid, rec_ptr, hits) in entries {
+                    let mut h_off = 0usize;
+                    while h_off < hits.len() {
+                        if cur_ptrs >= wave_sz || cur_r >= MAX_WAVE_SLOTS {
+                            flush_wave(
+                                &mut waves, &all_ptrs, &om_tiles, &s8_tiles, &src_toks,
+                                &mut p_off, &mut t_off, &mut r_off, &mut cur_ptrs, &mut cur_r, &mut w_idx,
+                            );
+                        }
+                        let take = (hits.len() - h_off).min(MAX_WAVE_SLOTS - cur_r);
+                        let ub = if pups_unpack_overlap {
+                            wave_buf + ((w_idx & 1) * bank_stride_bytes) as u64
+                        } else {
+                            wave_buf
+                        };
+                        let unpacked_ptr = ub + (cur_ptrs * unpacked_exp_bytes) as u64;
                         all_ptrs.push(rec_ptr);
-                        let unpacked_ptr = wave_buf + (j * unpacked_exp_bytes) as u64;
-                        for chunk in hits.chunks(64) {
+                        for chunk in hits[h_off..h_off + take].chunks(64) {
                             let start_rel = (src_toks.len() - r_off) as i32;
                             for &(tok, wt, _r) in chunk {
                                 compact_rows.push(start_rel + (src_toks.len() - r_off - start_rel as usize) as i32);
@@ -3244,14 +3402,15 @@ impl Qwen4Runner {
                                 });
                             }
                         }
+                        cur_ptrs += 1;
+                        cur_r += take;
+                        h_off += take;
                     }
-                    let t_cnt = if use_r2_omma {
-                        om_tiles.len() - t_off
-                    } else {
-                        s8_tiles.len() - t_off
-                    };
-                    waves.push((p_off, wchunk.len(), t_off, t_cnt, r_off, src_toks.len() - r_off));
                 }
+                flush_wave(
+                    &mut waves, &all_ptrs, &om_tiles, &s8_tiles, &src_toks,
+                    &mut p_off, &mut t_off, &mut r_off, &mut cur_ptrs, &mut cur_r, &mut w_idx,
+                );
 
                 // Single H2D for wave pointers & tile metadata!
                 let wp_bytes = all_ptrs.len() * 8;
@@ -3307,17 +3466,58 @@ impl Qwen4Runner {
                 gpu.h2d(scratch.omma_dst[bank].ptr(), &pin_ro[o2..o3], &gpu.compute)?;
                 gpu.h2d(scratch.omma_wts[bank].ptr(), &pin_ro[o3..o3 + s_bytes], &gpu.compute)?;
 
-                let max_wave_e = waves.iter().map(|w| w.1).max().unwrap_or(0);
-                for (p_off, p_cnt, t_off, t_cnt, r_off, r_cnt) in waves {
+                if pups_unpack_overlap && !waves.is_empty() {
+                    // Ensure `unpack_stream` sees `wp_dev` upload & prior `wave_buf` usage complete!
+                    unpack_use_done[0].record(&gpu.compute)?;
+                    unpack_stream.wait_event(&unpack_use_done[0])?;
+                    let (p0, c0, _, _, _, _, ub0) = waves[0];
+                    let wp0 = wp_dev + (p0 * 8) as u64;
+                    if use_r2_omma {
+                        qwen4_k.pups_unpack_experts_to_nvfp4(unpack_stream, wp0, ub0, step_lut_ptr, c0, h, i)?;
+                    } else {
+                        qwen4_k.pups_unpack_experts_to_s8(unpack_stream, wp0, ub0, step_lut_ptr, c0, h, i)?;
+                    }
+                    unpack_done[0].record(unpack_stream)?;
+                }
+
+                let mut ub_busy = [false, false];
+                let mut max_discard = 0usize;
+                for (wi, &(p_off, p_cnt, t_off, t_cnt, r_off, r_cnt, ub)) in waves.iter().enumerate() {
                     let wp = wp_dev + (p_off * 8) as u64;
                     let tp = scratch.omma_tiles[bank].ptr() + (t_off * tile_sz) as u64;
                     let sp = scratch.omma_src[bank].ptr() + (r_off * 4) as u64;
                     let dp = scratch.omma_dst[bank].ptr() + (r_off * 4) as u64;
                     let wtp = scratch.omma_wts[bank].ptr() + (r_off * 4) as u64;
-                    if use_r2_omma {
+                    let ubank = wi & 1;
+                    max_discard = max_discard.max(p_cnt * unpacked_exp_bytes);
+
+                    if pups_unpack_overlap {
+                        gpu.compute.wait_event(&unpack_done[ubank])?;
+                        // Kick off wave `wi + 1` unpack on `unpack_stream` RIGHT NOW while `gpu.compute` runs wave `wi`!
+                        if let Some(&(pn, cn, _, _, _, _, ubn)) = waves.get(wi + 1) {
+                            let nb = (wi + 1) & 1;
+                            if ub_busy[nb] {
+                                unpack_stream.wait_event(&unpack_use_done[nb])?;
+                            }
+                            let wpn = wp_dev + (pn * 8) as u64;
+                            if use_r2_omma {
+                                qwen4_k.pups_unpack_experts_to_nvfp4(unpack_stream, wpn, ubn, step_lut_ptr, cn, h, i)?;
+                            } else {
+                                qwen4_k.pups_unpack_experts_to_s8(unpack_stream, wpn, ubn, step_lut_ptr, cn, h, i)?;
+                            }
+                            unpack_done[nb].record(unpack_stream)?;
+                        }
+                    } else if use_r2_omma {
                         qwen4_k.pups_unpack_experts_to_nvfp4(
-                            &gpu.compute, wp, wave_buf, step_lut_ptr, p_cnt, h, i,
+                            &gpu.compute, wp, ub, step_lut_ptr, p_cnt, h, i,
                         )?;
+                    } else {
+                        qwen4_k.pups_unpack_experts_to_s8(
+                            &gpu.compute, wp, ub, step_lut_ptr, p_cnt, h, i,
+                        )?;
+                    }
+
+                    if use_r2_omma {
                         qwen4_k.pups_moe_omma_gu_v2(
                             &gpu.compute,
                             scratch.x_q_codes.ptr(),
@@ -3342,9 +3542,6 @@ impl Qwen4Runner {
                             tp, dp, sp, wtp, scratch.routed_f32.ptr(), t_cnt, h, i,
                         )?;
                     } else {
-                        qwen4_k.pups_unpack_experts_to_s8(
-                            &gpu.compute, wp, wave_buf, step_lut_ptr, p_cnt, h, i,
-                        )?;
                         qwen4_k.pups_moe_s8_grouped_gate_up_swiglu(
                             &gpu.compute,
                             scratch.pups_s8_x.as_ref().unwrap().ptr(),
@@ -3364,9 +3561,16 @@ impl Qwen4Runner {
                             mid_s8, mid_sc, tp, dp, sp, wtp, scratch.routed_f32.ptr(), t_cnt, h, i,
                         )?;
                     }
+                    if pups_unpack_overlap {
+                        qwen4_k.pups_discard_l2(&gpu.compute, ub, p_cnt * unpacked_exp_bytes)?;
+                        unpack_use_done[ubank].record(&gpu.compute)?;
+                        ub_busy[ubank] = true;
+                    }
                 }
-                // Sonnet 5.6 `discard.global.L2`: 0 DRAM writebacks of dead dirty L2 wave weights!
-                qwen4_k.pups_discard_l2(&gpu.compute, wave_buf, max_wave_e * unpacked_exp_bytes)?;
+                if !pups_unpack_overlap {
+                    // Sonnet 5.6 `discard.global.L2`: 0 DRAM writebacks of dead dirty L2 wave weights!
+                    qwen4_k.pups_discard_l2(&gpu.compute, wave_buf, max_discard)?;
+                }
             } else if use_grouped {
                 let mut tiles = Vec::with_capacity(entries.len() * 2);
                 let mut src_toks = Vec::new();
@@ -4762,7 +4966,7 @@ impl Qwen4Runner {
         capture_all_logits: bool,
     ) -> EResult<()> {
         let m = tokens.len();
-        assert!((1..=PREFILL_CHUNK).contains(&m));
+        assert!((1..=self.prefill_chunk).contains(&m));
         let h = self.cfg.hidden_size;
         let hc_dim = self.cfg.hc_dim();
         let hc_cnt = self.cfg.hc_count;
@@ -5870,7 +6074,7 @@ impl ModelRunner for Qwen4Runner {
         self.reset_sequence()?;
         let mut pos = 0usize;
         while pos < prompt_ids.len() {
-            let end = (pos + PREFILL_CHUNK).min(prompt_ids.len());
+            let end = (pos + self.prefill_chunk).min(prompt_ids.len());
             self.forward_target(&prompt_ids[pos..end], pos, false)?;
             if self.weights.mtp.is_some() && pos + 1 < prompt_ids.len() {
                 let next_end = (end + 1).min(prompt_ids.len());

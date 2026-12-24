@@ -675,12 +675,24 @@ impl Qwen4PupsWeights {
             ov.min(total_experts)
         } else {
             let (free, _) = cuda::mem_get_info()?;
-            // Exact `ctx=16384` budget: 160 MiB State + 368 MiB Scratch (zero_routed_dev dropped!) + ~64 MiB driver/cubin = ~592 MiB.
-            // Default 640 MiB cushion (override via PUPS_RESERVE_MIB) keeps >= 1.0 GiB desktop safety floor while adding +100 experts!
+            // Exact `ctx=16384` budget: 160 MiB State + ~314 MiB Scratch (zero_routed_dev dropped +
+            // work_4096_{a,b} aliased + wave-bounded MoE!) + ~64 MiB driver/cubin = ~538 MiB.
+            // When PUPS_PREFILL_CHUNK > 2048 (e.g. 4096), reserve +190 MiB so >= 1.0 GiB floor holds!
+            let pchunk_env: usize = std::env::var("PUPS_PREFILL_CHUNK")
+                .or_else(|_| std::env::var("QWEN4_PREFILL_CHUNK"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .map(|v: usize| v.clamp(512, 4096))
+                .unwrap_or(2048);
+            let default_res = if pchunk_env > 2048 {
+                640 + ((pchunk_env - 2048) * 190) / 2048
+            } else {
+                592
+            };
             let reserve_mib: usize = std::env::var("PUPS_RESERVE_MIB")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(640);
+                .unwrap_or(default_res);
             let reserve = cuda::MIN_FREE_VRAM + reserve_mib * (1 << 20);
             let avail = free.saturating_sub(reserve);
             (avail / rec_bytes).min(total_experts)

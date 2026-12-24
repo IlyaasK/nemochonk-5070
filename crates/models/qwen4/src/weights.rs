@@ -437,8 +437,19 @@ impl Qwen4Weights {
             ov.min(total_experts)
         } else {
             let (free, _) = cuda::mem_get_info()?;
-            // Reserve 1 GiB desktop safety floor + 800 MiB for KV/GDN/2048-tok scratch/32-slot staging/MTP
-            let reserve = cuda::MIN_FREE_VRAM + 800 * (1 << 20);
+            let pchunk_env: usize = std::env::var("PUPS_PREFILL_CHUNK")
+                .or_else(|_| std::env::var("QWEN4_PREFILL_CHUNK"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .map(|v: usize| v.clamp(512, 4096))
+                .unwrap_or(2048);
+            let extra_mib = if pchunk_env > 2048 {
+                ((pchunk_env - 2048) * 200) / 2048
+            } else {
+                0
+            };
+            // Reserve 1 GiB desktop safety floor + 800 MiB (+extra for >2K chunk) for KV/GDN/scratch/staging/MTP
+            let reserve = cuda::MIN_FREE_VRAM + (800 + extra_mib) * (1 << 20);
             let avail = free.saturating_sub(reserve);
             (avail / rec_bytes).min(total_experts)
         };

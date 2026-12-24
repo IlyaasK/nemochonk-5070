@@ -76,6 +76,7 @@ pub struct Inkling2Kernels {
     controller_mix: Function,
     controller_mix_tc: Function,
     bf16_gemm_tc: Function,
+    bf16_gemm_tc_64x128: Function,
     sconv_static: Function,
     sconv_dynamic: Function,
     sconv_commit_state: Function,
@@ -118,10 +119,17 @@ pub struct Inkling2Kernels {
     lamq_rht_in_batch8: Function,
     lamq_rht_out_combine_top8: Function,
     lamq_moe_mid_fused_r2: Function,
+    lamq_moe_mid_fused_r3: Function,
+    lamq_rht_out_scatter_f32: Function,
+    lamq_moe_mid_fused_w4: Function,
+    lamq_rht_out_scatter_w4: Function,
+    scatter_accum_bf16_to_f32: Function,
     nvfp4_moe_omma: Function,
+    nvfp4_moe_omma_64x128x128: Function,
     mxfp8_quant: Function,
     mxfp8_moe_qmma: Function,
     attn_prefill_tc: Function,
+    attn_prefill_tc_r2: Function,
     f32_to_bf16_add: Function,
     add_f32_to_bf16_inplace: Function,
     zero_f32: Function,
@@ -138,6 +146,7 @@ impl Inkling2Kernels {
             controller_mix: module.function("inkling2_controller_mix_kernel")?,
             controller_mix_tc: module.function("inkling2_controller_mix_tc_kernel")?,
             bf16_gemm_tc: module.function("inkling2_bf16_gemm_tc_kernel")?,
+            bf16_gemm_tc_64x128: module.function("inkling2_bf16_gemm_tc_64x128_kernel")?,
             sconv_static: module.function("inkling2_sconv_static_kernel")?,
             sconv_dynamic: module.function("inkling2_sconv_dynamic_kernel")?,
             sconv_commit_state: module.function("inkling2_sconv_commit_state_kernel")?,
@@ -183,10 +192,21 @@ impl Inkling2Kernels {
             lamq_rht_out_combine_top8: module
                 .function("inkling2_lamq_rht_out_combine_top8_kernel")?,
             lamq_moe_mid_fused_r2: module.function("inkling2_lamq_moe_mid_fused_r2_kernel")?,
+            lamq_moe_mid_fused_r3: module.function("inkling2_lamq_moe_mid_fused_r3_kernel")?,
+            lamq_rht_out_scatter_f32: module
+                .function("inkling2_lamq_rht_out_scatter_f32_kernel")?,
+            lamq_moe_mid_fused_w4: module.function("inkling2_lamq_moe_mid_fused_w4_kernel")?,
+            lamq_rht_out_scatter_w4: module
+                .function("inkling2_lamq_rht_out_scatter_w4_kernel")?,
+            scatter_accum_bf16_to_f32: module
+                .function("inkling2_scatter_accum_bf16_to_f32_kernel")?,
             nvfp4_moe_omma: module.function("inkling2_nvfp4_moe_omma_kernel")?,
+            nvfp4_moe_omma_64x128x128: module
+                .function("inkling2_nvfp4_moe_omma_64x128x128_kernel")?,
             mxfp8_quant: module.function("inkling2_mxfp8_quant_kernel")?,
             mxfp8_moe_qmma: module.function("inkling2_mxfp8_moe_qmma_kernel")?,
             attn_prefill_tc: module.function("inkling2_attn_prefill_tc_kernel")?,
+            attn_prefill_tc_r2: module.function("inkling2_attn_prefill_tc_r2_kernel")?,
             f32_to_bf16_add: module.function("inkling2_f32_to_bf16_add_kernel")?,
             add_f32_to_bf16_inplace: module.function("inkling2_add_f32_to_bf16_inplace_kernel")?,
             zero_f32: module.function("inkling2_zero_f32_kernel")?,
@@ -369,6 +389,19 @@ impl Inkling2Kernels {
         n: usize,
         k: usize,
     ) -> EResult<()> {
+        let use_64 = (64..=1024).contains(&m) && {
+            static B64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *B64.get_or_init(|| {
+                std::env::var("NEMOCHONK_INKLING_BF16_64")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            })
+        };
+        let (func, gy) = if use_64 {
+            (&self.bf16_gemm_tc_64x128, ceil_div(m, 64))
+        } else {
+            (&self.bf16_gemm_tc, ceil_div(m, 128))
+        };
         KernelArgs::new()
             .p(w)
             .p(x)
@@ -377,13 +410,7 @@ impl Inkling2Kernels {
             .i(m as i32)
             .i(n as i32)
             .i(k as i32)
-            .launch(
-                &self.bf16_gemm_tc,
-                (ceil_div(n, 128), ceil_div(m, 128), 1),
-                (256, 1, 1),
-                0,
-                stream,
-            )
+            .launch(func, (ceil_div(n, 128), gy, 1), (256, 1, 1), 0, stream)
     }
 
     pub fn sconv_static(
@@ -1550,6 +1577,19 @@ impl Inkling2Kernels {
         if num_tiles == 0 {
             return Ok(());
         }
+        let use_128 = k.is_multiple_of(128) && num_tiles >= 16 && {
+            static O128: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *O128.get_or_init(|| {
+                std::env::var("NEMOCHONK_INKLING_OMMA_128")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            })
+        };
+        let (func, gx, tx) = if use_128 {
+            (&self.nvfp4_moe_omma_64x128x128, ceil_div(n, 128), 256u32)
+        } else {
+            (&self.nvfp4_moe_omma, ceil_div(n, 64), 128u32)
+        };
         KernelArgs::new()
             .p(x_codes)
             .p(x_scales)
@@ -1566,13 +1606,7 @@ impl Inkling2Kernels {
             .i(n as i32)
             .i(k as i32)
             .i(num_tiles as i32)
-            .launch(
-                &self.nvfp4_moe_omma,
-                (ceil_div(n, 64), num_tiles as u32, 1),
-                (128, 1, 1),
-                0,
-                stream,
-            )
+            .launch(func, (gx, num_tiles as u32, 1), (tx, 1, 1), 0, stream)
     }
 
     pub fn mxfp8_quant(
@@ -1664,6 +1698,19 @@ impl Inkling2Kernels {
         sink_stride: usize,
         sink_col_off: usize,
     ) -> EResult<()> {
+        let use_r2 = {
+            static R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *R2.get_or_init(|| {
+                std::env::var("NEMOCHONK_INKLING_ATTN_R2")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            })
+        };
+        let (func, gx) = if use_r2 {
+            (&self.attn_prefill_tc_r2, ceil_div(t_q, 64))
+        } else {
+            (&self.attn_prefill_tc, ceil_div(t_q, 32))
+        };
         KernelArgs::new()
             .p(q)
             .p(k_cache)
@@ -1683,13 +1730,7 @@ impl Inkling2Kernels {
             .i(gate_col_off as i32)
             .i(sink_stride as i32)
             .i(sink_col_off as i32)
-            .launch(
-                &self.attn_prefill_tc,
-                (ceil_div(t_q, 32), n_q as u32, 1),
-                (128, 1, 1),
-                0,
-                stream,
-            )
+            .launch(func, (gx, n_q as u32, 1), (128, 1, 1), 0, stream)
     }
 
     pub fn f32_to_bf16_add(
@@ -1741,6 +1782,33 @@ impl Inkling2Kernels {
             .launch(
                 &self.zero_f32,
                 (ceil_div(n_elems, 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn scatter_accum_bf16_to_f32(
+        &self,
+        stream: &Stream,
+        src_bf16: u64,
+        dst_toks: u64,
+        dst_f32: u64,
+        routes: usize,
+        h_dim: usize,
+    ) -> EResult<()> {
+        if routes == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(src_bf16)
+            .p(dst_toks)
+            .p(dst_f32)
+            .i(routes as i32)
+            .i(h_dim as i32)
+            .launch(
+                &self.scatter_accum_bf16_to_f32,
+                (routes as u32, 1, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -2049,6 +2117,172 @@ impl Inkling2Kernels {
                 (ceil_div(routes, 4), 1, 1),
                 (256, 1, 1),
                 ((2304 + 32 * 73) * 4) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_mid_fused_r3(
+        &self,
+        stream: &Stream,
+        gu_u_rot: u64,
+        gu_y_nvfp4: u64,
+        gu_signs_out: u64,
+        dn_signs_in: u64,
+        paley72: u64,
+        expert_ids: u64,
+        gu_exp_map: u64,
+        dn_exp_map: u64,
+        gammas: u64,
+        mid_unrot_out: u64,
+        mid_rot_out: u64,
+        routes: usize,
+        r_batch: usize,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> EResult<()> {
+        if routes == 0 {
+            return Ok(());
+        }
+        let rb = r_batch.max(1);
+        KernelArgs::new()
+            .p(gu_u_rot)
+            .p(gu_y_nvfp4)
+            .p(gu_signs_out)
+            .p(dn_signs_in)
+            .p(paley72)
+            .p(expert_ids)
+            .p(gu_exp_map)
+            .p(dn_exp_map)
+            .p(gammas)
+            .p(mid_unrot_out)
+            .p(mid_rot_out)
+            .i(routes as i32)
+            .i(rb as i32)
+            .f(gate_cap)
+            .f(up_cap)
+            .launch(
+                &self.lamq_moe_mid_fused_r3,
+                (ceil_div(routes, rb), 1, 1),
+                (256, 1, 1),
+                ((2304 + 32 * 73) * 4) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rht_out_scatter_f32(
+        &self,
+        stream: &Stream,
+        u_rot: u64,
+        signs_out: u64,
+        paley_t_bf16: u64,
+        expert_ids: u64,
+        dst_toks: u64,
+        exp_map: u64,
+        dst_f32: u64,
+        routes: usize,
+        r_batch: usize,
+    ) -> EResult<()> {
+        if routes == 0 {
+            return Ok(());
+        }
+        let rb = r_batch.max(1);
+        KernelArgs::new()
+            .p(u_rot)
+            .p(signs_out)
+            .p(paley_t_bf16)
+            .p(expert_ids)
+            .p(dst_toks)
+            .p(exp_map)
+            .p(dst_f32)
+            .i(routes as i32)
+            .i(rb as i32)
+            .launch(
+                &self.lamq_rht_out_scatter_f32,
+                (ceil_div(routes, rb), 1, 1),
+                (256, 1, 1),
+                ((2304 + 32 * 73) * 4) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_mid_fused_w4(
+        &self,
+        stream: &Stream,
+        gu_u_rot: u64,
+        gu_y_nvfp4: u64,
+        gu_signs_out: u64,
+        dn_signs_in: u64,
+        paley72: u64,
+        expert_ids: u64,
+        gu_exp_map: u64,
+        dn_exp_map: u64,
+        gammas: u64,
+        mid_unrot_out: u64,
+        mid_rot_out: u64,
+        routes: usize,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> EResult<()> {
+        if routes == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(gu_u_rot)
+            .p(gu_y_nvfp4)
+            .p(gu_signs_out)
+            .p(dn_signs_in)
+            .p(paley72)
+            .p(expert_ids)
+            .p(gu_exp_map)
+            .p(dn_exp_map)
+            .p(gammas)
+            .p(mid_unrot_out)
+            .p(mid_rot_out)
+            .i(routes as i32)
+            .f(gate_cap)
+            .f(up_cap)
+            .launch(
+                &self.lamq_moe_mid_fused_w4,
+                (ceil_div(routes, 4), 1, 1),
+                (128, 1, 1),
+                (4 * 32 * 80 * 2) as u32,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rht_out_scatter_w4(
+        &self,
+        stream: &Stream,
+        u_rot: u64,
+        signs_out: u64,
+        paley_t_bf16: u64,
+        expert_ids: u64,
+        dst_toks: u64,
+        exp_map: u64,
+        dst_f32: u64,
+        routes: usize,
+    ) -> EResult<()> {
+        if routes == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(u_rot)
+            .p(signs_out)
+            .p(paley_t_bf16)
+            .p(expert_ids)
+            .p(dst_toks)
+            .p(exp_map)
+            .p(dst_f32)
+            .i(routes as i32)
+            .launch(
+                &self.lamq_rht_out_scatter_w4,
+                (ceil_div(routes, 4), 1, 1),
+                (128, 1, 1),
+                (4 * 32 * 80 * 2) as u32,
                 stream,
             )
     }

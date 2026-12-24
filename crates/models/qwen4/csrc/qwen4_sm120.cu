@@ -2018,6 +2018,25 @@ struct Qwen4OmmaTile {
     int32_t tile_len; // 1..=64
 };
 
+static __device__ __forceinline__ void q4_nvfp4_cp_async_16(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
+    uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                 :: "r"(saddr), "l"(gmem_ptr), "l"(pol) : "memory");
+}
+
+static __device__ __forceinline__ uint32_t q4_nvfp4_ld_u32_pol(const void* p, uint64_t pol) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(p), "l"(pol));
+    return v;
+}
+
+static __device__ __forceinline__ uint64_t q4_nvfp4_pol_ef() {
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
 // 9d. Grouped SM120 `OMMA.SF` (`m16n8k64`, 572.4 TF peak!) Fused `gate + up + SwiGLU` MoE Prefill!
 // Computes BOTH `gate_proj` and `up_proj` in ONE K-pass reusing `A` in registers, then fuses SwiGLU
 // into `mid_bf16[compact_row, I]` (ZERO intermediate gate/up global memory writes!).
@@ -2046,13 +2065,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_moe_nvfp4_omma_gate_u
     const uint8_t* u_codes = g_scales + (size_t)I * (H / 16);
     const uint8_t* u_scales = u_codes + (size_t)I * (H / 2);
 
-    // SMEM: A[64,32B]=2KB + WG[64,32B]=2KB + WU[64,32B]=2KB + scales 768B + meta 512B = ~7.5 KB!
-    __shared__ __align__(16) uint8_t s_a[64][32];
-    __shared__ __align__(16) uint8_t s_wg[64][32];
-    __shared__ __align__(16) uint8_t s_wu[64][32];
-    __shared__ uint32_t s_sa[64];
-    __shared__ uint32_t s_sg[64];
-    __shared__ uint32_t s_su[64];
+    // 2-stage cp.async SMEM: A[2,64,32B] + WG[2,64,32B] + WU[2,64,32B] + scales = ~14 KB (2+ CTAs/SM!)
+    __shared__ __align__(16) uint8_t s_a[2][64][32];
+    __shared__ __align__(16) uint8_t s_wg[2][64][32];
+    __shared__ __align__(16) uint8_t s_wu[2][64][32];
+    __shared__ uint32_t s_sa[2][64];
+    __shared__ uint32_t s_sg[2][64];
+    __shared__ uint32_t s_su[2][64];
     __shared__ int32_t s_src[64];
     __shared__ int32_t s_dst[64];
     __shared__ float s_xs2[64];
@@ -2081,33 +2100,41 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_moe_nvfp4_omma_gate_u
     int k_steps = H >> 6;     // K / 64 = 32
     int h_half = H >> 1;
     int h_blks = H >> 4;
+    uint64_t ef_pol = q4_nvfp4_pol_ef();
 
     float dg[2][4][4] = {};
     float du[2][4][4] = {};
 
-    for (int k = 0; k < k_steps; ++k) {
-        // Load A[64, 32B], WG[64, 32B], WU[64, 32B]: 2 threads/row (16 bytes/thread = uint4!)
+    auto load_stage = [&](int stg, int k) {
         int r = tid >> 1;
         int c = (tid & 1) * 16;
         int st = s_src[r];
         if (st >= 0) {
-            *reinterpret_cast<uint4*>(&s_a[r][c]) =
-                *reinterpret_cast<const uint4*>(x_codes + (size_t)st * h_half + k * 32 + c);
+            q4_nvfp4_cp_async_16(&s_a[stg][r][c], x_codes + (size_t)st * h_half + k * 32 + c, ef_pol);
         } else {
-            *reinterpret_cast<uint4*>(&s_a[r][c]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&s_a[stg][r][c]) = make_uint4(0, 0, 0, 0);
         }
-        *reinterpret_cast<uint4*>(&s_wg[r][c]) =
-            *reinterpret_cast<const uint4*>(g_codes + (size_t)(n0 + r) * h_half + k * 32 + c);
-        *reinterpret_cast<uint4*>(&s_wu[r][c]) =
-            *reinterpret_cast<const uint4*>(u_codes + (size_t)(n0 + r) * h_half + k * 32 + c);
-
+        q4_nvfp4_cp_async_16(&s_wg[stg][r][c], g_codes + (size_t)(n0 + r) * h_half + k * 32 + c, ef_pol);
+        q4_nvfp4_cp_async_16(&s_wu[stg][r][c], u_codes + (size_t)(n0 + r) * h_half + k * 32 + c, ef_pol);
         if (tid < 64) {
             int st2 = s_src[tid];
-            s_sa[tid] = (st2 >= 0)
-                ? *reinterpret_cast<const uint32_t*>(x_scales + (size_t)st2 * h_blks + k * 4)
+            s_sa[stg][tid] = (st2 >= 0)
+                ? q4_nvfp4_ld_u32_pol(x_scales + (size_t)st2 * h_blks + k * 4, ef_pol)
                 : 0u;
-            s_sg[tid] = *reinterpret_cast<const uint32_t*>(g_scales + (size_t)(n0 + tid) * h_blks + k * 4);
-            s_su[tid] = *reinterpret_cast<const uint32_t*>(u_scales + (size_t)(n0 + tid) * h_blks + k * 4);
+            s_sg[stg][tid] = q4_nvfp4_ld_u32_pol(g_scales + (size_t)(n0 + tid) * h_blks + k * 4, ef_pol);
+            s_su[stg][tid] = q4_nvfp4_ld_u32_pol(u_scales + (size_t)(n0 + tid) * h_blks + k * 4, ef_pol);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    if (k_steps > 0) load_stage(0, 0);
+    for (int k = 0; k < k_steps; ++k) {
+        int cur = k & 1;
+        if (k + 1 < k_steps) {
+            load_stage(cur ^ 1, k + 1);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
 
@@ -2117,17 +2144,17 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_moe_nvfp4_omma_gate_u
         for (int mi = 0; mi < 2; ++mi) {
             int ar = wm + mi * 16 + (lane & 15);
             int ac = (lane >> 4) * 16;
-            av[mi] = ldmatrix_x4_q4(&s_a[ar][ac]);
-            sa[mi] = s_sa[wm + mi * 16 + g + 8 * (lane & 1)];
+            av[mi] = ldmatrix_x4_q4(&s_a[cur][ar][ac]);
+            sa[mi] = s_sa[cur][wm + mi * 16 + g + 8 * (lane & 1)];
         }
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             int br = wn + ni * 8 + (lane & 7);
             int bc = ((lane >> 3) & 1) * 16;
-            uint2 bg = ldmatrix_x2_q4(&s_wg[br][bc]);
-            uint2 bu = ldmatrix_x2_q4(&s_wu[br][bc]);
-            uint32_t sbg = s_sg[wn + ni * 8 + g];
-            uint32_t sbu = s_su[wn + ni * 8 + g];
+            uint2 bg = ldmatrix_x2_q4(&s_wg[cur][br][bc]);
+            uint2 bu = ldmatrix_x2_q4(&s_wu[cur][br][bc]);
+            uint32_t sbg = s_sg[cur][wn + ni * 8 + g];
+            uint32_t sbu = s_su[cur][wn + ni * 8 + g];
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 omma_sf_nvfp4_q4(dg[mi][ni], av[mi], bg, sa[mi], sbg);
@@ -2193,10 +2220,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_moe_nvfp4_omma_down_a
     const uint8_t* d_codes = reinterpret_cast<const uint8_t*>(tile.rec_ptr + down_off);
     const uint8_t* d_scales = d_codes + (size_t)H * (I / 2);
 
-    __shared__ __align__(16) uint8_t s_a[64][32];
-    __shared__ __align__(16) uint8_t s_w[64][32];
-    __shared__ uint32_t s_sa[64];
-    __shared__ uint32_t s_sw[64];
+    __shared__ __align__(16) uint8_t s_a[2][64][32];
+    __shared__ __align__(16) uint8_t s_w[2][64][32];
+    __shared__ uint32_t s_sa[2][64];
+    __shared__ uint32_t s_sw[2][64];
     __shared__ int32_t s_src[64];
     __shared__ int32_t s_tok[64];
     __shared__ float s_scale_tot[64];
@@ -2225,28 +2252,38 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_moe_nvfp4_omma_down_a
     int k_steps = I >> 6; // 512 / 64 = 8
     int i_half = I >> 1;
     int i_blks = I >> 4;
+    uint64_t ef_pol = q4_nvfp4_pol_ef();
 
     float d[2][4][4] = {};
 
-    for (int k = 0; k < k_steps; ++k) {
+    auto load_stage = [&](int stg, int k) {
         int r = tid >> 1;
         int c = (tid & 1) * 16;
         int sr = s_src[r];
         if (sr >= 0) {
-            *reinterpret_cast<uint4*>(&s_a[r][c]) =
-                *reinterpret_cast<const uint4*>(mid_codes + (size_t)sr * i_half + k * 32 + c);
+            q4_nvfp4_cp_async_16(&s_a[stg][r][c], mid_codes + (size_t)sr * i_half + k * 32 + c, ef_pol);
         } else {
-            *reinterpret_cast<uint4*>(&s_a[r][c]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&s_a[stg][r][c]) = make_uint4(0, 0, 0, 0);
         }
-        *reinterpret_cast<uint4*>(&s_w[r][c]) =
-            *reinterpret_cast<const uint4*>(d_codes + (size_t)(n0 + r) * i_half + k * 32 + c);
-
+        q4_nvfp4_cp_async_16(&s_w[stg][r][c], d_codes + (size_t)(n0 + r) * i_half + k * 32 + c, ef_pol);
         if (tid < 64) {
             int sr2 = s_src[tid];
-            s_sa[tid] = (sr2 >= 0)
-                ? *reinterpret_cast<const uint32_t*>(mid_scales + (size_t)sr2 * i_blks + k * 4)
+            s_sa[stg][tid] = (sr2 >= 0)
+                ? q4_nvfp4_ld_u32_pol(mid_scales + (size_t)sr2 * i_blks + k * 4, ef_pol)
                 : 0u;
-            s_sw[tid] = *reinterpret_cast<const uint32_t*>(d_scales + (size_t)(n0 + tid) * i_blks + k * 4);
+            s_sw[stg][tid] = q4_nvfp4_ld_u32_pol(d_scales + (size_t)(n0 + tid) * i_blks + k * 4, ef_pol);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    if (k_steps > 0) load_stage(0, 0);
+    for (int k = 0; k < k_steps; ++k) {
+        int cur = k & 1;
+        if (k + 1 < k_steps) {
+            load_stage(cur ^ 1, k + 1);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
 
@@ -2256,15 +2293,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void qwen4_moe_nvfp4_omma_down_a
         for (int mi = 0; mi < 2; ++mi) {
             int ar = wm + mi * 16 + (lane & 15);
             int ac = (lane >> 4) * 16;
-            av[mi] = ldmatrix_x4_q4(&s_a[ar][ac]);
-            sa[mi] = s_sa[wm + mi * 16 + g + 8 * (lane & 1)];
+            av[mi] = ldmatrix_x4_q4(&s_a[cur][ar][ac]);
+            sa[mi] = s_sa[cur][wm + mi * 16 + g + 8 * (lane & 1)];
         }
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             int br = wn + ni * 8 + (lane & 7);
             int bc = ((lane >> 3) & 1) * 16;
-            uint2 bw = ldmatrix_x2_q4(&s_w[br][bc]);
-            uint32_t sbw = s_sw[wn + ni * 8 + g];
+            uint2 bw = ldmatrix_x2_q4(&s_w[cur][br][bc]);
+            uint32_t sbw = s_sw[cur][wn + ni * 8 + g];
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 omma_sf_nvfp4_q4(d[mi][ni], av[mi], bw, sa[mi], sbw);

@@ -13,7 +13,7 @@ pub use exl3::{
     extract_ring_state16, had128_f32, tile_coord, tile_u32_words, Exl3Codebook, Exl3QuantConfig,
     EXL3_NGRAM_ROW_DIM,
 };
-pub use kernels::{Exl3MoeTile, LowbitSm120Kernels};
+pub use kernels::{Exl3MoeTile, LamqTmaMoeTile, LamqWaveUnpackItem, LowbitSm120Kernels};
 pub use lamq::{
     decode_ht_row_f32, decode_lm_row_f32, decode_rtr_row_f32, f16_bits_to_f32, hadamard_factors,
     mt19937_signs, paley_matrix_i8, rht_in_f32, rht_out_f32, HtSpec, LamqEmbedBucketMeta,

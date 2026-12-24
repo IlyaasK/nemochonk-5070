@@ -23,7 +23,9 @@ use crate::weights::{
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{DeviceBuf, Event, PinnedBuf, Stream};
 use nemochonk_kernels::{Bf16GemmKernels, GpuContext};
-use nemochonk_quant_lowbit::{lamq::hadamard_factors, LowbitSm120Kernels};
+use nemochonk_quant_lowbit::{
+    lamq::hadamard_factors, LamqTmaMoeTile, LamqWaveUnpackItem, LowbitSm120Kernels,
+};
 use nemochonk_runtime::{
     gumbel::{sample_shared_gumbel, SampleConfig},
     EResult, GenFinish, GenOptions, GeneratedToken, GenerationSummary, InferenceAffinity,
@@ -37,8 +39,8 @@ use std::time::Instant;
 
 const SWA_RING_CAP: usize = 1032; // sliding_window (1024) + block_size (8) => zero rollback!
 const MAX_VERIFY_COLS: usize = 8; // DSpark block_size = 8 (1 anchor + 7 drafts)
-const PREFILL_CHUNK_NATIVE: usize = 1536; // 2-phase aliased scratch cuts pp4096 PCIe from 8 -> 3 chunks (2.67x)!
-const PREFILL_CHUNK_LAMQ: usize = 256;    // 2-phase aliased scratch -> >=1.07 GiB VRAM free at ctx=8192 even with desktop load!
+const PREFILL_CHUNK_NATIVE: usize = 4096; // Phase-A sub-chunk + wave-bounded MoE -> 1 PCIe pass at pp4096 (3x less PCIe)!
+const PREFILL_CHUNK_LAMQ: usize = 256;    // Safety fallback when free VRAM is tight at ctx=8192
 const ATTN_REL_SUBCHUNK: usize = 128;
 const ATTN_DECODE_SPLITS: usize = 16;
 
@@ -47,8 +49,32 @@ fn env_prefill_chunk(default_val: usize) -> usize {
     std::env::var("NEMOCHONK_INKLING_PREFILL_CHUNK")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .map(|v| v.clamp(128, 2048))
+        .map(|v| v.clamp(128, 4096))
         .unwrap_or(default_val)
+}
+
+#[inline]
+fn env_pa_sub(default_val: usize) -> usize {
+    std::env::var("NEMOCHONK_INKLING_PA_SUB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(256, 4096))
+        .unwrap_or(default_val)
+}
+
+#[inline]
+fn env_lamq_tma() -> bool {
+    std::env::var("NEMOCHONK_LAMQ_TMA").as_deref() != Ok("0")
+}
+
+#[inline]
+fn env_lamq_tma_moe() -> bool {
+    std::env::var("NEMOCHONK_LAMQ_TMA_MOE").as_deref() != Ok("0")
+}
+
+#[inline]
+fn env_lamq_wave_bm128() -> bool {
+    std::env::var("NEMOCHONK_LAMQ_WAVE_BM128").as_deref() == Ok("1")
 }
 
 #[inline]
@@ -288,6 +314,120 @@ fn upload_tile_meta_async(
     Ok(())
 }
 
+fn upload_tile_meta_with_toks(
+    gpu: &GpuContext,
+    scratch: &mut TargetScratch,
+    tiles: &[MoeTile],
+    w13_src: &[i32],
+    w13_dst: &[i32],
+    w2_rows: &[i32],
+    w2_toks: &[i32],
+) -> EResult<()> {
+    let tb = unsafe {
+        std::slice::from_raw_parts(
+            tiles.as_ptr() as *const u8,
+            std::mem::size_of_val(tiles),
+        )
+    };
+    let sb =
+        unsafe { std::slice::from_raw_parts(w13_src.as_ptr() as *const u8, w13_src.len() * 4) };
+    let db =
+        unsafe { std::slice::from_raw_parts(w13_dst.as_ptr() as *const u8, w13_dst.len() * 4) };
+    let wb =
+        unsafe { std::slice::from_raw_parts(w2_rows.as_ptr() as *const u8, w2_rows.len() * 4) };
+    let kb =
+        unsafe { std::slice::from_raw_parts(w2_toks.as_ptr() as *const u8, w2_toks.len() * 4) };
+
+    let o1 = tb.len();
+    let o2 = o1 + sb.len();
+    let o3 = o2 + db.len();
+    let o4 = o3 + wb.len();
+    let o5 = o4 + kb.len();
+    let pin = scratch.meta_pin.as_mut_slice();
+    pin[..o1].copy_from_slice(tb);
+    pin[o1..o2].copy_from_slice(sb);
+    pin[o2..o3].copy_from_slice(db);
+    pin[o3..o4].copy_from_slice(wb);
+    pin[o4..o5].copy_from_slice(kb);
+
+    let pin_ro = scratch.meta_pin.as_slice();
+    gpu.h2d(scratch.d_tiles.ptr(), &pin_ro[..o1], &gpu.compute)?;
+    gpu.h2d(scratch.d_w13_src.ptr(), &pin_ro[o1..o2], &gpu.compute)?;
+    gpu.h2d(scratch.d_w13_dst.ptr(), &pin_ro[o2..o3], &gpu.compute)?;
+    gpu.h2d(scratch.d_w2_rows.ptr(), &pin_ro[o3..o4], &gpu.compute)?;
+    gpu.h2d(scratch.d_w2_toks.ptr(), &pin_ro[o4..o5], &gpu.compute)?;
+    Ok(())
+}
+
+/// Group route indices into waves bounded by BOTH `wave_exp_cap` AND `wave_routes_cap`.
+fn build_moe_wave_plan_bounded(
+    expert_ids: &[i32],
+    top_k: usize,
+    wave_exp_cap: usize,
+    wave_routes_cap: usize,
+    tile_cap: usize,
+) -> Vec<MoeWave> {
+    let mut by_expert: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (route_idx, &eid) in expert_ids.iter().enumerate() {
+        by_expert.entry(eid as usize).or_default().push(route_idx);
+    }
+    let ecap = wave_exp_cap.max(1);
+    let rcap = wave_routes_cap.max(1);
+    let tcap = tile_cap.max(1);
+    let mut waves = Vec::new();
+    let mut experts: Vec<usize> = Vec::new();
+    let mut tiles: Vec<MoeTile> = Vec::new();
+    let mut w13_src_rows: Vec<i32> = Vec::new();
+    let mut w13_dst_rows: Vec<i32> = Vec::new();
+    let mut w2_rows: Vec<i32> = Vec::new();
+
+    let flush = |waves: &mut Vec<MoeWave>,
+                 experts: &mut Vec<usize>,
+                 tiles: &mut Vec<MoeTile>,
+                 w13_src_rows: &mut Vec<i32>,
+                 w13_dst_rows: &mut Vec<i32>,
+                 w2_rows: &mut Vec<i32>| {
+        if !tiles.is_empty() {
+            waves.push(MoeWave {
+                experts: std::mem::take(experts),
+                tiles: std::mem::take(tiles),
+                w13_src_rows: std::mem::take(w13_src_rows),
+                w13_dst_rows: std::mem::take(w13_dst_rows),
+                w2_rows: std::mem::take(w2_rows),
+            });
+        }
+    };
+
+    for (eid, routes) in by_expert {
+        let mut off = 0usize;
+        while off < routes.len() {
+            if experts.len() >= ecap || w2_rows.len() >= rcap {
+                flush(&mut waves, &mut experts, &mut tiles, &mut w13_src_rows, &mut w13_dst_rows, &mut w2_rows);
+            }
+            let room = rcap - w2_rows.len();
+            let take = (routes.len() - off).min(room);
+            let local_slot = experts.len() as i32;
+            experts.push(eid);
+            for tile_routes in routes[off..off + take].chunks(tcap) {
+                let start = w13_src_rows.len() as i32;
+                for &r in tile_routes {
+                    w13_src_rows.push((r / top_k) as i32);
+                    w13_dst_rows.push(r as i32);
+                    w2_rows.push(r as i32);
+                }
+                tiles.push(MoeTile {
+                    expert_slot: local_slot,
+                    tile_start: start,
+                    tile_len: tile_routes.len() as i32,
+                });
+            }
+            off += take;
+        }
+    }
+    flush(&mut waves, &mut experts, &mut tiles, &mut w13_src_rows, &mut w13_dst_rows, &mut w2_rows);
+    waves
+}
+
 struct TargetKvAndState {
     /// 40 local visits: `[SWA_RING_CAP, 8, 128]` BF16 each.
     local_k: Vec<DeviceBuf>,
@@ -457,59 +597,115 @@ impl AliasedBuf {
     }
 }
 
+struct StashSlot {
+    dev: Option<DeviceBuf>,
+    pin: Option<PinnedBuf>,
+    small_bytes: usize,
+}
+
+impl StashSlot {
+    fn new(bytes: usize, to_ram: bool, small_bytes: usize) -> EResult<Self> {
+        if to_ram {
+            Ok(StashSlot {
+                dev: Some(DeviceBuf::alloc(small_bytes.max(256))?),
+                pin: Some(PinnedBuf::alloc(bytes.next_multiple_of(4096))?),
+                small_bytes,
+            })
+        } else {
+            Ok(StashSlot {
+                dev: Some(DeviceBuf::alloc(bytes)?),
+                pin: None,
+                small_bytes: bytes,
+            })
+        }
+    }
+
+    #[inline]
+    fn dev_ptr(&self) -> u64 {
+        self.dev.as_ref().expect("StashSlot is on device").ptr()
+    }
+
+    fn store_from_dev(&mut self, gpu: &GpuContext, src_ptr: u64, bytes: usize) -> EResult<()> {
+        if let Some(pin) = self.pin.as_mut().filter(|_| bytes > self.small_bytes) {
+            gpu.d2h(&mut pin.as_mut_slice()[..bytes], src_ptr, &gpu.compute)?;
+            gpu.compute.synchronize()?;
+        } else {
+            gpu.d2d(self.dev_ptr(), src_ptr, bytes, &gpu.compute)?;
+        }
+        Ok(())
+    }
+
+    fn load_to_dev(&self, gpu: &GpuContext, dst_ptr: u64, byte_off: usize, bytes: usize) -> EResult<()> {
+        if let Some(pin) = self
+            .pin
+            .as_ref()
+            .filter(|_| byte_off + bytes > self.small_bytes)
+        {
+            gpu.h2d(dst_ptr, &pin.as_slice()[byte_off..byte_off + bytes], &gpu.compute)?;
+        } else {
+            gpu.d2d(dst_ptr, self.dev_ptr() + byte_off as u64, bytes, &gpu.compute)?;
+        }
+        Ok(())
+    }
+}
+
 struct TargetScratch {
     // Shared 2-phase scratch pool:
-    //   Phase A (BlockAttnRes + Controller + Attention): dead during MoE!
-    //   Phase B (MoE routed GEMM / quant / LAMQ MoE): dead during Controller + Attention!
-    // Saves ~175 MiB on Native (enabling PREFILL_CHUNK=1536!) and ~45 MiB on LAMQ (PREFILL_CHUNK=384!).
+    //   Phase A (BlockAttnRes + Controller + Attention, sub-chunked at `pa_max`!)
+    //   Phase B (MoE routed GEMM / quant / LAMQ TMA waves, bounded to `wave_routes_max`!)
     _phase_pool: DeviceBuf,
+    pa_max: usize,
+    wave_routes_max: usize,
+    stash_ram: bool,
     // Permanent cross-phase residual/state buffers (all BF16 [M, H])
     partial: DeviceBuf,
     blocks: [DeviceBuf; 4],
-    prelude_block0: DeviceBuf,
-    prelude_partial: DeviceBuf,
-    msg_bank: [DeviceBuf; 2],
-    x_norm: DeviceBuf,    // [3, M, H] BF16 (Q/K/V or MLP normalized inputs)
+    prelude_block0: StashSlot,
+    prelude_partial: StashSlot,
+    msg_bank: [StashSlot; 2],
+    x_norm: DeviceBuf,    // [3, pa_max, H] BF16 (Q/K/V normalized inputs inside Phase A)
     attn_conv: DeviceBuf, // [M, H] BF16 (live through Step 9 sconv_static!)
     mlp_raw: DeviceBuf,   // [M, H] BF16
     // Phase A aliased buffers (BlockAttnRes + Controller + Attention)
     streams_f32: AliasedBuf,
     messages_f32: AliasedBuf,
+    msg_tmp: [AliasedBuf; 2],
     ctrl_out_f32: AliasedBuf,
-    ctrl_norm_bf16: AliasedBuf,   // [3, M, 2*H] BF16
-    ctrl_hidden_bf16: AliasedBuf, // [M, 64] BF16
-    qkv_proj: AliasedBuf,         // [M, 8600] BF16
-    k_proj_buf: AliasedBuf,       // [M, 1056] BF16
-    v_proj_buf: AliasedBuf,       // [M, 1056] BF16
-    k_conv_out: AliasedBuf,       // [M, 1024] BF16
-    v_conv_out: AliasedBuf,       // [M, 1024] BF16
-    q_prep: AliasedBuf,           // [M, 3072] BF16
-    r_prep: AliasedBuf,           // [M, 384] BF16
+    ctrl_norm_bf16: AliasedBuf,   // [3, pa_max, 2*H] BF16
+    ctrl_hidden_bf16: AliasedBuf, // [pa_max, 64] BF16
+    qkv_proj: AliasedBuf,         // [pa_max, 8600] BF16
+    k_proj_buf: AliasedBuf,       // [pa_max, 1056] BF16
+    v_proj_buf: AliasedBuf,       // [pa_max, 1056] BF16
+    k_conv_out: AliasedBuf,       // [pa_max, 1024] BF16
+    v_conv_out: AliasedBuf,       // [pa_max, 1024] BF16
+    q_prep: AliasedBuf,           // [pa_max, 3072] BF16
+    r_prep: AliasedBuf,           // [pa_max, 384] BF16
     rel_logits: AliasedBuf,       // [ATTN_REL_SUBCHUNK, 24, 1024] BF16
-    attn_out: AliasedBuf,         // [M, 3072] BF16
-    attn_proj: AliasedBuf,        // [M, H] BF16
+    attn_out: AliasedBuf,         // [pa_max, 3072] BF16
+    attn_proj: AliasedBuf,        // [pa_max, H] BF16
     part_out: DeviceBuf,          // [MAX_VERIFY_COLS, 24, SPLITS, 128] FP32
     part_m: DeviceBuf,            // [MAX_VERIFY_COLS, 24, SPLITS] FP32
     part_l: DeviceBuf,            // [MAX_VERIFY_COLS, 24, SPLITS] FP32
-    // Phase B aliased buffers (MoE)
+    // Phase B aliased buffers (MoE, wave-bounded to `wave_routes_max`!)
     router_logits: AliasedBuf,    // [M, 128] FP32
     expert_ids: AliasedBuf,       // [M, 8] i32
     expert_weights: AliasedBuf,   // [M, 8] f32
     x_q_codes: AliasedBuf,        // [M, H/2] u8
     x_q_scales: AliasedBuf,       // [M, H/16] u8
     x_q_amax: AliasedBuf,         // [M] f32
-    w13_out: AliasedBuf,          // [M*8, 2*F] BF16
-    mid_bf16: AliasedBuf,         // [M*8, F] BF16
-    mid_codes: AliasedBuf,        // [M*8, F/2] u8
-    mid_scales: AliasedBuf,       // [M*8, F/16] u8
-    mid_amax: AliasedBuf,         // [M*8] f32
-    w2_out: AliasedBuf,           // [M*8, H] BF16
+    w13_out: AliasedBuf,          // [wave_routes_max, 2*F] BF16
+    mid_bf16: AliasedBuf,         // [wave_routes_max, F] BF16
+    mid_codes: AliasedBuf,        // [wave_routes_max, F/2] u8
+    mid_scales: AliasedBuf,       // [wave_routes_max, F/16] u8
+    mid_amax: AliasedBuf,         // [wave_routes_max] f32
+    w2_out: AliasedBuf,           // [wave_routes_max, H] BF16
     mlp_raw_f32: AliasedBuf,      // [M, H] FP32
+    mlp_x_norm: AliasedBuf,       // [M, H] BF16 (aliases wave_w_fp8[0..1] on LAMQ!)
     cpu_routed_f32: DeviceBuf,    // [MAX_VERIFY_COLS, H] FP32
-    x_mxfp8_fp8: AliasedBuf,      // [M, H] u8
+    x_mxfp8_fp8: AliasedBuf,      // [M, H] u8 (Native only)
     x_mxfp8_scales: AliasedBuf,   // [M, H/32] u8
-    mid_mxfp8_fp8: AliasedBuf,    // [M*8, F] u8
-    mid_mxfp8_scales: AliasedBuf, // [M*8, F/32] u8
+    mid_mxfp8_fp8: AliasedBuf,    // [wave_routes_max, F] u8
+    mid_mxfp8_scales: AliasedBuf, // [wave_routes_max, F/32] u8
     #[allow(dead_code)]
     fp8_w_scratch: AliasedBuf,    // unused legacy slot (dedicated buffer lives in LamqScratch)
     // Grouped tile metadata on GPU (max M*8 tiles/routes across all waves, disjoint per wave!)
@@ -517,6 +713,7 @@ struct TargetScratch {
     d_w13_src: DeviceBuf,
     d_w13_dst: DeviceBuf,
     d_w2_rows: DeviceBuf,
+    d_w2_toks: DeviceBuf,
     meta_pin: PinnedBuf,
     // 2-slot double-buffered async PCIe staging for streamed DDR5 MoE waves (Native only!)
     stage_slots: Option<[DeviceBuf; 2]>,
@@ -534,20 +731,37 @@ struct TargetScratch {
 }
 
 struct LamqScratch {
-    rht_in_buf: DeviceBuf,      // [max_m, 3072] BF16 (also used by lamq_head_project!)
-    lin_u_buf: DeviceBuf,       // [max_m, 3072] BF16
-    lin_y_buf: DeviceBuf,       // [max_m, 3072] BF16
+    rht_in_buf: DeviceBuf,      // [pa_max, 3072] BF16 (also used by lamq_head_project!)
+    lin_u_buf: DeviceBuf,       // [pa_max, 3072] BF16
+    lin_y_buf: DeviceBuf,       // [pa_max, 3072] BF16
     head_bucket_out: DeviceBuf, // [MAX_VERIFY_COLS, max_bucket_rows] BF16
     moe_x_rot: AliasedBuf,      // [max_m, H] BF16 (Phase B aliased!)
-    moe_mid_rot: AliasedBuf,    // [max_m * 8, F] BF16 (Phase B aliased!)
-    lin_x_mxfp8_fp8: DeviceBuf,    // [max_m, max_lin] u8 (dedicated: used during Phase A dense QMMA!)
-    lin_x_mxfp8_scales: DeviceBuf, // [max_m, max_lin/32] u8 (dedicated!)
+    moe_mid_rot: AliasedBuf,    // [wave_routes_max, F] BF16 (Phase B aliased!)
+    lin_x_mxfp8_fp8: DeviceBuf,    // [pa_max, max_lin] u8 (dedicated: used during Phase A dense QMMA!)
+    lin_x_mxfp8_scales: DeviceBuf, // [pa_max, max_lin/32] u8 (dedicated!)
     lin_fp8_w_scratch: DeviceBuf,  // [3072 * 2304] u8 (dedicated: L2-hot FP8 scratch, never aliases Phase A!)
     moe_direct_rot: DeviceBuf,  // [MAX_VERIFY_COLS * 8, 2*F] BF16 (288 KiB, zero-sync decode/verify!)
     combine_done_cnt: DeviceBuf,// [MAX_VERIFY_COLS] u32 zero-init last-finisher counter
+    // R3 Double-buffered L2-hot FP8 wave buffers (`2 * 10.125 MiB` inside Phase B!)
+    wave_w_fp8: [AliasedBuf; 2],
+    wave_a_fp8: AliasedBuf,
+    wave_a_scales: AliasedBuf,
+    wave_a_pad_max: usize,
+    // Pre-uploaded wave metadata (1 H2D upfront, zero CPU sync in 64-wave loop!)
+    wave_items_dev: DeviceBuf,
+    wave_items_pin: PinnedBuf,
+    wave_tma_tiles_dev: DeviceBuf,
+    wave_tma_tiles_pin: PinnedBuf,
+    wave_a_src_dev: DeviceBuf,
+    wave_a_dst_dev: DeviceBuf,
+    wave_eids_dev: DeviceBuf,
+    wave_gammas_dev: DeviceBuf,
+    wave_toks_dev: DeviceBuf,
+    wave_meta_pin: PinnedBuf,
 }
 
 impl TargetScratch {
+    #[allow(clippy::too_many_arguments)]
     fn alloc(
         cfg: &Inkling2Config,
         stage_layout: &StageLayout,
@@ -555,6 +769,9 @@ impl TargetScratch {
         format: Inkling2WeightsFormat,
         lamq_max_bucket_rows: usize,
         alloc_taps: bool,
+        pa_sub: usize,
+        stash_ram: bool,
+        wave_routes_cap: usize,
     ) -> EResult<Self> {
         let h = cfg.hidden_size;
         let f = cfg.intermediate_size;
@@ -566,6 +783,10 @@ impl TargetScratch {
         let v = cfg.unpadded_vocab_size;
         let is_native = format == Inkling2WeightsFormat::NativeNvfp4Mxfp8;
         let is_lamq = format == Inkling2WeightsFormat::LamqTrellis;
+        let pa_max = max_m.min(pa_sub.max(MAX_VERIFY_COLS));
+        let wave_routes_max =
+            max_routes.min(wave_routes_cap.max(MAX_VERIFY_COLS * cfg.experts_per_token));
+        let wave_a_pad_max = wave_routes_max + 4 * 128;
 
         // Compute 256-byte-aligned byte offsets for Phase A (Ctrl+Attn) and Phase B (MoE).
         let align256 = |n: usize| n.next_multiple_of(256);
@@ -575,21 +796,23 @@ impl TargetScratch {
             pa += align256(bytes.max(256));
             off
         };
-        let off_streams_f32 = next_a(3 * max_m * h * 4);
-        let off_messages_f32 = next_a(4 * max_m * h * 4);
-        let off_ctrl_out_f32 = next_a(3 * max_m * h * 4);
-        let off_ctrl_norm_bf16 = next_a(3 * max_m * (2 * h) * 2);
-        let off_ctrl_hidden_bf16 = next_a(max_m * 64 * 2);
-        let off_qkv_proj = next_a(max_m * (q_dim + r_dim + q_dim + n_q + 2 * kv_dim) * 2);
-        let off_k_proj_buf = next_a(max_m * (kv_dim + cfg.num_key_value_heads * 4) * 2);
-        let off_v_proj_buf = next_a(max_m * (kv_dim + cfg.num_key_value_heads * 4) * 2);
-        let off_k_conv_out = next_a(max_m * kv_dim * 2);
-        let off_v_conv_out = next_a(max_m * kv_dim * 2);
-        let off_q_prep = next_a(max_m * q_dim * 2);
-        let off_r_prep = next_a(max_m * r_dim * 2);
-        let off_rel_logits = next_a(ATTN_REL_SUBCHUNK.min(max_m) * n_q * cfg.rel_extent * 2);
-        let off_attn_out = next_a(max_m * q_dim * 2);
-        let off_attn_proj = next_a(max_m * h * 2);
+        let off_streams_f32 = next_a(3 * pa_max * h * 4);
+        let off_messages_f32 = next_a(4 * pa_max * h * 4);
+        let off_msg_tmp0 = next_a(if stash_ram { pa_max * h * 2 } else { 256 });
+        let off_msg_tmp1 = next_a(if stash_ram { pa_max * h * 2 } else { 256 });
+        let off_ctrl_out_f32 = next_a(3 * pa_max * h * 4);
+        let off_ctrl_norm_bf16 = next_a(3 * pa_max * (2 * h) * 2);
+        let off_ctrl_hidden_bf16 = next_a(pa_max * 64 * 2);
+        let off_qkv_proj = next_a(pa_max * (q_dim + r_dim + q_dim + n_q + 2 * kv_dim) * 2);
+        let off_k_proj_buf = next_a(pa_max * (kv_dim + cfg.num_key_value_heads * 4) * 2);
+        let off_v_proj_buf = next_a(pa_max * (kv_dim + cfg.num_key_value_heads * 4) * 2);
+        let off_k_conv_out = next_a(pa_max * kv_dim * 2);
+        let off_v_conv_out = next_a(pa_max * kv_dim * 2);
+        let off_q_prep = next_a(pa_max * q_dim * 2);
+        let off_r_prep = next_a(pa_max * r_dim * 2);
+        let off_rel_logits = next_a(ATTN_REL_SUBCHUNK.min(pa_max) * n_q * cfg.rel_extent * 2);
+        let off_attn_out = next_a(pa_max * q_dim * 2);
+        let off_attn_proj = next_a(pa_max * h * 2);
 
         let mut pb = 0usize;
         let mut next_b = |bytes: usize| -> usize {
@@ -600,23 +823,44 @@ impl TargetScratch {
         let off_router_logits = next_b(max_m * cfg.num_routed_experts * 4);
         let off_expert_ids = next_b(max_routes * 4);
         let off_expert_weights = next_b(max_routes * 4);
-        let off_w13_out = next_b(max_routes * (2 * f) * 2);
-        let off_mid_bf16 = next_b(max_routes * f * 2);
-        let off_w2_out = next_b(max_routes * h * 2);
+        let off_w13_out = next_b(wave_routes_max * (2 * f) * 2);
+        let off_mid_bf16 = next_b(wave_routes_max * f * 2);
+        let off_w2_out = next_b(wave_routes_max * h * 2);
         let off_x_q_codes = next_b(max_m * (h / 2));
         let off_x_q_scales = next_b(max_m * (h / 16));
         let off_x_q_amax = next_b(max_m * 4);
-        let off_mid_codes = next_b(max_routes * (f / 2));
-        let off_mid_scales = next_b(max_routes * (f / 16));
-        let off_mid_amax = next_b(max_routes * 4);
-        let off_mlp_raw_f32 = next_b(if is_native { max_m * h * 4 } else { 64 });
-        let off_x_mxfp8_fp8 = next_b(max_m * h);
-        let off_x_mxfp8_scales = next_b(max_m * (h / 32));
-        let off_mid_mxfp8_fp8 = next_b(max_routes * f);
-        let off_mid_mxfp8_scales = next_b(max_routes * (f / 32));
+        let off_mid_codes = next_b(wave_routes_max * (f / 2));
+        let off_mid_scales = next_b(wave_routes_max * (f / 16));
+        let off_mid_amax = next_b(wave_routes_max * 4);
+        let off_mlp_raw_f32 = next_b(max_m * h * 4);
+        let off_x_mxfp8_fp8 = next_b(if is_native { max_m * h } else { 256 });
+        let off_x_mxfp8_scales = next_b(if is_native { max_m * (h / 32) } else { 256 });
+        let off_mid_mxfp8_fp8 = next_b(wave_routes_max * f);
+        let off_mid_mxfp8_scales = next_b(wave_routes_max * (f / 32));
         let off_fp8_w_scratch = next_b(64);
-        let off_lamq_moe_x_rot = next_b(if is_lamq { max_m * h * 2 } else { 64 });
-        let off_lamq_moe_mid_rot = next_b(if is_lamq { max_routes * f * 2 } else { 64 });
+        let off_lamq_moe_x_rot = next_b(if is_lamq { max_m * h * 2 } else { 256 });
+        let off_lamq_moe_mid_rot = next_b(if is_lamq { wave_routes_max * f * 2 } else { 256 });
+        // `mlp_x_norm` (aliased into `wave_w0..wave_w1` on LAMQ when `max_m > pa_max`) MUST stay
+        // strictly disjoint from Phase A (`0..pa`) because Phase A loops across all `pa_si` slices
+        // before Phase B consumes `mlp_x_norm`!
+        let _ = next_b;
+        if max_m > pa_max {
+            pb = pb.max(pa);
+        }
+        let mut next_b = |bytes: usize| -> usize {
+            let off = pb;
+            pb += align256(bytes.max(256));
+            off
+        };
+        let off_wave_w0 = next_b(if is_lamq { 2 * 2304 * 2304 } else { 256 });
+        let off_wave_w1 = next_b(if is_lamq { 2 * 2304 * 2304 } else { 256 });
+        let off_wave_a_fp8 = next_b(if is_lamq { wave_a_pad_max * 2304 } else { 256 });
+        let off_wave_a_scales = next_b(if is_lamq { wave_a_pad_max * (2304 / 32) } else { 256 });
+        let off_mlp_x_norm = if is_lamq && max_m * h * 2 <= 4 * 2304 * 2304 {
+            off_wave_w0
+        } else {
+            next_b(if max_m > pa_max { max_m * h * 2 } else { 256 })
+        };
 
         let phase_pool = DeviceBuf::alloc(pa.max(pb))?;
         let base = phase_pool.ptr();
@@ -632,17 +876,20 @@ impl TargetScratch {
         } else {
             None
         };
+        const LAMQ_WAVE_ITEMS_CAP: usize = 512;
+        const LAMQ_WAVE_TILES_CAP: usize = 1536;
         let lamq = if is_lamq {
             let max_lin = q_dim.max(h).max(2 * f);
+            let max_a_pad_all = 2 * max_routes + 512 * 128;
             Some(LamqScratch {
-                rht_in_buf: DeviceBuf::alloc(max_m * max_lin * 2)?,
-                lin_u_buf: DeviceBuf::alloc(max_m * max_lin * 2)?,
-                lin_y_buf: DeviceBuf::alloc(max_m * max_lin * 2)?,
+                rht_in_buf: DeviceBuf::alloc(pa_max * max_lin * 2)?,
+                lin_u_buf: DeviceBuf::alloc(pa_max * max_lin * 2)?,
+                lin_y_buf: DeviceBuf::alloc(pa_max * max_lin * 2)?,
                 head_bucket_out: DeviceBuf::alloc(MAX_VERIFY_COLS * lamq_max_bucket_rows.max(1) * 2)?,
                 moe_x_rot: ab(off_lamq_moe_x_rot),
                 moe_mid_rot: ab(off_lamq_moe_mid_rot),
-                lin_x_mxfp8_fp8: DeviceBuf::alloc(max_m * max_lin)?,
-                lin_x_mxfp8_scales: DeviceBuf::alloc(max_m * (max_lin / 32))?,
+                lin_x_mxfp8_fp8: DeviceBuf::alloc(pa_max * max_lin)?,
+                lin_x_mxfp8_scales: DeviceBuf::alloc(pa_max * (max_lin / 32))?,
                 lin_fp8_w_scratch: DeviceBuf::alloc(3072 * 2304)?,
                 moe_direct_rot: DeviceBuf::alloc(
                     MAX_VERIFY_COLS * cfg.experts_per_token * (2 * f).max(h) * 2,
@@ -652,31 +899,63 @@ impl TargetScratch {
                     zero_device_buf(&b)?;
                     b
                 },
+                wave_w_fp8: [ab(off_wave_w0), ab(off_wave_w1)],
+                wave_a_fp8: ab(off_wave_a_fp8),
+                wave_a_scales: ab(off_wave_a_scales),
+                wave_a_pad_max,
+                wave_items_dev: DeviceBuf::alloc(
+                    LAMQ_WAVE_ITEMS_CAP * std::mem::size_of::<LamqWaveUnpackItem>(),
+                )?,
+                wave_items_pin: PinnedBuf::alloc(
+                    (LAMQ_WAVE_ITEMS_CAP * std::mem::size_of::<LamqWaveUnpackItem>())
+                        .next_multiple_of(4096),
+                )?,
+                wave_tma_tiles_dev: DeviceBuf::alloc(
+                    LAMQ_WAVE_TILES_CAP * std::mem::size_of::<LamqTmaMoeTile>(),
+                )?,
+                wave_tma_tiles_pin: PinnedBuf::alloc(
+                    (LAMQ_WAVE_TILES_CAP * std::mem::size_of::<LamqTmaMoeTile>())
+                        .next_multiple_of(4096),
+                )?,
+                wave_a_src_dev: DeviceBuf::alloc(max_a_pad_all * 4)?,
+                wave_a_dst_dev: DeviceBuf::alloc(max_a_pad_all * 4)?,
+                wave_eids_dev: DeviceBuf::alloc(max_routes * 4)?,
+                wave_gammas_dev: DeviceBuf::alloc(max_routes * 4)?,
+                wave_toks_dev: DeviceBuf::alloc(max_routes * 4)?,
+                wave_meta_pin: PinnedBuf::alloc(
+                    ((max_a_pad_all * 2 + max_routes * 3) * 4).next_multiple_of(4096),
+                )?,
             })
         } else {
             None
         };
 
+        let mh_bytes_max = max_m * h * 2;
+        let small_stash_bytes = MAX_VERIFY_COLS * h * 2;
         Ok(TargetScratch {
             _phase_pool: phase_pool,
-            partial: DeviceBuf::alloc(max_m * h * 2)?,
+            pa_max,
+            wave_routes_max,
+            stash_ram,
+            partial: DeviceBuf::alloc(mh_bytes_max)?,
             blocks: [
-                DeviceBuf::alloc(max_m * h * 2)?,
-                DeviceBuf::alloc(max_m * h * 2)?,
-                DeviceBuf::alloc(max_m * h * 2)?,
-                DeviceBuf::alloc(max_m * h * 2)?,
+                DeviceBuf::alloc(mh_bytes_max)?,
+                DeviceBuf::alloc(mh_bytes_max)?,
+                DeviceBuf::alloc(mh_bytes_max)?,
+                DeviceBuf::alloc(mh_bytes_max)?,
             ],
-            prelude_block0: DeviceBuf::alloc(max_m * h * 2)?,
-            prelude_partial: DeviceBuf::alloc(max_m * h * 2)?,
+            prelude_block0: StashSlot::new(mh_bytes_max, stash_ram, small_stash_bytes)?,
+            prelude_partial: StashSlot::new(mh_bytes_max, stash_ram, small_stash_bytes)?,
             msg_bank: [
-                DeviceBuf::alloc(max_m * h * 2)?,
-                DeviceBuf::alloc(max_m * h * 2)?,
+                StashSlot::new(mh_bytes_max, stash_ram, small_stash_bytes)?,
+                StashSlot::new(mh_bytes_max, stash_ram, small_stash_bytes)?,
             ],
-            x_norm: DeviceBuf::alloc(3 * max_m * h * 2)?,
-            attn_conv: DeviceBuf::alloc(max_m * h * 2)?,
-            mlp_raw: DeviceBuf::alloc(max_m * h * 2)?,
+            x_norm: DeviceBuf::alloc(3 * pa_max * h * 2)?,
+            attn_conv: DeviceBuf::alloc(mh_bytes_max)?,
+            mlp_raw: DeviceBuf::alloc(mh_bytes_max)?,
             streams_f32: ab(off_streams_f32),
             messages_f32: ab(off_messages_f32),
+            msg_tmp: [ab(off_msg_tmp0), ab(off_msg_tmp1)],
             ctrl_out_f32: ab(off_ctrl_out_f32),
             ctrl_norm_bf16: ab(off_ctrl_norm_bf16),
             ctrl_hidden_bf16: ab(off_ctrl_hidden_bf16),
@@ -706,6 +985,7 @@ impl TargetScratch {
             mid_amax: ab(off_mid_amax),
             w2_out: ab(off_w2_out),
             mlp_raw_f32: ab(off_mlp_raw_f32),
+            mlp_x_norm: ab(off_mlp_x_norm),
             cpu_routed_f32: DeviceBuf::alloc(if is_native { MAX_VERIFY_COLS * h * 4 } else { 64 })?,
             x_mxfp8_fp8: ab(off_x_mxfp8_fp8),
             x_mxfp8_scales: ab(off_x_mxfp8_scales),
@@ -716,9 +996,10 @@ impl TargetScratch {
             d_w13_src: DeviceBuf::alloc(max_routes * 4)?,
             d_w13_dst: DeviceBuf::alloc(max_routes * 4)?,
             d_w2_rows: DeviceBuf::alloc(max_routes * 4)?,
-            meta_pin: PinnedBuf::alloc(max_routes * (std::mem::size_of::<MoeTile>() + 12))?,
+            d_w2_toks: DeviceBuf::alloc(max_routes * 4)?,
+            meta_pin: PinnedBuf::alloc(max_routes * (std::mem::size_of::<MoeTile>() + 16))?,
             stage_slots,
-            stage_amax_pin: PinnedBuf::alloc(1024)?,
+            stage_amax_pin: PinnedBuf::alloc(2048)?,
             comp_done: [Event::new()?, Event::new()?],
             lamq,
             taps: DeviceBuf::alloc(if alloc_taps { 4 * max_m * h * 2 } else { 64 })?,
@@ -910,6 +1191,7 @@ fn lamq_rht_out(
 struct LamqExecCtx {
     r2_decode: bool,
     qmma_prefill: bool,
+    tma_dense: bool,
     x_mxfp8_fp8: u64,
     x_mxfp8_scales: u64,
     fp8_w_scratch: u64,
@@ -925,7 +1207,7 @@ fn lamq_gemv_only(
     rows: usize,
     ctx: LamqExecCtx,
 ) -> EResult<()> {
-    // R2 Prefill: L2-hot E4M3 unpack + BK=128 SWIZZLE_128B QMMA.SF (281.2 TF!) + discard.global.L2!
+    // R3 Prefill: L2-hot E4M3 unpack + BK=128 3-stage TMA warp-spec QMMA.SF (228+ TF!) + discard.global.L2!
     if ctx.qmma_prefill
         && rows >= 32
         && lin.n.is_multiple_of(128)
@@ -933,6 +1215,7 @@ fn lamq_gemv_only(
         && lin.m <= 3072
         && lin.m * lin.n <= 3072 * 2304
     {
+        let use_tma = ctx.tma_dense && lin.m.is_multiple_of(128) && rows >= 64;
         if let Some(spec) = lin.format.rtr_spec() {
             if spec.wpr(lin.n) >= 36 && lin.codes.ptr().is_multiple_of(32) {
                 lowbit.lamq_unpack_rtr_to_e4m3(
@@ -952,21 +1235,35 @@ fn lamq_gemv_only(
                     rows,
                     lin.n,
                 )?;
-                lowbit.lamq_mxfp8_gemm_qmma(
-                    stream,
-                    ctx.x_mxfp8_fp8,
-                    ctx.x_mxfp8_scales,
-                    ctx.fp8_w_scratch,
-                    lin.scales.ptr(),
-                    dst,
-                    0,
-                    0,
-                    0,
-                    0.0,
-                    rows,
-                    lin.m,
-                    lin.n,
-                )?;
+                if use_tma {
+                    lowbit.lamq_mxfp8_tma_bf16(
+                        stream,
+                        ctx.x_mxfp8_fp8,
+                        ctx.x_mxfp8_scales,
+                        ctx.fp8_w_scratch,
+                        lin.scales.ptr(),
+                        dst,
+                        rows,
+                        lin.m,
+                        lin.n,
+                    )?;
+                } else {
+                    lowbit.lamq_mxfp8_gemm_qmma(
+                        stream,
+                        ctx.x_mxfp8_fp8,
+                        ctx.x_mxfp8_scales,
+                        ctx.fp8_w_scratch,
+                        lin.scales.ptr(),
+                        dst,
+                        0,
+                        0,
+                        0,
+                        0.0,
+                        rows,
+                        lin.m,
+                        lin.n,
+                    )?;
+                }
                 return lowbit.lamq_discard_l2(stream, ctx.fp8_w_scratch, lin.m * lin.n);
             }
         } else if let Some(bits) = lin.format.lm_bits() {
@@ -993,21 +1290,35 @@ fn lamq_gemv_only(
                 rows,
                 lin.n,
             )?;
-            lowbit.lamq_mxfp8_gemm_qmma(
-                stream,
-                ctx.x_mxfp8_fp8,
-                ctx.x_mxfp8_scales,
-                ctx.fp8_w_scratch,
-                lin.scales.ptr(),
-                dst,
-                0,
-                0,
-                0,
-                0.0,
-                rows,
-                lin.m,
-                lin.n,
-            )?;
+            if use_tma {
+                lowbit.lamq_mxfp8_tma_bf16(
+                    stream,
+                    ctx.x_mxfp8_fp8,
+                    ctx.x_mxfp8_scales,
+                    ctx.fp8_w_scratch,
+                    lin.scales.ptr(),
+                    dst,
+                    rows,
+                    lin.m,
+                    lin.n,
+                )?;
+            } else {
+                lowbit.lamq_mxfp8_gemm_qmma(
+                    stream,
+                    ctx.x_mxfp8_fp8,
+                    ctx.x_mxfp8_scales,
+                    ctx.fp8_w_scratch,
+                    lin.scales.ptr(),
+                    dst,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    rows,
+                    lin.m,
+                    lin.n,
+                )?;
+            }
             return lowbit.lamq_discard_l2(stream, ctx.fp8_w_scratch, lin.m * lin.n);
         }
     }
@@ -1318,6 +1629,9 @@ pub struct Inkling2Runner {
     graphs_enabled: bool,
     lamq_r2_decode: bool,
     lamq_qmma_prefill: bool,
+    lamq_tma_dense: bool,
+    lamq_tma_moe: bool,
+    lamq_wave_bm128: bool,
     cpu_split_experts: usize,
     mxfp8_exact_prefill: bool,
     gpu: GpuContext,
@@ -1360,6 +1674,7 @@ impl Inkling2Runner {
         let (weights, scratch, prefill_chunk) = match format {
             Inkling2WeightsFormat::NativeNvfp4Mxfp8 => {
                 let pchunk = env_prefill_chunk(PREFILL_CHUNK_NATIVE);
+                let pa_sub = env_pa_sub(512);
                 let scratch = TargetScratch::alloc(
                     &cfg,
                     &stage_layout,
@@ -1367,6 +1682,9 @@ impl Inkling2Runner {
                     format,
                     0,
                     will_load_dspark,
+                    pa_sub,
+                    false,
+                    4096,
                 )?;
                 let core_total = cfg
                     .loop_cfg
@@ -1393,7 +1711,7 @@ impl Inkling2Runner {
                 (WeightBackend::Native(Box::new(w)), scratch, pchunk)
             }
             Inkling2WeightsFormat::LamqTrellis => {
-                // 100% VRAM-resident on RTX 5070 12 GB (`~7.97 GiB` GPU weights, ZERO PCIe streaming!).
+                // 100% VRAM-resident on RTX 5070 12 GB (`~8.81 GiB` GPU weights, ZERO PCIe streaming!).
                 // Empirical winner across Locks #10-#15 (R4): default 0 MiB persisting L2!
                 let persist_mb = std::env::var("NEMOCHONK_LAMQ_PERSIST_L2_MB")
                     .ok()
@@ -1405,12 +1723,30 @@ impl Inkling2Runner {
                 }
                 let w = LamqInkling2Weights::load(&runner_cfg.model_dir, &cfg)?;
                 let (vfree_now, _) = cuda::mem_get_info().unwrap_or((0, 0));
-                let default_chunk = if vfree_now >= 1_230usize * (1 << 20) {
-                    768
+                // Phase-A sub-chunking (`pa_sub=256`) + wave-bounded MoE (`wave_routes=1024`)
+                // + DDR5 stash of `prelude_block0/partial` + `msg_bank[2]` (`72 MiB`) enables
+                // `pchunk=4096` (1x unpack pass!) in ~215 MiB total VRAM, or `2048` in ~145 MiB!
+                let default_chunk = if vfree_now >= 1_300usize * (1 << 20) {
+                    4096
+                } else if vfree_now >= 1_210usize * (1 << 20) {
+                    2048
                 } else {
                     PREFILL_CHUNK_LAMQ
                 };
                 let pchunk = env_prefill_chunk(default_chunk);
+                let stash_ram = pchunk > 2048;
+                let pa_sub = env_pa_sub(if vfree_now >= 1_340usize * (1 << 20) {
+                    512
+                } else if pchunk >= 2048 {
+                    256
+                } else {
+                    pchunk
+                });
+                let wave_routes_cap = std::env::var("NEMOCHONK_LAMQ_WAVE_ROUTES")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|v| v.clamp(256, 4096))
+                    .unwrap_or(1024);
                 let ds_fits = will_load_dspark
                     && vfree_now >= (1usize << 30) + 740usize * (1 << 20) + runner_cfg.ctx * 4096;
                 let scratch = TargetScratch::alloc(
@@ -1420,6 +1756,9 @@ impl Inkling2Runner {
                     format,
                     w.head.max_bucket_rows,
                     ds_fits,
+                    pa_sub,
+                    stash_ram,
+                    wave_routes_cap,
                 )?;
                 (WeightBackend::Lamq(Box::new(w)), scratch, pchunk)
             }
@@ -1493,7 +1832,8 @@ impl Inkling2Runner {
                         )?
                     }
                 };
-                Some(DSparkState::new(dw, runner_cfg.ctx, prefill_chunk)?)
+                // Note: `DSparkState::new` uses `prefill_chunk.min(1024)` to save ~54 MiB at pchunk=4096!
+            Some(DSparkState::new(dw, runner_cfg.ctx, prefill_chunk.min(1024))?)
             }
         } else {
             None
@@ -1523,6 +1863,9 @@ impl Inkling2Runner {
             graphs_enabled: std::env::var("NEMOCHONK_NO_GRAPHS").as_deref() != Ok("1"),
             lamq_r2_decode: std::env::var("NEMOCHONK_LAMQ_R1_DECODE").as_deref() != Ok("1"),
             lamq_qmma_prefill: std::env::var("NEMOCHONK_LAMQ_NO_QMMA").as_deref() != Ok("1"),
+            lamq_tma_dense: env_lamq_tma(),
+            lamq_tma_moe: env_lamq_tma_moe(),
+            lamq_wave_bm128: env_lamq_wave_bm128(),
             cpu_split_experts: env_cpu_split_experts(),
             mxfp8_exact_prefill: std::env::var("NEMOCHONK_INKLING_MXFP8_EXACT").as_deref()
                 == Ok("1"),
@@ -1603,6 +1946,7 @@ impl Inkling2Runner {
         LamqExecCtx {
             r2_decode: self.lamq_r2_decode,
             qmma_prefill: self.lamq_qmma_prefill,
+            tma_dense: self.lamq_tma_dense,
             x_mxfp8_fp8: ls.lin_x_mxfp8_fp8.ptr(),
             x_mxfp8_scales: ls.lin_x_mxfp8_scales.ptr(),
             fp8_w_scratch: ls.lin_fp8_w_scratch.ptr(),
@@ -1647,7 +1991,7 @@ impl Inkling2Runner {
         for _ in 0..iters {
             for v in 0..n_visits {
                 let l = self.schedule[v].physical_layer;
-                self.run_moe_layer(l, 1)?;
+                self.run_moe_layer(l, 1, self.scratch.x_norm.ptr())?;
             }
             self.gpu.compute.synchronize()?;
         }
@@ -1810,7 +2154,7 @@ impl Inkling2Runner {
     }
 
     /// Execute one MoE layer (Native VRAM/DDR5 streaming OR 100%-VRAM LAMQ Trellis/NVFP4!).
-    fn run_moe_layer(&mut self, layer: usize, m: usize) -> EResult<()> {
+    fn run_moe_layer(&mut self, layer: usize, m: usize, x_norm_ptr: u64) -> EResult<()> {
         let h = self.cfg.hidden_size;
         let f = self.cfg.intermediate_size;
         let top_k = self.cfg.experts_per_token;
@@ -1819,7 +2163,7 @@ impl Inkling2Runner {
         // 1. Router linear [M, 128] FP32 + top-8 biased sigmoid selection / unbiased logsigmoid renorm
         self.bf16_linear_fast(
             self.weights.layer_gate_w_ptr(layer),
-            self.scratch.x_norm.ptr(),
+            x_norm_ptr,
             self.scratch.router_logits.ptr(),
             m,
             self.cfg.num_routed_experts,
@@ -1848,7 +2192,7 @@ impl Inkling2Runner {
                     lb,
                     &self.gpu.compute,
                     lw,
-                    self.scratch.x_norm.ptr(),
+                    x_norm_ptr,
                     moe.gu_signs_in.ptr(),
                     ls.moe_x_rot.ptr(),
                     m,
@@ -1857,7 +2201,7 @@ impl Inkling2Runner {
                 if self.lamq_r2_decode {
                     self.k.lamq_moe_direct_gemv_r2(
                         &self.gpu.compute,
-                        self.scratch.x_norm.ptr(),
+                        x_norm_ptr,
                         ls.moe_x_rot.ptr(),
                         self.scratch.expert_ids.ptr(),
                         moe.gu_map_gpu.ptr(),
@@ -1937,7 +2281,7 @@ impl Inkling2Runner {
                 }
                 self.k.lamq_moe_direct_gemv(
                     &self.gpu.compute,
-                    self.scratch.x_norm.ptr(),
+                    x_norm_ptr,
                     ls.moe_x_rot.ptr(),
                     self.scratch.expert_ids.ptr(),
                     moe.gu_map_gpu.ptr(),
@@ -2027,7 +2371,7 @@ impl Inkling2Runner {
                     )?;
                     self.k.nvfp4_quant_fouroversix(
                         &self.gpu.compute,
-                        self.scratch.x_norm.ptr(),
+                        x_norm_ptr,
                         self.scratch.x_q_codes.ptr(),
                         self.scratch.x_q_scales.ptr(),
                         self.scratch.x_q_amax.ptr(),
@@ -2093,17 +2437,781 @@ impl Inkling2Runner {
             _ => {}
         }
 
-        // Read compact expert_ids [M*8] (32..8192 B) to schedule exact unique-expert tiles & DMA waves!
+        // Pre-compute LAMQ input rotation + optional NVFP4 quant BEFORE syncing D2H so
+        // `mlp_x_norm` (which aliases `wave_w_fp8[0..1]`) is 100% consumed before DMA wave 0!
+        let use_lamq_tma_wave = matches!(&self.weights, WeightBackend::Lamq(_))
+            && self.lamq_qmma_prefill
+            && self.lamq_tma_moe
+            && m >= 64
+            && h == 2304
+            && f == 1152;
+        if use_lamq_tma_wave {
+            if let WeightBackend::Lamq(lw) = &self.weights {
+                let lb = self.lowbit.as_ref().unwrap();
+                let ls = self.scratch.lamq.as_ref().unwrap();
+                let moe = &lw.layers[layer].moe;
+                lamq_rht_in(
+                    lb,
+                    &self.gpu.compute,
+                    lw,
+                    x_norm_ptr,
+                    moe.gu_signs_in.ptr(),
+                    ls.moe_x_rot.ptr(),
+                    m,
+                    h,
+                )?;
+                if moe.has_nvfp4_gu {
+                    self.k.nvfp4_quant_fouroversix(
+                        &self.gpu.compute,
+                        x_norm_ptr,
+                        self.scratch.x_q_codes.ptr(),
+                        self.scratch.x_q_scales.ptr(),
+                        self.scratch.x_q_amax.ptr(),
+                        m,
+                        h,
+                    )?;
+                }
+            }
+        }
+
+        // Read compact expert_ids [M*8] (and expert_weights for LAMQ TMA waves) to schedule waves!
         let mut host_ids = vec![0i32; routes];
         let id_bytes =
             unsafe { std::slice::from_raw_parts_mut(host_ids.as_mut_ptr() as *mut u8, routes * 4) };
         self.gpu.d2h(id_bytes, self.scratch.expert_ids.ptr(), &self.gpu.compute)?;
+        let mut host_weights_lamq = if use_lamq_tma_wave {
+            vec![0.0f32; routes]
+        } else {
+            Vec::new()
+        };
+        if use_lamq_tma_wave {
+            let wb = unsafe {
+                std::slice::from_raw_parts_mut(host_weights_lamq.as_mut_ptr() as *mut u8, routes * 4)
+            };
+            self.gpu.d2h(wb, self.scratch.expert_weights.ptr(), &self.gpu.compute)?;
+        }
         self.gpu.compute.synchronize()?;
 
         match &self.weights {
+            WeightBackend::Lamq(lw) if use_lamq_tma_wave => {
+                // R3 2-Stream Overlapped `W_wave[2]` R7 Unpack (`gpu.dma`) + `BK=128` 3-Stage
+                // TMA Warp-Spec `QMMA.SF` (`gpu.compute`, 228+ TF ceiling!) + mixed `fid==7` NVFP4!
+                let lb = self.lowbit.as_ref().unwrap();
+                let moe = &lw.layers[layer].moe;
+                let (_da, db) = hadamard_factors(h)?;
+                let bm = if self.lamq_wave_bm128 { 128usize } else { 64usize };
+                let wave_rcap = self.scratch.wave_routes_max;
+                let max_wave_e = 2usize; // 2 * 2304 * 2304 = 10.125 MiB/bank (2 banks = 20.25 MiB < 48 MiB L2!)
+
+                // Group routes by expert ID, then slice into waves of `<= 2` experts & `<= wave_rcap` routes.
+                let mut by_exp: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                for (r_idx, &eid) in host_ids.iter().enumerate() {
+                    by_exp.entry(eid as usize).or_default().push(r_idx);
+                }
+                let mut wave_groups: Vec<Vec<(usize, Vec<usize>)>> = Vec::new();
+                let mut cur_w: Vec<(usize, Vec<usize>)> = Vec::new();
+                let mut cur_r = 0usize;
+                for (eid, rlist) in by_exp {
+                    let mut off = 0usize;
+                    while off < rlist.len() {
+                        if cur_w.len() >= max_wave_e || cur_r >= wave_rcap {
+                            wave_groups.push(std::mem::take(&mut cur_w));
+                            cur_r = 0;
+                        }
+                        let take = (rlist.len() - off).min(wave_rcap - cur_r);
+                        cur_w.push((eid, rlist[off..off + take].to_vec()));
+                        cur_r += take;
+                        off += take;
+                    }
+                }
+                if !cur_w.is_empty() {
+                    wave_groups.push(cur_w);
+                }
+
+                // Pre-build ALL wave unpack items, TMA tiles, A gather/dst maps, and wave-local metadata!
+                let ls = self.scratch.lamq.as_ref().unwrap();
+                let w_wave_ptrs = [ls.wave_w_fp8[0].ptr(), ls.wave_w_fp8[1].ptr()];
+                let gu_exp_bytes = (2 * f) * h; // 2304 * 2304 = 5.0625 MiB
+                let dn_exp_bytes = h * f;       // 2304 * 1152 = 2.53125 MiB
+
+                struct PreparedWave {
+                    w_routes: usize,
+                    meta_off: usize,
+                    gu_unpack_off: usize,
+                    gu_unpack_cnt: usize,
+                    gu_tile_off: usize,
+                    gu_tile_cnt: usize,
+                    gu_a_off: usize,
+                    gu_a_rows: usize,
+                    gu_nv_tiles: (usize, usize), // (tile_off, tile_cnt)
+                    gu_nv_roff: usize,
+                    dn_unpack_off: usize,
+                    dn_unpack_cnt: usize,
+                    dn_tile_off: usize,
+                    dn_tile_cnt: usize,
+                    dn_a_off: usize,
+                    dn_a_rows: usize,
+                    dn_nv_tiles: (usize, usize),
+                    dn_nv_roff: usize,
+                    has_dn_nv: bool,
+                }
+
+                let mut all_unpack: Vec<LamqWaveUnpackItem> = Vec::new();
+                let mut all_tma_tiles: Vec<LamqTmaMoeTile> = Vec::new();
+                let mut all_a_src: Vec<i32> = Vec::new();
+                let mut all_a_dst: Vec<i32> = Vec::new();
+                let mut all_eids: Vec<i32> = Vec::new();
+                let mut all_gammas: Vec<f32> = Vec::new();
+                let mut all_toks: Vec<i32> = Vec::new();
+                let mut all_nv_tiles: Vec<MoeTile> = Vec::new();
+                let mut all_nv_src: Vec<i32> = Vec::new();
+                let mut all_nv_dst: Vec<i32> = Vec::new();
+                let mut prep: Vec<PreparedWave> = Vec::with_capacity(wave_groups.len());
+
+                let lookup_rtr = |buckets: &BTreeMap<i16, crate::lamq_weights::LamqExpertBucket>,
+                                  fid: i16,
+                                  loc: usize,
+                                  m_out: usize,
+                                  n_in: usize|
+                 -> EResult<(u64, u64, u64, i32, i32, i32, u32)> {
+                    let b = buckets.get(&fid).ok_or("missing LAMQ expert bucket")?;
+                    match b {
+                        crate::lamq_weights::LamqExpertBucket::Rtr {
+                            format,
+                            spec,
+                            codes,
+                            scales,
+                            codes_stride_bytes,
+                            scales_stride_bytes,
+                            ..
+                        } => {
+                            let _ = (m_out, n_in);
+                            Ok((
+                                codes.ptr() + (loc * codes_stride_bytes) as u64,
+                                scales.ptr() + (loc * scales_stride_bytes) as u64,
+                                lw.lut_e4m3_ptr(*format)?,
+                                spec.wpr(n_in) as i32,
+                                spec.period_len as i32,
+                                spec.bits_per_period as i32,
+                                spec.packed_period_offs(),
+                            ))
+                        }
+                        _ => Err("expected RTR bucket for fid != 7".into()),
+                    }
+                };
+
+                for grp in &wave_groups {
+                    let meta_off = all_eids.len();
+                    let gu_unpack_off = all_unpack.len();
+                    let gu_tile_off = all_tma_tiles.len();
+                    let gu_a_off = all_a_src.len();
+                    let gu_nv_toff = all_nv_tiles.len();
+                    let gu_nv_roff = all_nv_src.len();
+                    let mut gu_rtr_idx = 0usize;
+                    let mut c_cursor = 0usize;
+
+                    // Assign wave-local compact indices `0..w_routes` and build `gu` descriptors.
+                    let mut spans: Vec<(usize, usize, usize, &[usize])> = Vec::with_capacity(grp.len());
+                    for (eid, rlist) in grp {
+                        let c0 = c_cursor;
+                        for &r in rlist {
+                            all_eids.push(*eid as i32);
+                            all_gammas.push(host_weights_lamq[r]);
+                            all_toks.push((r / top_k) as i32);
+                        }
+                        c_cursor += rlist.len();
+                        spans.push((*eid, c0, rlist.len(), rlist.as_slice()));
+                    }
+                    let w_routes = c_cursor;
+
+                    for &(eid, c0, len, rlist) in &spans {
+                        let (fid, loc) = moe.gu_map[eid];
+                        if fid == 7 {
+                            for (chunk_i, chunk) in rlist.chunks(64).enumerate() {
+                                let start = (all_nv_src.len() - gu_nv_roff) as i32;
+                                for (j, &r) in chunk.iter().enumerate() {
+                                    all_nv_src.push((r / top_k) as i32);
+                                    all_nv_dst.push((c0 + chunk_i * 64 + j) as i32);
+                                }
+                                all_nv_tiles.push(MoeTile {
+                                    expert_slot: loc as i32,
+                                    tile_start: start,
+                                    tile_len: chunk.len() as i32,
+                                });
+                            }
+                        } else {
+                            let (c_ptr, s_ptr, lut_ptr, wpr, plen, bpp, poffs) =
+                                lookup_rtr(&moe.gu_buckets, fid, loc, 2 * f, h)?;
+                            let dst_fp8 = w_wave_ptrs[0] + (gu_rtr_idx * gu_exp_bytes) as u64;
+                            all_unpack.push(LamqWaveUnpackItem {
+                                codes_ptr: c_ptr,
+                                lut_e4m3_ptr: lut_ptr,
+                                dst_fp8_ptr: dst_fp8,
+                                wpr,
+                                period_len: plen,
+                                bits_per_period: bpp,
+                                period_offs: poffs,
+                            });
+                            let pad_len = len.next_multiple_of(bm);
+                            let a_local_base = all_a_src.len() - gu_a_off;
+                            for (j, &r) in rlist.iter().enumerate() {
+                                all_a_src.push((r / top_k) as i32);
+                                all_a_dst.push((c0 + j) as i32);
+                            }
+                            for _ in len..pad_len {
+                                all_a_src.push(-1);
+                                all_a_dst.push(-1);
+                            }
+                            let mut off = 0usize;
+                            while off < len {
+                                let ml = (len - off).min(bm);
+                                all_tma_tiles.push(LamqTmaMoeTile {
+                                    a_row_off: (a_local_base + off) as i32,
+                                    w_row_off: (gu_rtr_idx * (2 * f)) as i32,
+                                    m_len: ml as i32,
+                                    n_len: (2 * f) as i32,
+                                    dst_off: (a_local_base + off) as i32,
+                                    _pad: 0,
+                                    w_scales: s_ptr,
+                                });
+                                off += bm;
+                            }
+                            gu_rtr_idx += 1;
+                        }
+                    }
+                    let gu_unpack_cnt = all_unpack.len() - gu_unpack_off;
+                    let gu_tile_cnt = all_tma_tiles.len() - gu_tile_off;
+                    let gu_a_rows = all_a_src.len() - gu_a_off;
+                    let gu_nv_tcnt = all_nv_tiles.len() - gu_nv_toff;
+
+                    // Build `dn` descriptors (reusing compacted wave rows `0..w_routes`!).
+                    let dn_unpack_off = all_unpack.len();
+                    let dn_tile_off = all_tma_tiles.len();
+                    let dn_a_off = all_a_src.len();
+                    let dn_nv_toff = all_nv_tiles.len();
+                    let dn_nv_roff = all_nv_src.len();
+                    let mut dn_rtr_idx = 0usize;
+                    let mut has_dn_nv = false;
+
+                    for &(eid, c0, len, rlist) in &spans {
+                        let (fid, loc) = moe.dn_map[eid];
+                        if fid == 7 {
+                            has_dn_nv = true;
+                            let mut off = 0usize;
+                            while off < len {
+                                let ml = (len - off).min(64);
+                                let start = (all_nv_src.len() - dn_nv_roff) as i32;
+                                for j in 0..ml {
+                                    all_nv_src.push((c0 + off + j) as i32);
+                                    all_nv_dst.push((rlist[off + j] / top_k) as i32);
+                                }
+                                all_nv_tiles.push(MoeTile {
+                                    expert_slot: loc as i32,
+                                    tile_start: start,
+                                    tile_len: ml as i32,
+                                });
+                                off += ml;
+                            }
+                        } else {
+                            let (c_ptr, s_ptr, lut_ptr, wpr, plen, bpp, poffs) =
+                                lookup_rtr(&moe.dn_buckets, fid, loc, h, f)?;
+                            let dst_fp8 = w_wave_ptrs[1] + (dn_rtr_idx * dn_exp_bytes) as u64;
+                            all_unpack.push(LamqWaveUnpackItem {
+                                codes_ptr: c_ptr,
+                                lut_e4m3_ptr: lut_ptr,
+                                dst_fp8_ptr: dst_fp8,
+                                wpr,
+                                period_len: plen,
+                                bits_per_period: bpp,
+                                period_offs: poffs,
+                            });
+                            let pad_len = len.next_multiple_of(bm);
+                            let a_local_base = all_a_src.len() - dn_a_off;
+                            for j in 0..len {
+                                let ci = (c0 + j) as i32;
+                                all_a_src.push(ci);
+                                all_a_dst.push(ci);
+                            }
+                            for _ in len..pad_len {
+                                all_a_src.push(-1);
+                                all_a_dst.push(-1);
+                            }
+                            let mut off = 0usize;
+                            while off < len {
+                                let ml = (len - off).min(bm);
+                                all_tma_tiles.push(LamqTmaMoeTile {
+                                    a_row_off: (a_local_base + off) as i32,
+                                    w_row_off: (dn_rtr_idx * h) as i32,
+                                    m_len: ml as i32,
+                                    n_len: h as i32,
+                                    dst_off: (a_local_base + off) as i32,
+                                    _pad: 0,
+                                    w_scales: s_ptr,
+                                });
+                                off += bm;
+                            }
+                            dn_rtr_idx += 1;
+                        }
+                    }
+                    let dn_unpack_cnt = all_unpack.len() - dn_unpack_off;
+                    let dn_tile_cnt = all_tma_tiles.len() - dn_tile_off;
+                    let dn_a_rows = all_a_src.len() - dn_a_off;
+                    let dn_nv_tcnt = all_nv_tiles.len() - dn_nv_toff;
+
+                    prep.push(PreparedWave {
+                        w_routes,
+                        meta_off,
+                        gu_unpack_off,
+                        gu_unpack_cnt,
+                        gu_tile_off,
+                        gu_tile_cnt,
+                        gu_a_off,
+                        gu_a_rows,
+                        gu_nv_tiles: (gu_nv_toff, gu_nv_tcnt),
+                        gu_nv_roff,
+                        dn_unpack_off,
+                        dn_unpack_cnt,
+                        dn_tile_off,
+                        dn_tile_cnt,
+                        dn_a_off,
+                        dn_a_rows,
+                        dn_nv_tiles: (dn_nv_toff, dn_nv_tcnt),
+                        dn_nv_roff,
+                        has_dn_nv,
+                    });
+                }
+
+                // Upload ALL wave metadata ONCE upfront (zero CPU stalls inside the wave loop!).
+                {
+                    let ls = self.scratch.lamq.as_mut().unwrap();
+                    if all_unpack.len() > 512 {
+                        return Err(format!(
+                            "LAMQ wave unpack items {} exceed cap 512",
+                            all_unpack.len()
+                        )
+                        .into());
+                    }
+                    if all_tma_tiles.len() > 1536 {
+                        return Err(format!(
+                            "LAMQ wave TMA tiles {} exceed cap 1536",
+                            all_tma_tiles.len()
+                        )
+                        .into());
+                    }
+                    let max_a_pad_all = 2 * routes + 512 * 128;
+                    if all_a_src.len() > max_a_pad_all {
+                        return Err(format!(
+                            "LAMQ wave a_src len {} exceeds cap {max_a_pad_all}",
+                            all_a_src.len()
+                        )
+                        .into());
+                    }
+                    for pw in &prep {
+                        if pw.gu_a_rows > ls.wave_a_pad_max || pw.dn_a_rows > ls.wave_a_pad_max {
+                            return Err(format!(
+                                "LAMQ wave padded rows (gu={}, dn={}) exceed wave_a_pad_max={}",
+                                pw.gu_a_rows, pw.dn_a_rows, ls.wave_a_pad_max
+                            )
+                            .into());
+                        }
+                    }
+                    let u_bytes = std::mem::size_of_val(all_unpack.as_slice());
+                    if u_bytes > 0 {
+                        ls.wave_items_pin.as_mut_slice()[..u_bytes].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_unpack.as_ptr() as *const u8, u_bytes)
+                        });
+                        self.gpu.h2d(
+                            ls.wave_items_dev.ptr(),
+                            &ls.wave_items_pin.as_slice()[..u_bytes],
+                            &self.gpu.compute,
+                        )?;
+                    }
+                    let t_bytes = std::mem::size_of_val(all_tma_tiles.as_slice());
+                    if t_bytes > 0 {
+                        ls.wave_tma_tiles_pin.as_mut_slice()[..t_bytes].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_tma_tiles.as_ptr() as *const u8, t_bytes)
+                        });
+                        self.gpu.h2d(
+                            ls.wave_tma_tiles_dev.ptr(),
+                            &ls.wave_tma_tiles_pin.as_slice()[..t_bytes],
+                            &self.gpu.compute,
+                        )?;
+                    }
+                    let a_bytes = all_a_src.len() * 4;
+                    let r_bytes = all_eids.len() * 4;
+                    let o1 = a_bytes;
+                    let o2 = o1 + a_bytes;
+                    let o3 = o2 + r_bytes;
+                    let o4 = o3 + r_bytes;
+                    let pin = ls.wave_meta_pin.as_mut_slice();
+                    if a_bytes > 0 {
+                        pin[..o1].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_a_src.as_ptr() as *const u8, a_bytes)
+                        });
+                        pin[o1..o2].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_a_dst.as_ptr() as *const u8, a_bytes)
+                        });
+                    }
+                    if r_bytes > 0 {
+                        pin[o2..o3].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_eids.as_ptr() as *const u8, r_bytes)
+                        });
+                        pin[o3..o4].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_gammas.as_ptr() as *const u8, r_bytes)
+                        });
+                        pin[o4..o4 + r_bytes].copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(all_toks.as_ptr() as *const u8, r_bytes)
+                        });
+                    }
+                    let pin_ro = ls.wave_meta_pin.as_slice();
+                    if a_bytes > 0 {
+                        self.gpu.h2d(ls.wave_a_src_dev.ptr(), &pin_ro[..o1], &self.gpu.compute)?;
+                        self.gpu.h2d(ls.wave_a_dst_dev.ptr(), &pin_ro[o1..o2], &self.gpu.compute)?;
+                    }
+                    if r_bytes > 0 {
+                        self.gpu.h2d(ls.wave_eids_dev.ptr(), &pin_ro[o2..o3], &self.gpu.compute)?;
+                        self.gpu.h2d(ls.wave_gammas_dev.ptr(), &pin_ro[o3..o4], &self.gpu.compute)?;
+                        self.gpu.h2d(ls.wave_toks_dev.ptr(), &pin_ro[o4..o4 + r_bytes], &self.gpu.compute)?;
+                    }
+                }
+                if !all_nv_tiles.is_empty() {
+                    let nv_w2_dummy = vec![0i32; all_nv_src.len()];
+                    upload_tile_meta_async(
+                        &self.gpu,
+                        &mut self.scratch,
+                        &all_nv_tiles,
+                        &all_nv_src,
+                        &all_nv_dst,
+                        &nv_w2_dummy,
+                    )?;
+                }
+
+                // Make `gpu.dma` wait for the upfront metadata upload (and zero mlp_raw_f32)!
+                let ls = self.scratch.lamq.as_ref().unwrap();
+                let items_dev = ls.wave_items_dev.ptr();
+                let tma_tiles_dev = ls.wave_tma_tiles_dev.ptr();
+                let a_src_dev = ls.wave_a_src_dev.ptr();
+                let a_dst_dev = ls.wave_a_dst_dev.ptr();
+                let eids_dev = ls.wave_eids_dev.ptr();
+                let gammas_dev = ls.wave_gammas_dev.ptr();
+                let toks_dev = ls.wave_toks_dev.ptr();
+                let a_wave_fp8 = ls.wave_a_fp8.ptr();
+                let a_wave_sc = ls.wave_a_scales.ptr();
+                let item_sz = std::mem::size_of::<LamqWaveUnpackItem>() as u64;
+                let tma_tile_sz = std::mem::size_of::<LamqTmaMoeTile>() as u64;
+                let nv_tile_sz = std::mem::size_of::<MoeTile>() as u64;
+                let p_dn = if db == 72 {
+                    lw.paley72_t_bf16_ptr()
+                } else {
+                    lw.paley_ptr(db)?
+                };
+                let w4_mode = {
+                    static W4: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+                    *W4.get_or_init(|| match std::env::var("NEMOCHONK_LAMQ_W4").as_deref() {
+                        Ok("1") | Ok("true") => 1,
+                        Ok("2") => 2,
+                        Ok("3") => 3,
+                        _ => 0,
+                    })
+                };
+                let use_mid_w4 = w4_mode == 1 || w4_mode == 2;
+                let use_rht_w4 = w4_mode == 1 || w4_mode == 3;
+                let r_batch = {
+                    static RB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    *RB.get_or_init(|| {
+                        std::env::var("NEMOCHONK_LAMQ_MID_RB")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .map(|v| v.clamp(1, 16))
+                            .unwrap_or(2)
+                    })
+                };
+                let discard_l2 = {
+                    static DISCARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *DISCARD.get_or_init(|| {
+                        std::env::var("NEMOCHONK_LAMQ_DISCARD_L2")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false)
+                    })
+                };
+                let gu_nv_ptrs = moe.gu_buckets.get(&7).and_then(|b| match b {
+                    crate::lamq_weights::LamqExpertBucket::Nvfp4 {
+                        codes,
+                        scales,
+                        outer_gpu,
+                        ..
+                    } => Some((codes.ptr(), scales.ptr(), outer_gpu.ptr())),
+                    _ => None,
+                });
+                let dn_nv_ptrs = moe.dn_buckets.get(&7).and_then(|b| match b {
+                    crate::lamq_weights::LamqExpertBucket::Nvfp4 {
+                        codes,
+                        scales,
+                        outer_gpu,
+                        ..
+                    } => Some((codes.ptr(), scales.ptr(), outer_gpu.ptr())),
+                    _ => None,
+                });
+                let comp_done = &self.scratch.comp_done;
+                let mut bank_busy = [false, false];
+
+                // Record metadata ready on compute -> DMA waits before launching unpack wave 0!
+                comp_done[0].record(&self.gpu.compute)?;
+                self.gpu.dma.wait_event(&comp_done[0])?;
+                self.k.zero_f32(&self.gpu.compute, self.scratch.mlp_raw_f32.ptr(), m * h)?;
+
+                // Kick off wave-0 `gu` unpack on `gpu.dma` immediately!
+                if let Some(p0) = prep.first() {
+                    if p0.gu_unpack_cnt > 0 {
+                        lb.lamq_unpack_wave_rtr_to_e4m3(
+                            &self.gpu.dma,
+                            items_dev + (p0.gu_unpack_off as u64) * item_sz,
+                            2 * f,
+                            h,
+                            p0.gu_unpack_cnt,
+                        )?;
+                        self.gpu.stage_done[0].record(&self.gpu.dma)?;
+                    }
+                }
+
+                for (wi, pw) in prep.iter().enumerate() {
+                    // --- GU Phase (bank 0) ---
+                    if pw.gu_unpack_cnt > 0 {
+                        // Overlap A_wave gather+quant on `gpu.compute` behind `gu` unpack on `gpu.dma`!
+                        lb.lamq_mxfp8_quant_gather_bf16(
+                            &self.gpu.compute,
+                            ls.moe_x_rot.ptr(),
+                            a_src_dev + (pw.gu_a_off * 4) as u64,
+                            a_wave_fp8,
+                            a_wave_sc,
+                            pw.gu_a_rows,
+                            h,
+                        )?;
+                        self.gpu.compute.wait_event(&self.gpu.stage_done[0])?;
+                        lb.lamq_mxfp8_tma_moe(
+                            &self.gpu.compute,
+                            a_wave_fp8,
+                            a_wave_sc,
+                            pw.gu_a_rows,
+                            w_wave_ptrs[0],
+                            pw.gu_unpack_cnt * (2 * f),
+                            tma_tiles_dev + (pw.gu_tile_off as u64) * tma_tile_sz,
+                            a_dst_dev + (pw.gu_a_off * 4) as u64,
+                            self.scratch.w2_out.ptr(),
+                            pw.gu_tile_cnt,
+                            2 * f,
+                            h,
+                            self.lamq_wave_bm128,
+                        )?;
+                        if discard_l2 {
+                            lb.lamq_discard_l2(
+                                &self.gpu.compute,
+                                w_wave_ptrs[0],
+                                pw.gu_unpack_cnt * gu_exp_bytes,
+                            )?;
+                        }
+                        comp_done[0].record(&self.gpu.compute)?;
+                        bank_busy[0] = true;
+                    }
+                    // Immediately enqueue `dn(wi)` unpack on `gpu.dma` (bank 1) behind `mid_fused_r3`!
+                    if pw.dn_unpack_cnt > 0 {
+                        if bank_busy[1] {
+                            self.gpu.dma.wait_event(&comp_done[1])?;
+                        }
+                        lb.lamq_unpack_wave_rtr_to_e4m3(
+                            &self.gpu.dma,
+                            items_dev + (pw.dn_unpack_off as u64) * item_sz,
+                            h,
+                            f,
+                            pw.dn_unpack_cnt,
+                        )?;
+                        self.gpu.stage_done[1].record(&self.gpu.dma)?;
+                    }
+                    if pw.gu_nv_tiles.1 > 0 {
+                        let (wc, ws, wa) = gu_nv_ptrs.ok_or("missing LAMQ gu NVFP4 bucket")?;
+                        self.k.nvfp4_moe_omma(
+                            &self.gpu.compute,
+                            self.scratch.x_q_codes.ptr(),
+                            self.scratch.x_q_scales.ptr(),
+                            self.scratch.x_q_amax.ptr(),
+                            wc,
+                            ws,
+                            wa,
+                            1.0f32,
+                            self.scratch.d_tiles.ptr() + (pw.gu_nv_tiles.0 as u64) * nv_tile_sz,
+                            self.scratch.d_w13_src.ptr() + (pw.gu_nv_roff * 4) as u64,
+                            self.scratch.d_w13_dst.ptr() + (pw.gu_nv_roff * 4) as u64,
+                            self.scratch.w13_out.ptr(),
+                            0,
+                            2 * f,
+                            h,
+                            pw.gu_nv_tiles.1,
+                        )?;
+                    }
+
+                    // --- Mid-stage Fused (W4 warp-per-route in-register FWHT+SwiGLU default!) ---
+                    if use_mid_w4 {
+                        self.k.lamq_moe_mid_fused_w4(
+                            &self.gpu.compute,
+                            self.scratch.w2_out.ptr(),
+                            self.scratch.w13_out.ptr(),
+                            moe.gu_signs_out.ptr(),
+                            moe.dn_signs_in.ptr(),
+                            lw.paley72_bf16_ptr(),
+                            eids_dev + (pw.meta_off * 4) as u64,
+                            moe.gu_map_gpu.ptr(),
+                            moe.dn_map_gpu.ptr(),
+                            gammas_dev + (pw.meta_off * 4) as u64,
+                            self.scratch.mid_bf16.ptr(),
+                            ls.moe_mid_rot.ptr(),
+                            pw.w_routes,
+                            self.cfg.mlp_gate_softcap,
+                            self.cfg.mlp_up_softcap,
+                        )?;
+                    } else {
+                        self.k.lamq_moe_mid_fused_r3(
+                            &self.gpu.compute,
+                            self.scratch.w2_out.ptr(),
+                            self.scratch.w13_out.ptr(),
+                            moe.gu_signs_out.ptr(),
+                            moe.dn_signs_in.ptr(),
+                            lw.paley72_bf16_ptr(),
+                            eids_dev + (pw.meta_off * 4) as u64,
+                            moe.gu_map_gpu.ptr(),
+                            moe.dn_map_gpu.ptr(),
+                            gammas_dev + (pw.meta_off * 4) as u64,
+                            self.scratch.mid_bf16.ptr(),
+                            ls.moe_mid_rot.ptr(),
+                            pw.w_routes,
+                            r_batch,
+                            self.cfg.mlp_gate_softcap,
+                            self.cfg.mlp_up_softcap,
+                        )?;
+                    }
+
+                    // --- DN Phase (bank 1) ---
+                    if pw.dn_unpack_cnt > 0 {
+                        lb.lamq_mxfp8_quant_gather_bf16(
+                            &self.gpu.compute,
+                            ls.moe_mid_rot.ptr(),
+                            a_src_dev + (pw.dn_a_off * 4) as u64,
+                            a_wave_fp8,
+                            a_wave_sc,
+                            pw.dn_a_rows,
+                            f,
+                        )?;
+                        self.gpu.compute.wait_event(&self.gpu.stage_done[1])?;
+                        lb.lamq_mxfp8_tma_moe(
+                            &self.gpu.compute,
+                            a_wave_fp8,
+                            a_wave_sc,
+                            pw.dn_a_rows,
+                            w_wave_ptrs[1],
+                            pw.dn_unpack_cnt * h,
+                            tma_tiles_dev + (pw.dn_tile_off as u64) * tma_tile_sz,
+                            a_dst_dev + (pw.dn_a_off * 4) as u64,
+                            self.scratch.w13_out.ptr(),
+                            pw.dn_tile_cnt,
+                            h,
+                            f,
+                            self.lamq_wave_bm128,
+                        )?;
+                        if discard_l2 {
+                            lb.lamq_discard_l2(
+                                &self.gpu.compute,
+                                w_wave_ptrs[1],
+                                pw.dn_unpack_cnt * dn_exp_bytes,
+                            )?;
+                        }
+                        comp_done[1].record(&self.gpu.compute)?;
+                        bank_busy[1] = true;
+                    }
+                    // Immediately enqueue `gu(wi+1)` unpack on `gpu.dma` (bank 0)!
+                    if let Some(pn) = prep.get(wi + 1) {
+                        if pn.gu_unpack_cnt > 0 {
+                            if bank_busy[0] {
+                                self.gpu.dma.wait_event(&comp_done[0])?;
+                            }
+                            lb.lamq_unpack_wave_rtr_to_e4m3(
+                                &self.gpu.dma,
+                                items_dev + (pn.gu_unpack_off as u64) * item_sz,
+                                2 * f,
+                                h,
+                                pn.gu_unpack_cnt,
+                            )?;
+                            self.gpu.stage_done[0].record(&self.gpu.dma)?;
+                        }
+                    }
+                    if pw.has_dn_nv {
+                        let (wc, ws, wa) = dn_nv_ptrs.ok_or("missing LAMQ dn NVFP4 bucket")?;
+                        self.k.nvfp4_quant_fouroversix(
+                            &self.gpu.compute,
+                            self.scratch.mid_bf16.ptr(),
+                            self.scratch.mid_codes.ptr(),
+                            self.scratch.mid_scales.ptr(),
+                            self.scratch.mid_amax.ptr(),
+                            pw.w_routes,
+                            f,
+                        )?;
+                        self.k.nvfp4_moe_omma(
+                            &self.gpu.compute,
+                            self.scratch.mid_codes.ptr(),
+                            self.scratch.mid_scales.ptr(),
+                            self.scratch.mid_amax.ptr(),
+                            wc,
+                            ws,
+                            wa,
+                            1.0f32,
+                            self.scratch.d_tiles.ptr() + (pw.dn_nv_tiles.0 as u64) * nv_tile_sz,
+                            self.scratch.d_w13_src.ptr() + (pw.dn_nv_roff * 4) as u64,
+                            self.scratch.d_w13_dst.ptr() + (pw.dn_nv_roff * 4) as u64,
+                            0,
+                            self.scratch.mlp_raw_f32.ptr(),
+                            h,
+                            f,
+                            pw.dn_nv_tiles.1,
+                        )?;
+                    }
+                    if pw.dn_unpack_cnt > 0 {
+                        if use_rht_w4 {
+                            self.k.lamq_rht_out_scatter_w4(
+                                &self.gpu.compute,
+                                self.scratch.w13_out.ptr(),
+                                moe.dn_signs_out.ptr(),
+                                p_dn,
+                                eids_dev + (pw.meta_off * 4) as u64,
+                                toks_dev + (pw.meta_off * 4) as u64,
+                                moe.dn_map_gpu.ptr(),
+                                self.scratch.mlp_raw_f32.ptr(),
+                                pw.w_routes,
+                            )?;
+                        } else {
+                            self.k.lamq_rht_out_scatter_f32(
+                                &self.gpu.compute,
+                                self.scratch.w13_out.ptr(),
+                                moe.dn_signs_out.ptr(),
+                                p_dn,
+                                eids_dev + (pw.meta_off * 4) as u64,
+                                toks_dev + (pw.meta_off * 4) as u64,
+                                moe.dn_map_gpu.ptr(),
+                                self.scratch.mlp_raw_f32.ptr(),
+                                pw.w_routes,
+                                r_batch,
+                            )?;
+                        }
+                    }
+                }
+                return self.k.f32_to_bf16_add(
+                    &self.gpu.compute,
+                    self.scratch.mlp_raw_f32.ptr(),
+                    0,
+                    self.scratch.mlp_raw.ptr(),
+                    m * h,
+                );
+            }
             WeightBackend::Lamq(lw) => {
-                // 100% VRAM-RESIDENT Grouped Tensor-Core LAMQ MoE (`5` launches total for ALL 128 experts,
-                // replacing 1,024 per-expert gather/GEMM/RHT/scatter launches per visit = 205x fewer launches!).
+                // Fallback path (`!use_lamq_tma_wave` or small batch `9..63`):
+                // Wave-safe if `routes > wave_routes_max` via `build_moe_wave_plan_bounded`.
                 let lb = self.lowbit.as_ref().unwrap();
                 let moe = &lw.layers[layer].moe;
                 let (da, db) = hadamard_factors(h)?;
@@ -2121,6 +3229,275 @@ impl Inkling2Runner {
                 } else {
                     32
                 };
+                if routes > self.scratch.wave_routes_max {
+                    // Wave-bounded fallback for `NEMOCHONK_LAMQ_TMA_MOE=0` A/B at pchunk=2048/4096!
+                    let waves = build_moe_wave_plan_bounded(
+                        &host_ids,
+                        top_k,
+                        128,
+                        self.scratch.wave_routes_max,
+                        tile_cap,
+                    );
+                    let ls = self.scratch.lamq.as_ref().unwrap();
+                    lamq_rht_in(
+                        lb,
+                        &self.gpu.compute,
+                        lw,
+                        x_norm_ptr,
+                        moe.gu_signs_in.ptr(),
+                        ls.moe_x_rot.ptr(),
+                        m,
+                        h,
+                    )?;
+                    if use_qmma && moe.has_nvfp4_gu {
+                        self.k.nvfp4_quant_fouroversix(
+                            &self.gpu.compute,
+                            x_norm_ptr,
+                            self.scratch.x_q_codes.ptr(),
+                            self.scratch.x_q_scales.ptr(),
+                            self.scratch.x_q_amax.ptr(),
+                            m,
+                            h,
+                        )?;
+                    }
+                    self.k.zero_f32(&self.gpu.compute, self.scratch.mlp_raw_f32.ptr(), m * h)?;
+                    let p_dn = if db == 72 {
+                        lw.paley72_t_bf16_ptr()
+                    } else {
+                        lw.paley_ptr(db)?
+                    };
+                    let mut host_weights_fb = vec![0.0f32; routes];
+                    let wb = unsafe {
+                        std::slice::from_raw_parts_mut(host_weights_fb.as_mut_ptr() as *mut u8, routes * 4)
+                    };
+                    self.gpu.d2h(wb, self.scratch.expert_weights.ptr(), &self.gpu.compute)?;
+                    self.gpu.compute.synchronize()?;
+                    for wave in waves {
+                        let rcnt = wave.w2_rows.len();
+                        let compact: Vec<i32> = (0..rcnt as i32).collect();
+                        let w_eids: Vec<i32> = wave.w2_rows.iter().map(|&r| host_ids[r as usize]).collect();
+                        let w_toks: Vec<i32> = wave.w2_rows.iter().map(|&r| r / top_k as i32).collect();
+                        let w_gammas: Vec<f32> = wave.w2_rows.iter().map(|&r| host_weights_fb[r as usize]).collect();
+                        let mut tiles_g = wave.tiles;
+                        for t in &mut tiles_g {
+                            t.expert_slot = wave.experts[t.expert_slot as usize] as i32;
+                        }
+                        // Partition once BEFORE uploading so `d_tiles` holds `[rtr_tiles..., nv_tiles...]`
+                        // contiguously: zero extra H2D, zero `meta_pin` race, and `dn` covers all tiles!
+                        let (mut rtr_tiles, nv_tiles): (Vec<MoeTile>, Vec<MoeTile>) = tiles_g
+                            .into_iter()
+                            .partition(|t| moe.gu_map[t.expert_slot as usize].0 != 7);
+                        let rtr_len = rtr_tiles.len();
+                        let nv_len = nv_tiles.len();
+                        rtr_tiles.extend(nv_tiles);
+                        let total_tiles = rtr_tiles.len();
+                        upload_tile_meta_with_toks(
+                            &self.gpu,
+                            &mut self.scratch,
+                            &rtr_tiles,
+                            &wave.w13_src_rows,
+                            &compact,
+                            &w_eids,
+                            &w_toks,
+                        )?;
+                        let gb = unsafe {
+                            std::slice::from_raw_parts(w_gammas.as_ptr() as *const u8, rcnt * 4)
+                        };
+                        let ls = self.scratch.lamq.as_mut().unwrap();
+                        ls.wave_meta_pin.as_mut_slice()[..gb.len()].copy_from_slice(gb);
+                        self.gpu.h2d(
+                            ls.wave_gammas_dev.ptr(),
+                            &ls.wave_meta_pin.as_slice()[..gb.len()],
+                            &self.gpu.compute,
+                        )?;
+                        let ls = self.scratch.lamq.as_ref().unwrap();
+                        if use_qmma {
+                            lb.lamq_mxfp8_quant_gather_bf16(
+                                &self.gpu.compute,
+                                ls.moe_x_rot.ptr(),
+                                self.scratch.d_w13_src.ptr(),
+                                ls.wave_a_fp8.ptr(),
+                                ls.wave_a_scales.ptr(),
+                                rcnt,
+                                h,
+                            )?;
+                            let t_sz = std::mem::size_of::<MoeTile>() as u64;
+                            if rtr_len > 0 {
+                                self.k.lamq_moe_grouped_qmma(
+                                    &self.gpu.compute,
+                                    self.scratch.x_q_codes.ptr(),
+                                    self.scratch.x_q_scales.ptr(),
+                                    self.scratch.x_q_amax.ptr(),
+                                    ls.wave_a_fp8.ptr(),
+                                    ls.wave_a_scales.ptr(),
+                                    moe.gu_map_gpu.ptr(),
+                                    moe.gu_table_gpu.ptr(),
+                                    lw.lut_e4m3_table_gpu.ptr(),
+                                    self.scratch.d_tiles.ptr(),
+                                    self.scratch.d_w13_dst.ptr(),
+                                    self.scratch.d_w13_dst.ptr(),
+                                    self.scratch.w2_out.ptr(),
+                                    self.scratch.w13_out.ptr(),
+                                    2 * f,
+                                    h,
+                                    rtr_len,
+                                )?;
+                            }
+                            if nv_len > 0 {
+                                self.k.lamq_moe_grouped_qmma(
+                                    &self.gpu.compute,
+                                    self.scratch.x_q_codes.ptr(),
+                                    self.scratch.x_q_scales.ptr(),
+                                    self.scratch.x_q_amax.ptr(),
+                                    ls.wave_a_fp8.ptr(),
+                                    ls.wave_a_scales.ptr(),
+                                    moe.gu_map_gpu.ptr(),
+                                    moe.gu_table_gpu.ptr(),
+                                    lw.lut_e4m3_table_gpu.ptr(),
+                                    self.scratch.d_tiles.ptr() + (rtr_len as u64) * t_sz,
+                                    self.scratch.d_w13_src.ptr(),
+                                    self.scratch.d_w13_dst.ptr(),
+                                    self.scratch.w2_out.ptr(),
+                                    self.scratch.w13_out.ptr(),
+                                    2 * f,
+                                    h,
+                                    nv_len,
+                                )?;
+                            }
+                            self.k.lamq_moe_mid_fused_r2(
+                                &self.gpu.compute,
+                                self.scratch.w2_out.ptr(),
+                                self.scratch.w13_out.ptr(),
+                                moe.gu_signs_out.ptr(),
+                                moe.dn_signs_in.ptr(),
+                                lw.paley72_bf16_ptr(),
+                                self.scratch.d_w2_rows.ptr(),
+                                moe.gu_map_gpu.ptr(),
+                                moe.dn_map_gpu.ptr(),
+                                ls.wave_gammas_dev.ptr(),
+                                self.scratch.mid_bf16.ptr(),
+                                ls.moe_mid_rot.ptr(),
+                                rcnt,
+                                self.cfg.mlp_gate_softcap,
+                                self.cfg.mlp_up_softcap,
+                            )?;
+                            if moe.has_nvfp4_dn {
+                                self.k.nvfp4_quant_fouroversix(
+                                    &self.gpu.compute,
+                                    self.scratch.mid_bf16.ptr(),
+                                    self.scratch.mid_codes.ptr(),
+                                    self.scratch.mid_scales.ptr(),
+                                    self.scratch.mid_amax.ptr(),
+                                    rcnt,
+                                    f,
+                                )?;
+                            }
+                            lb.lamq_mxfp8_quant_bf16(
+                                &self.gpu.compute,
+                                ls.moe_mid_rot.ptr(),
+                                self.scratch.mid_mxfp8_fp8.ptr(),
+                                self.scratch.mid_mxfp8_scales.ptr(),
+                                rcnt,
+                                f,
+                            )?;
+                            self.k.lamq_moe_grouped_qmma(
+                                &self.gpu.compute,
+                                self.scratch.mid_codes.ptr(),
+                                self.scratch.mid_scales.ptr(),
+                                self.scratch.mid_amax.ptr(),
+                                self.scratch.mid_mxfp8_fp8.ptr(),
+                                self.scratch.mid_mxfp8_scales.ptr(),
+                                moe.dn_map_gpu.ptr(),
+                                moe.dn_table_gpu.ptr(),
+                                lw.lut_e4m3_table_gpu.ptr(),
+                                self.scratch.d_tiles.ptr(),
+                                self.scratch.d_w13_dst.ptr(),
+                                self.scratch.d_w13_dst.ptr(),
+                                self.scratch.w13_out.ptr(),
+                                self.scratch.w2_out.ptr(),
+                                h,
+                                f,
+                                total_tiles,
+                            )?;
+                        } else {
+                            self.k.lamq_moe_grouped_tc(
+                                &self.gpu.compute,
+                                x_norm_ptr,
+                                ls.moe_x_rot.ptr(),
+                                moe.gu_map_gpu.ptr(),
+                                moe.gu_table_gpu.ptr(),
+                                self.scratch.d_tiles.ptr(),
+                                self.scratch.d_w13_src.ptr(),
+                                self.scratch.d_w13_dst.ptr(),
+                                self.scratch.w2_out.ptr(),
+                                self.scratch.w13_out.ptr(),
+                                2 * f,
+                                h,
+                                total_tiles,
+                            )?;
+                            self.k.lamq_moe_mid_fused(
+                                &self.gpu.compute,
+                                self.scratch.w2_out.ptr(),
+                                self.scratch.w13_out.ptr(),
+                                moe.gu_signs_out.ptr(),
+                                moe.dn_signs_in.ptr(),
+                                lw.paley72_bf16_ptr(),
+                                self.scratch.d_w2_rows.ptr(),
+                                moe.gu_map_gpu.ptr(),
+                                moe.dn_map_gpu.ptr(),
+                                ls.wave_gammas_dev.ptr(),
+                                self.scratch.mid_bf16.ptr(),
+                                ls.moe_mid_rot.ptr(),
+                                rcnt,
+                                self.cfg.mlp_gate_softcap,
+                                self.cfg.mlp_up_softcap,
+                            )?;
+                            self.k.lamq_moe_grouped_tc(
+                                &self.gpu.compute,
+                                self.scratch.mid_bf16.ptr(),
+                                ls.moe_mid_rot.ptr(),
+                                moe.dn_map_gpu.ptr(),
+                                moe.dn_table_gpu.ptr(),
+                                self.scratch.d_tiles.ptr(),
+                                self.scratch.d_w13_dst.ptr(),
+                                self.scratch.d_w13_dst.ptr(),
+                                self.scratch.w13_out.ptr(),
+                                self.scratch.w2_out.ptr(),
+                                h,
+                                f,
+                                total_tiles,
+                            )?;
+                        }
+                        self.k.lamq_rht_out_masked(
+                            &self.gpu.compute,
+                            self.scratch.w13_out.ptr(),
+                            moe.dn_signs_out.ptr(),
+                            p_dn,
+                            self.scratch.d_w2_rows.ptr(),
+                            moe.dn_map_gpu.ptr(),
+                            self.scratch.w2_out.ptr(),
+                            rcnt,
+                            da,
+                            db,
+                        )?;
+                        self.k.scatter_accum_bf16_to_f32(
+                            &self.gpu.compute,
+                            self.scratch.w2_out.ptr(),
+                            self.scratch.d_w2_toks.ptr(),
+                            self.scratch.mlp_raw_f32.ptr(),
+                            rcnt,
+                            h,
+                        )?;
+                        self.gpu.compute.synchronize()?;
+                    }
+                    return self.k.f32_to_bf16_add(
+                        &self.gpu.compute,
+                        self.scratch.mlp_raw_f32.ptr(),
+                        0,
+                        self.scratch.mlp_raw.ptr(),
+                        m * h,
+                    );
+                }
                 let (tiles, w13_src, w13_dst, w2_rows) =
                     build_vram_moe_tiles_cap(&host_ids, top_k, tile_cap);
                 upload_tile_meta_async(
@@ -2138,7 +3515,7 @@ impl Inkling2Runner {
                     lb,
                     &self.gpu.compute,
                     lw,
-                    self.scratch.x_norm.ptr(),
+                    x_norm_ptr,
                     moe.gu_signs_in.ptr(),
                     ls.moe_x_rot.ptr(),
                     m,
@@ -2149,7 +3526,7 @@ impl Inkling2Runner {
                     if moe.has_nvfp4_gu {
                         self.k.nvfp4_quant_fouroversix(
                             &self.gpu.compute,
-                            self.scratch.x_norm.ptr(),
+                            x_norm_ptr,
                             self.scratch.x_q_codes.ptr(),
                             self.scratch.x_q_scales.ptr(),
                             self.scratch.x_q_amax.ptr(),
@@ -2160,8 +3537,8 @@ impl Inkling2Runner {
                     lb.lamq_mxfp8_quant_bf16(
                         &self.gpu.compute,
                         ls.moe_x_rot.ptr(),
-                        self.scratch.x_mxfp8_fp8.ptr(),
-                        self.scratch.x_mxfp8_scales.ptr(),
+                        ls.wave_a_fp8.ptr(),
+                        ls.wave_a_scales.ptr(),
                         m,
                         h,
                     )?;
@@ -2170,8 +3547,8 @@ impl Inkling2Runner {
                         self.scratch.x_q_codes.ptr(),
                         self.scratch.x_q_scales.ptr(),
                         self.scratch.x_q_amax.ptr(),
-                        self.scratch.x_mxfp8_fp8.ptr(),
-                        self.scratch.x_mxfp8_scales.ptr(),
+                        ls.wave_a_fp8.ptr(),
+                        ls.wave_a_scales.ptr(),
                         moe.gu_map_gpu.ptr(),
                         moe.gu_table_gpu.ptr(),
                         lw.lut_e4m3_table_gpu.ptr(),
@@ -2257,7 +3634,7 @@ impl Inkling2Runner {
                     // Step B: ONE grouped TC launch for ALL 128 `gu` experts!
                     self.k.lamq_moe_grouped_tc(
                         &self.gpu.compute,
-                        self.scratch.x_norm.ptr(),
+                        x_norm_ptr,
                         ls.moe_x_rot.ptr(),
                         moe.gu_map_gpu.ptr(),
                         moe.gu_table_gpu.ptr(),
@@ -2331,6 +3708,115 @@ impl Inkling2Runner {
                 // ZERO PCIe! All VRAM-pinned core layers execute 100% in VRAM via SM120 OMMA.SF!
                 let use_omma = m >= 16;
                 let tile_cap = if use_omma { 64 } else { 8 };
+                let wave_rcap = self.scratch.wave_routes_max;
+                if routes > wave_rcap && use_omma {
+                    // Wave-bounded OMMA.SF: direct FP32 atomicAdd into mlp_raw_f32 -> ZERO oversized w13/w2 buffers!
+                    let waves = build_moe_wave_plan_bounded(&host_ids, top_k, 128, wave_rcap, tile_cap);
+                    self.k.zero_f32(&self.gpu.compute, self.scratch.mlp_raw_f32.ptr(), m * h)?;
+                    self.k.nvfp4_quant_fouroversix(
+                        &self.gpu.compute,
+                        x_norm_ptr,
+                        self.scratch.x_q_codes.ptr(),
+                        self.scratch.x_q_scales.ptr(),
+                        self.scratch.x_q_amax.ptr(),
+                        m,
+                        h,
+                    )?;
+                    let mut all_tiles: Vec<MoeTile> = Vec::new();
+                    let mut all_src: Vec<i32> = Vec::new();
+                    let mut all_dst: Vec<i32> = Vec::new();
+                    let mut all_w2_rows: Vec<i32> = Vec::new();
+                    let mut all_w2_toks: Vec<i32> = Vec::new();
+                    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(waves.len());
+                    for wave in waves {
+                        let t_off = all_tiles.len();
+                        let r_off = all_w2_rows.len();
+                        let rcnt = wave.w2_rows.len();
+                        for t in wave.tiles {
+                            all_tiles.push(MoeTile {
+                                expert_slot: wave.experts[t.expert_slot as usize] as i32,
+                                tile_start: t.tile_start,
+                                tile_len: t.tile_len,
+                            });
+                        }
+                        all_src.extend_from_slice(&wave.w13_src_rows);
+                        all_dst.extend(0..rcnt as i32);
+                        for &r in &wave.w2_rows {
+                            all_w2_rows.push(r);
+                            all_w2_toks.push(r / top_k as i32);
+                        }
+                        spans.push((t_off, all_tiles.len() - t_off, r_off, rcnt));
+                    }
+                    upload_tile_meta_with_toks(
+                        &self.gpu,
+                        &mut self.scratch,
+                        &all_tiles,
+                        &all_src,
+                        &all_dst,
+                        &all_w2_rows,
+                        &all_w2_toks,
+                    )?;
+                    let t_sz = std::mem::size_of::<MoeTile>() as u64;
+                    for (t_off, t_cnt, r_off, rcnt) in spans {
+                        let r_b = (r_off * 4) as u64;
+                        self.k.nvfp4_moe_omma(
+                            &self.gpu.compute,
+                            self.scratch.x_q_codes.ptr(),
+                            self.scratch.x_q_scales.ptr(),
+                            self.scratch.x_q_amax.ptr(),
+                            w13_codes.ptr(),
+                            w13_scales.ptr(),
+                            w13_amax.ptr(),
+                            *w13_denom,
+                            self.scratch.d_tiles.ptr() + (t_off as u64) * t_sz,
+                            self.scratch.d_w13_src.ptr() + r_b,
+                            self.scratch.d_w13_dst.ptr() + r_b,
+                            self.scratch.w13_out.ptr(),
+                            0,
+                            2 * f,
+                            h,
+                            t_cnt,
+                        )?;
+                        self.k.capped_swiglu_nvfp4_quant(
+                            &self.gpu.compute,
+                            self.scratch.w13_out.ptr(),
+                            self.scratch.expert_weights.ptr(),
+                            self.scratch.d_w2_rows.ptr() + r_b,
+                            self.scratch.mid_codes.ptr(),
+                            self.scratch.mid_scales.ptr(),
+                            self.scratch.mid_amax.ptr(),
+                            rcnt,
+                            f,
+                            self.cfg.mlp_gate_softcap,
+                            self.cfg.mlp_up_softcap,
+                        )?;
+                        self.k.nvfp4_moe_omma(
+                            &self.gpu.compute,
+                            self.scratch.mid_codes.ptr(),
+                            self.scratch.mid_scales.ptr(),
+                            self.scratch.mid_amax.ptr(),
+                            w2_codes.ptr(),
+                            w2_scales.ptr(),
+                            w2_amax.ptr(),
+                            *w2_denom,
+                            self.scratch.d_tiles.ptr() + (t_off as u64) * t_sz,
+                            self.scratch.d_w13_dst.ptr() + r_b,
+                            self.scratch.d_w2_toks.ptr() + r_b,
+                            0,
+                            self.scratch.mlp_raw_f32.ptr(),
+                            h,
+                            f,
+                            t_cnt,
+                        )?;
+                    }
+                    return self.k.f32_to_bf16_add(
+                        &self.gpu.compute,
+                        self.scratch.mlp_raw_f32.ptr(),
+                        0,
+                        self.scratch.mlp_raw.ptr(),
+                        m * h,
+                    );
+                }
                 let (tiles, w13_src, w13_dst, w2_rows) =
                     build_vram_moe_tiles_cap(&host_ids, top_k, tile_cap);
                 upload_tile_meta_async(
@@ -2344,7 +3830,7 @@ impl Inkling2Runner {
 
                 self.k.nvfp4_quant_fouroversix(
                     &self.gpu.compute,
-                    self.scratch.x_norm.ptr(),
+                    x_norm_ptr,
                     self.scratch.x_q_codes.ptr(),
                     self.scratch.x_q_scales.ptr(),
                     self.scratch.x_q_amax.ptr(),
@@ -2506,43 +3992,64 @@ impl Inkling2Runner {
                             routes * 4,
                         )
                     };
-                    self.gpu.d2h(xb, self.scratch.x_norm.ptr(), &self.gpu.compute)?;
+                    self.gpu.d2h(xb, x_norm_ptr, &self.gpu.compute)?;
                     self.gpu.d2h(wb, self.scratch.expert_weights.ptr(), &self.gpu.compute)?;
                     self.gpu.compute.synchronize()?;
                     host_x_f32 = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
                 }
 
-                // Build GPU waves ONLY for the remaining GPU experts!
+                // Build GPU waves bounded by BOTH `sl.nvfp4_cap` AND `wave_routes_max`!
                 let active_gpu: Vec<(usize, Vec<usize>)> = gpu_by_exp.into_iter().collect();
+                let wave_rcap = self.scratch.wave_routes_max;
+                let use_f32_accum = use_omma && routes > wave_rcap;
                 let mut waves = Vec::with_capacity(active_gpu.len().div_ceil(sl.nvfp4_cap));
-                for chunk in active_gpu.chunks(sl.nvfp4_cap) {
-                    let mut experts = Vec::with_capacity(chunk.len());
-                    let mut tiles = Vec::new();
-                    let mut w13_src_rows = Vec::new();
-                    let mut w13_dst_rows = Vec::new();
-                    let mut w2_rows = Vec::new();
-                    for (local_slot, (eid, rlist)) in chunk.iter().enumerate() {
-                        experts.push(*eid);
-                        for tile_routes in rlist.chunks(tile_cap) {
-                            let start = w13_src_rows.len() as i32;
+                let mut w_experts: Vec<usize> = Vec::new();
+                let mut w_tiles: Vec<MoeTile> = Vec::new();
+                let mut w_src: Vec<i32> = Vec::new();
+                let mut w_dst: Vec<i32> = Vec::new();
+                let mut w_rows: Vec<i32> = Vec::new();
+                for (eid, rlist) in active_gpu {
+                    let mut roff = 0usize;
+                    while roff < rlist.len() {
+                        if w_experts.len() >= sl.nvfp4_cap || (use_f32_accum && w_rows.len() >= wave_rcap) {
+                            waves.push(MoeWave {
+                                experts: std::mem::take(&mut w_experts),
+                                tiles: std::mem::take(&mut w_tiles),
+                                w13_src_rows: std::mem::take(&mut w_src),
+                                w13_dst_rows: std::mem::take(&mut w_dst),
+                                w2_rows: std::mem::take(&mut w_rows),
+                            });
+                        }
+                        let take = if use_f32_accum {
+                            (rlist.len() - roff).min(wave_rcap - w_rows.len())
+                        } else {
+                            rlist.len() - roff
+                        };
+                        let local_slot = w_experts.len() as i32;
+                        w_experts.push(eid);
+                        for tile_routes in rlist[roff..roff + take].chunks(tile_cap) {
+                            let start = w_src.len() as i32;
                             for &r in tile_routes {
-                                w13_src_rows.push((r / top_k) as i32);
-                                w13_dst_rows.push(r as i32);
-                                w2_rows.push(r as i32);
+                                w_src.push((r / top_k) as i32);
+                                w_dst.push(r as i32);
+                                w_rows.push(r as i32);
                             }
-                            tiles.push(MoeTile {
-                                expert_slot: local_slot as i32,
+                            w_tiles.push(MoeTile {
+                                expert_slot: local_slot,
                                 tile_start: start,
                                 tile_len: tile_routes.len() as i32,
                             });
                         }
+                        roff += take;
                     }
+                }
+                if !w_tiles.is_empty() {
                     waves.push(MoeWave {
-                        experts,
-                        tiles,
-                        w13_src_rows,
-                        w13_dst_rows,
-                        w2_rows,
+                        experts: w_experts,
+                        tiles: w_tiles,
+                        w13_src_rows: w_src,
+                        w13_dst_rows: w_dst,
+                        w2_rows: w_rows,
                     });
                 }
 
@@ -2551,6 +4058,7 @@ impl Inkling2Runner {
                 let mut all_w13_src = Vec::new();
                 let mut all_compact = Vec::new();
                 let mut all_orig_routes = Vec::new();
+                let mut all_orig_toks = Vec::new();
                 let mut wave_spans = Vec::with_capacity(waves.len());
                 let amax_pin = self.scratch.stage_amax_pin.as_mut_slice();
                 let mut exp_cursor = 0usize;
@@ -2562,7 +4070,7 @@ impl Inkling2Runner {
                     for &eid in &wave.experts {
                         amax_pin[exp_cursor * 4..(exp_cursor + 1) * 4]
                             .copy_from_slice(&w13_amax[eid].to_le_bytes());
-                        amax_pin[512 + exp_cursor * 4..512 + (exp_cursor + 1) * 4]
+                        amax_pin[1024 + exp_cursor * 4..1024 + (exp_cursor + 1) * 4]
                             .copy_from_slice(&w2_amax[eid].to_le_bytes());
                         exp_cursor += 1;
                     }
@@ -2570,6 +4078,9 @@ impl Inkling2Runner {
                     all_w13_src.extend_from_slice(&wave.w13_src_rows);
                     for j in 0..wave.w2_rows.len() {
                         all_compact.push(j as i32);
+                    }
+                    for &r in &wave.w2_rows {
+                        all_orig_toks.push(r / top_k as i32);
                     }
                     all_orig_routes.extend_from_slice(&wave.w2_rows);
                     wave_spans.push((
@@ -2581,13 +4092,14 @@ impl Inkling2Runner {
                     ));
                 }
                 if !all_tiles.is_empty() {
-                    upload_tile_meta_async(
+                    upload_tile_meta_with_toks(
                         &self.gpu,
                         &mut self.scratch,
                         &all_tiles,
                         &all_w13_src,
                         &all_compact,
                         &all_orig_routes,
+                        &all_orig_toks,
                     )?;
                 }
 
@@ -2642,7 +4154,7 @@ impl Inkling2Runner {
                     )?;
                     gpu.h2d(
                         base + sl.nvfp4_w2_amax_off as u64,
-                        &amax_ro[512 + am_start..512 + am_end],
+                        &amax_ro[1024 + am_start..1024 + am_end],
                         &gpu.dma,
                     )?;
                     gpu.stage_done[slot].record(&gpu.dma)?;
@@ -2671,7 +4183,7 @@ impl Inkling2Runner {
                 // Overlap M-row activation quantization on `gpu.compute` with wave-0 PCIe DMA!
                 self.k.nvfp4_quant_fouroversix(
                     &self.gpu.compute,
-                    self.scratch.x_norm.ptr(),
+                    x_norm_ptr,
                     self.scratch.x_q_codes.ptr(),
                     self.scratch.x_q_scales.ptr(),
                     self.scratch.x_q_amax.ptr(),
@@ -2703,6 +4215,7 @@ impl Inkling2Runner {
                     let w13_src_ptr = self.scratch.d_w13_src.ptr() + (route_off * 4) as u64;
                     let compact_ptr = self.scratch.d_w13_dst.ptr() + (route_off * 4) as u64;
                     let orig_ptr = self.scratch.d_w2_rows.ptr() + (route_off * 4) as u64;
+                    let orig_tok_ptr = self.scratch.d_w2_toks.ptr() + (route_off * 4) as u64;
 
                     if use_omma {
                         self.k.nvfp4_moe_omma(
@@ -2736,6 +4249,11 @@ impl Inkling2Runner {
                             self.cfg.mlp_gate_softcap,
                             self.cfg.mlp_up_softcap,
                         )?;
+                        let (w2_dst, w2_bf16, w2_f32) = if use_f32_accum {
+                            (orig_tok_ptr, 0, self.scratch.mlp_raw_f32.ptr())
+                        } else {
+                            (orig_ptr, self.scratch.w2_out.ptr(), 0)
+                        };
                         self.k.nvfp4_moe_omma(
                             &self.gpu.compute,
                             self.scratch.mid_codes.ptr(),
@@ -2747,9 +4265,9 @@ impl Inkling2Runner {
                             *w2_denom,
                             tiles_ptr,
                             compact_ptr,
-                            orig_ptr,
-                            self.scratch.w2_out.ptr(),
-                            0,
+                            w2_dst,
+                            w2_bf16,
+                            w2_f32,
                             h,
                             f,
                             tile_cnt,
@@ -2914,6 +4432,15 @@ impl Inkling2Runner {
                     );
                 }
 
+                if use_f32_accum {
+                    return self.k.f32_to_bf16_add(
+                        &self.gpu.compute,
+                        self.scratch.mlp_raw_f32.ptr(),
+                        0,
+                        self.scratch.mlp_raw.ptr(),
+                        m * h,
+                    );
+                }
                 if use_omma {
                     // Falls through to deterministic moe_combine_top8!
                 }
@@ -2927,12 +4454,21 @@ impl Inkling2Runner {
                 let sl = nw.stage_layout;
                 let use_qmma = m >= 64 && !self.mxfp8_exact_prefill;
                 let tile_cap = if use_qmma { 64 } else { 8 };
-                let waves = build_moe_wave_plan_cap(&host_ids, top_k, sl.mxfp8_cap, tile_cap);
+                let wave_rcap = self.scratch.wave_routes_max;
+                let use_f32_accum = use_qmma && routes > wave_rcap;
+                let waves = build_moe_wave_plan_bounded(
+                    &host_ids,
+                    top_k,
+                    sl.mxfp8_cap,
+                    if use_f32_accum { wave_rcap } else { usize::MAX },
+                    tile_cap,
+                );
 
                 let mut all_tiles = Vec::new();
                 let mut all_w13_src = Vec::new();
                 let mut all_compact = Vec::new();
                 let mut all_orig_routes = Vec::new();
+                let mut all_orig_toks = Vec::new();
                 let mut wave_spans = Vec::with_capacity(waves.len());
                 for wave in &waves {
                     let tile_off = all_tiles.len();
@@ -2942,16 +4478,20 @@ impl Inkling2Runner {
                     for j in 0..wave.w2_rows.len() {
                         all_compact.push(j as i32);
                     }
+                    for &r in &wave.w2_rows {
+                        all_orig_toks.push(r / top_k as i32);
+                    }
                     all_orig_routes.extend_from_slice(&wave.w2_rows);
                     wave_spans.push((tile_off, wave.tiles.len(), route_off, wave.w2_rows.len()));
                 }
-                upload_tile_meta_async(
+                upload_tile_meta_with_toks(
                     &self.gpu,
                     &mut self.scratch,
                     &all_tiles,
                     &all_w13_src,
                     &all_compact,
                     &all_orig_routes,
+                    &all_orig_toks,
                 )?;
 
                 let comp_done = &self.scratch.comp_done;
@@ -3002,7 +4542,7 @@ impl Inkling2Runner {
                     // Overlap M-row MXFP8 activation quantization with wave-0 PCIe DMA!
                     self.k.mxfp8_quant(
                         &self.gpu.compute,
-                        self.scratch.x_norm.ptr(),
+                        x_norm_ptr,
                         self.scratch.x_mxfp8_fp8.ptr(),
                         self.scratch.x_mxfp8_scales.ptr(),
                         m,
@@ -3064,6 +4604,12 @@ impl Inkling2Runner {
                             route_cnt,
                             f,
                         )?;
+                        let orig_tok_ptr = self.scratch.d_w2_toks.ptr() + (route_off * 4) as u64;
+                        let (w2_dst, w2_bf16, w2_f32) = if use_f32_accum {
+                            (orig_tok_ptr, 0, self.scratch.mlp_raw_f32.ptr())
+                        } else {
+                            (orig_ptr, self.scratch.w2_out.ptr(), 0)
+                        };
                         self.k.mxfp8_moe_qmma(
                             &self.gpu.compute,
                             self.scratch.mid_mxfp8_fp8.ptr(),
@@ -3072,9 +4618,9 @@ impl Inkling2Runner {
                             base + sl.mxfp8_w2_scales_off as u64,
                             tiles_ptr,
                             compact_ptr,
-                            orig_ptr,
-                            self.scratch.w2_out.ptr(),
-                            0,
+                            w2_dst,
+                            w2_bf16,
+                            w2_f32,
                             h,
                             f,
                             tile_cnt,
@@ -3121,6 +4667,15 @@ impl Inkling2Runner {
                     comp_done[slot].record(&self.gpu.compute)?;
                     slot_busy[slot] = true;
                 }
+                if use_f32_accum {
+                    return self.k.f32_to_bf16_add(
+                        &self.gpu.compute,
+                        self.scratch.mlp_raw_f32.ptr(),
+                        0,
+                        self.scratch.mlp_raw.ptr(),
+                        m * h,
+                    );
+                }
                 if use_qmma {
                     // Falls through to deterministic moe_combine_top8!
                 }
@@ -3152,8 +4707,13 @@ impl Inkling2Runner {
         let m = tokens.len();
         assert!((1..=self.prefill_chunk).contains(&m));
 
-        // 0. Embedding lookup -> x_norm (always host H2D before optional CUDA graph!)
-        self.embed_lookup_h2d(tokens, self.scratch.x_norm.ptr())?;
+        // 0. Embedding lookup -> `mlp_raw` when `m > pa_max` (else `x_norm`, keeping CUDA graph unchanged!).
+        let embed_dst = if m > self.scratch.pa_max {
+            self.scratch.mlp_raw.ptr()
+        } else {
+            self.scratch.x_norm.ptr()
+        };
+        self.embed_lookup_h2d(tokens, embed_dst)?;
 
         // Fast CUDA Graph capture/replay for 100%-VRAM LAMQ T=1 decode (ZERO launch overhead across all 48 visits!).
         let use_lamq_graph = self.graphs_enabled
@@ -3178,8 +4738,9 @@ impl Inkling2Runner {
                     false,
                     self.scratch.d_pos.ptr(),
                 );
-                let graph = self.gpu.compute.end_capture()?;
+                let end_res = self.gpu.compute.end_capture();
                 cap_res?;
+                let graph = end_res?;
                 let exec = graph.instantiate()?;
                 exec.upload(&self.gpu.compute)?;
                 self.lamq_decode_graph = Some(exec);
@@ -3226,10 +4787,15 @@ impl Inkling2Runner {
             })
             .unwrap_or([5, 23, 41, 48]);
 
-        // 0b. embed_norm(x_norm) -> partial
+        // 0b. embed_norm(embed_dst) -> partial
+        let embed_src = if m > self.scratch.pa_max {
+            self.scratch.mlp_raw.ptr()
+        } else {
+            self.scratch.x_norm.ptr()
+        };
         self.k.rms_norm_bf16(
             &self.gpu.compute,
-            self.scratch.x_norm.ptr(),
+            embed_src,
             self.weights.embed_norm_ptr(),
             self.scratch.partial.ptr(),
             m,
@@ -3374,44 +4940,86 @@ impl Inkling2Runner {
             )?;
         }
 
-        // 10. Final Block Attention Residual -> Final RMSNorm
-        let mut final_srcs = Vec::with_capacity(num_blocks + 1);
-        for b in 0..num_blocks {
-            final_srcs.push(self.scratch.blocks[b].ptr());
-        }
-        final_srcs.push(self.scratch.partial.ptr());
-        self.k.block_attn_res(
-            &self.gpu.compute,
-            &final_srcs,
-            0,
-            self.weights.attn_res_output_query_ptr(),
-            self.scratch.streams_f32.ptr(),
-            m,
-            h,
-            1,
-            self.cfg.attn_res_normalize_values,
-        )?;
-        self.k.rms_norm_f32_to_bf16(
-            &self.gpu.compute,
-            self.scratch.streams_f32.ptr(),
-            self.weights.final_norm_ptr(),
-            self.scratch.x_norm.ptr(),
-            m,
-            h,
-            self.cfg.rms_norm_eps,
-        )?;
-
-        if capture_taps && tap_ids[3] == self.schedule.len() {
-            let dst = self.scratch.taps.ptr() + (3 * m * h * 2) as u64;
-            self.gpu.d2d(dst, self.scratch.x_norm.ptr(), mh_bytes, &self.gpu.compute)?;
-        }
+        // 10. Final Block Attention Residual -> Final RMSNorm (sub-sliced when `m > pa_max`!)
+        let pa_max = self.scratch.pa_max;
+        let final_out_ptr = if m > pa_max && !capture_all_logits {
+            let mut off = 0usize;
+            let mut last_ptr = self.scratch.x_norm.ptr();
+            while off < m {
+                let sub = (m - off).min(pa_max);
+                let byte_off = (off * h * 2) as u64;
+                let mut final_srcs = Vec::with_capacity(num_blocks + 1);
+                for b in 0..num_blocks {
+                    final_srcs.push(self.scratch.blocks[b].ptr() + byte_off);
+                }
+                final_srcs.push(self.scratch.partial.ptr() + byte_off);
+                self.k.block_attn_res(
+                    &self.gpu.compute,
+                    &final_srcs,
+                    0,
+                    self.weights.attn_res_output_query_ptr(),
+                    self.scratch.streams_f32.ptr(),
+                    sub,
+                    h,
+                    1,
+                    self.cfg.attn_res_normalize_values,
+                )?;
+                self.k.rms_norm_f32_to_bf16(
+                    &self.gpu.compute,
+                    self.scratch.streams_f32.ptr(),
+                    self.weights.final_norm_ptr(),
+                    self.scratch.x_norm.ptr(),
+                    sub,
+                    h,
+                    self.cfg.rms_norm_eps,
+                )?;
+                if capture_taps && tap_ids[3] == self.schedule.len() {
+                    let dst = self.scratch.taps.ptr() + (3 * m * h * 2) as u64 + byte_off;
+                    self.gpu.d2d(dst, self.scratch.x_norm.ptr(), sub * h * 2, &self.gpu.compute)?;
+                }
+                last_ptr = self.scratch.x_norm.ptr() + ((sub - 1) * h * 2) as u64;
+                off += sub;
+            }
+            last_ptr
+        } else {
+            let mut final_srcs = Vec::with_capacity(num_blocks + 1);
+            for b in 0..num_blocks {
+                final_srcs.push(self.scratch.blocks[b].ptr());
+            }
+            final_srcs.push(self.scratch.partial.ptr());
+            self.k.block_attn_res(
+                &self.gpu.compute,
+                &final_srcs,
+                0,
+                self.weights.attn_res_output_query_ptr(),
+                self.scratch.streams_f32.ptr(),
+                m,
+                h,
+                1,
+                self.cfg.attn_res_normalize_values,
+            )?;
+            self.k.rms_norm_f32_to_bf16(
+                &self.gpu.compute,
+                self.scratch.streams_f32.ptr(),
+                self.weights.final_norm_ptr(),
+                self.scratch.x_norm.ptr(),
+                m,
+                h,
+                self.cfg.rms_norm_eps,
+            )?;
+            if capture_taps && tap_ids[3] == self.schedule.len() {
+                let dst = self.scratch.taps.ptr() + (3 * m * h * 2) as u64;
+                self.gpu.d2d(dst, self.scratch.x_norm.ptr(), mh_bytes, &self.gpu.compute)?;
+            }
+            self.scratch.x_norm.ptr() + ((m - 1) * h * 2) as u64
+        };
 
         // 11. Unembed + softcap 30.0 * tanh(z / 30.0) over unpadded_vocab_size (200058)
         let v_unpad = self.cfg.unpadded_vocab_size;
         let (logit_rows, hidden_ptr) = if capture_all_logits {
             (m, self.scratch.x_norm.ptr())
         } else {
-            (1, self.scratch.x_norm.ptr() + ((m - 1) * h * 2) as u64)
+            (1, final_out_ptr)
         };
         let mut fused_softcap = false;
         match &self.weights {
@@ -3500,7 +5108,6 @@ impl Inkling2Runner {
         let kv_dim = n_kv * head_dim;
         let r_dim = n_q * self.cfg.d_rel;
         let mh_bytes = m * h * 2;
-        let mh_f32_bytes = m * h * 4;
         let state_stride = self.kv_state.sconv_stride;
         let visit_state_bytes = self.kv_state.state_visit_bytes();
         let rank = self.cfg.loop_cfg.map(|lc| lc.gate_rank).unwrap_or(64);
@@ -3541,49 +5148,52 @@ impl Inkling2Runner {
             };
 
             // Loop pass boundary transitions (exact match to model.py lines 787-799!)
+            let full_m = m;
+            let full_mh_bytes = mh_bytes;
+            let pa_max = self.scratch.pa_max;
+            let n_pa = full_m.div_ceil(pa_max);
+            let attn_state_bytes = (2 * kv_dim + h) * 2;
+            let stash_ram = self.scratch.stash_ram;
+
             if l == core_start {
                 if !has_prelude {
                     debug_assert_eq!(num_blocks, 1);
-                    self.gpu.d2d(
-                        self.scratch.prelude_block0.ptr(),
+                    self.scratch.prelude_block0.store_from_dev(
+                        &self.gpu,
                         self.scratch.blocks[0].ptr(),
-                        mh_bytes,
-                        &self.gpu.compute,
+                        full_mh_bytes,
                     )?;
-                    self.gpu.d2d(
-                        self.scratch.prelude_partial.ptr(),
+                    self.scratch.prelude_partial.store_from_dev(
+                        &self.gpu,
                         self.scratch.partial.ptr(),
-                        mh_bytes,
-                        &self.gpu.compute,
+                        full_mh_bytes,
                     )?;
                     has_prelude = true;
                 } else {
                     // message_bank = [blocks[len(prelude_blocks)+1..], partial] = [blocks[2], partial]
                     debug_assert_eq!(num_blocks, 3);
-                    self.gpu.d2d(
-                        self.scratch.msg_bank[0].ptr(),
+                    self.scratch.msg_bank[0].store_from_dev(
+                        &self.gpu,
                         self.scratch.blocks[2].ptr(),
-                        mh_bytes,
-                        &self.gpu.compute,
+                        full_mh_bytes,
                     )?;
-                    self.gpu.d2d(
-                        self.scratch.msg_bank[1].ptr(),
+                    self.scratch.msg_bank[1].store_from_dev(
+                        &self.gpu,
                         self.scratch.partial.ptr(),
-                        mh_bytes,
-                        &self.gpu.compute,
+                        full_mh_bytes,
                     )?;
                     // Reset blocks & partial back to prelude state!
-                    self.gpu.d2d(
+                    self.scratch.prelude_block0.load_to_dev(
+                        &self.gpu,
                         self.scratch.blocks[0].ptr(),
-                        self.scratch.prelude_block0.ptr(),
-                        mh_bytes,
-                        &self.gpu.compute,
+                        0,
+                        full_mh_bytes,
                     )?;
-                    self.gpu.d2d(
+                    self.scratch.prelude_partial.load_to_dev(
+                        &self.gpu,
                         self.scratch.partial.ptr(),
-                        self.scratch.prelude_partial.ptr(),
-                        mh_bytes,
-                        &self.gpu.compute,
+                        0,
+                        full_mh_bytes,
                     )?;
                     num_blocks = 1;
                     has_msg = true;
@@ -3596,20 +5206,73 @@ impl Inkling2Runner {
             if capture_taps {
                 for (ti, &tid) in tap_ids[..3].iter().enumerate() {
                     if visit_idx == tid {
-                        let dst = self.scratch.taps.ptr() + (ti * m * h * 2) as u64;
-                        self.gpu.d2d(dst, self.scratch.partial.ptr(), mh_bytes, &self.gpu.compute)?;
+                        let dst = self.scratch.taps.ptr() + (ti * full_m * h * 2) as u64;
+                        self.gpu.d2d(dst, self.scratch.partial.ptr(), full_mh_bytes, &self.gpu.compute)?;
                     }
                 }
             }
+
+            let s_in_base = self.kv_state.sconv_state.ptr() + (visit_idx * visit_state_bytes) as u64;
+            let s_out_base = self.kv_state.sconv_next.ptr() + (visit_idx * visit_state_bytes) as u64;
+            let raw_base = if record_verify_sconv {
+                self.kv_state.sconv_raw_verify.ptr()
+                    + (visit_idx * MAX_VERIFY_COLS * state_stride * 2) as u64
+            } else {
+                0
+            };
+            let full_start_pos = start_pos;
+            let mlp_x_norm_base = if full_m <= pa_max {
+                self.scratch.x_norm.ptr()
+            } else {
+                self.scratch.mlp_x_norm.ptr()
+            };
+
+            // Sub-slice Phase A (BlockAttnRes -> Ctrl -> QKV -> sconv -> Attn -> o_proj -> attn_sconv
+            // + MLP BlockAttnRes -> MLP Ctrl -> mlp_norm) at `pa_max` (256..512)!
+            // Phase B (MoE) executes ONCE over ALL `full_m` tokens below -> ZERO repeated unpacks/PCIe!
+            for pa_si in 0..n_pa {
+                let pa_off = pa_si * pa_max;
+                let m = (full_m - pa_off).min(pa_max);
+                let start_pos = full_start_pos + pa_off;
+                let mh_bytes = m * h * 2;
+                let mh_f32_bytes = m * h * 4;
+                let slice_off = (pa_off * h * 2) as u64;
+                let partial_ptr = self.scratch.partial.ptr() + slice_off;
+                let attn_conv_ptr = self.scratch.attn_conv.ptr() + slice_off;
+
+                let (msg0_ptr, msg1_ptr) = if has_msg {
+                    if stash_ram {
+                        self.scratch.msg_bank[0].load_to_dev(
+                            &self.gpu,
+                            self.scratch.msg_tmp[0].ptr(),
+                            slice_off as usize,
+                            mh_bytes,
+                        )?;
+                        self.scratch.msg_bank[1].load_to_dev(
+                            &self.gpu,
+                            self.scratch.msg_tmp[1].ptr(),
+                            slice_off as usize,
+                            mh_bytes,
+                        )?;
+                        (self.scratch.msg_tmp[0].ptr(), self.scratch.msg_tmp[1].ptr())
+                    } else {
+                        (
+                            self.scratch.msg_bank[0].dev_ptr() + slice_off,
+                            self.scratch.msg_bank[1].dev_ptr() + slice_off,
+                        )
+                    }
+                } else {
+                    (0, 0)
+                };
 
             // 1. Attention input streams via Block Attention Residuals
             let n_attn_q = if v.is_local { 1 } else { 3 };
             if num_blocks > 0 {
                 let mut srcs = Vec::with_capacity(num_blocks + 1);
                 for b in 0..num_blocks {
-                    srcs.push(self.scratch.blocks[b].ptr());
+                    srcs.push(self.scratch.blocks[b].ptr() + slice_off);
                 }
-                srcs.push(self.scratch.partial.ptr());
+                srcs.push(partial_ptr);
                 self.k.block_attn_res(
                     &self.gpu.compute,
                     &srcs,
@@ -3630,7 +5293,7 @@ impl Inkling2Runner {
                 let msg_q = self.weights.loop_msg_query_ptr(core_idx);
                 self.k.block_attn_res(
                     &self.gpu.compute,
-                    &[self.scratch.msg_bank[0].ptr(), self.scratch.msg_bank[1].ptr()],
+                    &[msg0_ptr, msg1_ptr],
                     0,
                     msg_q,
                     self.scratch.messages_f32.ptr(),
@@ -3687,14 +5350,6 @@ impl Inkling2Runner {
                 t_ctrl += t0.elapsed().as_secs_f64() * 1000.0;
             }
             let tp_alin = if prof { Some(Instant::now()) } else { None };
-            let s_in_base = self.kv_state.sconv_state.ptr() + (visit_idx * visit_state_bytes) as u64;
-            let s_out_base = self.kv_state.sconv_next.ptr() + (visit_idx * visit_state_bytes) as u64;
-            let raw_base = if record_verify_sconv {
-                self.kv_state.sconv_raw_verify.ptr()
-                    + (visit_idx * MAX_VERIFY_COLS * state_stride * 2) as u64
-            } else {
-                0
-            };
 
             let is_lamq = self.weights.format() == Inkling2WeightsFormat::LamqTrellis;
             let (q_stride, r_col_off, gate_col_off, sink_col_off) = (
@@ -3720,7 +5375,7 @@ impl Inkling2Runner {
                             if num_blocks == 0 {
                                 self.k.rms_norm_bf16(
                                     &self.gpu.compute,
-                                    self.scratch.partial.ptr(),
+                                    partial_ptr,
                                     attn_norm.ptr(),
                                     self.scratch.x_norm.ptr(),
                                     m,
@@ -3959,7 +5614,7 @@ impl Inkling2Runner {
                                 if num_blocks == 0 {
                                     self.k.rms_norm_bf16(
                                         &self.gpu.compute,
-                                        self.scratch.partial.ptr(),
+                                        partial_ptr,
                                         attn_norm.ptr(),
                                         self.scratch.x_norm.ptr(),
                                         m,
@@ -4721,7 +6376,7 @@ impl Inkling2Runner {
                 self.scratch.attn_proj.ptr(),
                 s_in_base + attn_s_off,
                 self.weights.layer_attn_sconv_ptr(l),
-                self.scratch.attn_conv.ptr(),
+                attn_conv_ptr,
                 s_out_base + attn_s_off,
                 if raw_base != 0 { raw_base + attn_s_off } else { 0 },
                 0,
@@ -4742,14 +6397,14 @@ impl Inkling2Runner {
             let boundary = v.is_attn_res_boundary;
             let mut mlp_srcs = Vec::with_capacity(num_blocks + 2);
             for b in 0..num_blocks {
-                mlp_srcs.push(self.scratch.blocks[b].ptr());
+                mlp_srcs.push(self.scratch.blocks[b].ptr() + slice_off);
             }
-            mlp_srcs.push(self.scratch.partial.ptr());
+            mlp_srcs.push(partial_ptr);
             let mlp_addend = if boundary {
-                mlp_srcs.push(self.scratch.attn_conv.ptr());
+                mlp_srcs.push(attn_conv_ptr);
                 0
             } else {
-                self.scratch.attn_conv.ptr()
+                attn_conv_ptr
             };
             self.k.block_attn_res(
                 &self.gpu.compute,
@@ -4801,33 +6456,41 @@ impl Inkling2Runner {
                 mlp_stream_f32 = self.scratch.ctrl_out_f32.ptr();
             }
 
-            // 8. mlp_norm + Sparse MoE (Native VRAM/DDR5 OR 100%-VRAM LAMQ!)
+            // 8a. mlp_norm -> slice of `mlp_x_norm_base` (which aliases `wave_w_fp8` on LAMQ!)
             if let Some(t0) = tp_mctrl {
                 self.gpu.compute.synchronize()?;
                 t_ctrl += t0.elapsed().as_secs_f64() * 1000.0;
             }
-            let tp_moe = if prof { Some(Instant::now()) } else { None };
             self.k.rms_norm_f32_to_bf16(
                 &self.gpu.compute,
                 mlp_stream_f32,
                 self.weights.layer_mlp_norm_ptr(l),
-                self.scratch.x_norm.ptr(),
+                mlp_x_norm_base + slice_off,
                 m,
                 h,
                 self.cfg.rms_norm_eps,
             )?;
-            self.run_moe_layer(l, m)?;
+            // Commit only `(k, v, attn)` sconv state between Phase-A slices (`mlp_s_off` untouched!).
+            if pa_si + 1 < n_pa {
+                self.gpu.d2d(s_in_base, s_out_base, attn_state_bytes, &self.gpu.compute)?;
+            }
+            } // end Phase-A `pa_si` loop
+
+            // 8b. Sparse MoE over ALL `full_m` tokens ONCE (zero repeated unpacks / PCIe!).
+            let tp_moe = if prof { Some(Instant::now()) } else { None };
+            self.run_moe_layer(l, full_m, mlp_x_norm_base)?;
             if let Some(t0) = tp_moe {
                 self.gpu.compute.synchronize()?;
                 t_moe += t0.elapsed().as_secs_f64() * 1000.0;
             }
 
-            // 9. Boundary block push + fused mlp_sconv & residual update
+            // 9. Boundary block push + fused mlp_sconv & residual update (full_m)
+            let boundary = v.is_attn_res_boundary;
             if boundary {
                 self.gpu.d2d(
                     self.scratch.blocks[num_blocks].ptr(),
                     self.scratch.partial.ptr(),
-                    mh_bytes,
+                    full_mh_bytes,
                     &self.gpu.compute,
                 )?;
                 num_blocks += 1;
@@ -4844,7 +6507,7 @@ impl Inkling2Runner {
                 if raw_base != 0 { raw_base + mlp_s_off } else { 0 },
                 self.scratch.attn_conv.ptr(),
                 partial_in,
-                m,
+                full_m,
                 h,
                 h,
                 0,
@@ -4879,66 +6542,74 @@ impl Inkling2Runner {
         let n_kv = c.num_key_value_heads;
         let kv_dim = n_kv * c.head_dim;
 
-        for l in 0..c.num_hidden_layers {
-            let lw = &ds.weights.layers[l];
+        // Slice by 1024 to match `DSparkState::new(..., prefill_chunk.min(1024))`!
+        let mut off = 0usize;
+        while off < count {
+            let sub = (count - off).min(1024);
+            let taps_sub = self.scratch.taps.ptr() + (off * h * 2) as u64;
+            for l in 0..c.num_hidden_layers {
+                let lw = &ds.weights.layers[l];
+                self.k.dspark_mix_rmsnorm(
+                    &self.gpu.compute,
+                    taps_sub,
+                    ds.weights.fuse_alpha[l],
+                    lw.dflare_norm.ptr(),
+                    ds.ctx_mixed.ptr(),
+                    sub,
+                    tap_stride,
+                    h,
+                    c.rms_norm_eps,
+                )?;
+                self.bf16.linear(
+                    &self.gpu.compute,
+                    lw.kv_proj_ctx.ptr(),
+                    ds.ctx_mixed.ptr(),
+                    ds.ctx_kv.ptr(),
+                    sub,
+                    2 * kv_dim,
+                    h,
+                    false,
+                )?;
+                self.k.dspark_rope_kv_store(
+                    &self.gpu.compute,
+                    ds.ctx_kv.ptr(),
+                    0,
+                    lw.k_norm_ctx.ptr(),
+                    0,
+                    ds.k_cache[l].ptr(),
+                    ds.v_cache[l].ptr(),
+                    sub,
+                    start_pos + off,
+                    n_q,
+                    n_kv,
+                    ds.ring_caps[l],
+                    0,
+                    c.rms_norm_eps,
+                    c.rope_theta,
+                )?;
+            }
             self.k.dspark_mix_rmsnorm(
                 &self.gpu.compute,
-                self.scratch.taps.ptr(),
-                ds.weights.fuse_alpha[l],
-                lw.dflare_norm.ptr(),
-                ds.ctx_mixed.ptr(),
-                count,
+                taps_sub,
+                ds.weights.fuse_alpha[3],
+                ds.weights.markov_dflare_norm.ptr(),
+                ds.f_rnn_batch.ptr(),
+                sub,
                 tap_stride,
                 h,
                 c.rms_norm_eps,
             )?;
-            self.bf16.linear(
-                &self.gpu.compute,
-                lw.kv_proj_ctx.ptr(),
-                ds.ctx_mixed.ptr(),
-                ds.ctx_kv.ptr(),
-                count,
-                2 * kv_dim,
-                h,
-                false,
-            )?;
-            self.k.dspark_rope_kv_store(
-                &self.gpu.compute,
-                ds.ctx_kv.ptr(),
-                0,
-                lw.k_norm_ctx.ptr(),
-                0,
-                ds.k_cache[l].ptr(),
-                ds.v_cache[l].ptr(),
-                count,
-                start_pos,
-                n_q,
-                n_kv,
-                ds.ring_caps[l],
-                0,
-                c.rms_norm_eps,
-                c.rope_theta,
-            )?;
+            if off + sub == count {
+                self.gpu.d2d(
+                    ds.last_f_rnn.ptr(),
+                    ds.f_rnn_batch.ptr() + ((sub - 1) * h * 2) as u64,
+                    h * 2,
+                    &self.gpu.compute,
+                )?;
+            }
+            off += sub;
         }
-
-        // Compute f_rnn for committed rows and keep the last row (index count - 1) in `last_f_rnn`.
-        self.k.dspark_mix_rmsnorm(
-            &self.gpu.compute,
-            self.scratch.taps.ptr(),
-            ds.weights.fuse_alpha[3],
-            ds.weights.markov_dflare_norm.ptr(),
-            ds.f_rnn_batch.ptr(),
-            count,
-            tap_stride,
-            h,
-            c.rms_norm_eps,
-        )?;
-        self.gpu.d2d(
-            ds.last_f_rnn.ptr(),
-            ds.f_rnn_batch.ptr() + ((count - 1) * h * 2) as u64,
-            h * 2,
-            &self.gpu.compute,
-        )
+        Ok(())
     }
 
     /// Run 3-layer DSpark drafter + 7-step rank-256 Markov RNN to propose `k_draft` tokens (`<= 7`).

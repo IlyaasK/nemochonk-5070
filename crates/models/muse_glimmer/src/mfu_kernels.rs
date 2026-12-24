@@ -3,10 +3,79 @@
 //! All 29 kernels compiled strictly with `-O3 -arch=sm_120a -cubin` (no fast-math),
 //! verified `STACK:0 LOCAL:0` (`BAD_SPILLS=0`).
 
-use nemochonk_cuda::{CUtensorMap, Function, Module, Stream, CU_TENSOR_MAP_SWIZZLE_64B};
+use nemochonk_cuda::{
+    CUtensorMap, Function, Module, Stream, CU_TENSOR_MAP_DATA_TYPE_UINT8,
+    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE, CU_TENSOR_MAP_INTERLEAVE_NONE,
+    CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_SWIZZLE_64B,
+};
 use nemochonk_kernels::{EResult, KernelArgs};
-use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock};
+
+type FnTensorMapEncodeTiled3d = unsafe extern "C" fn(
+    *mut CUtensorMap,
+    u32,
+    u32,
+    *mut c_void,
+    *const u64,
+    *const u64,
+    *const u32,
+    *const u32,
+    u32,
+    u32,
+    u32,
+    u32,
+) -> i32;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+fn encode_tensor_map_3d_u8_swiz128(base: u64, n_kv: usize, cap: usize) -> Option<CUtensorMap> {
+    if !base.is_multiple_of(16) || n_kv == 0 || cap < 64 {
+        return None;
+    }
+    static FN_ENC: OnceLock<Option<FnTensorMapEncodeTiled3d>> = OnceLock::new();
+    let enc = (*FN_ENC.get_or_init(|| unsafe {
+        let lib = dlopen(c"libcuda.so.1".as_ptr(), 1 /* RTLD_LAZY */);
+        if lib.is_null() {
+            return None;
+        }
+        let sym = dlsym(lib, c"cuTensorMapEncodeTiled".as_ptr());
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, FnTensorMapEncodeTiled3d>(sym))
+        }
+    }))?;
+    let mut map = CUtensorMap::ZERO;
+    let dims: [u64; 3] = [128, n_kv as u64, cap as u64];
+    let strides: [u64; 2] = [128, 128 * n_kv as u64];
+    let box_dims: [u32; 3] = [128, 1, 64];
+    let elem_strides: [u32; 3] = [1, 1, 1];
+    let rc = unsafe {
+        enc(
+            &mut map,
+            CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            3,
+            base as *mut c_void,
+            dims.as_ptr(),
+            strides.as_ptr(),
+            box_dims.as_ptr(),
+            elem_strides.as_ptr(),
+            CU_TENSOR_MAP_INTERLEAVE_NONE,
+            CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    };
+    if rc == 0 {
+        Some(map)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Fa4Config {
@@ -15,6 +84,7 @@ struct Fa4Config {
     fma_exp2: i32, // 0=MUFU, 1=25% FMA, 2=50% FMA
     lsv: bool,     // log2(sv) folded into S + pow2 fast ring_cap
     m32: bool,     // M=32 (2 query rows/warp = 8 rows/CTA x 2 CTAs/SM)
+    tma_w16: bool, // 16-warp 3D-TMA + ue8m0 sfA + kp1 ex2 interleave (0 spills)
 }
 
 impl Fa4Config {
@@ -32,21 +102,24 @@ impl Fa4Config {
                 fma_exp2: 0,
                 lsv: false,
                 m32: false,
+                tma_w16: false,
             };
         }
-        // Default: FA4 M=32 + LOG_SV + LPT=1 (12/12 exact=true, +19.5% attn @ 64K, +14.8% @ 8K).
-        // Set FA4_BASE=1 to restore the original M=16 baseline, or override individual flags.
+        // Default: FA4 W16 3D-TMA + ue8m0 sfA + kp1 EX2 interleave (196 TF @ 64K full, 0 spills).
+        // Set FA4_TMA_W16=0 to fall back to M=32, or FA4_BASE=1 for original M=16 baseline.
         let lpt_mode = parse_i32("FA4_LPT").unwrap_or(1).clamp(0, 2);
         let tau8 = parse_i32("FA4_TAU8").unwrap_or(0) > 0 || parse_i32("FA4_TAU").unwrap_or(0) >= 8;
         let fma_exp2 = parse_i32("FA4_FMA_EXP2").unwrap_or(0).clamp(0, 2);
         let m32 = parse_i32("FA4_M32").unwrap_or(1) > 0;
         let lsv = m32 || parse_i32("FA4_LSV").unwrap_or(1) > 0;
+        let tma_w16 = parse_i32("FA4_TMA_W16").unwrap_or(1) > 0 && !tau8 && fma_exp2 == 0;
         Self {
             lpt_mode,
             tau8,
             fma_exp2,
             lsv,
             m32,
+            tma_w16,
         }
     }
 
@@ -67,6 +140,8 @@ pub const MUSE_MFU_SM120_CUBIN: &[u8] =
 const TMA_STAGE_SMEM_5: u32 = 5 * (8192 + 8192 + 1024 + 1024);
 /// 5 stages * (8192 A + 4096 Wg + 4096 Wu + 3 * 1024 S) = 97,280 bytes dynamic SMEM (<= 99 KiB).
 const TMA_SWIGLU_SMEM_5: u32 = 5 * (8192 + 4096 + 4096 + 1024 + 1024 + 1024);
+/// 4 stages * 17,408 B (`StageFa4W16`) = 69,632 bytes dynamic SMEM (<= 99 KiB).
+const FA4_W16_SMEM_4: u32 = 4 * 17_408;
 
 #[inline]
 fn ceil_div(a: usize, b: usize) -> u32 {
@@ -93,6 +168,8 @@ pub struct MuseMfuKernels {
     gqa_prefill_fp8_qmma_fa4_m32_tau8: Function,
     gqa_prefill_fp8_qmma_fa4_m32_tau8_fma25: Function,
     gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50: Function,
+    gqa_prefill_fp8_qmma_fa4_w16_tma: Function,
+    fa4_k_map_cache: Mutex<Option<(u64, usize, usize, CUtensorMap)>>,
     gqa_split_bf16: Function,
     gqa_merge_split_gate: Function,
     norm_resid_norm_split: Function,
@@ -114,6 +191,9 @@ impl MuseMfuKernels {
         let w4a4_tma_swiglu_quant_4s =
             module.function("muse_nvfp4_w4a4_tma_swiglu_quant_gemm_kernel")?;
         w4a4_tma_swiglu_quant_4s.set_max_dynamic_shared(TMA_SWIGLU_SMEM_5 as i32)?;
+        let gqa_prefill_fp8_qmma_fa4_w16_tma =
+            module.function("muse_gqa_prefill_fp8_qmma_fa4_w16_tma_kernel")?;
+        gqa_prefill_fp8_qmma_fa4_w16_tma.set_max_dynamic_shared(FA4_W16_SMEM_4 as i32)?;
         Ok(MuseMfuKernels {
             quant_bf16_a4_rowdyn: module.function("muse_quantize_bf16_to_a4_rowdyn_kernel")?,
             rms_norm_quant_a4: module.function("muse_rms_norm_quant_a4_kernel")?,
@@ -143,6 +223,8 @@ impl MuseMfuKernels {
                 .function("muse_gqa_prefill_fp8_qmma_fa4_m32_tau8_fma25_kernel")?,
             gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50: module
                 .function("muse_gqa_prefill_fp8_qmma_fa4_m32_tau8_fma50_kernel")?,
+            gqa_prefill_fp8_qmma_fa4_w16_tma,
+            fa4_k_map_cache: Mutex::new(None),
             gqa_split_bf16: module.function("muse_gqa_split_bf16_kernel")?,
             gqa_merge_split_gate: module.function("muse_gqa_merge_split_gate_bf16_kernel")?,
             norm_resid_norm_split: module.function("muse_norm_resid_norm_split_bf16_kernel")?,
@@ -464,6 +546,81 @@ impl MuseMfuKernels {
         gate_col_offset: usize,
     ) -> EResult<()> {
         let fa4 = Fa4Config::get();
+        if fa4.tma_w16 && n_kv > 0 && k_fp8.is_multiple_of(16) && t_rows > 0 {
+            let k_cap = if ring_cap > 0 {
+                ring_cap
+            } else {
+                start_pos + t_rows
+            };
+            if k_cap >= 64 {
+                let k_map = {
+                    let mut cache = self.fa4_k_map_cache.lock().unwrap();
+                    if let Some((ptr, kv, cap, m)) = *cache {
+                        if ptr == k_fp8 && kv == n_kv && cap == k_cap {
+                            Some(m)
+                        } else {
+                            let nm = encode_tensor_map_3d_u8_swiz128(k_fp8, n_kv, k_cap);
+                            if let Some(m) = nm {
+                                *cache = Some((k_fp8, n_kv, k_cap, m));
+                            }
+                            nm
+                        }
+                    } else {
+                        let nm = encode_tensor_map_3d_u8_swiz128(k_fp8, n_kv, k_cap);
+                        if let Some(m) = nm {
+                            *cache = Some((k_fp8, n_kv, k_cap, m));
+                        }
+                        nm
+                    }
+                };
+                if let Some(k_map) = k_map {
+                    let col_groups = ceil_div(t_rows, 12);
+                    let mut q_p = q;
+                    let mut kf_p = k_fp8;
+                    let mut vf_p = v_fp8;
+                    let mut ks_p = k_scale;
+                    let mut vs_p = v_scale;
+                    let mut g_p = gate_in;
+                    let mut o_p = out;
+                    let mut t_i = t_rows as i32;
+                    let mut sp_i = start_pos as i32;
+                    let mut nq_i = n_q as i32;
+                    let mut nkv_i = n_kv as i32;
+                    let mut w_i = window_size as i32;
+                    let mut rc_i = ring_cap as i32;
+                    let mut gs_i = gate_stride as i32;
+                    let mut go_i = gate_col_offset as i32;
+                    let mut lpt_i = fa4.lpt_mode;
+                    let mut params: [*mut c_void; 17] = [
+                        (&mut q_p as *mut u64).cast(),
+                        (&mut kf_p as *mut u64).cast(),
+                        (&mut vf_p as *mut u64).cast(),
+                        std::ptr::from_ref(&k_map).cast_mut().cast(),
+                        (&mut ks_p as *mut u64).cast(),
+                        (&mut vs_p as *mut u64).cast(),
+                        (&mut g_p as *mut u64).cast(),
+                        (&mut o_p as *mut u64).cast(),
+                        (&mut t_i as *mut i32).cast(),
+                        (&mut sp_i as *mut i32).cast(),
+                        (&mut nq_i as *mut i32).cast(),
+                        (&mut nkv_i as *mut i32).cast(),
+                        (&mut w_i as *mut i32).cast(),
+                        (&mut rc_i as *mut i32).cast(),
+                        (&mut gs_i as *mut i32).cast(),
+                        (&mut go_i as *mut i32).cast(),
+                        (&mut lpt_i as *mut i32).cast(),
+                    ];
+                    self.gqa_prefill_fp8_qmma_fa4_w16_tma.launch(
+                        (col_groups, n_kv as u32, 1),
+                        (512, 1, 1),
+                        FA4_W16_SMEM_4,
+                        Some(stream),
+                        &mut params,
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
         if fa4.is_baseline() {
             let col_groups = ceil_div(t_rows, 4);
             return KernelArgs::new()

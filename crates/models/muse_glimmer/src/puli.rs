@@ -12,8 +12,8 @@
 
 use crate::config::MuseConfig;
 use nemochonk_cuda::{
-    encode_tensor_map_2d_u8, CUtensorMap, DeviceBuf, Function, GraphExec, Module, PinnedBuf,
-    Stream, CU_TENSOR_MAP_SWIZZLE_64B,
+    encode_tensor_map_2d_u8, CUtensorMap, DeviceBuf, Event, Function, GraphExec, Module,
+    PinnedBuf, Stream, CU_TENSOR_MAP_SWIZZLE_64B,
 };
 use nemochonk_kernels::{EResult, KernelArgs};
 use nemochonk_model::safetensors::Checkpoint;
@@ -469,12 +469,17 @@ pub struct PuliKernels {
     swiglu_sep_fwht512_a4_tma: Function,
     reduce_sk4_bf16: Function,
     unpack_ternary_tma_fp4: Function,
+    unpack_ternary_tma_fp4_ef: Function,
+    unpack_ternary_tma_fp4_pers: Function,
+    norm_resid_norm_fwht512_a4_tma: Function,
     nvfp4_tma_gemm: Function,
     q4_gemv_m1: Function,
     q4_linear: Function,
     q4_gemm_bf16_mma: Function,
     q4_gemm_m16_n8_sk8: Function,
     q4_gemm_m64_n64_cp: Function,
+    q4_gemm_m64_n64_fast: Function,
+    i8_gemm_m64_n64_fast: Function,
     i8_linear: Function,
     i8_gemm_bf16_mma: Function,
     i8_gemm_m16_n8_sk8: Function,
@@ -581,12 +586,20 @@ impl PuliKernels {
             swiglu_sep_fwht512_a4_tma: module.function("puli_swiglu_sep_fwht512_a4_tma_kernel")?,
             reduce_sk4_bf16: module.function("puli_reduce_sk4_bf16_kernel")?,
             unpack_ternary_tma_fp4: module.function("puli_unpack_ternary_to_tma_fp4_kernel")?,
+            unpack_ternary_tma_fp4_ef: module
+                .function("puli_unpack_ternary_to_tma_fp4_ef_kernel")?,
+            unpack_ternary_tma_fp4_pers: module
+                .function("puli_unpack_ternary_to_tma_fp4_pers_kernel")?,
+            norm_resid_norm_fwht512_a4_tma: module
+                .function("puli_norm_resid_norm_fwht512_a4_tma_kernel")?,
             nvfp4_tma_gemm,
             q4_gemv_m1: module.function("puli_q4_gemv_m1_kernel")?,
             q4_linear: module.function("puli_q4_linear_kernel")?,
             q4_gemm_bf16_mma: module.function("puli_q4_gemm_bf16_mma_kernel")?,
             q4_gemm_m16_n8_sk8: module.function("puli_q4_gemm_m16_n8_sk8_kernel")?,
             q4_gemm_m64_n64_cp: module.function("puli_q4_gemm_m64_n64_cp_kernel")?,
+            q4_gemm_m64_n64_fast: module.function("puli_q4_gemm_m64_n64_fast_kernel")?,
+            i8_gemm_m64_n64_fast: module.function("puli_i8_gemm_m64_n64_fast_kernel")?,
             i8_linear: module.function("puli_i8_linear_kernel")?,
             i8_gemm_bf16_mma: module.function("puli_i8_gemm_bf16_mma_kernel")?,
             i8_gemm_m16_n8_sk8: module.function("puli_i8_gemm_m16_n8_sk8_kernel")?,
@@ -1227,6 +1240,51 @@ impl PuliKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn norm_resid_norm_fwht512_a4_tma(
+        &self,
+        stream: &Stream,
+        x_resid: u64,
+        sub_out: u64,
+        w_post: u64,
+        w_pre: u64,
+        x_norm_out: u64,
+        d_f16: u64,
+        out_codes: u64,
+        out_sc_swiz: u64,
+        row_inv_dx: u64,
+        m: usize,
+        k: usize,
+        k_pad: usize,
+        eps_post: f32,
+        eps_pre: f32,
+    ) -> EResult<()> {
+        let m_pad = align_up(m, 128);
+        let smem = (k * 2) as u32;
+        KernelArgs::new()
+            .p(x_resid)
+            .p(sub_out)
+            .p(w_post)
+            .p(w_pre)
+            .p(x_norm_out)
+            .p(d_f16)
+            .p(out_codes)
+            .p(out_sc_swiz)
+            .p(row_inv_dx)
+            .i(m as i32)
+            .i(k as i32)
+            .i(k_pad as i32)
+            .f(eps_post)
+            .f(eps_pre)
+            .launch(
+                &self.norm_resid_norm_fwht512_a4_tma,
+                (m_pad as u32, 1, 1),
+                (256, 1, 1),
+                smem,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ternary_w4a4_omma_prefill(
         &self,
         stream: &Stream,
@@ -1240,14 +1298,68 @@ impl PuliKernels {
         y: u64,
         m: usize,
     ) -> EResult<()> {
+        self.ternary_w4a4_omma_prefill_opt(
+            stream,
+            a_codes,
+            a_scales_swiz,
+            row_inv_dx,
+            mat,
+            [w_fp4_ws, 0],
+            [sw_swiz_ws, 0],
+            None,
+            y,
+            m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ternary_w4a4_omma_prefill_opt(
+        &self,
+        stream: &Stream,
+        a_codes: u64,
+        a_scales_swiz: u64,
+        row_inv_dx: u64,
+        mat: &TernaryDev,
+        w_fp4_ws: [u64; 2],
+        sw_swiz_ws: [u64; 2],
+        overlap: Option<&(&Stream, &Event, &[Event; 2], &[Event; 2])>,
+        y: u64,
+        m: usize,
+    ) -> EResult<()> {
         let num_blks = mat.k_pad / 320;
         let m_pad = align_up(m, 128);
         let half_k = mat.k_pad / 2;
-        let max_chunk = if mat.k_pad > 8192 {
+        let opt_chunks = std::env::var("PULI_OPT_CHUNKS")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let max_chunk = if opt_chunks {
+            if mat.k_pad > 8192 {
+                // md (N=6656, K_pad=20160): 3328 if workspace holds it (96.3% wave eff vs 86.7%!)
+                std::env::var("PULI_NC_MD")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(3328)
+            } else if mat.n >= 16384 {
+                // mg/mu (N=19968, K_pad=6720): 4992 = 4 exact chunks (100.0% wave eff @ M=2048!)
+                std::env::var("PULI_NC_MGU")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(4992)
+            } else if mat.n == 6656 {
+                // o_proj (N=6656, K_pad=4160): 1 exact chunk!
+                std::env::var("PULI_NC_O")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(6656)
+            } else {
+                PULI_N_CHUNK_SMALL_K
+            }
+        } else if mat.k_pad > 8192 {
             PULI_N_CHUNK_LARGE_K
         } else {
             PULI_N_CHUNK_SMALL_K
         };
+        let max_chunk = (max_chunk / 128).max(1) * 128;
         let a_map: CUtensorMap = encode_tensor_map_2d_u8(
             a_codes,
             m_pad,
@@ -1256,37 +1368,51 @@ impl PuliKernels {
             64,
             CU_TENSOR_MAP_SWIZZLE_64B,
         )?;
-        let mut n0 = 0usize;
         let use_r6_unpack = std::env::var("PULI_R6_UNPACK")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let use_pers_unpack = std::env::var("PULI_PERS_UNPACK")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let use_ef_unpack = std::env::var("PULI_EF_UNPACK")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let unpack_fn = if use_r6_unpack {
             &self.r6_unpack_ternary_tma_fp4
+        } else if use_pers_unpack {
+            &self.unpack_ternary_tma_fp4_pers
+        } else if use_ef_unpack {
+            &self.unpack_ternary_tma_fp4_ef
         } else {
             &self.unpack_ternary_tma_fp4
         };
-        while n0 < mat.n {
-            let n_chunk = (mat.n - n0).min(max_chunk);
-            debug_assert!(n_chunk.is_multiple_of(128));
+        let launch_unpack = |st: &Stream, w_dst: u64, sw_dst: u64, n0: usize, n_chunk: usize| -> EResult<()> {
+            let row_tiles = ceil_div(n_chunk, 16);
+            let grid_x = if use_pers_unpack && !use_r6_unpack {
+                (row_tiles * num_blks as u32).min(192)
+            } else {
+                row_tiles
+            };
+            let grid_y = if use_pers_unpack && !use_r6_unpack {
+                1u32
+            } else {
+                num_blks as u32
+            };
             KernelArgs::new()
                 .p(mat.q.ptr())
                 .p(mat.g.ptr())
                 .p(mat.s.ptr())
-                .p(w_fp4_ws)
-                .p(sw_swiz_ws)
+                .p(w_dst)
+                .p(sw_dst)
                 .i(n0 as i32)
                 .i(n_chunk as i32)
                 .i(mat.k_pad as i32)
                 .i(mat.s_stride as i32)
-                .launch(
-                    unpack_fn,
-                    (ceil_div(n_chunk, 16), num_blks as u32, 1),
-                    (128, 1, 1),
-                    0,
-                    stream,
-                )?;
+                .launch(unpack_fn, (grid_x, grid_y, 1), (128, 1, 1), 0, st)
+        };
+        let launch_gemm = |w_src: u64, sw_src: u64, n0: usize, n_chunk: usize| -> EResult<()> {
             let w_map: CUtensorMap = encode_tensor_map_2d_u8(
-                w_fp4_ws,
+                w_src,
                 n_chunk,
                 half_k,
                 128,
@@ -1296,7 +1422,7 @@ impl PuliKernels {
             let total_tiles = ceil_div(m, 128) * (n_chunk / 128) as u32;
             let grid_x = total_tiles.min(48);
             let mut as_p = a_scales_swiz;
-            let mut ws_p = sw_swiz_ws;
+            let mut ws_p = sw_src;
             let mut rs_p = row_inv_dx;
             let mut rp_p = mat.r.ptr();
             let mut y_p = y;
@@ -1326,7 +1452,43 @@ impl PuliKernels {
                 Some(stream),
                 &mut raw_params,
             )?;
+            Ok(())
+        };
+
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(8);
+        let mut n0 = 0usize;
+        while n0 < mat.n {
+            let n_chunk = (mat.n - n0).min(max_chunk);
+            debug_assert!(n_chunk.is_multiple_of(128));
+            chunks.push((n0, n_chunk));
             n0 += n_chunk;
+        }
+        if let (Some((u_st, ev_start, ev_u, ev_g)), true) =
+            (overlap, w_fp4_ws[1] != 0 && sw_swiz_ws[1] != 0 && chunks.len() > 1)
+        {
+            ev_start.record(stream)?;
+            u_st.wait_event(ev_start)?;
+            launch_unpack(u_st, w_fp4_ws[0], sw_swiz_ws[0], chunks[0].0, chunks[0].1)?;
+            ev_u[0].record(u_st)?;
+            for (ci, &(cn0, cnc)) in chunks.iter().enumerate() {
+                let s_cur = ci & 1;
+                if ci + 1 < chunks.len() {
+                    let s_nxt = s_cur ^ 1;
+                    if ci >= 1 {
+                        u_st.wait_event(&ev_g[s_nxt])?;
+                    }
+                    launch_unpack(u_st, w_fp4_ws[s_nxt], sw_swiz_ws[s_nxt], chunks[ci + 1].0, chunks[ci + 1].1)?;
+                    ev_u[s_nxt].record(u_st)?;
+                }
+                stream.wait_event(&ev_u[s_cur])?;
+                launch_gemm(w_fp4_ws[s_cur], sw_swiz_ws[s_cur], cn0, cnc)?;
+                ev_g[s_cur].record(stream)?;
+            }
+        } else {
+            for &(cn0, cnc) in &chunks {
+                launch_unpack(stream, w_fp4_ws[0], sw_swiz_ws[0], cn0, cnc)?;
+                launch_gemm(w_fp4_ws[0], sw_swiz_ws[0], cn0, cnc)?;
+            }
         }
         Ok(())
     }
@@ -1404,10 +1566,18 @@ impl PuliKernels {
                 .i(m as i32).i(n as i32).i(k as i32)
                 .f(out_mult).f(softcap).i(out_mode).i(i32::from(use_pdl));
             let grid = (ceil_div(n, 64), ceil_div(m, 64), 1);
-            if use_pdl {
-                args.launch_pdl(&self.q4_gemm_m64_n64_cp, grid, (256, 1, 1), 0, stream)
+            let fast_q4 = std::env::var("PULI_FAST_Q4")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let func = if fast_q4 && k.is_multiple_of(64) {
+                &self.q4_gemm_m64_n64_fast
             } else {
-                args.launch(&self.q4_gemm_m64_n64_cp, grid, (256, 1, 1), 0, stream)
+                &self.q4_gemm_m64_n64_cp
+            };
+            if use_pdl {
+                args.launch_pdl(func, grid, (256, 1, 1), 0, stream)
+            } else {
+                args.launch(func, grid, (256, 1, 1), 0, stream)
             }
         } else {
             let mut args = KernelArgs::new();
@@ -1993,10 +2163,18 @@ impl PuliKernels {
             }
         } else {
             let grid = (ceil_div(n, 64), ceil_div(m, 64), 1);
-            if use_pdl {
-                args.launch_pdl(&self.r2_i8_gemm_m64_n64_cp, grid, (256, 1, 1), 0, stream)
+            let fast_q4 = std::env::var("PULI_FAST_Q4")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let func = if fast_q4 && k.is_multiple_of(64) && m >= 64 && n >= 64 {
+                &self.i8_gemm_m64_n64_fast
             } else {
-                args.launch(&self.r2_i8_gemm_m64_n64_cp, grid, (256, 1, 1), 0, stream)
+                &self.r2_i8_gemm_m64_n64_cp
+            };
+            if use_pdl {
+                args.launch_pdl(func, grid, (256, 1, 1), 0, stream)
+            } else {
+                args.launch(func, grid, (256, 1, 1), 0, stream)
             }
         }
     }
@@ -3590,6 +3768,13 @@ pub struct PuliState {
     pub row_scales: DeviceBuf,
     pub w_fp4_ws: DeviceBuf,
     pub sw_kmaj_ws: DeviceBuf,
+    pub w_fp4_ws2: Option<DeviceBuf>,
+    pub sw_kmaj_ws2: Option<DeviceBuf>,
+    pub unpack_stream: Stream,
+    pub ev_unpack_start: Event,
+    pub ev_unpack_done: [Event; 2],
+    pub ev_gemm_done: [Event; 2],
+    pub use_2s_unpack: bool,
     pub xi_buf: DeviceBuf,
     pub xs_buf: DeviceBuf,
     pub xsum_buf: DeviceBuf,
@@ -3648,8 +3833,19 @@ impl PuliState {
         let f = cfg.intermediate_size;
         let q_dim = cfg.num_q_heads * cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        // With native FP8 KV (-507 MiB at 64K!), max_chunk=1536 fits comfortably at 64K + df=true (~1.27 GiB free)!
-        let max_chunk = if max_ctx > 32768 { max_chunk.min(1536) } else { max_chunk };
+        let (vfree_c, _) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+        let max_chunk_64k = std::env::var("PULI_64K_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(
+                // Keep >= 1.0 GiB free even when DFlash2 (~2.0 GiB) loads after PuliState::alloc!
+                if vfree_c >= (3100usize << 20) { 2048 } else { 1536 },
+            );
+        let max_chunk = if max_ctx > 32768 {
+            max_chunk.min(max_chunk_64k)
+        } else {
+            max_chunk
+        };
         let q_bytes = max_chunk * q_dim * 2;
         let kv_bytes = max_chunk * kv_dim * 2;
         let h_bytes = max_chunk * h * 2;
@@ -3667,12 +3863,62 @@ impl PuliState {
         let au_row_len = m_pad * 4;
         assert!(au_row_off + au_row_len <= f_bytes);
 
+        let opt_chunks = std::env::var("PULI_OPT_CHUNKS")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let md_chunk = if opt_chunks {
+            std::env::var("PULI_NC_MD")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(3328)
+        } else {
+            PULI_N_CHUNK_LARGE_K
+        };
+        let mgu_chunk = if opt_chunks {
+            std::env::var("PULI_NC_MGU")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4992)
+        } else {
+            PULI_N_CHUNK_SMALL_K
+        };
+        let o_chunk = if opt_chunks {
+            std::env::var("PULI_NC_O")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(6656)
+        } else {
+            PULI_N_CHUNK_O
+        };
         let max_w_fp4 = (2 * PULI_N_CHUNK_GU_FUSED * (h_pad / 2))
-            .max(PULI_N_CHUNK_LARGE_K * (f_pad / 2))
+            .max(md_chunk * (f_pad / 2))
+            .max(mgu_chunk * (h_pad / 2))
+            .max(o_chunk * (align_up(q_dim, 320) / 2))
             .max(PULI_N_CHUNK_SMALL_K * (h_pad / 2));
         let max_sw = (2 * PULI_N_CHUNK_GU_FUSED * (h_pad / 64) * 4)
-            .max(PULI_N_CHUNK_LARGE_K * (f_pad / 64) * 4)
+            .max(md_chunk * (f_pad / 64) * 4)
+            .max(mgu_chunk * (h_pad / 64) * 4)
+            .max(o_chunk * (align_up(q_dim, 320) / 64) * 4)
             .max(PULI_N_CHUNK_SMALL_K * (h_pad / 64) * 4);
+        let use_2s_unpack = std::env::var("PULI_2S_UNPACK")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let (vfree_ws, _) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
+        let alloc_ws2 = use_2s_unpack && vfree_ws >= ((1100usize << 20) + max_w_fp4 + max_sw);
+        let w_fp4_ws2 = if alloc_ws2 {
+            Some(DeviceBuf::alloc(max_w_fp4)?)
+        } else {
+            None
+        };
+        let sw_kmaj_ws2 = if alloc_ws2 {
+            Some(DeviceBuf::alloc(max_sw)?)
+        } else {
+            None
+        };
+        let unpack_stream = Stream::new(1)?; // CU_STREAM_NON_BLOCKING
+        let ev_unpack_start = Event::new()?;
+        let ev_unpack_done = [Event::new()?, Event::new()?];
+        let ev_gemm_done = [Event::new()?, Event::new()?];
         let cnt_bytes = (max_verify_cols.max(64) / 4) * cfg.num_kv_heads * 4;
         let gqa_counters = DeviceBuf::alloc(cnt_bytes)?;
         gqa_counters.copy_from_host(&vec![0u8; cnt_bytes])?;
@@ -3759,6 +4005,13 @@ impl PuliState {
             row_scales: DeviceBuf::alloc(m_pad * 4)?,
             w_fp4_ws: DeviceBuf::alloc(max_w_fp4)?,
             sw_kmaj_ws: DeviceBuf::alloc(max_sw)?,
+            w_fp4_ws2,
+            sw_kmaj_ws2,
+            unpack_stream,
+            ev_unpack_start,
+            ev_unpack_done,
+            ev_gemm_done,
+            use_2s_unpack: alloc_ws2,
             xi_buf: DeviceBuf::alloc(64 * f_pad)?,
             xs_buf: DeviceBuf::alloc(64 * (f_pad / 64) * 4)?,
             xsum_buf: DeviceBuf::alloc(64 * (f_pad / 16) * 2)?,
