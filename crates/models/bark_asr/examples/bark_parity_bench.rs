@@ -93,15 +93,21 @@ fn bench_variant(
         let take = (target_60 - pcm_60s.len()).min(pcm_full.len());
         pcm_60s.extend_from_slice(&pcm_full[..take]);
     }
-    for (clip_name, pcm, single_pass, use_graph) in [
-        ("10s_eager", pcm_10s, true, false),
-        ("10s_graph", pcm_10s, true, true),
-        ("30s_graph", pcm_30s, true, true),
-        ("55.15s_eager", pcm_full, true, false),
-        ("55.15s_graph", pcm_full, true, true),
-        ("60s_graph", pcm_60s.as_slice(), true, true),
-        ("55.15s_chunk", pcm_full, false, true),
-    ] {
+    let only_b32 = std::env::var("BARK_ONLY_B32").as_deref() == Ok("1");
+    let cases: Vec<(&str, &[f32], bool, bool)> = if only_b32 {
+        vec![("10s_eager", pcm_10s, true, false), ("10s_graph", pcm_10s, true, true)]
+    } else {
+        vec![
+            ("10s_eager", pcm_10s, true, false),
+            ("10s_graph", pcm_10s, true, true),
+            ("30s_graph", pcm_30s, true, true),
+            ("55.15s_eager", pcm_full, true, false),
+            ("55.15s_graph", pcm_full, true, true),
+            ("60s_graph", pcm_60s.as_slice(), true, true),
+            ("55.15s_chunk", pcm_full, false, true),
+        ]
+    };
+    for (clip_name, pcm, single_pass, use_graph) in cases {
         engine.use_cuda_graph = use_graph;
         // Warmup (captures graph when use_graph=true)
         let _ = if single_pass {

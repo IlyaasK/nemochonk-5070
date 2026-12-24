@@ -17,7 +17,12 @@ pub const MXFP8_TMA_128X128X128_3S_SMEM: u32 = 3 * (128 + 128) * 128; // 98,304 
 pub const MXFP8_TMA_128X128X128_2S_SMEM: u32 = 2 * (128 + 128) * 128; // 65,536 B
 pub const MXFP8_TMA_128X256X128_2S_SMEM: u32 = 2 * (128 + 256) * 128; // 98,304 B
 pub const MXFP8_TMA_64X128X128_3S_SMEM: u32 = 3 * (64 + 128) * 128; // 73,728 B
+pub const MXFP8_TMA_128X64X128_3S_SMEM: u32 = 3 * (128 + 64) * 128; // 73,728 B
+pub const MXFP8_TMA_128X64X128_3S_GLU_SMEM: u32 = 3 * (128 + 128) * 128; // 98,304 B
+pub const MXFP8_TMA_128X32X128_3S_SMEM: u32 = 3 * (128 + 32) * 128; // 61,440 B
 pub const MXFP8_TMA_64X64X128_4S_SMEM: u32 = 4 * (64 + 64) * 128; // 65,536 B
+pub const FA4_QMMA_TMA_B128_SMEM: u32 = 2 * 16384 + 4 * 8192 + 128 * 98 * 2 + 2 * 64 * 12 + 4 * 64 * 4; // 93,184 B
+pub const FA4_HMMA_TMA_B128_SMEM: u32 = 2 * 8192 + 2 * 8192 + 6 * 8192 + 128 * 34 * 2; // 90,624 B
 pub const LEVELS2_PRMT_128X128_SMEM: u32 = 2 * 128 * 64 * 2; // 32,768 B (128x64 S2, 2 CTAs/SM!)
 pub const LEVELS2_PRMT_64X128_SMEM: u32 = 2 * 64 * 64 * 2; // 16,384 B (64x128 S2, 2 CTAs/SM!)
 pub const LEVELS2_PRMT_64X64_SMEM: u32 = 3 * 64 * 64 * 2; // 24,576 B (64x64 S3, 2 CTAs/SM!)
@@ -50,6 +55,7 @@ pub const ACT_SILU: i32 = 1;
 pub const ACT_BIAS: i32 = 2;
 pub const ACT_BIAS_SILU: i32 = 3;
 pub const ACT_BIAS_RELU: i32 = 4;
+pub const ACT_SILU_FP16: i32 = 5;
 
 #[inline]
 fn ceil_div(a: usize, b: usize) -> u32 {
@@ -119,8 +125,43 @@ pub struct BarkSm120Kernels {
     levels2_repack_bfrag: Function,
     levels2_lut_to_prmt: Function,
     levels2_prmt_128x128: Function,
+    levels2_prmt_128x128_true: Function,
     levels2_prmt_64x128: Function,
     levels2_prmt_64x64: Function,
+    // Bark-Push kernels
+    mxfp8_tma_64x128_3s_bias: Function,
+    mxfp8_tma_128x128_3s_bias: Function,
+    mxfp8_tma_64x128_3s_bias_relu: Function,
+    mxfp8_tma_128x128_3s_bias_relu: Function,
+    stft_mel_sparse: Function,
+    mel_norm_fast: Function,
+    mxfp8_tma_128x64_3s_bf16: Function,
+    mxfp8_tma_128x64_3s_resid: Function,
+    mxfp8_tma_128x64_3s_silu_q: Function,
+    mxfp8_tma_128x64_3s_qkv: Function,
+    mxfp8_tma_128x64_3s_bias: Function,
+    mxfp8_tma_128x64_3s_glu: Function,
+    mxfp8_tma_64x64_4s_silu_q: Function,
+    mxfp8_tma_128x64_3s_m129_bf16: Function,
+    mxfp8_tma_128x64_3s_m129_resid: Function,
+    mxfp8_tma_128x64_3s_m129_silu_q: Function,
+    mxfp8_tma_128x64_3s_m129_qkv: Function,
+    mxfp8_tma_128x32_3s_m129_bf16: Function,
+    mxfp8_tma_128x32_3s_m129_resid: Function,
+    ln_out_ff1_mxfp8_d1024: Function,
+    ln_bf16_fp16_d1024: Function,
+    resid_ln_fp16_d1024: Function,
+    resid_ln_out_ff1_fp16_d1024: Function,
+    glu_conv_dw_bn_silu_fused_v3: Function,
+    sub_conv0_conv2_conv3_tfc: Function,
+    fa4_pack_kvr: Function,
+    rel_fa4_qmma_tma_b128_bf16: Function,
+    rel_fa4_qmma_tma_b128_mxfp8: Function,
+    rel_fa4_hmma_tma_b128_bf16: Function,
+    rel_fa4_hmma_tma_b128_mxfp8: Function,
+    rel_fa4_qmma_b16_bf16: Function,
+    rel_fa4_qmma_b16_mxfp8: Function,
+    tdt_greedy_decode_i8_batch_imma: Function,
     pub max_tdt_ctas: u32,
 }
 
@@ -208,10 +249,39 @@ impl BarkSm120Kernels {
 
         let levels2_prmt_128x128 = module.function("bark_levels2_prmt_128x128_kernel")?;
         levels2_prmt_128x128.set_max_dynamic_shared(LEVELS2_PRMT_128X128_SMEM as i32)?;
+        let levels2_prmt_128x128_true = module.function("bark_levels2_prmt_128x128_true_kernel")?;
+        levels2_prmt_128x128_true.set_max_dynamic_shared(LEVELS2_PRMT_128X128_SMEM as i32)?;
         let levels2_prmt_64x128 = module.function("bark_levels2_prmt_64x128_kernel")?;
         levels2_prmt_64x128.set_max_dynamic_shared(LEVELS2_PRMT_64X128_SMEM as i32)?;
         let levels2_prmt_64x64 = module.function("bark_levels2_prmt_64x64_kernel")?;
         levels2_prmt_64x64.set_max_dynamic_shared(LEVELS2_PRMT_64X64_SMEM as i32)?;
+
+        let load_tma = |name: &str, smem: u32| -> EResult<Function> {
+            let f = module.function(name)?;
+            f.set_max_dynamic_shared(smem as i32)?;
+            Ok(f)
+        };
+        let mxfp8_tma_64x128_3s_bias = load_tma("bark_mxfp8_tma_64x128x128_3s_bias_kernel", MXFP8_TMA_64X128X128_3S_SMEM)?;
+        let mxfp8_tma_128x128_3s_bias = load_tma("bark_mxfp8_tma_128x128x128_3s_bias_kernel", MXFP8_TMA_128X128X128_3S_SMEM)?;
+        let mxfp8_tma_64x128_3s_bias_relu = load_tma("bark_mxfp8_tma_64x128x128_3s_bias_relu_kernel", MXFP8_TMA_64X128X128_3S_SMEM)?;
+        let mxfp8_tma_128x128_3s_bias_relu = load_tma("bark_mxfp8_tma_128x128x128_3s_bias_relu_kernel", MXFP8_TMA_128X128X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_bf16 = load_tma("bark_mxfp8_tma_128x64x128_3s_bf16_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_resid = load_tma("bark_mxfp8_tma_128x64x128_3s_resid_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_silu_q = load_tma("bark_mxfp8_tma_128x64x128_3s_silu_q_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_qkv = load_tma("bark_mxfp8_tma_128x64x128_3s_qkv_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_bias = load_tma("bark_mxfp8_tma_128x64x128_3s_bias_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_glu = load_tma("bark_mxfp8_tma_128x64x128_3s_glu_kernel", MXFP8_TMA_128X64X128_3S_GLU_SMEM)?;
+        let mxfp8_tma_64x64_4s_silu_q = load_tma("bark_mxfp8_tma_64x64x128_4s_silu_q_kernel", MXFP8_TMA_64X64X128_4S_SMEM)?;
+        let mxfp8_tma_128x64_3s_m129_bf16 = load_tma("bark_mxfp8_tma_128x64x128_3s_m129_bf16_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_m129_resid = load_tma("bark_mxfp8_tma_128x64x128_3s_m129_resid_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_m129_silu_q = load_tma("bark_mxfp8_tma_128x64x128_3s_m129_silu_q_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x64_3s_m129_qkv = load_tma("bark_mxfp8_tma_128x64x128_3s_m129_qkv_kernel", MXFP8_TMA_128X64X128_3S_SMEM)?;
+        let mxfp8_tma_128x32_3s_m129_bf16 = load_tma("bark_mxfp8_tma_128x32x128_3s_m129_bf16_kernel", MXFP8_TMA_128X32X128_3S_SMEM)?;
+        let mxfp8_tma_128x32_3s_m129_resid = load_tma("bark_mxfp8_tma_128x32x128_3s_m129_resid_kernel", MXFP8_TMA_128X32X128_3S_SMEM)?;
+        let rel_fa4_qmma_tma_b128_bf16 = load_tma("bark_rel_fa4_qmma_tma_b128_bf16_kernel", FA4_QMMA_TMA_B128_SMEM)?;
+        let rel_fa4_qmma_tma_b128_mxfp8 = load_tma("bark_rel_fa4_qmma_tma_b128_mxfp8_kernel", FA4_QMMA_TMA_B128_SMEM)?;
+        let rel_fa4_hmma_tma_b128_bf16 = load_tma("bark_rel_fa4_hmma_tma_b128_bf16_kernel", FA4_HMMA_TMA_B128_SMEM)?;
+        let rel_fa4_hmma_tma_b128_mxfp8 = load_tma("bark_rel_fa4_hmma_tma_b128_mxfp8_kernel", FA4_HMMA_TMA_B128_SMEM)?;
 
         let sm_count = dev.attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         let max_tdt_ctas = (sm_count.max(1) as u32).min(48);
@@ -280,8 +350,42 @@ impl BarkSm120Kernels {
             levels2_repack_bfrag: module.function("bark_levels2_repack_bfrag_kernel")?,
             levels2_lut_to_prmt: module.function("bark_levels2_lut_to_prmt_kernel")?,
             levels2_prmt_128x128,
+            levels2_prmt_128x128_true,
             levels2_prmt_64x128,
             levels2_prmt_64x64,
+            mxfp8_tma_64x128_3s_bias,
+            mxfp8_tma_128x128_3s_bias,
+            mxfp8_tma_64x128_3s_bias_relu,
+            mxfp8_tma_128x128_3s_bias_relu,
+            stft_mel_sparse: module.function("bark_stft_mel_sparse_kernel")?,
+            mel_norm_fast: module.function("bark_mel_norm_fast_kernel")?,
+            mxfp8_tma_128x64_3s_bf16,
+            mxfp8_tma_128x64_3s_resid,
+            mxfp8_tma_128x64_3s_silu_q,
+            mxfp8_tma_128x64_3s_qkv,
+            mxfp8_tma_128x64_3s_bias,
+            mxfp8_tma_128x64_3s_glu,
+            mxfp8_tma_64x64_4s_silu_q,
+            mxfp8_tma_128x64_3s_m129_bf16,
+            mxfp8_tma_128x64_3s_m129_resid,
+            mxfp8_tma_128x64_3s_m129_silu_q,
+            mxfp8_tma_128x64_3s_m129_qkv,
+            mxfp8_tma_128x32_3s_m129_bf16,
+            mxfp8_tma_128x32_3s_m129_resid,
+            ln_out_ff1_mxfp8_d1024: module.function("bark_layernorm_out_ff1_mxfp8_d1024_kernel")?,
+            ln_bf16_fp16_d1024: module.function("bark_layernorm_bf16_fp16_d1024_kernel")?,
+            resid_ln_fp16_d1024: module.function("bark_residual_scale_layernorm_fp16_d1024_kernel")?,
+            resid_ln_out_ff1_fp16_d1024: module.function("bark_resid_ln_out_ff1_fp16_d1024_kernel")?,
+            glu_conv_dw_bn_silu_fused_v3: module.function("bark_glu_conv_dw_bn_silu_fused_v3_kernel")?,
+            sub_conv0_conv2_conv3_tfc: module.function("bark_subsampling_conv0_conv2_conv3_tfc_kernel")?,
+            fa4_pack_kvr: module.function("bark_fa4_pack_kvr_kernel")?,
+            rel_fa4_qmma_tma_b128_bf16,
+            rel_fa4_qmma_tma_b128_mxfp8,
+            rel_fa4_hmma_tma_b128_bf16,
+            rel_fa4_hmma_tma_b128_mxfp8,
+            rel_fa4_qmma_b16_bf16: module.function("bark_rel_fa4_qmma_b16_bf16_kernel")?,
+            rel_fa4_qmma_b16_mxfp8: module.function("bark_rel_fa4_qmma_b16_mxfp8_kernel")?,
+            tdt_greedy_decode_i8_batch_imma: module.function("bark_tdt_greedy_decode_i8_batch_imma_kernel")?,
             max_tdt_ctas,
             _module: module,
         })
@@ -1344,6 +1448,8 @@ impl BarkSm120Kernels {
             (4, false) => (&self.mxfp8_tma_64x64_4s_bf16, MXFP8_TMA_64X64X128_4S_SMEM, 64, 64),
             (4, true) => (&self.mxfp8_tma_64x64_4s_resid, MXFP8_TMA_64X64X128_4S_SMEM, 64, 64),
             (5, false) => (&self.mxfp8_tma_128x256_2s_bf16, MXFP8_TMA_128X256X128_2S_SMEM, 128, 256),
+            (6, false) => (&self.mxfp8_tma_128x64_3s_bf16, MXFP8_TMA_128X64X128_3S_SMEM, 128, 64),
+            (6, true) => (&self.mxfp8_tma_128x64_3s_resid, MXFP8_TMA_128X64X128_3S_SMEM, 128, 64),
             (_, true) => (&self.mxfp8_tma_128x128_3s_resid, MXFP8_TMA_128X128X128_3S_SMEM, 128, 128),
             _ => (&self.mxfp8_tma_128x128_3s_bf16, MXFP8_TMA_128X128X128_3S_SMEM, 128, 128),
         };
@@ -1389,14 +1495,16 @@ impl BarkSm120Kernels {
     ) -> EResult<()> {
         let pick = if variant == 0 {
             if m >= 256 { 1 } else { 3 }
-        } else if variant == 3 || variant == 5 {
+        } else if variant == 3 || variant == 4 || variant == 5 || variant == 6 {
             variant
         } else {
             1
         };
         let (func, smem, bm, bn) = match pick {
             3 => (&self.mxfp8_tma_64x128_3s_silu_q, MXFP8_TMA_64X128X128_3S_SMEM, 64usize, 128usize),
+            4 => (&self.mxfp8_tma_64x64_4s_silu_q, MXFP8_TMA_64X64X128_4S_SMEM, 64, 64),
             5 => (&self.mxfp8_tma_128x256_2s_silu_q, MXFP8_TMA_128X256X128_2S_SMEM, 128, 256),
+            6 => (&self.mxfp8_tma_128x64_3s_silu_q, MXFP8_TMA_128X64X128_3S_SMEM, 128, 64),
             _ => (&self.mxfp8_tma_128x128_3s_silu_q, MXFP8_TMA_128X128X128_3S_SMEM, 128, 128),
         };
         let total_tiles = m.div_ceil(bm) * n.div_ceil(bn);
@@ -1449,6 +1557,7 @@ impl BarkSm120Kernels {
             3 => (&self.mxfp8_tma_64x128_3s_qkv, MXFP8_TMA_64X128X128_3S_SMEM, 64usize, 128usize),
             4 => (&self.mxfp8_tma_64x64_4s_qkv, MXFP8_TMA_64X64X128_4S_SMEM, 64, 64),
             5 => (&self.mxfp8_tma_128x256_2s_qkv, MXFP8_TMA_128X256X128_2S_SMEM, 128, 256),
+            6 => (&self.mxfp8_tma_128x64_3s_qkv, MXFP8_TMA_128X64X128_3S_SMEM, 128, 64),
             _ => (&self.mxfp8_tma_128x128_3s_qkv, MXFP8_TMA_128X128X128_3S_SMEM, 128, 128),
         };
         let total_tiles = m.div_ceil(bm) * n.div_ceil(bn);
@@ -1779,6 +1888,7 @@ impl BarkSm120Kernels {
         let (func, smem, bm, bn, thr) = match pick {
             2 => (&self.levels2_prmt_64x128, LEVELS2_PRMT_64X128_SMEM, 64usize, 128usize, 256u32),
             3 => (&self.levels2_prmt_64x64, LEVELS2_PRMT_64X64_SMEM, 64, 64, 128),
+            4 => (&self.levels2_prmt_128x128_true, LEVELS2_PRMT_128X128_SMEM, 128, 128, 256),
             _ => (&self.levels2_prmt_128x128, LEVELS2_PRMT_128X128_SMEM, 128, 64, 128),
         };
         let gm = ceil_div(m, bm);
@@ -1896,6 +2006,748 @@ impl BarkSm120Kernels {
                 grid,
                 (256, 1, 1),
                 MXFP8_GEMM_128X128X128_SMEM,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stft_mel_sparse(
+        &self,
+        stream: &Stream,
+        pcm: u64,
+        raw_samples: usize,
+        pad_leading: usize,
+        window: u64,
+        tw_re: u64,
+        tw_im: u64,
+        mel_filters_t: u64,
+        mel_rng: u64,
+        out_mel: u64,
+        n_frames: usize,
+        valid_frames: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(pcm)
+            .i(raw_samples as i32)
+            .i(pad_leading as i32)
+            .p(window)
+            .p(tw_re)
+            .p(tw_im)
+            .p(mel_filters_t)
+            .p(mel_rng)
+            .p(out_mel)
+            .i(n_frames as i32)
+            .i(valid_frames as i32)
+            .launch(&self.stft_mel_sparse, (n_frames as u32, batch as u32, 1), (256, 1, 1), 0, stream)
+    }
+
+    pub fn mel_norm_fast(
+        &self,
+        stream: &Stream,
+        mel: u64,
+        n_frames: usize,
+        valid_frames: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(mel)
+            .i(n_frames as i32)
+            .i(valid_frames as i32)
+            .launch(&self.mel_norm_fast, (128, batch as u32, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_tma_bias(
+        &self,
+        stream: &Stream,
+        variant: i32, // 1=128x128, 3=64x128, 6=128x64
+        a_map: &CUtensorMap,
+        b_map: &CUtensorMap,
+        a_s: u64,
+        b_s: u64,
+        bias: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let (func, smem, bm, bn) = match variant {
+            1 => (&self.mxfp8_tma_128x128_3s_bias, MXFP8_TMA_128X128X128_3S_SMEM, 128usize, 128usize),
+            6 => (&self.mxfp8_tma_128x64_3s_bias, MXFP8_TMA_128X64X128_3S_SMEM, 128, 64),
+            _ => (&self.mxfp8_tma_64x128_3s_bias, MXFP8_TMA_64X128X128_3S_SMEM, 64, 128),
+        };
+        let total_tiles = m.div_ceil(bm) * n.div_ceil(bn);
+        let grid_x = (total_tiles as u32).clamp(1, self.max_tdt_ctas);
+        let mut a_m = *a_map;
+        let mut b_m = *b_map;
+        let mut p_as = a_s;
+        let mut p_bs = b_s;
+        let mut p_bias = bias;
+        let mut p_c = c;
+        let mut a_mi = m as i32;
+        let mut a_ni = n as i32;
+        let mut a_ki = k as i32;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            (&mut a_m as *mut CUtensorMap).cast(),
+            (&mut b_m as *mut CUtensorMap).cast(),
+            (&mut p_as as *mut u64).cast(),
+            (&mut p_bs as *mut u64).cast(),
+            (&mut p_bias as *mut u64).cast(),
+            (&mut p_c as *mut u64).cast(),
+            (&mut a_mi as *mut i32).cast(),
+            (&mut a_ni as *mut i32).cast(),
+            (&mut a_ki as *mut i32).cast(),
+        ];
+        func.launch((grid_x, 1, 1), (384, 1, 1), smem, Some(stream), &mut params)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_tma_bias_relu(
+        &self,
+        stream: &Stream,
+        variant: i32, // 1=128x128, 3=64x128
+        a_map: &CUtensorMap,
+        b_map: &CUtensorMap,
+        a_s: u64,
+        b_s: u64,
+        bias: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let (func, smem, bm, bn) = match variant {
+            1 => (&self.mxfp8_tma_128x128_3s_bias_relu, MXFP8_TMA_128X128X128_3S_SMEM, 128usize, 128usize),
+            _ => (&self.mxfp8_tma_64x128_3s_bias_relu, MXFP8_TMA_64X128X128_3S_SMEM, 64, 128),
+        };
+        let total_tiles = m.div_ceil(bm) * n.div_ceil(bn);
+        let grid_x = (total_tiles as u32).clamp(1, self.max_tdt_ctas);
+        let mut a_m = *a_map;
+        let mut b_m = *b_map;
+        let mut p_as = a_s;
+        let mut p_bs = b_s;
+        let mut p_bias = bias;
+        let mut p_c = c;
+        let mut a_mi = m as i32;
+        let mut a_ni = n as i32;
+        let mut a_ki = k as i32;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            (&mut a_m as *mut CUtensorMap).cast(),
+            (&mut b_m as *mut CUtensorMap).cast(),
+            (&mut p_as as *mut u64).cast(),
+            (&mut p_bs as *mut u64).cast(),
+            (&mut p_bias as *mut u64).cast(),
+            (&mut p_c as *mut u64).cast(),
+            (&mut a_mi as *mut i32).cast(),
+            (&mut a_ni as *mut i32).cast(),
+            (&mut a_ki as *mut i32).cast(),
+        ];
+        func.launch((grid_x, 1, 1), (384, 1, 1), smem, Some(stream), &mut params)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_tma_128x64_glu(
+        &self,
+        stream: &Stream,
+        a_map: &CUtensorMap,
+        b_map: &CUtensorMap,
+        a_s: u64,
+        b_s: u64,
+        out_g: u64,
+        m: usize,
+        h: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let total_tiles = m.div_ceil(128) * h.div_ceil(64);
+        let grid_x = (total_tiles as u32).clamp(1, self.max_tdt_ctas);
+        let mut a_m = *a_map;
+        let mut b_m = *b_map;
+        let mut p_as = a_s;
+        let mut p_bs = b_s;
+        let mut p_og = out_g;
+        let mut a_mi = m as i32;
+        let mut a_hi = h as i32;
+        let mut a_ki = k as i32;
+        let mut params: [*mut std::ffi::c_void; 8] = [
+            (&mut a_m as *mut CUtensorMap).cast(),
+            (&mut b_m as *mut CUtensorMap).cast(),
+            (&mut p_as as *mut u64).cast(),
+            (&mut p_bs as *mut u64).cast(),
+            (&mut p_og as *mut u64).cast(),
+            (&mut a_mi as *mut i32).cast(),
+            (&mut a_hi as *mut i32).cast(),
+            (&mut a_ki as *mut i32).cast(),
+        ];
+        self.mxfp8_tma_128x64_3s_glu.launch(
+            (grid_x, 1, 1),
+            (384, 1, 1),
+            MXFP8_TMA_128X64X128_3S_GLU_SMEM,
+            Some(stream),
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_tma_m129_bf16(
+        &self,
+        stream: &Stream,
+        use_bn32: bool,
+        a_map: &CUtensorMap,
+        b_map: &CUtensorMap,
+        a_q: u64,
+        a_s: u64,
+        b_s: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        resid_scale: f32,
+    ) -> EResult<()> {
+        let has_resid = resid_scale != 0.0;
+        let (func, smem, bn) = match (use_bn32, has_resid) {
+            (true, false) => (&self.mxfp8_tma_128x32_3s_m129_bf16, MXFP8_TMA_128X32X128_3S_SMEM, 32usize),
+            (true, true) => (&self.mxfp8_tma_128x32_3s_m129_resid, MXFP8_TMA_128X32X128_3S_SMEM, 32),
+            (false, true) => (&self.mxfp8_tma_128x64_3s_m129_resid, MXFP8_TMA_128X64X128_3S_SMEM, 64),
+            (false, false) => (&self.mxfp8_tma_128x64_3s_m129_bf16, MXFP8_TMA_128X64X128_3S_SMEM, 64),
+        };
+        let grid_x = (n.div_ceil(bn) as u32).clamp(1, self.max_tdt_ctas);
+        let mut a_m = *a_map;
+        let mut b_m = *b_map;
+        let mut p_aq = a_q;
+        let mut p_as = a_s;
+        let mut p_bs = b_s;
+        let mut p_c = c;
+        let mut a_mi = m as i32;
+        let mut a_ni = n as i32;
+        let mut a_ki = k as i32;
+        let mut a_rs = resid_scale;
+        let mut params: [*mut std::ffi::c_void; 10] = [
+            (&mut a_m as *mut CUtensorMap).cast(),
+            (&mut b_m as *mut CUtensorMap).cast(),
+            (&mut p_aq as *mut u64).cast(),
+            (&mut p_as as *mut u64).cast(),
+            (&mut p_bs as *mut u64).cast(),
+            (&mut p_c as *mut u64).cast(),
+            (&mut a_mi as *mut i32).cast(),
+            (&mut a_ni as *mut i32).cast(),
+            (&mut a_ki as *mut i32).cast(),
+            (&mut a_rs as *mut f32).cast(),
+        ];
+        let thr = if use_bn32 { 256u32 } else { 384u32 };
+        func.launch((grid_x, 1, 1), (thr, 1, 1), smem, Some(stream), &mut params)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_tma_m129_silu_q(
+        &self,
+        stream: &Stream,
+        a_map: &CUtensorMap,
+        b_map: &CUtensorMap,
+        a_q: u64,
+        a_s: u64,
+        b_s: u64,
+        out_q: u64,
+        out_s: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let grid_x = (n.div_ceil(64) as u32).clamp(1, self.max_tdt_ctas);
+        let mut a_m = *a_map;
+        let mut b_m = *b_map;
+        let mut p_aq = a_q;
+        let mut p_as = a_s;
+        let mut p_bs = b_s;
+        let mut p_oq = out_q;
+        let mut p_os = out_s;
+        let mut a_mi = m as i32;
+        let mut a_ni = n as i32;
+        let mut a_ki = k as i32;
+        let mut params: [*mut std::ffi::c_void; 10] = [
+            (&mut a_m as *mut CUtensorMap).cast(),
+            (&mut b_m as *mut CUtensorMap).cast(),
+            (&mut p_aq as *mut u64).cast(),
+            (&mut p_as as *mut u64).cast(),
+            (&mut p_bs as *mut u64).cast(),
+            (&mut p_oq as *mut u64).cast(),
+            (&mut p_os as *mut u64).cast(),
+            (&mut a_mi as *mut i32).cast(),
+            (&mut a_ni as *mut i32).cast(),
+            (&mut a_ki as *mut i32).cast(),
+        ];
+        self.mxfp8_tma_128x64_3s_m129_silu_q.launch(
+            (grid_x, 1, 1),
+            (384, 1, 1),
+            MXFP8_TMA_128X64X128_3S_SMEM,
+            Some(stream),
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp8_tma_m129_qkv(
+        &self,
+        stream: &Stream,
+        a_map: &CUtensorMap,
+        b_map: &CUtensorMap,
+        a_q: u64,
+        a_s: u64,
+        b_s: u64,
+        out_q: u64,
+        out_k: u64,
+        out_v: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let grid_x = (n.div_ceil(64) as u32).clamp(1, self.max_tdt_ctas);
+        let mut a_m = *a_map;
+        let mut b_m = *b_map;
+        let mut p_aq = a_q;
+        let mut p_as = a_s;
+        let mut p_bs = b_s;
+        let mut p_oq = out_q;
+        let mut p_ok = out_k;
+        let mut p_ov = out_v;
+        let mut a_mi = m as i32;
+        let mut a_ni = n as i32;
+        let mut a_ki = k as i32;
+        let mut params: [*mut std::ffi::c_void; 11] = [
+            (&mut a_m as *mut CUtensorMap).cast(),
+            (&mut b_m as *mut CUtensorMap).cast(),
+            (&mut p_aq as *mut u64).cast(),
+            (&mut p_as as *mut u64).cast(),
+            (&mut p_bs as *mut u64).cast(),
+            (&mut p_oq as *mut u64).cast(),
+            (&mut p_ok as *mut u64).cast(),
+            (&mut p_ov as *mut u64).cast(),
+            (&mut a_mi as *mut i32).cast(),
+            (&mut a_ni as *mut i32).cast(),
+            (&mut a_ki as *mut i32).cast(),
+        ];
+        self.mxfp8_tma_128x64_3s_m129_qkv.launch(
+            (grid_x, 1, 1),
+            (384, 1, 1),
+            MXFP8_TMA_128X64X128_3S_SMEM,
+            Some(stream),
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_out_ff1_mxfp8_d1024(
+        &self,
+        stream: &Stream,
+        x: u64,
+        g_out: u64,
+        b_out: u64,
+        g_ff1: u64,
+        b_ff1: u64,
+        out_q: u64,
+        out_s: u64,
+        rows: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x).p(g_out).p(b_out).p(g_ff1).p(b_ff1).p(out_q).p(out_s).i(rows as i32).f(eps)
+            .launch(&self.ln_out_ff1_mxfp8_d1024, (rows as u32, 1, 1), (128, 1, 1), 0, stream)
+    }
+
+    pub fn layernorm_bf16_fp16_d1024(
+        &self,
+        stream: &Stream,
+        x: u64,
+        gamma: u64,
+        beta: u64,
+        out_f16: u64,
+        rows: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x).p(gamma).p(beta).p(out_f16).i(rows as i32).f(eps)
+            .launch(&self.ln_bf16_fp16_d1024, (rows as u32, 1, 1), (128, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn residual_scale_layernorm_fp16_d1024(
+        &self,
+        stream: &Stream,
+        x: u64,
+        y: u64,
+        gamma: u64,
+        beta: u64,
+        out_f16: u64,
+        rows: usize,
+        scale: f32,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x).p(y).p(gamma).p(beta).p(out_f16).i(rows as i32).f(scale).f(eps)
+            .launch(&self.resid_ln_fp16_d1024, (rows as u32, 1, 1), (128, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resid_ln_out_ff1_fp16_d1024(
+        &self,
+        stream: &Stream,
+        x: u64,
+        y: u64,
+        g_out: u64,
+        b_out: u64,
+        g_ff1: u64,
+        b_ff1: u64,
+        out_f16: u64,
+        rows: usize,
+        scale: f32,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x).p(y).p(g_out).p(b_out).p(g_ff1).p(b_ff1).p(out_f16).i(rows as i32).f(scale).f(eps)
+            .launch(&self.resid_ln_out_ff1_fp16_d1024, (rows as u32, 1, 1), (128, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn glu_conv_dw_bn_silu_fused_v3(
+        &self,
+        stream: &Stream,
+        u: u64,
+        dw_w: u64,
+        bn_scale: u64,
+        bn_bias: u64,
+        out_main: u64,
+        out_s: u64,
+        t: usize,
+        valid_t: usize,
+        c: usize,
+        k: usize,
+        batch: usize,
+        out_mode: i32,
+        pre_glu: bool,
+    ) -> EResult<()> {
+        let grid_t = if t > 64 && t % 64 == 1 {
+            (t / 64) as u32
+        } else {
+            ceil_div(t, 64)
+        };
+        KernelArgs::new()
+            .p(u).p(dw_w).p(bn_scale).p(bn_bias).p(out_main).p(out_s)
+            .i(t as i32).i(valid_t as i32).i(c as i32).i(k as i32)
+            .i(out_mode).i(i32::from(pre_glu))
+            .launch(&self.glu_conv_dw_bn_silu_fused_v3, (grid_t, ceil_div(c, 32), batch as u32), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn subsampling_conv0_conv2_conv3_tfc_b(
+        &self,
+        stream: &Stream,
+        mel: u64,
+        w0: u64,
+        b0: u64,
+        w2: u64,
+        b2: u64,
+        w3: u64,
+        b3: u64,
+        out: u64,
+        t_mel: usize,
+        valid_mel: usize,
+        t1: usize,
+        valid_t1: usize,
+        t2: usize,
+        valid_t2: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(mel).p(w0).p(b0).p(w2).p(b2).p(w3).p(b3).p(out)
+            .i(t_mel as i32).i(valid_mel as i32).i(t1 as i32).i(valid_t1 as i32).i(t2 as i32).i(valid_t2 as i32)
+            .launch(&self.sub_conv0_conv2_conv3_tfc, (t2 as u32, batch as u32, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fa4_pack_kvr(
+        &self,
+        stream: &Stream,
+        k: u64,
+        v: u64,
+        r: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_lv: u64,
+        v_iv: u64,
+        r_q: u64,
+        r_s: u64,
+        t: usize,
+        valid_t: usize,
+        t_pad: usize,
+        h: usize,
+        batch: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(k).p(v).p(r).p(k_q).p(k_s).p(v_q).p(v_lv).p(v_iv).p(r_q).p(r_s)
+            .i(t as i32).i(valid_t as i32).i(t_pad as i32).i(h as i32).i(batch as i32)
+            .launch(&self.fa4_pack_kvr, (ceil_div(t_pad, 64), h as u32, (batch + 1) as u32), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_fa4_qmma_tma_b128(
+        &self,
+        stream: &Stream,
+        ep_mxfp8: bool,
+        q: u64,
+        bias_u: u64,
+        bias_v: u64,
+        k_map: &CUtensorMap,
+        v_map: &CUtensorMap,
+        r_map: &CUtensorMap,
+        k_s: u64,
+        v_lv: u64,
+        v_iv: u64,
+        r_s: u64,
+        out_main: u64,
+        out_s: u64,
+        t: usize,
+        valid_t: usize,
+        t_pad: usize,
+        h: usize,
+        scale_log2e: f32,
+        batch: usize,
+    ) -> EResult<()> {
+        let grid_q = if valid_t == 129 { 1u32 } else { ceil_div(valid_t, 128) };
+        let mut p_q = q;
+        let mut p_bu = bias_u;
+        let mut p_bv = bias_v;
+        let mut km = *k_map;
+        let mut vm = *v_map;
+        let mut rm = *r_map;
+        let mut p_ks = k_s;
+        let mut p_vlv = v_lv;
+        let mut p_viv = v_iv;
+        let mut p_rs = r_s;
+        let mut p_om = out_main;
+        let mut p_os = out_s;
+        let mut a_t = t as i32;
+        let mut a_vt = valid_t as i32;
+        let mut a_tp = t_pad as i32;
+        let mut a_h = h as i32;
+        let mut a_sc = scale_log2e;
+        if ep_mxfp8 {
+            let mut params: [*mut std::ffi::c_void; 17] = [
+                (&mut p_q as *mut u64).cast(),
+                (&mut p_bu as *mut u64).cast(),
+                (&mut p_bv as *mut u64).cast(),
+                (&mut km as *mut CUtensorMap).cast(),
+                (&mut vm as *mut CUtensorMap).cast(),
+                (&mut rm as *mut CUtensorMap).cast(),
+                (&mut p_ks as *mut u64).cast(),
+                (&mut p_vlv as *mut u64).cast(),
+                (&mut p_viv as *mut u64).cast(),
+                (&mut p_rs as *mut u64).cast(),
+                (&mut p_om as *mut u64).cast(),
+                (&mut p_os as *mut u64).cast(),
+                (&mut a_t as *mut i32).cast(),
+                (&mut a_vt as *mut i32).cast(),
+                (&mut a_tp as *mut i32).cast(),
+                (&mut a_h as *mut i32).cast(),
+                (&mut a_sc as *mut f32).cast(),
+            ];
+            self.rel_fa4_qmma_tma_b128_mxfp8.launch(
+                (grid_q, h as u32, batch as u32),
+                (384, 1, 1),
+                FA4_QMMA_TMA_B128_SMEM,
+                Some(stream),
+                &mut params,
+            )?;
+        } else {
+            let mut params: [*mut std::ffi::c_void; 16] = [
+                (&mut p_q as *mut u64).cast(),
+                (&mut p_bu as *mut u64).cast(),
+                (&mut p_bv as *mut u64).cast(),
+                (&mut km as *mut CUtensorMap).cast(),
+                (&mut vm as *mut CUtensorMap).cast(),
+                (&mut rm as *mut CUtensorMap).cast(),
+                (&mut p_ks as *mut u64).cast(),
+                (&mut p_vlv as *mut u64).cast(),
+                (&mut p_viv as *mut u64).cast(),
+                (&mut p_rs as *mut u64).cast(),
+                (&mut p_om as *mut u64).cast(),
+                (&mut a_t as *mut i32).cast(),
+                (&mut a_vt as *mut i32).cast(),
+                (&mut a_tp as *mut i32).cast(),
+                (&mut a_h as *mut i32).cast(),
+                (&mut a_sc as *mut f32).cast(),
+            ];
+            self.rel_fa4_qmma_tma_b128_bf16.launch(
+                (grid_q, h as u32, batch as u32),
+                (384, 1, 1),
+                FA4_QMMA_TMA_B128_SMEM,
+                Some(stream),
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_fa4_hmma_tma_b128(
+        &self,
+        stream: &Stream,
+        ep_mxfp8: bool,
+        q: u64,
+        bias_u: u64,
+        bias_v: u64,
+        k_map: &CUtensorMap,
+        v_map: &CUtensorMap,
+        r_map: &CUtensorMap,
+        out_main: u64,
+        out_s: u64,
+        t: usize,
+        valid_t: usize,
+        h: usize,
+        scale_log2e: f32,
+        batch: usize,
+    ) -> EResult<()> {
+        let grid_q = if valid_t == 129 { 1u32 } else { ceil_div(valid_t, 128) };
+        let mut p_q = q;
+        let mut p_bu = bias_u;
+        let mut p_bv = bias_v;
+        let mut km = *k_map;
+        let mut vm = *v_map;
+        let mut rm = *r_map;
+        let mut p_om = out_main;
+        let mut p_os = out_s;
+        let mut a_t = t as i32;
+        let mut a_vt = valid_t as i32;
+        let mut a_h = h as i32;
+        let mut a_sc = scale_log2e;
+        if ep_mxfp8 {
+            let mut params: [*mut std::ffi::c_void; 12] = [
+                (&mut p_q as *mut u64).cast(),
+                (&mut p_bu as *mut u64).cast(),
+                (&mut p_bv as *mut u64).cast(),
+                (&mut km as *mut CUtensorMap).cast(),
+                (&mut vm as *mut CUtensorMap).cast(),
+                (&mut rm as *mut CUtensorMap).cast(),
+                (&mut p_om as *mut u64).cast(),
+                (&mut p_os as *mut u64).cast(),
+                (&mut a_t as *mut i32).cast(),
+                (&mut a_vt as *mut i32).cast(),
+                (&mut a_h as *mut i32).cast(),
+                (&mut a_sc as *mut f32).cast(),
+            ];
+            self.rel_fa4_hmma_tma_b128_mxfp8.launch(
+                (grid_q, h as u32, batch as u32),
+                (384, 1, 1),
+                FA4_HMMA_TMA_B128_SMEM,
+                Some(stream),
+                &mut params,
+            )?;
+        } else {
+            let mut params: [*mut std::ffi::c_void; 11] = [
+                (&mut p_q as *mut u64).cast(),
+                (&mut p_bu as *mut u64).cast(),
+                (&mut p_bv as *mut u64).cast(),
+                (&mut km as *mut CUtensorMap).cast(),
+                (&mut vm as *mut CUtensorMap).cast(),
+                (&mut rm as *mut CUtensorMap).cast(),
+                (&mut p_om as *mut u64).cast(),
+                (&mut a_t as *mut i32).cast(),
+                (&mut a_vt as *mut i32).cast(),
+                (&mut a_h as *mut i32).cast(),
+                (&mut a_sc as *mut f32).cast(),
+            ];
+            self.rel_fa4_hmma_tma_b128_bf16.launch(
+                (grid_q, h as u32, batch as u32),
+                (384, 1, 1),
+                FA4_HMMA_TMA_B128_SMEM,
+                Some(stream),
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_fa4_qmma_b16(
+        &self,
+        stream: &Stream,
+        ep_mxfp8: bool,
+        q: u64,
+        bias_u: u64,
+        bias_v: u64,
+        k_q: u64,
+        k_s: u64,
+        v_q: u64,
+        v_lv: u64,
+        v_iv: u64,
+        r_q: u64,
+        r_s: u64,
+        out_main: u64,
+        out_s: u64,
+        t: usize,
+        valid_t: usize,
+        t_pad: usize,
+        h: usize,
+        scale_log2e: f32,
+        batch: usize,
+    ) -> EResult<()> {
+        let grid = (ceil_div(valid_t, 16), h as u32, batch as u32);
+        if ep_mxfp8 {
+            KernelArgs::new()
+                .p(q).p(bias_u).p(bias_v).p(k_q).p(k_s).p(v_q).p(v_lv).p(v_iv).p(r_q).p(r_s)
+                .p(out_main).p(out_s).i(t as i32).i(valid_t as i32).i(t_pad as i32).i(h as i32).f(scale_log2e)
+                .launch(&self.rel_fa4_qmma_b16_mxfp8, grid, (32, 1, 1), 0, stream)
+        } else {
+            KernelArgs::new()
+                .p(q).p(bias_u).p(bias_v).p(k_q).p(k_s).p(v_q).p(v_lv).p(v_iv).p(r_q).p(r_s)
+                .p(out_main).i(t as i32).i(valid_t as i32).i(t_pad as i32).i(h as i32).f(scale_log2e)
+                .launch(&self.rel_fa4_qmma_b16_bf16, grid, (32, 1, 1), 0, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tdt_greedy_decode_i8_batch_imma(
+        &self,
+        stream: &Stream,
+        enc_proj_all: u64,
+        t_stride: usize,
+        t_enc: usize,
+        h_dim: usize,
+        vocab_size: usize,
+        blank_id: usize,
+        durations: &[u32],
+        max_sym: usize,
+        max_out_tokens: usize,
+        ptrs_dev: u64,
+        workspace: u64,
+        out_tokens_all: u64,
+        out_frames_all: u64,
+        out_durs_all: u64,
+        out_count_all: u64,
+        batch: usize,
+    ) -> EResult<()> {
+        let mut dur_packed = 0u64;
+        for (i, &d) in durations.iter().take(8).enumerate() {
+            dur_packed |= (d as u64 & 0xFF) << (i * 8);
+        }
+        KernelArgs::new()
+            .p(enc_proj_all).i(t_stride as i32).i(t_enc as i32).i(h_dim as i32)
+            .i(vocab_size as i32).i(blank_id as i32).i(durations.len() as i32)
+            .p(dur_packed).i(max_sym as i32).i(max_out_tokens as i32)
+            .p(ptrs_dev).p(workspace)
+            .p(out_tokens_all).p(out_frames_all).p(out_durs_all).p(out_count_all)
+            .i(batch as i32)
+            .launch(
+                &self.tdt_greedy_decode_i8_batch_imma,
+                (self.max_tdt_ctas.min(48), 1, 1),
+                (256, 1, 1),
+                0,
                 stream,
             )
     }

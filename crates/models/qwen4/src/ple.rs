@@ -1019,15 +1019,27 @@ impl AsyncPleReader {
                 let shards: [MmapShard; PLE_NUM_SHARDS] = shards_vec
                     .try_into()
                     .unwrap_or_else(|_| unreachable!());
+                let ram = Arc::new(PupsRamPle {
+                    shards,
+                    codes_bytes: codes_bytes as usize,
+                    total_bytes: total_bytes as usize,
+                });
+                let ram_worker = Arc::clone(&ram);
+                let (tx, rx) = mpsc::channel::<PleRequest>();
+                let worker = thread::Builder::new()
+                    .name("qwen4-pups-ple-ram".into())
+                    .spawn(move || {
+                        while let Ok(req) = rx.recv() {
+                            let out = ram_worker.decode_rows(&req.rows);
+                            let _ = req.reply.send(Ok(out));
+                        }
+                    })
+                    .map_err(ModelError::Io)?;
                 return Ok(AsyncPleReader {
                     params,
-                    tx: None,
-                    worker: None,
-                    pups_ram: Some(Arc::new(PupsRamPle {
-                        shards,
-                        codes_bytes: codes_bytes as usize,
-                        total_bytes: total_bytes as usize,
-                    })),
+                    tx: Some(tx),
+                    worker: Some(worker),
+                    pups_ram: Some(ram),
                 });
             }
         }
@@ -1179,11 +1191,13 @@ impl AsyncPleReader {
             rows.push(self.params.compute_rows(t0, t1, t2));
         }
         if let Some(ram) = &self.pups_ram {
-            let decoded = ram.decode_rows(&rows);
-            return Ok(PlePrefetchHandle {
-                rx: None,
-                ready: Some(decoded),
-            });
+            if rows.len() <= 16 {
+                let decoded = ram.decode_rows(&rows);
+                return Ok(PlePrefetchHandle {
+                    rx: None,
+                    ready: Some(decoded),
+                });
+            }
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx

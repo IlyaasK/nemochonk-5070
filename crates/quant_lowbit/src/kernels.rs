@@ -96,6 +96,7 @@ pub struct LowbitSm120Kernels {
     exl3_ngram_decode: Function,
     // R2 LAMQ superhuman sm_120a kernels (backwards-compatible additions!)
     lamq_rtr_gemv_r2: Function,
+    lamq_rtr_gemv_pow2: Function,
     lamq_lm_gemv_r2: Function,
     lamq_f16_lut_to_e4m3: Function,
     lamq_unpack_rtr_to_e4m3: Function,
@@ -119,7 +120,12 @@ pub struct LowbitSm120Kernels {
     lamq_rtr_gemv_v3_ldg_f16: Function,
     lamq_rtr_gemv_v3_ldg_f32: Function,
     lamq_rtr_gemv_mr: Function,
+    lamq_rtr_gemv_mr4: Function,
+    lamq_rtr2_gemv_mr4: Function,
+    lamq_rtr_gemv_mr4_rpw6: Function,
     lamq_lm_gemv_mr: Function,
+    lamq_lm_gemv_mr4: Function,
+    lamq_lm8_gemv_mr4: Function,
 }
 
 impl LowbitSm120Kernels {
@@ -158,8 +164,13 @@ impl LowbitSm120Kernels {
             .set_max_dynamic_shared(LAMQ_FUSED_RTR_64X128_3S_SMEM as i32)?;
         let lamq_rtr_gemv_mr = module.function("lamq_rtr_gemv_mr_bf16_kernel")?;
         lamq_rtr_gemv_mr.set_max_dynamic_shared(50_176)?;
+        let lamq_rtr_gemv_mr4 = module.function("lamq_rtr_gemv_mr4_bf16_kernel")?;
+        let lamq_rtr2_gemv_mr4 = module.function("lamq_rtr2_gemv_mr4_bf16_kernel")?;
+        let lamq_rtr_gemv_mr4_rpw6 = module.function("lamq_rtr_gemv_mr4_rpw6_bf16_kernel")?;
         let lamq_lm_gemv_mr = module.function("lamq_lm_gemv_mr_bf16_kernel")?;
         lamq_lm_gemv_mr.set_max_dynamic_shared(50_176)?;
+        let lamq_lm_gemv_mr4 = module.function("lamq_lm_gemv_mr4_bf16_kernel")?;
+        let lamq_lm8_gemv_mr4 = module.function("lamq_lm8_gemv_mr4_bf16_kernel")?;
         Ok(LowbitSm120Kernels {
             lamq_rht_sylvester,
             lamq_rht_kronecker,
@@ -189,6 +200,7 @@ impl LowbitSm120Kernels {
                 .function("exl3_moe_2bpw_grouped_tc_down_accum_kernel")?,
             exl3_ngram_decode: module.function("exl3_ngram_trellis_decode_kernel")?,
             lamq_rtr_gemv_r2: module.function("lamq_rtr_gemv_r2_bf16_kernel")?,
+            lamq_rtr_gemv_pow2: module.function("lamq_rtr_gemv_pow2_bf16_kernel")?,
             lamq_lm_gemv_r2: module.function("lamq_lm_gemv_r2_bf16_kernel")?,
             lamq_f16_lut_to_e4m3: module.function("lamq_f16_lut_to_e4m3_kernel")?,
             lamq_unpack_rtr_to_e4m3: module.function("lamq_unpack_rtr_to_e4m3_kernel")?,
@@ -212,7 +224,12 @@ impl LowbitSm120Kernels {
             lamq_rtr_gemv_v3_ldg_f16: module.function("lamq_rtr_gemv_v3_ldg_f16_bf16_kernel")?,
             lamq_rtr_gemv_v3_ldg_f32: module.function("lamq_rtr_gemv_v3_ldg_f32_bf16_kernel")?,
             lamq_rtr_gemv_mr,
+            lamq_rtr_gemv_mr4,
+            lamq_rtr2_gemv_mr4,
+            lamq_rtr_gemv_mr4_rpw6,
             lamq_lm_gemv_mr,
+            lamq_lm_gemv_mr4,
+            lamq_lm8_gemv_mr4,
             _module: module,
         })
     }
@@ -257,6 +274,7 @@ impl LowbitSm120Kernels {
         is_output: bool,
     ) -> EResult<()> {
         let smem = (2 * a * b * 4) as u32;
+        let grid = rows as u32;
         KernelArgs::new()
             .p(x)
             .p(signs)
@@ -268,7 +286,7 @@ impl LowbitSm120Kernels {
             .i(i32::from(is_output))
             .launch(
                 &self.lamq_rht_kronecker,
-                (rows as u32, 1, 1),
+                (grid, 1, 1),
                 (256, 1, 1),
                 smem,
                 stream,
@@ -854,11 +872,23 @@ impl LowbitSm120Kernels {
     ) -> EResult<()> {
         let wpr = spec.wpr(n_in);
         debug_assert!(wpr >= 36 && n_in <= 3072 && codes.is_multiple_of(32));
-        let rpc = rows_per_cta.max(8);
-        let warps = if m_out <= 1024 && rpc <= 16 {
-            8u32
+        let rpc = if rows_per_cta >= 32 {
+            32usize
+        } else if rows_per_cta >= 16 {
+            16usize
         } else {
-            (rpc / 4).clamp(2, 8) as u32
+            8usize
+        };
+        let warps = 8u32;
+        let is_pow2_fast = (spec.period_len == 1 && spec.bits_per_period == 2 && n_in.is_multiple_of(16))
+            || (spec.period_len == 1 && spec.bits_per_period == 4 && n_in.is_multiple_of(8));
+        let (func, smem) = if is_pow2_fast {
+            (&self.lamq_rtr_gemv_pow2, 0u32)
+        } else {
+            (
+                &self.lamq_rtr_gemv_r2,
+                ((n_in + (n_in >> 6) + 1) * 4).next_multiple_of(16) as u32,
+            )
         };
         KernelArgs::new()
             .p(x)
@@ -879,10 +909,10 @@ impl LowbitSm120Kernels {
             .i(x_rep_stride as i32)
             .u(0u32)
             .launch(
-                &self.lamq_rtr_gemv_r2,
+                func,
                 (ceil_div(m_out, rpc), 1, 1),
                 (warps * 32, 1, 1),
-                0,
+                smem,
                 stream,
             )
     }
@@ -1083,7 +1113,7 @@ impl LowbitSm120Kernels {
             .i(num_items as i32)
             .launch(
                 &self.lamq_unpack_wave_rtr_to_e4m3,
-                ((n_in / 128) as u32, ceil_div(m_out, 64), num_items as u32),
+                ((n_in / 128) as u32, ceil_div(m_out, 128), num_items as u32),
                 (256, 1, 1),
                 0,
                 stream,
@@ -1301,7 +1331,7 @@ impl LowbitSm120Kernels {
             .i(i32::from(is_output))
             .launch(
                 &self.lamq_rht_kronecker_p72,
-                (rows as u32, 1, 1),
+                (rows.min(144) as u32, 1, 1),
                 (256, 1, 1),
                 smem,
                 stream,
@@ -1448,7 +1478,72 @@ impl LowbitSm120Kernels {
         spec: RtrSpec,
     ) -> EResult<()> {
         debug_assert!((1..=8).contains(&t_rows) && n <= 3072);
-        let smem = (n * if t_rows <= 4 { 8 } else { 16 }).next_multiple_of(16) as u32;
+        if t_rows <= 4 {
+            if spec.period_len == 1
+                && spec.bits_per_period == 2
+                && n.is_multiple_of(16)
+                && x.is_multiple_of(16)
+                && m > 512
+            {
+                return KernelArgs::new()
+                    .p(x)
+                    .p(codes)
+                    .p(scales)
+                    .p(lut_f32)
+                    .p(y)
+                    .p(order_ptr)
+                    .p(out_f32)
+                    .i(vocab_stride as i32)
+                    .f(softcap)
+                    .i(t_rows as i32)
+                    .i(m as i32)
+                    .i(n as i32)
+                    .i(spec.wpr(n) as i32)
+                    .launch(
+                        &self.lamq_rtr2_gemv_mr4,
+                        (ceil_div(m, 48), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                    );
+            }
+            let rpw6_ok = m > 512
+                && matches!(
+                    (spec.period_len, spec.bits_per_period),
+                    (2, 7) | (1, 3) | (2, 5) | (2, 3) | (4, 9) | (4, 11) | (1, 4) | (1, 5) | (1, 1)
+                );
+            let (func, rpc) = if rpw6_ok {
+                (&self.lamq_rtr_gemv_mr4_rpw6, 48)
+            } else {
+                (&self.lamq_rtr_gemv_mr4, if m <= 512 { 8 } else { 16 })
+            };
+            let smem = (n * 8).next_multiple_of(16) as u32;
+            return KernelArgs::new()
+                .p(x)
+                .p(codes)
+                .p(scales)
+                .p(lut_f32)
+                .p(y)
+                .p(order_ptr)
+                .p(out_f32)
+                .i(vocab_stride as i32)
+                .f(softcap)
+                .i(t_rows as i32)
+                .i(m as i32)
+                .i(n as i32)
+                .i(spec.wpr(n) as i32)
+                .i(spec.period_len as i32)
+                .i(spec.bits_per_period as i32)
+                .u(spec.packed_period_offs())
+                .launch(
+                    func,
+                    (ceil_div(m, rpc), 1, 1),
+                    (256, 1, 1),
+                    smem,
+                    stream,
+                );
+        }
+        let smem = (n * 16).next_multiple_of(16) as u32;
         KernelArgs::new()
             .p(x)
             .p(codes)
@@ -1496,6 +1591,58 @@ impl LowbitSm120Kernels {
         bits: usize,
     ) -> EResult<()> {
         debug_assert!((1..=8).contains(&t_rows) && n <= 3072);
+        if t_rows <= 4 {
+            if bits == 8
+                && row_bytes == n
+                && n.is_multiple_of(16)
+                && codes.is_multiple_of(16)
+                && x.is_multiple_of(16)
+            {
+                return KernelArgs::new()
+                    .p(x)
+                    .p(codes)
+                    .p(scales)
+                    .p(levels)
+                    .p(y)
+                    .p(order_ptr)
+                    .p(out_f32)
+                    .i(vocab_stride as i32)
+                    .f(softcap)
+                    .i(t_rows as i32)
+                    .i(m as i32)
+                    .i(n as i32)
+                    .launch(
+                        &self.lamq_lm8_gemv_mr4,
+                        (ceil_div(m, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                    );
+            }
+            let smem = (n * 8).next_multiple_of(16) as u32;
+            return KernelArgs::new()
+                .p(x)
+                .p(codes)
+                .p(scales)
+                .p(levels)
+                .p(y)
+                .p(order_ptr)
+                .p(out_f32)
+                .i(vocab_stride as i32)
+                .f(softcap)
+                .i(t_rows as i32)
+                .i(m as i32)
+                .i(n as i32)
+                .i(row_bytes as i32)
+                .i(bits as i32)
+                .launch(
+                    &self.lamq_lm_gemv_mr4,
+                    (ceil_div(m, 16), 1, 1),
+                    (256, 1, 1),
+                    smem,
+                    stream,
+                );
+        }
         let smem = (t_rows * n * 2).next_multiple_of(16) as u32;
         KernelArgs::new()
             .p(x)

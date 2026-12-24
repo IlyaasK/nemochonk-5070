@@ -28,6 +28,171 @@ pub const PUPS_STEP_GROUP: usize = 4;
 pub const PUPS_SCALE_GROUP: usize = 256;
 pub const PUPS_ROTATION_BLOCK: usize = 512;
 pub const PUPS_EXPERTS_PER_SHARD: usize = 64;
+pub const PUPS_ELASTIC_4K_BYTES: usize = 408 * (1 << 20);
+const MADV_COLLAPSE_LINUX: libc::c_int = 25;
+
+/// Pinned DDR5 cold-expert arena backed by 2 MiB THP (`MADV_HUGEPAGE` + `MADV_COLLAPSE` +
+/// `cuMemHostRegister_v2`), falling back transparently to `PinnedBuf::alloc`.
+pub struct ThpPinnedArena {
+    ptr: *mut u8,
+    len: usize,
+    registered: bool,
+    collapsed: bool,
+}
+
+unsafe impl Send for ThpPinnedArena {}
+unsafe impl Sync for ThpPinnedArena {}
+
+impl ThpPinnedArena {
+    fn try_alloc_mmap(len: usize) -> Option<Self> {
+        const TWO_MB: usize = 2 << 20;
+        let aligned_len = len.next_multiple_of(TWO_MB);
+        if cuda::check_ram_floor(aligned_len + TWO_MB).is_err() {
+            return None;
+        }
+        let raw_len = aligned_len + TWO_MB;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                raw_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return None;
+        }
+        let raw_addr = raw as usize;
+        let aligned_addr = raw_addr.next_multiple_of(TWO_MB);
+        let head = aligned_addr - raw_addr;
+        let tail = raw_len - head - aligned_len;
+        unsafe {
+            if head > 0 {
+                let _ = libc::munmap(raw, head);
+            }
+            if tail > 0 {
+                let _ = libc::munmap((aligned_addr + aligned_len) as *mut libc::c_void, tail);
+            }
+            let _ = libc::madvise(
+                aligned_addr as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_HUGEPAGE,
+            );
+        }
+        Some(ThpPinnedArena {
+            ptr: aligned_addr as *mut u8,
+            len: aligned_len,
+            registered: false,
+            collapsed: false,
+        })
+    }
+
+    /// Collapse populated anonymous pages into 2 MiB THPs and pin via `libcuda.so.1` `cuMemHostRegister_v2`.
+    fn finalize_collapse_and_register(&mut self) -> bool {
+        if self.registered {
+            return true;
+        }
+        let dbg = std::env::var("PUPS_THP_DEBUG").as_deref() == Ok("1");
+        unsafe {
+            let rc_col = libc::madvise(
+                self.ptr as *mut libc::c_void,
+                self.len,
+                MADV_COLLAPSE_LINUX,
+            );
+            let col_err = if rc_col != 0 { *libc::__errno_location() } else { 0 };
+            self.collapsed = rc_col == 0;
+            let name = b"libcuda.so.1\0";
+            let lib = libc::dlopen(name.as_ptr() as *const libc::c_char, libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            if lib.is_null() {
+                if dbg { eprintln!("[thp] dlopen RTLD_NOLOAD failed rc_col={rc_col} errno={col_err}"); }
+                return false;
+            }
+            let sym = b"cuMemHostRegister_v2\0";
+            let fn_ptr = libc::dlsym(lib, sym.as_ptr() as *const libc::c_char);
+            if fn_ptr.is_null() {
+                if dbg { eprintln!("[thp] dlsym failed rc_col={rc_col} errno={col_err}"); }
+                return false;
+            }
+            type FnReg = unsafe extern "C" fn(*mut libc::c_void, usize, libc::c_uint) -> libc::c_int;
+            let cu_reg: FnReg = std::mem::transmute(fn_ptr);
+            let rc = cu_reg(
+                self.ptr as *mut libc::c_void,
+                self.len,
+                cuda::CU_MEMHOSTREGISTER_PORTABLE | cuda::CU_MEMHOSTREGISTER_DEVICEMAP,
+            );
+            if dbg {
+                eprintln!("[thp] ptr={:p} len={} rc_col={} col_errno={} cu_reg_rc={}", self.ptr, self.len, rc_col, col_err, rc);
+            }
+            if rc == 0 {
+                self.registered = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+impl Drop for ThpPinnedArena {
+    fn drop(&mut self) {
+        if self.registered {
+            unsafe {
+                let name = b"libcuda.so.1\0";
+                let lib = libc::dlopen(
+                    name.as_ptr() as *const libc::c_char,
+                    libc::RTLD_NOW | libc::RTLD_NOLOAD,
+                );
+                if !lib.is_null() {
+                    let sym = b"cuMemHostUnregister\0";
+                    let fn_ptr = libc::dlsym(lib, sym.as_ptr() as *const libc::c_char);
+                    if !fn_ptr.is_null() {
+                        type FnUnreg = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+                        let cu_unreg: FnUnreg = std::mem::transmute(fn_ptr);
+                        let _ = cu_unreg(self.ptr as *mut libc::c_void);
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+pub enum ExpertHostPool {
+    Thp(ThpPinnedArena),
+    Standard(PinnedBuf),
+}
+
+impl ExpertHostPool {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            ExpertHostPool::Thp(a) => unsafe { std::slice::from_raw_parts(a.ptr, a.len) },
+            ExpertHostPool::Standard(b) => b.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            ExpertHostPool::Thp(a) => unsafe { std::slice::from_raw_parts_mut(a.ptr, a.len) },
+            ExpertHostPool::Standard(b) => b.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn is_thp(&self) -> bool {
+        matches!(self, ExpertHostPool::Thp(a) if a.registered && a.collapsed)
+    }
+
+    #[inline]
+    pub fn is_registered_mmap(&self) -> bool {
+        matches!(self, ExpertHostPool::Thp(a) if a.registered)
+    }
+}
 
 /// Parsed `pack.json` metadata (`format == "pack-of-pups"`, `version == 2`).
 #[derive(Debug, Clone, Deserialize)]
@@ -241,10 +406,19 @@ pub struct Qwen4PupsWeights {
     /// Device indirect pointer table `[40 * 256] u64` (only populated when `vram_hot_count == 10,240` for CUDA Graph!).
     pub expert_ptrs_dev: Option<DeviceBuf>,
     /// Cold routed ternary experts in pinned DDR5 (`0` when 100% VRAM-resident!).
-    pub ram_expert_pool: Option<PinnedBuf>,
+    pub ram_expert_pool: Option<ExpertHostPool>,
     pub ram_cold_count: usize,
     /// Extra zero-copy slack slots inside `ram_expert_pool` for batched post-prefill promotion (`0` CPU memcpy!).
     pub ram_free_slots: Vec<u32>,
+    /// Elastic tail-slot lending metadata for 1-pass `pp4096` (`0` when disabled or 100% VRAM-resident).
+    /// Each entry is `(global_expert_idx, vram_slot, ram_shadow_slot)`.
+    pub elastic_lend_slots: usize,
+    pub elastic_base_ptr: u64,
+    pub elastic_shadow_map: Vec<(usize, u32, u32)>,
+    pub elastic_active: bool,
+    pub elastic_pending_refill: Vec<(usize, u32, u32)>, // (global_e, vram_slot, ram_shadow_slot) awaiting lazy refill
+    /// Top-75% static-prior core pin mask per global expert (`#303`).
+    pub static_core: Vec<bool>,
     /// Dynamic residence map per `(layer * 256 + expert)`.
     pub expert_locs: Vec<ExpertLoc>,
 }
@@ -706,10 +880,16 @@ impl Qwen4PupsWeights {
                 .and_then(|s| s.parse().ok())
                 .map(|v: usize| v.clamp(512, 4096))
                 .unwrap_or(2048);
+            let alias_scratch = std::env::var("PUPS_ALIAS_SCRATCH").as_deref() != Ok("0")
+                && std::env::var("PUPS_MOE_OMMA").as_deref() != Ok("0")
+                && std::env::var("PUPS_R1_FALLBACK").as_deref() != Ok("1");
+            // Aliasing `qsa_part_out` (16 MiB) + `routed_f32` (16 MiB) onto `work_8192_b` frees 32 MiB
+            // (+39 permanent VRAM experts!) at the exact same >= 1.041 GiB free VRAM floor.
+            let base_res = if alias_scratch { 560 } else { 592 };
             let default_res = if pchunk_env > 2048 {
-                640 + ((pchunk_env - 2048) * 190) / 2048
+                base_res + 48 + ((pchunk_env - 2048) * 190) / 2048
             } else {
-                592
+                base_res
             };
             let reserve_mib: usize = std::env::var("PUPS_RESERVE_MIB")
                 .ok()
@@ -726,6 +906,8 @@ impl Qwen4PupsWeights {
         } else {
             None
         };
+        let elastic_req_slots = PUPS_ELASTIC_4K_BYTES.div_ceil(rec_bytes); // 500 slots = 408.2 MiB
+        let elastic_env_on = std::env::var("PUPS_ELASTIC_4K").as_deref() == Ok("1");
         let promo_slack = if ram_cold_count > 0 {
             let want = (cfg.num_layers * 4).min(160);
             let mavail = cuda::mem_available_bytes().unwrap_or(0);
@@ -737,19 +919,55 @@ impl Qwen4PupsWeights {
         } else {
             0
         };
+        let elastic_lend_slots = if elastic_env_on
+            && ram_cold_count > 0
+            && vram_hot_count > elastic_req_slots + 1024
+        {
+            let need = (ram_cold_count + promo_slack + elastic_req_slots) * rec_bytes + (4usize << 30);
+            let mavail = cuda::mem_available_bytes().unwrap_or(0);
+            if mavail >= need as u64 {
+                elastic_req_slots
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let total_ram_slots = ram_cold_count + promo_slack + elastic_lend_slots;
+        let use_thp = std::env::var("PUPS_THP_ARENA").as_deref() != Ok("0");
         let mut ram_expert_pool = if ram_cold_count > 0 {
-            Some(PinnedBuf::alloc((ram_cold_count + promo_slack) * rec_bytes)?)
+            let arena_bytes = total_ram_slots * rec_bytes;
+            if use_thp {
+                if let Some(a) = ThpPinnedArena::try_alloc_mmap(arena_bytes) {
+                    Some(ExpertHostPool::Thp(a))
+                } else {
+                    Some(ExpertHostPool::Standard(PinnedBuf::alloc(arena_bytes)?))
+                }
+            } else {
+                Some(ExpertHostPool::Standard(PinnedBuf::alloc(arena_bytes)?))
+            }
         } else {
             None
         };
         let ram_free_slots: Vec<u32> = (ram_cold_count..ram_cold_count + promo_slack)
             .map(|x| x as u32)
             .collect();
+        let elastic_shadow_start = ram_cold_count + promo_slack;
+        let elastic_vram_start = vram_hot_count.saturating_sub(elastic_lend_slots);
+        let elastic_base_ptr = if elastic_lend_slots > 0 {
+            vram_expert_pool.as_ref().unwrap().ptr()
+                + (elastic_vram_start * rec_bytes) as u64
+        } else {
+            0
+        };
 
         let per_layer_vram = vram_hot_count / cfg.num_layers;
         let extra_vram = vram_hot_count % cfg.num_layers;
 
         let mut expert_locs = vec![ExpertLoc::Vram(0); total_experts];
+        let mut static_core = vec![false; total_experts];
+        let mut elastic_shadow_map: Vec<(usize, u32, u32)> =
+            Vec::with_capacity(elastic_lend_slots);
         let mut scratch = vec![0u8; rec_bytes];
         let load_stream = cuda::Stream::new(cuda::CU_STREAM_NON_BLOCKING)?;
         let mut vram_cursor = 0usize;
@@ -757,6 +975,7 @@ impl Qwen4PupsWeights {
 
         for l in 0..cfg.num_layers {
             let layer_vram_quota = per_layer_vram + usize::from(l < extra_vram);
+            let core_quota = (layer_vram_quota * 3) / 4; // Top-75% static-prior core pin (#303)
             for e in 0..cfg.num_experts {
                 let global_e = l * cfg.num_experts + e;
                 if e < layer_vram_quota && vram_cursor < vram_hot_count {
@@ -766,6 +985,17 @@ impl Qwen4PupsWeights {
                     cuda::memcpy_h2d_async(base, scratch.as_ptr(), rec_bytes, Some(&load_stream))?;
                     load_stream.synchronize()?;
                     expert_locs[global_e] = ExpertLoc::Vram(vram_cursor as u32);
+                    if e < core_quota {
+                        static_core[global_e] = true;
+                    }
+                    // Keep permanent pinned shadow copy for tail slots -> 0.000 ms elastic 4K lending!
+                    if elastic_lend_slots > 0 && vram_cursor >= elastic_vram_start {
+                        let sh_slot = elastic_shadow_start + (vram_cursor - elastic_vram_start);
+                        let pool = ram_expert_pool.as_mut().unwrap().as_mut_slice();
+                        let dst = &mut pool[sh_slot * rec_bytes..(sh_slot + 1) * rec_bytes];
+                        dst.copy_from_slice(&scratch);
+                        elastic_shadow_map.push((global_e, vram_cursor as u32, sh_slot as u32));
+                    }
                     vram_cursor += 1;
                 } else {
                     let pool = ram_expert_pool.as_mut().unwrap().as_mut_slice();
@@ -776,6 +1006,24 @@ impl Qwen4PupsWeights {
                 }
             }
         }
+
+        // Collapse populated anonymous arena into 2 MiB THPs & register with CUDA Driver API!
+        ram_expert_pool = match ram_expert_pool.take() {
+            Some(ExpertHostPool::Thp(mut arena)) => {
+                if arena.finalize_collapse_and_register() {
+                    Some(ExpertHostPool::Thp(arena))
+                } else {
+                    // Transparent fallback: copy into standard `cuMemHostAlloc` pinned buffer.
+                    let arena_bytes = total_ram_slots * rec_bytes;
+                    let mut std_buf = PinnedBuf::alloc(arena_bytes)?;
+                    let src = unsafe { std::slice::from_raw_parts(arena.ptr, arena_bytes) };
+                    std_buf.as_mut_slice()[..arena_bytes].copy_from_slice(src);
+                    drop(arena);
+                    Some(ExpertHostPool::Standard(std_buf))
+                }
+            }
+            other => other,
+        };
 
         // If 100% of all 10,240 experts fit in VRAM, upload indirect pointer table for 1-graph CUDA Graph decode!
         let expert_ptrs_dev = if vram_hot_count == total_experts {
@@ -812,8 +1060,122 @@ impl Qwen4PupsWeights {
             ram_expert_pool,
             ram_cold_count,
             ram_free_slots,
+            elastic_lend_slots,
+            elastic_base_ptr,
+            elastic_shadow_map,
+            elastic_active: false,
+            elastic_pending_refill: Vec::new(),
+            static_core,
             expert_locs,
         })
+    }
+
+    /// True if `ram_expert_pool` is backed by collapsed 2 MiB THP + CUDA pinned registration.
+    #[inline]
+    pub fn ram_pool_is_thp(&self) -> bool {
+        self.ram_expert_pool.as_ref().is_some_and(|p| p.is_thp())
+    }
+
+    /// Update the shadow backup slot for a tail VRAM slot when post-prefill promotion swaps it!
+    /// (Wait: we never allow promoting INTO an un-refilled elastic tail during lending; when idle,
+    /// keeping `elastic_shadow_map` in sync ensures `lend_tail_for_4k` stays 100% exact!)
+    #[inline]
+    pub fn lend_tail_for_4k(&mut self) -> Option<u64> {
+        if self.elastic_lend_slots == 0 || self.elastic_active || self.elastic_base_ptr == 0 {
+            return None;
+        }
+        // Only borrow if no un-synced pending refill remains; flip all tail slots to their shadow RAM slot in ~1 us!
+        if !self.elastic_pending_refill.is_empty() {
+            return None;
+        }
+        for &(g, _vslot, sh_slot) in &self.elastic_shadow_map {
+            self.expert_locs[g] = ExpertLoc::Ram(sh_slot);
+        }
+        self.elastic_active = true;
+        Some(self.elastic_base_ptr)
+    }
+
+    /// Restore borrowed tail VRAM slots after a 1-pass `pp4096` chunk (keeping `expert_locs` 100% exact!).
+    /// If `immediate_count` < `elastic_shadow_map.len()`, the remaining pairs stay in `elastic_pending_refill`
+    /// as valid `ExpertLoc::Ram(sh_slot)` until lazily refilled.
+    pub fn restore_tail_after_4k(
+        &mut self,
+        dma: &cuda::Stream,
+        immediate_count: usize,
+    ) -> std::result::Result<usize, Box<dyn std::error::Error>> {
+        if !self.elastic_active {
+            return Ok(0);
+        }
+        let rb = self.expert_layout.total_bytes;
+        let pool_ptr = self.vram_expert_pool.as_ref().unwrap().ptr();
+        let ram = self.ram_expert_pool.as_ref().unwrap().as_slice();
+        let n_all = self.elastic_shadow_map.len();
+        let n_now = immediate_count.min(n_all);
+        for &(g, vslot, sh_slot) in &self.elastic_shadow_map[..n_now] {
+            let dst = pool_ptr + (vslot as usize * rb) as u64;
+            let src = &ram[sh_slot as usize * rb..(sh_slot as usize + 1) * rb];
+            cuda::memcpy_h2d_async(dst, src.as_ptr(), rb, Some(dma))?;
+            self.expert_locs[g] = ExpertLoc::Vram(vslot);
+        }
+        if n_now > 0 {
+            dma.synchronize()?;
+        }
+        self.elastic_pending_refill.clear();
+        for &(g, vslot, sh_slot) in &self.elastic_shadow_map[n_now..] {
+            // Keep `expert_locs[g] = Ram(sh_slot)` until lazy refill completes!
+            self.elastic_pending_refill.push((g, vslot, sh_slot));
+        }
+        self.elastic_active = false;
+        Ok(n_now)
+    }
+
+    /// Refill up to `max_count` lazily pending elastic tail slots back into VRAM (100% exact).
+    pub fn flush_pending_refill(
+        &mut self,
+        dma: &cuda::Stream,
+        max_count: usize,
+    ) -> std::result::Result<usize, Box<dyn std::error::Error>> {
+        if self.elastic_pending_refill.is_empty() {
+            return Ok(0);
+        }
+        let rb = self.expert_layout.total_bytes;
+        let pool_ptr = self.vram_expert_pool.as_ref().unwrap().ptr();
+        let ram = self.ram_expert_pool.as_ref().unwrap().as_slice();
+        let n = max_count.min(self.elastic_pending_refill.len());
+        let start = self.elastic_pending_refill.len() - n;
+        for &(g, vslot, sh_slot) in &self.elastic_pending_refill[start..] {
+            let dst = pool_ptr + (vslot as usize * rb) as u64;
+            let src = &ram[sh_slot as usize * rb..(sh_slot as usize + 1) * rb];
+            cuda::memcpy_h2d_async(dst, src.as_ptr(), rb, Some(dma))?;
+            self.expert_locs[g] = ExpertLoc::Vram(vslot);
+        }
+        dma.synchronize()?;
+        self.elastic_pending_refill.truncate(start);
+        Ok(n)
+    }
+
+    /// Check if `vslot` is inside the elastic tail and return its shadow map index.
+    #[inline]
+    pub fn elastic_shadow_idx(&self, vslot: u32) -> Option<usize> {
+        if self.elastic_lend_slots == 0 {
+            return None;
+        }
+        let start = self.vram_hot_count.saturating_sub(self.elastic_lend_slots) as u32;
+        if vslot >= start {
+            Some((vslot - start) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// O(1) zero-copy shadow slot update after swapping `g_new` (whose bytes remain in `new_sh_slot`)
+    /// into elastic tail `vslot`. Returns the retired old shadow slot to reuse as a free RAM slot!
+    #[inline]
+    pub fn rotate_shadow_slot(&mut self, vslot: u32, g_new: usize, new_sh_slot: u32) -> Option<u32> {
+        let idx = self.elastic_shadow_idx(vslot)?;
+        let old_sh = self.elastic_shadow_map[idx].2;
+        self.elastic_shadow_map[idx] = (g_new, vslot, new_sh_slot);
+        Some(old_sh)
     }
 
     /// CPU Q8 embedding row lookup (`2 KiB/tok` -> BF16 `[H]`).

@@ -62,6 +62,28 @@ pub struct SubsamplingWeights {
     pub linear_w: DeviceBuf,     // [1024, 4096] bf16 (TCF input layout)
     pub linear_w_tfc: DeviceBuf, // [1024, 4096] bf16 (TFC input layout: (c*16+f) -> (f*256+c))
     pub linear_b: DeviceBuf,
+    pub conv6_mxfp8: Option<Mxfp8Weight>,
+    pub linear_mxfp8: Option<Mxfp8Weight>,
+}
+
+fn quant_bf16_to_mxfp8_weight(
+    src: &DeviceBuf,
+    m: usize,
+    k: usize,
+    kernels: &BarkSm120Kernels,
+    stream: &Stream,
+) -> Result<(Mxfp8Weight, usize), String> {
+    let q = DeviceBuf::alloc(m * k).map_err(|e| e.to_string())?;
+    let s = DeviceBuf::alloc(m * (k / 32)).map_err(|e| e.to_string())?;
+    kernels
+        .mxfp8_quant(stream, src.ptr(), q.ptr(), s.ptr(), m, k)
+        .map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    let tma_128 = BarkSm120Kernels::encode_tma_map_128(q.ptr(), m, k, 128).map_err(|e| e.to_string())?;
+    let tma_64 = BarkSm120Kernels::encode_tma_map_128(q.ptr(), m, k, 64).map_err(|e| e.to_string())?;
+    let tma_256 = BarkSm120Kernels::encode_tma_map_128(q.ptr(), m, k, 256).map_err(|e| e.to_string())?;
+    let bytes = q.len() + s.len();
+    Ok((Mxfp8Weight { q, s, tma_128, tma_64, tma_256 }, bytes))
 }
 
 fn permute_linear_w_tcf_to_tfc(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -130,6 +152,7 @@ pub struct DecoderJointWeights {
     pub dec_proj_b: DeviceBuf,
     pub enc_proj_w: DeviceBuf, // [640, 1024] bf16
     pub enc_proj_b: DeviceBuf, // [640] bf16
+    pub enc_proj_mxfp8: Option<Mxfp8Weight>,
     pub joint_w: DeviceBuf,    // [8198, 640] bf16
     pub joint_b: DeviceBuf,    // [8198] bf16
     pub fp8: Option<DecoderFp8Weights>,
@@ -464,6 +487,21 @@ impl BarkWeights {
         total.set(total.get() + inv_freq_vec.len() * 4);
         let inv_freq = upload_f32(&inv_freq_vec)?;
 
+        let sub_conv6_w = get_bf16_buf("encoder.subsampling.layers.6.weight")?;
+        let sub_linear_w_tfc = {
+            let v = ckpt.tensor("encoder.subsampling.linear.weight").map_err(|e| e.to_string())?;
+            let perm = permute_linear_w_tcf_to_tfc(v.data)?;
+            total.set(total.get() + perm.len());
+            upload_bytes(&perm)?
+        };
+        let (conv6_mxfp8, linear_mxfp8) = if precision == BarkPrecision::Mxfp8 {
+            let (c6, b6) = quant_bf16_to_mxfp8_weight(&sub_conv6_w, 256, 256, kernels, stream)?;
+            let (ln, bl) = quant_bf16_to_mxfp8_weight(&sub_linear_w_tfc, cfg.encoder_config.hidden_size, 4096, kernels, stream)?;
+            total.set(total.get() + b6 + bl);
+            (Some(c6), Some(ln))
+        } else {
+            (None, None)
+        };
         let subsampling = SubsamplingWeights {
             conv0_w: get_bf16_buf("encoder.subsampling.layers.0.weight")?,
             conv0_b: get_bf16_buf("encoder.subsampling.layers.0.bias")?,
@@ -473,16 +511,13 @@ impl BarkWeights {
             conv3_b: get_bf16_buf("encoder.subsampling.layers.3.bias")?,
             conv5_w: get_bf16_buf("encoder.subsampling.layers.5.weight")?,
             conv5_b: get_bf16_buf("encoder.subsampling.layers.5.bias")?,
-            conv6_w: get_bf16_buf("encoder.subsampling.layers.6.weight")?,
+            conv6_w: sub_conv6_w,
             conv6_b: get_bf16_buf("encoder.subsampling.layers.6.bias")?,
             linear_w: get_bf16_buf("encoder.subsampling.linear.weight")?,
-            linear_w_tfc: {
-                let v = ckpt.tensor("encoder.subsampling.linear.weight").map_err(|e| e.to_string())?;
-                let perm = permute_linear_w_tcf_to_tfc(v.data)?;
-                total.set(total.get() + perm.len());
-                upload_bytes(&perm)?
-            },
+            linear_w_tfc: sub_linear_w_tfc,
             linear_b: get_bf16_buf("encoder.subsampling.linear.bias")?,
+            conv6_mxfp8,
+            linear_mxfp8,
         };
 
         let mut layers = Vec::with_capacity(cfg.encoder_config.num_hidden_layers);
@@ -593,9 +628,18 @@ impl BarkWeights {
         } else {
             None
         };
+        let enc_proj_mxfp8 = if precision == BarkPrecision::Mxfp8 {
+            let (mw, mb) = quant_bf16_to_mxfp8_weight(
+                &enc_proj_w, cfg.decoder_hidden_size, cfg.encoder_config.hidden_size, kernels, stream,
+            )?;
+            total.set(total.get() + mb);
+            Some(mw)
+        } else {
+            None
+        };
         let decoder = DecoderJointWeights {
             emb, w_ih0, w_hh0, b0, w_ih1, w_hh1, b1,
-            dec_proj_w, dec_proj_b, enc_proj_w, enc_proj_b, joint_w, joint_b, fp8: None, i8,
+            dec_proj_w, dec_proj_b, enc_proj_w, enc_proj_b, enc_proj_mxfp8, joint_w, joint_b, fp8: None, i8,
         };
 
         Ok(Self {
@@ -683,6 +727,15 @@ impl BarkWeights {
             total.set(total.get() + raw.len() + perm.len());
             (upload_bytes(&raw)?, upload_bytes(&perm)?)
         };
+        let sub_conv6_w = take_bf16_buf(&mut map, "encoder.subsampling.layers.6.weight")?;
+        let (conv6_mxfp8, linear_mxfp8) = if precision == BarkPrecision::Mxfp8 {
+            let (c6, b6) = quant_bf16_to_mxfp8_weight(&sub_conv6_w, 256, 256, kernels, stream)?;
+            let (ln, bl) = quant_bf16_to_mxfp8_weight(&sub_lin_w_tfc, cfg.encoder_config.hidden_size, 4096, kernels, stream)?;
+            total.set(total.get() + b6 + bl);
+            (Some(c6), Some(ln))
+        } else {
+            (None, None)
+        };
         let subsampling = SubsamplingWeights {
             conv0_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.0.weight")?,
             conv0_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.0.bias")?,
@@ -692,11 +745,13 @@ impl BarkWeights {
             conv3_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.3.bias")?,
             conv5_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.5.weight")?,
             conv5_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.5.bias")?,
-            conv6_w: take_bf16_buf(&mut map, "encoder.subsampling.layers.6.weight")?,
+            conv6_w: sub_conv6_w,
             conv6_b: take_bf16_buf(&mut map, "encoder.subsampling.layers.6.bias")?,
             linear_w: sub_lin_w,
             linear_w_tfc: sub_lin_w_tfc,
             linear_b: take_bf16_buf(&mut map, "encoder.subsampling.linear.bias")?,
+            conv6_mxfp8,
+            linear_mxfp8,
         };
 
         let mut layers = Vec::with_capacity(cfg.encoder_config.num_hidden_layers);
@@ -823,9 +878,18 @@ impl BarkWeights {
             cfg.decoder_hidden_size, cfg.joint_out_dim(), true, kernels, stream,
         )?;
         total.set(total.get() + b);
+        let enc_proj_mxfp8 = if precision == BarkPrecision::Mxfp8 {
+            let (mw, mb) = quant_bf16_to_mxfp8_weight(
+                &enc_proj_w, cfg.decoder_hidden_size, cfg.encoder_config.hidden_size, kernels, stream,
+            )?;
+            total.set(total.get() + mb);
+            Some(mw)
+        } else {
+            None
+        };
         let decoder = DecoderJointWeights {
             emb, w_ih0, w_hh0, b0, w_ih1, w_hh1, b1,
-            dec_proj_w, dec_proj_b, enc_proj_w, enc_proj_b, joint_w, joint_b,
+            dec_proj_w, dec_proj_b, enc_proj_w, enc_proj_b, enc_proj_mxfp8, joint_w, joint_b,
             fp8: None,
             i8: Some(qdec),
         };

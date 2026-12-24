@@ -381,6 +381,92 @@ impl AliasedPtr {
 }
 
 /// Aliased compact scratch (`streams_norm` aliases `work_4096_{a,b}`, wave-bounded MoE scratch!).
+#[derive(Clone, Copy)]
+struct Elastic4kView {
+    streams: u64,
+    streams_norm: u64,
+    work_8192_a: u64,
+    work_8192_b: u64,
+    pups_s8_x: u64,
+    work_4096_c: u64,
+    emb_bf16: u64,
+    sub_in: u64,
+    sub_out: u64,
+    shared_out: u64,
+    shared_gu: u64,
+    shared_mid: u64,
+    x_q_codes: u64,
+    // Disjoint-in-time aliases inside shared_out / shared_gu:
+    qsa_idx_qk: u64,
+    qsa_idx_q: u64,
+    qsa_k_raw: u64,
+    qsa_v_raw: u64,
+    router_logits: u64,
+    // Misc [400..408 MiB]
+    hc_lowrank: u64,
+    pups_s8_sc: u64,
+    pups_s8_sum: u64,
+    x_q_scales: u64,
+    gdn_a: u64,
+    gdn_b: u64,
+    top_ids: u64,
+    top_weights: u64,
+    omma_src: [u64; 2],
+    omma_dst: [u64; 2],
+    omma_wts: [u64; 2],
+    omma_tiles: [u64; 2],
+    pups_inj_part: u64,
+    hc_inject_raw: u64,
+    hc_inject_gates: u64,
+    shared_gate_raw: u64,
+    x_q_s2: u64,
+}
+
+impl Elastic4kView {
+    fn from_base(base: u64) -> Self {
+        const MB: u64 = 1 << 20;
+        const KB: u64 = 1 << 10;
+        let misc = base + 400 * MB;
+        Elastic4kView {
+            streams: base,
+            streams_norm: base + 64 * MB,
+            work_8192_a: base + 128 * MB,
+            work_8192_b: base + 192 * MB,
+            pups_s8_x: base + 256 * MB,
+            work_4096_c: base + 288 * MB,
+            emb_bf16: base + 320 * MB,
+            sub_in: base + 336 * MB,
+            sub_out: base + 352 * MB,
+            shared_out: base + 368 * MB,
+            shared_gu: base + 384 * MB,
+            shared_mid: base + 392 * MB,
+            x_q_codes: base + 396 * MB,
+            qsa_idx_qk: base + 368 * MB,
+            qsa_idx_q: base + 373 * MB,
+            qsa_k_raw: base + 377 * MB,
+            qsa_v_raw: base + 384 * MB,
+            router_logits: base + 388 * MB,
+            hc_lowrank: misc,
+            pups_s8_sc: misc + 2 * MB,
+            pups_s8_sum: misc + 3 * MB,
+            x_q_scales: misc + 4 * MB,
+            gdn_a: misc + 4 * MB + 512 * KB,
+            gdn_b: misc + 4 * MB + 768 * KB,
+            top_ids: misc + 5 * MB,
+            top_weights: misc + 5 * MB + 128 * KB,
+            omma_src: [misc + 5 * MB + 256 * KB, misc + 5 * MB + 384 * KB],
+            omma_dst: [misc + 5 * MB + 512 * KB, misc + 5 * MB + 640 * KB],
+            omma_wts: [misc + 5 * MB + 768 * KB, misc + 5 * MB + 896 * KB],
+            omma_tiles: [misc + 6 * MB, misc + 6 * MB + 128 * KB],
+            pups_inj_part: misc + 6 * MB + 256 * KB,
+            hc_inject_raw: misc + 6 * MB + 512 * KB,
+            hc_inject_gates: misc + 6 * MB + 576 * KB,
+            shared_gate_raw: misc + 6 * MB + 640 * KB,
+            x_q_s2: misc + 6 * MB + 704 * KB,
+        }
+    }
+}
+
 struct Scratch {
     emb_bf16: DeviceBuf,       // [M, H] (8 MiB at 2048)
     streams: DeviceBuf,        // [M, 4*H] (32 MiB at 2048)
@@ -472,6 +558,63 @@ struct Scratch {
     pups_wave_ptrs: Option<[DeviceBuf; 2]>,     // [256] u64 per bank for 2-phase L2-hot unpack
     pups_wave_ptrs_pin: Option<[PinnedBuf; 2]>, // [256] u64 pinned host staging
     pups_promo_pin: Option<PinnedBuf>,          // 40 * rec_bytes pinned staging for batched post-prefill swap
+    alias_pups: bool,
+    elastic: Option<Elastic4kView>,
+}
+
+impl Scratch {
+    #[inline] fn p_emb_bf16(&self) -> u64 { self.elastic.map_or(self.emb_bf16.ptr(), |e| e.emb_bf16) }
+    #[inline] fn p_streams(&self) -> u64 { self.elastic.map_or(self.streams.ptr(), |e| e.streams) }
+    #[inline] fn p_streams_norm(&self) -> u64 { self.elastic.map_or(self.streams_norm.ptr(), |e| e.streams_norm) }
+    #[inline] fn p_work_8192_a(&self) -> u64 { self.elastic.map_or(self.work_8192_a.ptr(), |e| e.work_8192_a) }
+    #[inline] fn p_work_8192_b(&self) -> u64 { self.elastic.map_or(self.work_8192_b.ptr(), |e| e.work_8192_b) }
+    #[inline] fn p_work_4096_a(&self) -> u64 { self.elastic.map_or(self.work_4096_a.ptr(), |e| e.streams_norm) }
+    #[inline] fn p_work_4096_b(&self) -> u64 { self.elastic.map_or(self.work_4096_b.ptr(), |e| e.streams_norm + (32 << 20)) }
+    #[inline] fn p_work_4096_c(&self) -> u64 { self.elastic.map_or(self.work_4096_c.ptr(), |e| e.work_4096_c) }
+    #[inline] fn p_hc_lowrank(&self) -> u64 { self.elastic.map_or(self.hc_lowrank.ptr(), |e| e.hc_lowrank) }
+    #[inline] fn p_hc_inject_raw(&self) -> u64 { self.elastic.map_or(self.hc_inject_raw.ptr(), |e| e.hc_inject_raw) }
+    #[inline] fn p_hc_inject_gates(&self) -> u64 { self.elastic.map_or(self.hc_inject_gates.ptr(), |e| e.hc_inject_gates) }
+    #[inline] fn p_sub_in(&self) -> u64 { self.elastic.map_or(self.sub_in.ptr(), |e| e.sub_in) }
+    #[inline] fn p_sub_out(&self) -> u64 { self.elastic.map_or(self.sub_out.ptr(), |e| e.sub_out) }
+    #[inline] fn p_gdn_a(&self) -> u64 { self.elastic.map_or(self.gdn_a.ptr(), |e| e.gdn_a) }
+    #[inline] fn p_gdn_b(&self) -> u64 { self.elastic.map_or(self.gdn_b.ptr(), |e| e.gdn_b) }
+    #[inline] fn p_qsa_k_raw(&self) -> u64 { self.elastic.map_or(self.qsa_k_raw.ptr(), |e| e.qsa_k_raw) }
+    #[inline] fn p_qsa_v_raw(&self) -> u64 { self.elastic.map_or(self.qsa_v_raw.ptr(), |e| e.qsa_v_raw) }
+    #[inline] fn p_qsa_idx_qk(&self) -> u64 { self.elastic.map_or(self.qsa_idx_qk.ptr(), |e| e.qsa_idx_qk) }
+    #[inline] fn p_qsa_idx_q(&self) -> u64 { self.elastic.map_or(self.qsa_idx_q.ptr(), |e| e.qsa_idx_q) }
+    #[inline] fn p_qsa_part_out(&self) -> u64 {
+        if self.alias_pups { self.p_work_8192_b() } else { self.qsa_part_out.ptr() }
+    }
+    #[inline] fn p_router_logits(&self) -> u64 { self.elastic.map_or(self.router_logits.ptr(), |e| e.router_logits) }
+    #[inline] fn p_top_ids(&self) -> u64 { self.elastic.map_or(self.top_ids.ptr(), |e| e.top_ids) }
+    #[inline] fn p_top_weights(&self) -> u64 { self.elastic.map_or(self.top_weights.ptr(), |e| e.top_weights) }
+    #[inline] fn p_shared_gate_raw(&self) -> u64 { self.elastic.map_or(self.shared_gate_raw.ptr(), |e| e.shared_gate_raw) }
+    #[inline] fn p_shared_gu(&self) -> u64 { self.elastic.map_or(self.shared_gu.ptr(), |e| e.shared_gu) }
+    #[inline] fn p_shared_mid(&self) -> u64 { self.elastic.map_or(self.shared_mid.ptr(), |e| e.shared_mid) }
+    #[inline] fn p_shared_out(&self) -> u64 { self.elastic.map_or(self.shared_out.ptr(), |e| e.shared_out) }
+    #[inline] fn p_routed_f32(&self, m: usize) -> u64 {
+        if self.alias_pups || self.elastic.is_some() {
+            if m >= MOE_GROUPED_MIN_TOKENS {
+                self.p_work_8192_b()
+            } else {
+                self.p_work_8192_b() + (16 << 20)
+            }
+        } else {
+            self.routed_f32.ptr()
+        }
+    }
+    #[inline] fn p_x_q_codes(&self) -> u64 { self.elastic.map_or(self.x_q_codes.ptr(), |e| e.x_q_codes) }
+    #[inline] fn p_x_q_scales(&self) -> u64 { self.elastic.map_or(self.x_q_scales.ptr(), |e| e.x_q_scales) }
+    #[inline] fn p_x_q_s2(&self) -> u64 { self.elastic.map_or(self.x_q_s2.ptr(), |e| e.x_q_s2) }
+    #[inline] fn p_omma_tiles(&self, b: usize) -> u64 { self.elastic.map_or(self.omma_tiles[b].ptr(), |e| e.omma_tiles[b]) }
+    #[inline] fn p_omma_src(&self, b: usize) -> u64 { self.elastic.map_or(self.omma_src[b].ptr(), |e| e.omma_src[b]) }
+    #[inline] fn p_omma_dst(&self, b: usize) -> u64 { self.elastic.map_or(self.omma_dst[b].ptr(), |e| e.omma_dst[b]) }
+    #[inline] fn p_omma_wts(&self, b: usize) -> u64 { self.elastic.map_or(self.omma_wts[b].ptr(), |e| e.omma_wts[b]) }
+    #[inline] fn p_final_hidden(&self) -> u64 { self.elastic.map_or(self.final_hidden.ptr(), |e| e.sub_in) }
+    #[inline] fn p_pups_s8_x(&self) -> u64 { self.elastic.map_or(self.pups_s8_x.as_ref().unwrap().ptr(), |e| e.pups_s8_x) }
+    #[inline] fn p_pups_s8_sc(&self) -> u64 { self.elastic.map_or(self.pups_s8_sc.as_ref().unwrap().ptr(), |e| e.pups_s8_sc) }
+    #[inline] fn p_pups_s8_sum(&self) -> u64 { self.elastic.map_or(self.pups_s8_sum.as_ref().unwrap().ptr(), |e| e.pups_s8_sum) }
+    #[inline] fn p_pups_inj_part(&self) -> u64 { self.elastic.map_or(self.pups_inj_part.as_ref().unwrap().ptr(), |e| e.pups_inj_part) }
 }
 
 impl Scratch {
@@ -484,22 +627,30 @@ impl Scratch {
         is_exl3: bool,
         is_pups: bool,
         stage_slots_override: Option<usize>,
+        alias_pups: bool,
+        pin_4k: bool,
     ) -> EResult<Self> {
         let h = cfg.hidden_size;
         let hc = cfg.hc_dim();
         let i = cfg.moe_intermediate_size;
         let max_blocks = max_ctx.div_ceil(4).max(1);
+        let pin_chunk = if is_pups && pin_4k {
+            max_chunk.max(4096)
+        } else {
+            max_chunk
+        };
         let max_slots = max_chunk * cfg.num_experts_per_tok;
+        let pin_slots = pin_chunk * cfg.num_experts_per_tok;
         let max_wave_slots = if is_exl3 {
             max_slots
         } else {
             max_slots.min(MAX_WAVE_SLOTS)
         };
         let max_decode_slots = MAX_VERIFY_ROWS * cfg.num_experts_per_tok;
-        let max_omma_tiles = cfg.num_experts + max_slots.div_ceil(64) + 64;
+        let max_omma_tiles = cfg.num_experts + pin_slots.div_ceil(64) + 64;
         let omma_tile_sz = std::mem::size_of::<Qwen4OmmaTile>();
         let omma_pin_bytes =
-            (max_omma_tiles * omma_tile_sz + max_slots * 12).next_multiple_of(4096);
+            (max_omma_tiles * omma_tile_sz + pin_slots * 12).next_multiple_of(4096);
         let mtp_gu_sz = if has_mtp { 2 * i * h * 2 } else { 4096 };
         let mtp_dn_sz = if has_mtp { h * i * 2 } else { 4096 };
         let disk_pin_sz = if is_exl3 || is_pups {
@@ -534,7 +685,11 @@ impl Scratch {
             gdn_b: DeviceBuf::alloc(max_chunk * 32 * 2)?,
             qsa_k_raw: DeviceBuf::alloc(max_chunk * 512 * 2)?,
             qsa_v_raw: DeviceBuf::alloc(max_chunk * 512 * 2)?,
-            qsa_part_out: DeviceBuf::alloc(QSA_SPARSE_CHUNK * 16 * QSA_DECODE_SPLITS * 256 * 4)?,
+            qsa_part_out: if alias_pups {
+                DeviceBuf::alloc(4096)?
+            } else {
+                DeviceBuf::alloc(QSA_SPARSE_CHUNK * 16 * QSA_DECODE_SPLITS * 256 * 4)?
+            },
             qsa_part_m: DeviceBuf::alloc(QSA_SPARSE_CHUNK * 16 * QSA_DECODE_SPLITS * 4)?,
             qsa_part_l: DeviceBuf::alloc(QSA_SPARSE_CHUNK * 16 * QSA_DECODE_SPLITS * 4)?,
             qsa_idx_qk: DeviceBuf::alloc(max_chunk * 640 * 2)?,
@@ -549,7 +704,11 @@ impl Scratch {
             shared_gu: DeviceBuf::alloc(max_chunk * 2 * cfg.shared_expert_intermediate_size * 2)?,
             shared_mid: DeviceBuf::alloc(max_chunk * cfg.shared_expert_intermediate_size * 2)?,
             shared_out: DeviceBuf::alloc(max_chunk * h * 2)?,
-            routed_f32: DeviceBuf::alloc(max_chunk * h * 4)?,
+            routed_f32: if alias_pups {
+                DeviceBuf::alloc(4096)?
+            } else {
+                DeviceBuf::alloc(max_chunk * h * 4)?
+            },
             zero_routed_dev: if is_pups {
                 // Pack-of-Pups uses `pups_zero_f32_kernel` -> saves 16 MiB VRAM (+19 experts)!
                 let z = DeviceBuf::alloc(4096)?;
@@ -563,9 +722,9 @@ impl Scratch {
             cpu_routed_dev: DeviceBuf::alloc(MAX_VERIFY_ROWS * h * 4)?,
             cpu_routed_pin: PinnedBuf::alloc((MAX_VERIFY_ROWS * h * 4).next_multiple_of(4096))?,
             cpu_sub_in_pin: PinnedBuf::alloc((MAX_VERIFY_ROWS * h * 2).next_multiple_of(4096))?,
-            router_pin: PinnedBuf::alloc((max_slots * 8).next_multiple_of(4096))?,
-            router_done: nemochonk_cuda::Event::new()?,
-            emb_pin: PinnedBuf::alloc((max_chunk * h * 2).next_multiple_of(4096))?,
+            router_pin: PinnedBuf::alloc((pin_slots * 8).next_multiple_of(4096))?,
+            router_done: nemochonk_cuda::Event::new_sync()?,
+            emb_pin: PinnedBuf::alloc((pin_chunk * h * 2).next_multiple_of(4096))?,
             moe_mid: DeviceBuf::alloc(max_wave_slots * i * 2)?,
             x_q_codes: DeviceBuf::alloc(max_chunk * (h / 2))?,
             x_q_scales: DeviceBuf::alloc(max_chunk * (h / 16))?,
@@ -684,6 +843,8 @@ impl Scratch {
             } else {
                 None
             },
+            alias_pups,
+            elastic: None,
         })
     }
 }
@@ -732,6 +893,24 @@ pub struct Qwen4Runner {
     pups_moe_dec_v3: bool,
     pups_hc_dec_fused: bool,
     pups_decode_promo: bool,
+    pups_opt_v2: bool,
+    pups_q8_tma_64: bool,
+    pups_fused_silu_q: bool,
+    pups_elastic_4k: bool,
+    pups_lazy_refill: bool,
+    pups_wave16_4k: bool,
+    pups_dec_moe_v4: bool,
+    pups_dec_splitk_v3: bool,
+    pups_hc_m1_v2: bool,
+    pups_rep4: bool,
+    pups_gemv_nodep: bool,
+    pups_dec_stack: bool,
+    pups_idx_tc: bool,
+    pups_qsa_bigchunk: bool,
+    pups_hc_fused_md: bool,
+    pups_sh_fused_gu: bool,
+    pups_stream_off: std::cell::Cell<u64>,
+    pups_promote_per_layer: usize,
     pub total_drafts: u64,
     pub total_accepted: u64,
     pub total_lru_promotions: u64,
@@ -868,6 +1047,16 @@ impl Qwen4Runner {
         let is_exl3 = format == Qwen4WeightsFormat::Exl3;
         let is_pups = format == Qwen4WeightsFormat::PackOfPups;
         let prefill_chunk = env_prefill_chunk();
+        let pups_r2 = std::env::var("PUPS_R1_FALLBACK").as_deref() != Ok("1");
+        let pups_moe_omma = std::env::var("PUPS_MOE_OMMA").as_deref() != Ok("0");
+        let pups_alias_scratch = is_pups
+            && pups_r2
+            && pups_moe_omma
+            && std::env::var("PUPS_ALIAS_SCRATCH").as_deref() != Ok("0");
+        let has_elastic_slots = matches!(
+            &weights.kind,
+            Qwen4WeightsKind::PackOfPups(pw) if pw.elastic_lend_slots > 0
+        );
         let mut state = Qwen4State::alloc(&cfg, runner_cfg.ctx, has_mtp)?;
         let scratch = Scratch::alloc(
             &cfg,
@@ -878,6 +1067,8 @@ impl Qwen4Runner {
             is_exl3,
             is_pups,
             stage_override,
+            pups_alias_scratch,
+            has_elastic_slots,
         )?;
         if is_pups {
             // Opus 5.6 Law #1: pin up to 30 MiB (~62.5%) of 48 MiB RTX 5070 L2 for hot wave buffers!
@@ -893,7 +1084,7 @@ impl Qwen4Runner {
                 let _ = nemochonk_cuda::reset_persisting_l2_cache();
                 let _ = nemochonk_cuda::set_persisting_l2_cache_size(0);
             }
-            qwen4_k.pups_zero_f32(&gpu.compute, scratch.routed_f32.ptr(), prefill_chunk * cfg.hidden_size)?;
+            qwen4_k.pups_zero_f32(&gpu.compute, scratch.p_routed_f32(prefill_chunk), prefill_chunk * cfg.hidden_size)?;
             for g in &state.gdn {
                 qwen4_k.pups_zero_f32(&gpu.compute, g.conv_state.ptr(), g.conv_state.len() / 4)?;
                 qwen4_k.pups_zero_f32(&gpu.compute, g.ssm_state.ptr(), g.ssm_state.len() / 4)?;
@@ -909,9 +1100,7 @@ impl Qwen4Runner {
         }
         gpu.compute.synchronize()?;
         let expert_hits = vec![0u32; cfg.num_layers * cfg.num_experts];
-        let pups_r2 = std::env::var("PUPS_R1_FALLBACK").as_deref() != Ok("1");
-        let pups_moe_omma = std::env::var("PUPS_MOE_OMMA").as_deref() != Ok("0");
-        let pups_nvfp4_opt = std::env::var("PUPS_NVFP4_OPT").as_deref() != Ok("0");
+        let pups_nvfp4_opt = std::env::var("PUPS_NVFP4_OPT").as_deref() == Ok("1");
         let pups_omma_v3 = std::env::var("PUPS_OMMA_V3").as_deref() != Ok("0");
         let pups_gemv_r1 = std::env::var("PUPS_GEMV_R1").as_deref() == Ok("1");
         let pups_gemv_ld16 = std::env::var("PUPS_GEMV_LD16").as_deref() == Ok("1");
@@ -926,6 +1115,26 @@ impl Qwen4Runner {
         let pups_moe_dec_v3 = std::env::var("PUPS_MOE_DEC_V3").as_deref() != Ok("0");
         let pups_hc_dec_fused = std::env::var("PUPS_HC_DEC_FUSED").as_deref() != Ok("0");
         let pups_decode_promo = std::env::var("PUPS_DECODE_PROMO").as_deref() != Ok("0");
+        let pups_opt_v2 = std::env::var("PUPS_OPT_V2").as_deref() == Ok("1");
+        let pups_q8_tma_64 = std::env::var("PUPS_Q8_TMA_64").as_deref() != Ok("0");
+        let pups_fused_silu_q = std::env::var("PUPS_FUSED_SILU_Q").as_deref() != Ok("0");
+        let pups_elastic_4k = std::env::var("PUPS_ELASTIC_4K").as_deref() == Ok("1");
+        let pups_lazy_refill = std::env::var("PUPS_LAZY_REFILL").as_deref() == Ok("1");
+        let pups_wave16_4k = std::env::var("PUPS_WAVE16_4K").as_deref() != Ok("0");
+        let pups_dec_moe_v4 = std::env::var("PUPS_DEC_MOE_V4").as_deref() == Ok("1");
+        let pups_dec_splitk_v3 = std::env::var("PUPS_DEC_SPLITK_V3").as_deref() != Ok("0");
+        let pups_hc_m1_v2 = std::env::var("PUPS_HC_M1_V2").as_deref() == Ok("1");
+        let pups_rep4 = std::env::var("PUPS_REP4").as_deref() != Ok("0");
+        let pups_gemv_nodep = std::env::var("PUPS_GEMV_NODEP").as_deref() == Ok("1");
+        let pups_dec_stack = std::env::var("PUPS_DEC_STACK").as_deref() != Ok("0");
+        let pups_idx_tc = std::env::var("PUPS_IDX_TC").as_deref() != Ok("0");
+        let pups_qsa_bigchunk = std::env::var("PUPS_QSA_BIGCHUNK").as_deref() != Ok("0");
+        let pups_hc_fused_md = std::env::var("PUPS_HC_FUSED_MD").as_deref() == Ok("1");
+        let pups_sh_fused_gu = std::env::var("PUPS_SH_FUSED_GU").as_deref() != Ok("0");
+        let pups_promote_per_layer: usize = std::env::var("PUPS_PROMOTE_PER_LAYER")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
 
         let model_id = runner_cfg
             .model_dir
@@ -957,8 +1166,8 @@ impl Qwen4Runner {
             pups_graph_l0: None,
             pups_graph_l1_39: None,
             unpack_stream: nemochonk_cuda::Stream::new(1)?,
-            unpack_done: [nemochonk_cuda::Event::new()?, nemochonk_cuda::Event::new()?],
-            unpack_use_done: [nemochonk_cuda::Event::new()?, nemochonk_cuda::Event::new()?],
+            unpack_done: [nemochonk_cuda::Event::new_sync()?, nemochonk_cuda::Event::new_sync()?],
+            unpack_use_done: [nemochonk_cuda::Event::new_sync()?, nemochonk_cuda::Event::new_sync()?],
             pups_unpack_overlap: env_pups_unpack_overlap(),
             pups_r2,
             pups_moe_omma,
@@ -977,6 +1186,24 @@ impl Qwen4Runner {
             pups_moe_dec_v3,
             pups_hc_dec_fused,
             pups_decode_promo,
+            pups_opt_v2,
+            pups_q8_tma_64,
+            pups_fused_silu_q,
+            pups_elastic_4k,
+            pups_lazy_refill,
+            pups_wave16_4k,
+            pups_dec_moe_v4,
+            pups_dec_splitk_v3,
+            pups_hc_m1_v2,
+            pups_rep4,
+            pups_gemv_nodep,
+            pups_dec_stack,
+            pups_idx_tc,
+            pups_qsa_bigchunk,
+            pups_hc_fused_md,
+            pups_sh_fused_gu,
+            pups_stream_off: std::cell::Cell::new(0),
+            pups_promote_per_layer,
             total_drafts: 0,
             total_accepted: 0,
             total_lru_promotions: 0,
@@ -1015,6 +1242,20 @@ impl Qwen4Runner {
         match &self.weights.kind {
             Qwen4WeightsKind::Native(w) => w.disk_cold_count,
             Qwen4WeightsKind::Exl3(_) | Qwen4WeightsKind::PackOfPups(_) => 0,
+        }
+    }
+
+    pub fn pups_thp_arena(&self) -> bool {
+        match &self.weights.kind {
+            Qwen4WeightsKind::PackOfPups(pw) => pw.ram_pool_is_thp(),
+            _ => false,
+        }
+    }
+
+    pub fn pups_elastic_slots(&self) -> usize {
+        match &self.weights.kind {
+            Qwen4WeightsKind::PackOfPups(pw) => pw.elastic_lend_slots,
+            _ => 0,
         }
     }
 
@@ -1277,7 +1518,7 @@ impl Qwen4Runner {
                 sel_blks,
                 sel_cnts,
                 self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64,
-                self.scratch.qsa_part_out.ptr(),
+                self.scratch.p_qsa_part_out(),
                 self.scratch.qsa_part_m.ptr(),
                 self.scratch.qsa_part_l.ptr(),
                 self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64,
@@ -1608,6 +1849,7 @@ impl Qwen4Runner {
         )?;
 
         self.scratch.router_done.synchronize()?;
+
 
         // Partition slots into hot-VRAM, cold-DDR5, and disk-overflow
         #[derive(Clone, Copy)]
@@ -2246,6 +2488,7 @@ impl Qwen4Runner {
 
         self.scratch.router_done.synchronize()?;
 
+
         // Partition slots into VRAM-resident (grouped by eid!) and RAM-cold (grouped by eid!)
         let mut vram_by_e: Vec<GroupedExpertRec> = Vec::new();
         let mut vram_idx = [u16::MAX; 256];
@@ -2532,17 +2775,35 @@ impl Qwen4Runner {
                 && lin.n_dim <= 8192
                 && lin.k_dim <= 8192
             {
-                let x_rep4 = self.scratch.pups_x_rep4.as_ref().unwrap().ptr();
+                let x_src = if self.pups_rep4 {
+                    self.scratch.pups_x_rep4.as_ref().unwrap().ptr()
+                } else {
+                    x_raw
+                };
+                if self.pups_gemv_nodep {
+                    return self.qwen4_k.pups_q8_gemv_stream_m1_nodep(
+                        &self.gpu.compute,
+                        lin.q.ptr(),
+                        lin.s.ptr(),
+                        x_src,
+                        ob,
+                        of,
+                        lin.n_dim,
+                        lin.k_dim,
+                        self.cfg.hc_dim(),
+                        self.pups_rep4,
+                    );
+                }
                 return self.qwen4_k.pups_q8_gemv_stream_m1(
                     &self.gpu.compute,
                     lin.q.ptr(),
                     lin.s.ptr(),
-                    x_rep4,
+                    x_src,
                     ob,
                     of,
                     lin.n_dim,
                     lin.k_dim,
-                    self.cfg.hc_dim(),
+                    if self.pups_rep4 { self.cfg.hc_dim() } else { 0 },
                     self.pups_gemv_ld16,
                 );
             }
@@ -2552,6 +2813,18 @@ impl Qwen4Runner {
                 && lin.n_dim <= 512
                 && lin.k_dim >= 1024
             {
+                if self.pups_dec_splitk_v3 {
+                    return self.qwen4_k.pups_q8_gemv_splitk_v3(
+                        &self.gpu.compute,
+                        lin.q.ptr(),
+                        lin.s.ptr(),
+                        x_raw,
+                        ob,
+                        of,
+                        lin.n_dim,
+                        lin.k_dim,
+                    );
+                }
                 return self.qwen4_k.pups_q8_gemv_splitk_v2(
                     &self.gpu.compute,
                     lin.q.ptr(),
@@ -2575,9 +2848,9 @@ impl Qwen4Runner {
                 lin.k_dim,
             );
         }
-        let s8_x = self.scratch.pups_s8_x.as_ref().unwrap().ptr();
-        let s8_sc = self.scratch.pups_s8_sc.as_ref().unwrap().ptr();
-        let s8_sum = self.scratch.pups_s8_sum.as_ref().unwrap().ptr();
+        let s8_x = self.scratch.p_pups_s8_x();
+        let s8_sc = self.scratch.p_pups_s8_sc();
+        let s8_sum = self.scratch.p_pups_s8_sum();
         if self.pups_r2
             && self.pups_q8_tma
             && m >= 128
@@ -2587,6 +2860,23 @@ impl Qwen4Runner {
             && lin.k_dim.is_multiple_of(128)
         {
             if let Some(ref b_map) = lin.tma_128 {
+                let use_tma64 = (m <= 2048
+                    && (lin.n_dim <= 512 || (lin.n_dim == 2048 && lin.k_dim == 2048)))
+                    || (lin.n_dim <= 256 && lin.k_dim >= 4096 && m <= 4096);
+                if self.pups_q8_tma_64 && !out_f32 && use_tma64 {
+                    return self.qwen4_k.pups_q8_gemm_tma_64x128_4s(
+                        &self.gpu.compute,
+                        b_map,
+                        lin.s.ptr(),
+                        s8_x,
+                        s8_sc,
+                        s8_sum,
+                        ob,
+                        m,
+                        lin.n_dim,
+                        lin.k_dim,
+                    );
+                }
                 return self.qwen4_k.pups_q8_gemm_tma_128_3s(
                     &self.gpu.compute,
                     b_map,
@@ -2657,6 +2947,7 @@ impl Qwen4Runner {
     ) -> EResult<()> {
         if m == 1
             && self.pups_r2
+            && self.pups_rep4
             && !self.pups_gemv_r1
             && lin.k_dim >= 1024
             && lin.n_dim >= 1024
@@ -2672,9 +2963,9 @@ impl Qwen4Runner {
                 self.cfg.hc_dim(),
             )?;
         } else if m > 8 {
-            let s8_x = self.scratch.pups_s8_x.as_ref().unwrap().ptr();
-            let s8_sc = self.scratch.pups_s8_sc.as_ref().unwrap().ptr();
-            let s8_sum = self.scratch.pups_s8_sum.as_ref().unwrap().ptr();
+            let s8_x = self.scratch.p_pups_s8_x();
+            let s8_sc = self.scratch.p_pups_s8_sc();
+            let s8_sum = self.scratch.p_pups_s8_sum();
             self.qwen4_k.pups_quant_to_s8_k128(
                 &self.gpu.compute,
                 x,
@@ -2687,6 +2978,11 @@ impl Qwen4Runner {
             )?;
         }
         self.pups_q8_linear_prequant(lin, x, out, m, out_f32)
+    }
+
+    #[inline]
+    fn p_streams_cur(&self) -> u64 {
+        self.scratch.p_streams() + self.pups_stream_off.get()
     }
 
     /// R2 Fused HC: (optional prev `hc_merge`) + `hc_grouped_norm` + `quant_to_s8_k128` + `block_inject`
@@ -2703,48 +2999,94 @@ impl Qwen4Runner {
         let lr = self.cfg.hc_lowrank;
         let eps = self.cfg.rms_norm_eps;
 
-        let norm_s8 = self.scratch.pups_s8_x.as_ref().unwrap().ptr();
-        let norm_sc = self.scratch.pups_s8_sc.as_ref().unwrap().ptr();
-        let norm_sum = self.scratch.pups_s8_sum.as_ref().unwrap().ptr();
-        let inj_part = self.scratch.pups_inj_part.as_ref().unwrap().ptr();
+        let norm_s8 = self.scratch.p_pups_s8_x();
+        let norm_sc = self.scratch.p_pups_s8_sc();
+        let norm_sum = self.scratch.p_pups_s8_sum();
+        let inj_part = self.scratch.p_pups_inj_part();
         let (inj_w_ptr, inj_part_ptr, inj_gates_ptr) = if let Some(inj_w) = &hc.block_inject {
-            (inj_w.ptr(), inj_part, self.scratch.hc_inject_gates.ptr())
+            (inj_w.ptr(), inj_part, self.scratch.p_hc_inject_gates())
         } else {
             (0, 0, 0)
         };
 
         if m == 1 {
-            // R2.6 Decode Fused HC: 9 launches -> 3 launches!
+            // R2.6 / Lock #27 Decode Fused HC: 9 launches -> 2 launches!
             let (so_ptr, pg_ptr) = if prev_merge {
-                (self.scratch.sub_out.ptr(), self.scratch.hc_inject_gates.ptr())
+                (self.scratch.p_sub_out(), self.scratch.p_hc_inject_gates())
             } else {
                 (0, 0)
             };
-            self.qwen4_k.pups_hc_merge_norm_inject_m1(
-                &self.gpu.compute,
-                self.scratch.streams.ptr(),
-                so_ptr,
-                pg_ptr,
-                hc.hc_norm.ptr(),
-                inj_w_ptr,
-                self.scratch.streams_norm.ptr(),
-                inj_part_ptr,
-                h,
-                eps,
-            )?;
-            self.pups_q8_linear(
-                &hc.mix_down,
-                self.scratch.streams_norm.ptr(),
-                self.scratch.hc_lowrank.ptr(),
-                1,
-                false,
-            )?;
+            if self.pups_hc_fused_md && h == 2048 && hc_cnt == 4 && hc.mix_down.k_dim == 8192 {
+                let cur_off = self.pups_stream_off.get();
+                let next_off = if prev_merge { 16384 - cur_off } else { cur_off };
+                let s_in = self.scratch.p_streams() + cur_off;
+                let s_out = if prev_merge {
+                    self.scratch.p_streams() + next_off
+                } else {
+                    0
+                };
+                self.qwen4_k.pups_hc_merge_norm_inject_mix_down_m1(
+                    &self.gpu.compute,
+                    hc.mix_down.q.ptr(),
+                    hc.mix_down.s.ptr(),
+                    s_in,
+                    s_out,
+                    so_ptr,
+                    pg_ptr,
+                    hc.hc_norm.ptr(),
+                    inj_w_ptr,
+                    self.scratch.p_streams_norm(),
+                    inj_part_ptr,
+                    self.scratch.p_hc_lowrank(),
+                    hc.mix_down.n_dim,
+                    h,
+                    eps,
+                )?;
+                if prev_merge {
+                    self.pups_stream_off.set(next_off);
+                }
+            } else {
+                self.qwen4_k.pups_hc_merge_norm_inject_m1(
+                    &self.gpu.compute,
+                    self.p_streams_cur(),
+                    so_ptr,
+                    pg_ptr,
+                    hc.hc_norm.ptr(),
+                    inj_w_ptr,
+                    self.scratch.p_streams_norm(),
+                    inj_part_ptr,
+                    h,
+                    eps,
+                )?;
+                self.pups_q8_linear(
+                    &hc.mix_down,
+                    self.scratch.p_streams_norm(),
+                    self.scratch.p_hc_lowrank(),
+                    1,
+                    false,
+                )?;
+            }
+            if self.pups_hc_m1_v2 {
+                return self.qwen4_k.pups_hc_silu_mix_up_split_m1_v2(
+                    &self.gpu.compute,
+                    hc.mix_up.q.ptr(),
+                    hc.mix_up.s.ptr(),
+                    self.scratch.p_hc_lowrank(),
+                    self.scratch.p_streams_norm(),
+                    inj_part_ptr,
+                    out_buf,
+                    inj_gates_ptr,
+                    h,
+                    lr,
+                    1.0 / (hc_cnt as f32),
+                );
+            }
             return self.qwen4_k.pups_hc_silu_mix_up_split_m1(
                 &self.gpu.compute,
                 hc.mix_up.q.ptr(),
                 hc.mix_up.s.ptr(),
-                self.scratch.hc_lowrank.ptr(),
-                self.scratch.streams_norm.ptr(),
+                self.scratch.p_hc_lowrank(),
+                self.scratch.p_streams_norm(),
                 inj_part_ptr,
                 out_buf,
                 inj_gates_ptr,
@@ -2757,9 +3099,9 @@ impl Qwen4Runner {
         if prev_merge {
             self.qwen4_k.pups_hc_merge_norm_quant_inject(
                 &self.gpu.compute,
-                self.scratch.streams.ptr(),
-                self.scratch.sub_out.ptr(),
-                self.scratch.hc_inject_gates.ptr(),
+                self.scratch.p_streams(),
+                self.scratch.p_sub_out(),
+                self.scratch.p_hc_inject_gates(),
                 hc.hc_norm.ptr(),
                 inj_w_ptr,
                 norm_s8,
@@ -2773,7 +3115,7 @@ impl Qwen4Runner {
         } else {
             self.qwen4_k.pups_hc_norm_quant_inject(
                 &self.gpu.compute,
-                self.scratch.streams.ptr(),
+                self.scratch.p_streams(),
                 hc.hc_norm.ptr(),
                 inj_w_ptr,
                 norm_s8,
@@ -2797,19 +3139,36 @@ impl Qwen4Runner {
             && hc.mix_down.k_dim.is_multiple_of(128)
         {
             if let Some(ref b_map) = hc.mix_down.tma_128 {
-                self.qwen4_k.pups_q8_gemm_tma_128_3s(
-                    &self.gpu.compute,
-                    b_map,
-                    hc.mix_down.s.ptr(),
-                    norm_s8,
-                    norm_sc,
-                    norm_sum,
-                    self.scratch.hc_lowrank.ptr(),
-                    0,
-                    m,
-                    hc.mix_down.n_dim,
-                    hc.mix_down.k_dim,
-                )?;
+                let use_tma64 = (m <= 2048 && hc.mix_down.n_dim <= 512)
+                    || (hc.mix_down.n_dim <= 256 && hc.mix_down.k_dim >= 4096 && m <= 4096);
+                if self.pups_q8_tma_64 && use_tma64 {
+                    self.qwen4_k.pups_q8_gemm_tma_64x128_4s(
+                        &self.gpu.compute,
+                        b_map,
+                        hc.mix_down.s.ptr(),
+                        norm_s8,
+                        norm_sc,
+                        norm_sum,
+                        self.scratch.p_hc_lowrank(),
+                        m,
+                        hc.mix_down.n_dim,
+                        hc.mix_down.k_dim,
+                    )?;
+                } else {
+                    self.qwen4_k.pups_q8_gemm_tma_128_3s(
+                        &self.gpu.compute,
+                        b_map,
+                        hc.mix_down.s.ptr(),
+                        norm_s8,
+                        norm_sc,
+                        norm_sum,
+                        self.scratch.p_hc_lowrank(),
+                        0,
+                        m,
+                        hc.mix_down.n_dim,
+                        hc.mix_down.k_dim,
+                    )?;
+                }
                 ran_tma = true;
             }
         }
@@ -2821,34 +3180,47 @@ impl Qwen4Runner {
                 norm_s8,
                 norm_sc,
                 norm_sum,
-                self.scratch.hc_lowrank.ptr(),
+                self.scratch.p_hc_lowrank(),
                 0,
                 m,
                 hc.mix_down.n_dim,
                 hc.mix_down.k_dim,
             )?;
         }
-        self.qwen4_k.silu_scaled_inplace(
-            &self.gpu.compute,
-            self.scratch.hc_lowrank.ptr(),
-            m * lr,
-            1.0 / (hc_cnt as f32),
-        )?;
 
-        // 2. Quantize `hc_lowrank [M, 256]` into `work_8192_b` (keeps `norm_s8` intact for `mix_up_split`!)
-        let lr_s8 = self.scratch.work_8192_b.ptr();
-        let lr_sc = lr_s8 + (self.prefill_chunk * lr) as u64;
-        let lr_sum = lr_sc + (self.prefill_chunk * (lr / 128) * 4) as u64;
-        self.qwen4_k.pups_quant_to_s8_k128(
-            &self.gpu.compute,
-            self.scratch.hc_lowrank.ptr(),
-            0,
-            lr_s8,
-            lr_sc,
-            lr_sum,
-            m,
-            lr,
-        )?;
+        // 2. Fused `silu_scaled` + `quant_to_s8_k128` into `work_8192_b` (keeps `norm_s8` intact!)
+        let lr_s8 = self.scratch.p_work_8192_b();
+        let lr_sc = lr_s8 + (m * lr) as u64;
+        let lr_sum = lr_sc + (m * (lr / 128) * 4) as u64;
+        if self.pups_fused_silu_q {
+            self.qwen4_k.pups_silu_scaled_quant_s8_k128(
+                &self.gpu.compute,
+                self.scratch.p_hc_lowrank(),
+                lr_s8,
+                lr_sc,
+                lr_sum,
+                m,
+                lr,
+                1.0 / (hc_cnt as f32),
+            )?;
+        } else {
+            self.qwen4_k.silu_scaled_inplace(
+                &self.gpu.compute,
+                self.scratch.p_hc_lowrank(),
+                m * lr,
+                1.0 / (hc_cnt as f32),
+            )?;
+            self.qwen4_k.pups_quant_to_s8_k128(
+                &self.gpu.compute,
+                self.scratch.p_hc_lowrank(),
+                0,
+                lr_s8,
+                lr_sc,
+                lr_sum,
+                m,
+                lr,
+            )?;
+        }
 
         // 3. Fused `mix_up [M, 256] @ [256, 8192]` + `hc_mix_split` (0 write/read of 32 MiB work_8192_a!)
         self.qwen4_k.pups_hc_mix_up_split(
@@ -2948,7 +3320,14 @@ impl Qwen4Runner {
         let mut victim: Option<(usize, u32, u32)> = None;
         for e in 0..num_e {
             let g = layer * num_e + e;
+            // Protect top-75% static-prior core & elastic tail slots from mid-decode thrashing (#303)!
+            if w.static_core.get(g).copied().unwrap_or(false) {
+                continue;
+            }
             if let ExpertLoc::Vram(vslot) = w.expert_locs[g] {
+                if w.elastic_shadow_idx(vslot).is_some() {
+                    continue;
+                }
                 let h = expert_hits[g];
                 if victim.is_none_or(|(_, _, vh)| h < vh) {
                     victim = Some((g, vslot, h));
@@ -2958,7 +3337,7 @@ impl Qwen4Runner {
         let Some((victim_g, vslot, vhits)) = victim else {
             return Ok(false);
         };
-        if cand_hits < vhits.saturating_add(2) {
+        if cand_hits < vhits.saturating_add(4) {
             return Ok(false);
         }
         gpu.compute.synchronize()?;
@@ -3026,8 +3405,8 @@ impl Qwen4Runner {
         self.bf16.linear(
             &self.gpu.compute,
             router_ptr,
-            self.scratch.sub_in.ptr(),
-            self.scratch.router_logits.ptr(),
+            self.scratch.p_sub_in(),
+            self.scratch.p_router_logits(),
             m,
             num_e,
             h,
@@ -3035,9 +3414,9 @@ impl Qwen4Runner {
         )?;
         self.qwen4_k.moe_router_topk8(
             &self.gpu.compute,
-            self.scratch.router_logits.ptr(),
-            self.scratch.top_ids.ptr(),
-            self.scratch.top_weights.ptr(),
+            self.scratch.p_router_logits(),
+            self.scratch.p_top_ids(),
+            self.scratch.p_top_weights(),
             m,
         )?;
 
@@ -3051,11 +3430,13 @@ impl Qwen4Runner {
         let ids_bytes = total_slots * 4;
         let wts_bytes = total_slots * 4;
         if !use_indirect {
+            let top_ids_ptr = self.scratch.p_top_ids();
+            let top_wts_ptr = self.scratch.p_top_weights();
             let pin = self.scratch.router_pin.as_mut_slice();
-            self.gpu.d2h(&mut pin[0..ids_bytes], self.scratch.top_ids.ptr(), &self.gpu.compute)?;
+            self.gpu.d2h(&mut pin[0..ids_bytes], top_ids_ptr, &self.gpu.compute)?;
             self.gpu.d2h(
                 &mut pin[ids_bytes..ids_bytes + wts_bytes],
-                self.scratch.top_weights.ptr(),
+                top_wts_ptr,
                 &self.gpu.compute,
             )?;
             self.scratch.router_done.record(&self.gpu.compute)?;
@@ -3063,53 +3444,75 @@ impl Qwen4Runner {
         if !use_det_slots {
             self.qwen4_k.pups_zero_f32(
                 &self.gpu.compute,
-                self.scratch.routed_f32.ptr(),
+                self.scratch.p_routed_f32(m),
                 m * h,
             )?;
         }
         mark_moe("router+zero", &mut t_m, &self.gpu)?;
 
         // 2. Q8 Shared Expert (in VRAM!) overlapped with router D2H — quantize sub_in ONCE!
-        self.bf16.linear(
-            &self.gpu.compute,
-            sg_ptr,
-            self.scratch.sub_in.ptr(),
-            self.scratch.shared_gate_raw.ptr(),
-            m,
-            1,
-            h,
-            false,
-        )?;
+        let use_sh_fused = m == 1 && self.pups_sh_fused_gu && h == 2048;
+        if !use_sh_fused {
+            self.bf16.linear(
+                &self.gpu.compute,
+                sg_ptr,
+                self.scratch.p_sub_in(),
+                self.scratch.p_shared_gate_raw(),
+                m,
+                1,
+                h,
+                false,
+            )?;
+        }
         {
             let Qwen4WeightsKind::PackOfPups(pw) = &self.weights.kind else {
                 unreachable!();
             };
             let smoe = &pw.layers[layer].moe;
-            self.pups_q8_linear(
-                &smoe.shared_gate_proj,
-                self.scratch.sub_in.ptr(),
-                self.scratch.shared_gu.ptr(),
-                m,
-                false,
-            )?;
-            self.pups_q8_linear_prequant(
-                &smoe.shared_up_proj,
-                self.scratch.sub_in.ptr(),
-                self.scratch.sub_out.ptr(),
-                m,
-                false,
-            )?;
-            self.qwen4_k.swiglu_split_bf16(
-                &self.gpu.compute,
-                self.scratch.shared_gu.ptr(),
-                self.scratch.sub_out.ptr(),
-                self.scratch.shared_mid.ptr(),
-                m * sf,
-            )?;
+            if use_sh_fused
+                && smoe.shared_gate_proj.n_dim == sf
+                && smoe.shared_gate_proj.k_dim == 2048
+            {
+                self.qwen4_k.pups_q8_gate_up_swiglu_m1(
+                    &self.gpu.compute,
+                    smoe.shared_gate_proj.q.ptr(),
+                    smoe.shared_gate_proj.s.ptr(),
+                    smoe.shared_up_proj.q.ptr(),
+                    smoe.shared_up_proj.s.ptr(),
+                    sg_ptr,
+                    self.scratch.p_sub_in(),
+                    self.scratch.p_shared_mid(),
+                    self.scratch.p_shared_gate_raw(),
+                    sf,
+                    h,
+                )?;
+            } else {
+                self.pups_q8_linear(
+                    &smoe.shared_gate_proj,
+                    self.scratch.p_sub_in(),
+                    self.scratch.p_shared_gu(),
+                    m,
+                    false,
+                )?;
+                self.pups_q8_linear_prequant(
+                    &smoe.shared_up_proj,
+                    self.scratch.p_sub_in(),
+                    self.scratch.p_sub_out(),
+                    m,
+                    false,
+                )?;
+                self.qwen4_k.swiglu_split_bf16(
+                    &self.gpu.compute,
+                    self.scratch.p_shared_gu(),
+                    self.scratch.p_sub_out(),
+                    self.scratch.p_shared_mid(),
+                    m * sf,
+                )?;
+            }
             self.pups_q8_linear(
                 &smoe.shared_down_proj,
-                self.scratch.shared_mid.ptr(),
-                self.scratch.shared_out.ptr(),
+                self.scratch.p_shared_mid(),
+                self.scratch.p_shared_out(),
                 m,
                 false,
             )?;
@@ -3127,10 +3530,10 @@ impl Qwen4Runner {
         if !use_grouped && !use_indirect && !graph_mode {
             self.qwen4_k.pups_fwht512_sign(
                 &self.gpu.compute,
-                self.scratch.sub_in.ptr(),
+                self.scratch.p_sub_in(),
                 s2048_ptr,
                 0,
-                self.scratch.work_8192_a.ptr(),
+                self.scratch.p_work_8192_a(),
                 m,
                 h,
             )?;
@@ -3139,20 +3542,20 @@ impl Qwen4Runner {
         if use_r2_omma {
             self.qwen4_k.pups_fwht512_sign_quant_nvfp4(
                 &self.gpu.compute,
-                self.scratch.sub_in.ptr(),
+                self.scratch.p_sub_in(),
                 s2048_ptr,
-                self.scratch.x_q_codes.ptr(),
-                self.scratch.x_q_scales.ptr(),
-                self.scratch.x_q_s2.ptr(),
+                self.scratch.p_x_q_codes(),
+                self.scratch.p_x_q_scales(),
+                self.scratch.p_x_q_s2(),
                 m,
                 h,
             )?;
         } else if use_r2_grouped {
-            let s8_x = self.scratch.pups_s8_x.as_ref().unwrap().ptr();
-            let s8_sc = self.scratch.pups_s8_sc.as_ref().unwrap().ptr();
+            let s8_x = self.scratch.p_pups_s8_x();
+            let s8_sc = self.scratch.p_pups_s8_sc();
             self.qwen4_k.pups_fwht512_sign_quant_s8(
                 &self.gpu.compute,
-                self.scratch.sub_in.ptr(),
+                self.scratch.p_sub_in(),
                 s2048_ptr,
                 s8_x,
                 s8_sc,
@@ -3162,10 +3565,10 @@ impl Qwen4Runner {
         } else if !fwht_done_early {
             self.qwen4_k.pups_fwht512_sign(
                 &self.gpu.compute,
-                self.scratch.sub_in.ptr(),
+                self.scratch.p_sub_in(),
                 s2048_ptr,
                 0,
-                self.scratch.work_8192_a.ptr(),
+                self.scratch.p_work_8192_a(),
                 m,
                 h,
             )?;
@@ -3174,12 +3577,25 @@ impl Qwen4Runner {
         // Fast zero-D2H indirect 100%-VRAM path (captured directly into CUDA Graph!)
         if use_indirect || graph_mode {
             let et_ptr = expert_table_base.expect("100% VRAM expert table");
-            if self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 {
+            if self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1 {
+                self.qwen4_k.pups_moe_decode_gate_up_swiglu_v4(
+                    &self.gpu.compute,
+                    self.scratch.p_work_8192_a(),
+                    et_ptr,
+                    self.scratch.p_top_ids(),
+                    step_lut_ptr,
+                    self.scratch.moe_mid.ptr(),
+                    total_slots,
+                    h,
+                    i,
+                    true,
+                )?;
+            } else if self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 {
                 self.qwen4_k.pups_moe_decode_gate_up_swiglu_v3(
                     &self.gpu.compute,
-                    self.scratch.work_8192_a.ptr(),
+                    self.scratch.p_work_8192_a(),
                     et_ptr,
-                    self.scratch.top_ids.ptr(),
+                    self.scratch.p_top_ids(),
                     step_lut_ptr,
                     self.scratch.moe_mid.ptr(),
                     total_slots,
@@ -3190,9 +3606,9 @@ impl Qwen4Runner {
             } else if self.pups_r2 && !self.pups_moe_dec_r1 {
                 self.qwen4_k.pups_moe_decode_gate_up_swiglu_v2(
                     &self.gpu.compute,
-                    self.scratch.work_8192_a.ptr(),
+                    self.scratch.p_work_8192_a(),
                     et_ptr,
-                    self.scratch.top_ids.ptr(),
+                    self.scratch.p_top_ids(),
                     step_lut_ptr,
                     self.scratch.moe_mid.ptr(),
                     total_slots,
@@ -3203,9 +3619,9 @@ impl Qwen4Runner {
             } else {
                 self.qwen4_k.pups_moe_decode_gate_up_swiglu(
                     &self.gpu.compute,
-                    self.scratch.work_8192_a.ptr(),
+                    self.scratch.p_work_8192_a(),
                     et_ptr,
-                    self.scratch.top_ids.ptr(),
+                    self.scratch.p_top_ids(),
                     step_lut_ptr,
                     self.scratch.moe_mid.ptr(),
                     total_slots,
@@ -3219,20 +3635,36 @@ impl Qwen4Runner {
                 self.scratch.moe_mid.ptr(),
                 s512_ptr,
                 0,
-                self.scratch.work_8192_b.ptr(),
+                self.scratch.p_work_8192_b(),
                 total_slots,
                 i,
             )?;
-            if self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 {
-                self.qwen4_k.pups_moe_decode_down_accum_v3(
+            if self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1 {
+                self.qwen4_k.pups_moe_decode_down_accum_v4(
                     &self.gpu.compute,
-                    self.scratch.work_8192_b.ptr(),
+                    self.scratch.p_work_8192_b(),
                     et_ptr,
-                    self.scratch.top_ids.ptr(),
-                    self.scratch.top_weights.ptr(),
+                    self.scratch.p_top_ids(),
+                    self.scratch.p_top_weights(),
                     0,
                     step_lut_ptr,
-                    self.scratch.routed_f32.ptr(),
+                    self.scratch.p_routed_f32(m),
+                    total_slots,
+                    h,
+                    i,
+                    true,
+                    true,
+                )?;
+            } else if self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 {
+                self.qwen4_k.pups_moe_decode_down_accum_v3(
+                    &self.gpu.compute,
+                    self.scratch.p_work_8192_b(),
+                    et_ptr,
+                    self.scratch.p_top_ids(),
+                    self.scratch.p_top_weights(),
+                    0,
+                    step_lut_ptr,
+                    self.scratch.p_routed_f32(m),
                     total_slots,
                     h,
                     i,
@@ -3242,13 +3674,13 @@ impl Qwen4Runner {
             } else if self.pups_r2 && !self.pups_moe_dec_r1 {
                 self.qwen4_k.pups_moe_decode_down_accum_v2(
                     &self.gpu.compute,
-                    self.scratch.work_8192_b.ptr(),
+                    self.scratch.p_work_8192_b(),
                     et_ptr,
-                    self.scratch.top_ids.ptr(),
-                    self.scratch.top_weights.ptr(),
+                    self.scratch.p_top_ids(),
+                    self.scratch.p_top_weights(),
                     0,
                     step_lut_ptr,
-                    self.scratch.routed_f32.ptr(),
+                    self.scratch.p_routed_f32(m),
                     total_slots,
                     h,
                     i,
@@ -3258,13 +3690,13 @@ impl Qwen4Runner {
             } else {
                 self.qwen4_k.pups_moe_decode_down_accum(
                     &self.gpu.compute,
-                    self.scratch.work_8192_b.ptr(),
+                    self.scratch.p_work_8192_b(),
                     et_ptr,
-                    self.scratch.top_ids.ptr(),
-                    self.scratch.top_weights.ptr(),
+                    self.scratch.p_top_ids(),
+                    self.scratch.p_top_weights(),
                     0,
                     step_lut_ptr,
-                    self.scratch.routed_f32.ptr(),
+                    self.scratch.p_routed_f32(m),
                     total_slots,
                     h,
                     i,
@@ -3274,11 +3706,11 @@ impl Qwen4Runner {
             }
             return self.qwen4_k.moe_combine_shared(
                 &self.gpu.compute,
-                self.scratch.routed_f32.ptr(),
+                self.scratch.p_routed_f32(m),
                 0,
-                self.scratch.shared_out.ptr(),
-                self.scratch.shared_gate_raw.ptr(),
-                self.scratch.sub_out.ptr(),
+                self.scratch.p_shared_out(),
+                self.scratch.p_shared_gate_raw(),
+                self.scratch.p_sub_out(),
                 m,
                 h,
                 true,
@@ -3286,12 +3718,12 @@ impl Qwen4Runner {
         }
 
         if use_grouped && !use_r2_grouped {
-            let s8_x = self.scratch.pups_s8_x.as_ref().unwrap().ptr();
-            let s8_sc = self.scratch.pups_s8_sc.as_ref().unwrap().ptr();
+            let s8_x = self.scratch.p_pups_s8_x();
+            let s8_sc = self.scratch.p_pups_s8_sc();
             self.qwen4_k.pups_quant_to_s8_k128(
                 &self.gpu.compute,
                 0,
-                self.scratch.work_8192_a.ptr(),
+                self.scratch.p_work_8192_a(),
                 s8_x,
                 s8_sc,
                 0,
@@ -3301,6 +3733,294 @@ impl Qwen4Runner {
         }
 
         self.scratch.router_done.synchronize()?;
+
+        // Zero-alloc stack fast-path for decode / tiny verify (`m <= 4`, `total_slots <= 32`)!
+        if self.pups_dec_stack && !use_grouped && total_slots <= 32 {
+            let mut v_flat = [(0usize, 0i32, 0.0f32, 0u64); 32]; // (tok, oid, wt, dev_ptr)
+            let mut v_len = 0usize;
+            let mut c_flat = [(0usize, 0u32, 0usize, 0i32, 0.0f32); 32]; // (eid, rslot, tok, oid, wt)
+            let mut c_len = 0usize;
+            let mut promo_candidate: Option<(usize, u32, u64)> = None;
+            {
+                let Qwen4WeightsKind::PackOfPups(pw) = &self.weights.kind else {
+                    unreachable!();
+                };
+                let pin = self.scratch.router_pin.as_slice();
+                let h_ids =
+                    unsafe { std::slice::from_raw_parts(pin.as_ptr() as *const i32, total_slots) };
+                let h_wts = unsafe {
+                    std::slice::from_raw_parts(pin[ids_bytes..].as_ptr() as *const f32, total_slots)
+                };
+                for tok in 0..m {
+                    for r in 0..k_top {
+                        let idx = tok * k_top + r;
+                        let eid = h_ids[idx] as usize;
+                        let wt = h_wts[idx];
+                        let g = layer * num_e + eid;
+                        self.expert_hits[g] = self.expert_hits[g].saturating_add(1);
+                        let oid = if use_det_slots { (tok * k_top + r) as i32 } else { tok as i32 };
+                        match pw.expert_locs[g] {
+                            ExpertLoc::Vram(vslot) => {
+                                v_flat[v_len] = (tok, oid, wt, pw.vram_expert_ptr(vslot));
+                                v_len += 1;
+                            }
+                            ExpertLoc::Ram(rslot) => {
+                                c_flat[c_len] = (eid, rslot, tok, oid, wt);
+                                c_len += 1;
+                            }
+                            ExpertLoc::Disk(_) => unreachable!("PackOfPups never overflows to disk"),
+                        }
+                    }
+                }
+                // Kick off cold PCIe DMA immediately behind `vram_batch` (0 heap allocs!).
+                if c_len > 0 {
+                    let rec_bytes = pw.expert_layout.total_bytes;
+                    let half_stage = 32usize;
+                    self.gpu.dma.wait_event(&self.gpu.compute_done[1])?;
+                    let bank_base =
+                        self.scratch.stage_experts.ptr() + (half_stage * rec_bytes) as u64;
+                    // Deduplicate cold expert DMA transfers in O(c_len^2) on stack (c_len <= 32).
+                    let mut uniq_e = [(0usize, 0u64); 32];
+                    let mut u_len = 0usize;
+                    for &(eid, rslot, _, _, _) in &c_flat[..c_len] {
+                        if uniq_e[..u_len].iter().any(|&(pe, _)| pe == eid) {
+                            continue;
+                        }
+                        let dst = bank_base + (u_len * rec_bytes) as u64;
+                        self.gpu.h2d(dst, pw.ram_expert_slice(rslot), &self.gpu.dma)?;
+                        let gh = self.expert_hits[layer * num_e + eid];
+                        if promo_candidate
+                            .is_none_or(|(pe, _, _)| gh > self.expert_hits[layer * num_e + pe])
+                        {
+                            promo_candidate = Some((eid, rslot, dst));
+                        }
+                        uniq_e[u_len] = (eid, dst);
+                        u_len += 1;
+                    }
+                    self.gpu.stage_done[1].record(&self.gpu.dma)?;
+                    // Replace rslot field with stage bank index encoded inside a stack ptr list:
+                    let mut c_ptrs = [0u64; 32];
+                    for (ci, &(eid, _, _, _, _)) in c_flat[..c_len].iter().enumerate() {
+                        let ptr = uniq_e[..u_len].iter().find(|&&(pe, _)| pe == eid).unwrap().1;
+                        c_ptrs[ci] = ptr;
+                    }
+                    // Launch VRAM batch (bank 0) then cold batch (bank 1) using stack metadata!
+                    let dec_v4 = self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1;
+                    let dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 && !dec_v4;
+                    let dec_v2 = self.pups_r2 && !self.pups_moe_dec_r1 && !dec_v3 && !dec_v4;
+                    let launch_stack = |bank: usize,
+                                        n: usize,
+                                        ptrs: &[u64],
+                                        tids: &[i32],
+                                        oids: &[i32],
+                                        wts: &[f32],
+                                        scratch: &mut Scratch,
+                                        gpu: &GpuContext,
+                                        qwen4_k: &Qwen4Sm120Kernels|
+                     -> EResult<()> {
+                        let off_wts = n * 8;
+                        let off_tids = off_wts + n * 4;
+                        let off_oids = off_tids + n * 4;
+                        let meta_bytes = off_oids + n * 4;
+                        {
+                            let pin = scratch.slot_meta_pin[bank].as_mut_slice();
+                            for idx in 0..n {
+                                pin[idx * 8..(idx + 1) * 8].copy_from_slice(&ptrs[idx].to_le_bytes());
+                                pin[off_wts + idx * 4..off_wts + (idx + 1) * 4]
+                                    .copy_from_slice(&wts[idx].to_le_bytes());
+                                pin[off_tids + idx * 4..off_tids + (idx + 1) * 4]
+                                    .copy_from_slice(&tids[idx].to_le_bytes());
+                                pin[off_oids + idx * 4..off_oids + (idx + 1) * 4]
+                                    .copy_from_slice(&oids[idx].to_le_bytes());
+                            }
+                        }
+                        let base_ptr = scratch.slot_rec_ptrs[bank].ptr();
+                        let pin_ro = scratch.slot_meta_pin[bank].as_slice();
+                        gpu.h2d(base_ptr, &pin_ro[..meta_bytes], &gpu.compute)?;
+                        let wts_dev = base_ptr + off_wts as u64;
+                        let tids_dev = base_ptr + off_tids as u64;
+                        let oids_dev = base_ptr + off_oids as u64;
+                        if dec_v4 {
+                            qwen4_k.pups_moe_decode_gate_up_swiglu_v4(
+                                &gpu.compute, scratch.p_work_8192_a(), base_ptr, tids_dev,
+                                step_lut_ptr, scratch.moe_mid.ptr(), n, h, i, false,
+                            )?;
+                        } else if dec_v3 {
+                            qwen4_k.pups_moe_decode_gate_up_swiglu_v3(
+                                &gpu.compute, scratch.p_work_8192_a(), base_ptr, tids_dev,
+                                step_lut_ptr, scratch.moe_mid.ptr(), n, h, i, false,
+                            )?;
+                        } else if dec_v2 {
+                            qwen4_k.pups_moe_decode_gate_up_swiglu_v2(
+                                &gpu.compute, scratch.p_work_8192_a(), base_ptr, tids_dev,
+                                step_lut_ptr, scratch.moe_mid.ptr(), n, h, i, false,
+                            )?;
+                        } else {
+                            qwen4_k.pups_moe_decode_gate_up_swiglu(
+                                &gpu.compute, scratch.p_work_8192_a(), base_ptr, tids_dev,
+                                step_lut_ptr, scratch.moe_mid.ptr(), n, h, i, false,
+                            )?;
+                        }
+                        qwen4_k.pups_fwht512_sign(
+                            &gpu.compute, scratch.moe_mid.ptr(), s512_ptr, 0,
+                            scratch.p_work_8192_b(), n, i,
+                        )?;
+                        if dec_v4 {
+                            qwen4_k.pups_moe_decode_down_accum_v4(
+                                &gpu.compute, scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                                oids_dev, step_lut_ptr, scratch.p_routed_f32(m), n, h, i, use_det_slots, false,
+                            )?;
+                        } else if dec_v3 {
+                            qwen4_k.pups_moe_decode_down_accum_v3(
+                                &gpu.compute, scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                                oids_dev, step_lut_ptr, scratch.p_routed_f32(m), n, h, i, use_det_slots, false,
+                            )?;
+                        } else if dec_v2 {
+                            qwen4_k.pups_moe_decode_down_accum_v2(
+                                &gpu.compute, scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                                oids_dev, step_lut_ptr, scratch.p_routed_f32(m), n, h, i, use_det_slots, false,
+                            )?;
+                        } else {
+                            qwen4_k.pups_moe_decode_down_accum(
+                                &gpu.compute, scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                                oids_dev, step_lut_ptr, scratch.p_routed_f32(m), n, h, i, use_det_slots, false,
+                            )?;
+                        }
+                        gpu.compute_done[bank].record(&gpu.compute)?;
+                        Ok(())
+                    };
+                    if v_len > 0 {
+                        let (mut vp, mut vt, mut vo, mut vw) = ([0u64; 32], [0i32; 32], [0i32; 32], [0.0f32; 32]);
+                        for j in 0..v_len {
+                            vp[j] = v_flat[j].3;
+                            vt[j] = v_flat[j].0 as i32;
+                            vo[j] = v_flat[j].1;
+                            vw[j] = v_flat[j].2;
+                        }
+                        launch_stack(0, v_len, &vp[..v_len], &vt[..v_len], &vo[..v_len], &vw[..v_len],
+                                     &mut self.scratch, &self.gpu, &self.qwen4_k)?;
+                    }
+                    let (mut ct, mut co, mut cw) = ([0i32; 32], [0i32; 32], [0.0f32; 32]);
+                    for j in 0..c_len {
+                        ct[j] = c_flat[j].2 as i32;
+                        co[j] = c_flat[j].3;
+                        cw[j] = c_flat[j].4;
+                    }
+                    self.gpu.compute.wait_event(&self.gpu.stage_done[1])?;
+                    launch_stack(1, c_len, &c_ptrs[..c_len], &ct[..c_len], &co[..c_len], &cw[..c_len],
+                                 &mut self.scratch, &self.gpu, &self.qwen4_k)?;
+                } else if v_len > 0 {
+                    let dec_v4 = self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1;
+                    let dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 && !dec_v4;
+                    let dec_v2 = self.pups_r2 && !self.pups_moe_dec_r1 && !dec_v3 && !dec_v4;
+                    let off_wts = v_len * 8;
+                    let off_tids = off_wts + v_len * 4;
+                    let off_oids = off_tids + v_len * 4;
+                    let meta_bytes = off_oids + v_len * 4;
+                    {
+                        let pin = self.scratch.slot_meta_pin[0].as_mut_slice();
+                        for idx in 0..v_len {
+                            let (tok, oid, wt, ptr) = v_flat[idx];
+                            pin[idx * 8..(idx + 1) * 8].copy_from_slice(&ptr.to_le_bytes());
+                            pin[off_wts + idx * 4..off_wts + (idx + 1) * 4]
+                                .copy_from_slice(&wt.to_le_bytes());
+                            pin[off_tids + idx * 4..off_tids + (idx + 1) * 4]
+                                .copy_from_slice(&(tok as i32).to_le_bytes());
+                            pin[off_oids + idx * 4..off_oids + (idx + 1) * 4]
+                                .copy_from_slice(&oid.to_le_bytes());
+                        }
+                    }
+                    let base_ptr = self.scratch.slot_rec_ptrs[0].ptr();
+                    let pin_ro = self.scratch.slot_meta_pin[0].as_slice();
+                    self.gpu.h2d(base_ptr, &pin_ro[..meta_bytes], &self.gpu.compute)?;
+                    let wts_dev = base_ptr + off_wts as u64;
+                    let tids_dev = base_ptr + off_tids as u64;
+                    let oids_dev = base_ptr + off_oids as u64;
+                    if dec_v4 {
+                        self.qwen4_k.pups_moe_decode_gate_up_swiglu_v4(
+                            &self.gpu.compute, self.scratch.p_work_8192_a(), base_ptr, tids_dev,
+                            step_lut_ptr, self.scratch.moe_mid.ptr(), v_len, h, i, false,
+                        )?;
+                    } else if dec_v3 {
+                        self.qwen4_k.pups_moe_decode_gate_up_swiglu_v3(
+                            &self.gpu.compute, self.scratch.p_work_8192_a(), base_ptr, tids_dev,
+                            step_lut_ptr, self.scratch.moe_mid.ptr(), v_len, h, i, false,
+                        )?;
+                    } else if dec_v2 {
+                        self.qwen4_k.pups_moe_decode_gate_up_swiglu_v2(
+                            &self.gpu.compute, self.scratch.p_work_8192_a(), base_ptr, tids_dev,
+                            step_lut_ptr, self.scratch.moe_mid.ptr(), v_len, h, i, false,
+                        )?;
+                    } else {
+                        self.qwen4_k.pups_moe_decode_gate_up_swiglu(
+                            &self.gpu.compute, self.scratch.p_work_8192_a(), base_ptr, tids_dev,
+                            step_lut_ptr, self.scratch.moe_mid.ptr(), v_len, h, i, false,
+                        )?;
+                    }
+                    self.qwen4_k.pups_fwht512_sign(
+                        &self.gpu.compute, self.scratch.moe_mid.ptr(), s512_ptr, 0,
+                        self.scratch.p_work_8192_b(), v_len, i,
+                    )?;
+                    if dec_v4 {
+                        self.qwen4_k.pups_moe_decode_down_accum_v4(
+                            &self.gpu.compute, self.scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                            oids_dev, step_lut_ptr, self.scratch.p_routed_f32(m), v_len, h, i, use_det_slots, false,
+                        )?;
+                    } else if dec_v3 {
+                        self.qwen4_k.pups_moe_decode_down_accum_v3(
+                            &self.gpu.compute, self.scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                            oids_dev, step_lut_ptr, self.scratch.p_routed_f32(m), v_len, h, i, use_det_slots, false,
+                        )?;
+                    } else if dec_v2 {
+                        self.qwen4_k.pups_moe_decode_down_accum_v2(
+                            &self.gpu.compute, self.scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                            oids_dev, step_lut_ptr, self.scratch.p_routed_f32(m), v_len, h, i, use_det_slots, false,
+                        )?;
+                    } else {
+                        self.qwen4_k.pups_moe_decode_down_accum(
+                            &self.gpu.compute, self.scratch.p_work_8192_b(), base_ptr, 0, wts_dev,
+                            oids_dev, step_lut_ptr, self.scratch.p_routed_f32(m), v_len, h, i, use_det_slots, false,
+                        )?;
+                    }
+                    self.gpu.compute_done[0].record(&self.gpu.compute)?;
+                }
+            }
+            self.qwen4_k.moe_combine_shared(
+                &self.gpu.compute,
+                self.scratch.p_routed_f32(m),
+                0,
+                self.scratch.p_shared_out(),
+                self.scratch.p_shared_gate_raw(),
+                self.scratch.p_sub_out(),
+                m,
+                h,
+                use_det_slots,
+            )?;
+            if let Some((cand_eid, cand_rslot, cand_stage_ptr)) = promo_candidate {
+                let should_promote = if self.pups_r2 && !self.pups_decode_promo {
+                    false
+                } else {
+                    (layer & 7) == (self.pos & 7)
+                };
+                if should_promote {
+                    if let Qwen4WeightsKind::PackOfPups(pw) = &mut self.weights.kind {
+                        if Self::maybe_promote_hot_expert_pups(
+                            &self.gpu,
+                            pw,
+                            &self.expert_hits,
+                            layer,
+                            num_e,
+                            cand_eid,
+                            cand_rslot,
+                            cand_stage_ptr,
+                        )? {
+                            self.total_lru_promotions += 1;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
 
         let mut vram_by_e: Vec<GroupedExpertRec> = Vec::with_capacity(num_e);
         let mut vram_idx = [u16::MAX; 256];
@@ -3353,10 +4073,13 @@ impl Qwen4Runner {
         }
 
         let mut bank_in_flight = [false, false];
-        let pups_moe_dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1;
-        let pups_moe_dec_v2 = self.pups_r2 && !self.pups_moe_dec_r1 && !self.pups_moe_dec_v3;
+        let pups_dec_moe_v4 = self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1;
+        let pups_moe_dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 && !pups_dec_moe_v4;
+        let pups_moe_dec_v2 = self.pups_r2 && !self.pups_moe_dec_r1 && !self.pups_moe_dec_v3 && !pups_dec_moe_v4;
         let pups_unpack_overlap = self.pups_unpack_overlap;
         let pups_nvfp4_opt = self.pups_nvfp4_opt;
+        let pups_opt_v2 = self.pups_opt_v2;
+        let pups_wave16_4k = self.pups_wave16_4k;
         let pups_omma_v3 = self.pups_omma_v3;
         let unpack_stream = &self.unpack_stream;
         let unpack_done = &self.unpack_done;
@@ -3376,11 +4099,13 @@ impl Qwen4Runner {
             }
             if use_r2_grouped {
                 // 2-Phase L2-Hot Waves inside `streams_norm`:
-                //   overlap=1: 2x double-buffered banks (`8` NVFP4 = 27.0 MiB OR `4` INT8 = 24.25 MiB)
-                //              on dedicated `unpack_stream` overlapping `unpack(w+1) || OMMA/IMMA(w) || PCIe`!
-                //   overlap=0: single bank (`16` NVFP4 = 27.0 MiB OR `8` INT8 = 24.25 MiB).
-                let wave_buf = scratch.streams_norm.ptr();
-                let wave_sz = if pups_unpack_overlap {
+                //   elastic 4K (64 MiB): 2x 16 NVFP4 = 54.0 MiB (overlap=1) or 32 (overlap=0)!
+                //   default 2K (32 MiB): 2x  8 NVFP4 = 27.0 MiB (overlap=1) or 16 (overlap=0)!
+                let wave_buf = scratch.p_streams_norm();
+                let is_4k_wave = scratch.elastic.is_some() && pups_wave16_4k && use_r2_omma;
+                let wave_sz = if is_4k_wave {
+                    if pups_unpack_overlap { 16usize } else { 32usize }
+                } else if pups_unpack_overlap {
                     if use_r2_omma { 8usize } else { 4usize }
                 } else if use_r2_omma {
                     16usize
@@ -3539,10 +4264,10 @@ impl Qwen4Runner {
                     std::slice::from_raw_parts(wts.as_ptr() as *const u8, s_bytes)
                 });
                 let pin_ro = scratch.omma_meta_pin[bank].as_slice();
-                gpu.h2d(scratch.omma_tiles[bank].ptr(), &pin_ro[..o1], &gpu.compute)?;
-                gpu.h2d(scratch.omma_src[bank].ptr(), &pin_ro[o1..o2], &gpu.compute)?;
-                gpu.h2d(scratch.omma_dst[bank].ptr(), &pin_ro[o2..o3], &gpu.compute)?;
-                gpu.h2d(scratch.omma_wts[bank].ptr(), &pin_ro[o3..o3 + s_bytes], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_tiles(bank), &pin_ro[..o1], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_src(bank), &pin_ro[o1..o2], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_dst(bank), &pin_ro[o2..o3], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_wts(bank), &pin_ro[o3..o3 + s_bytes], &gpu.compute)?;
 
                 if pups_unpack_overlap && !waves.is_empty() {
                     // Ensure `unpack_stream` sees `wp_dev` upload & prior `wave_buf` usage complete!
@@ -3551,7 +4276,9 @@ impl Qwen4Runner {
                     let (p0, c0, _, _, _, _, ub0) = waves[0];
                     let wp0 = wp_dev + (p0 * 8) as u64;
                     if use_r2_omma {
-                        if pups_nvfp4_opt {
+                        if pups_nvfp4_opt && pups_opt_v2 {
+                            qwen4_k.pups_unpack_experts_to_nvfp4_opt_v2(unpack_stream, wp0, ub0, step_lut_ptr, c0, h, i)?;
+                        } else if pups_nvfp4_opt {
                             qwen4_k.pups_unpack_experts_to_nvfp4_opt(unpack_stream, wp0, ub0, step_lut_ptr, c0, h, i)?;
                         } else {
                             qwen4_k.pups_unpack_experts_to_nvfp4(unpack_stream, wp0, ub0, step_lut_ptr, c0, h, i)?;
@@ -3566,10 +4293,10 @@ impl Qwen4Runner {
                 let mut max_discard = 0usize;
                 for (wi, &(p_off, p_cnt, t_off, t_cnt, r_off, r_cnt, ub)) in waves.iter().enumerate() {
                     let wp = wp_dev + (p_off * 8) as u64;
-                    let tp = scratch.omma_tiles[bank].ptr() + (t_off * tile_sz) as u64;
-                    let sp = scratch.omma_src[bank].ptr() + (r_off * 4) as u64;
-                    let dp = scratch.omma_dst[bank].ptr() + (r_off * 4) as u64;
-                    let wtp = scratch.omma_wts[bank].ptr() + (r_off * 4) as u64;
+                    let tp = scratch.p_omma_tiles(bank) + (t_off * tile_sz) as u64;
+                    let sp = scratch.p_omma_src(bank) + (r_off * 4) as u64;
+                    let dp = scratch.p_omma_dst(bank) + (r_off * 4) as u64;
+                    let wtp = scratch.p_omma_wts(bank) + (r_off * 4) as u64;
                     let ubank = wi & 1;
                     max_discard = max_discard.max(p_cnt * unpacked_exp_bytes);
 
@@ -3583,7 +4310,9 @@ impl Qwen4Runner {
                             }
                             let wpn = wp_dev + (pn * 8) as u64;
                             if use_r2_omma {
-                                if pups_nvfp4_opt {
+                                if pups_nvfp4_opt && pups_opt_v2 {
+                                    qwen4_k.pups_unpack_experts_to_nvfp4_opt_v2(unpack_stream, wpn, ubn, step_lut_ptr, cn, h, i)?;
+                                } else if pups_nvfp4_opt {
                                     qwen4_k.pups_unpack_experts_to_nvfp4_opt(unpack_stream, wpn, ubn, step_lut_ptr, cn, h, i)?;
                                 } else {
                                     qwen4_k.pups_unpack_experts_to_nvfp4(unpack_stream, wpn, ubn, step_lut_ptr, cn, h, i)?;
@@ -3594,7 +4323,11 @@ impl Qwen4Runner {
                             unpack_done[nb].record(unpack_stream)?;
                         }
                     } else if use_r2_omma {
-                        if pups_nvfp4_opt {
+                        if pups_nvfp4_opt && pups_opt_v2 {
+                            qwen4_k.pups_unpack_experts_to_nvfp4_opt_v2(
+                                &gpu.compute, wp, ub, step_lut_ptr, p_cnt, h, i,
+                            )?;
+                        } else if pups_nvfp4_opt {
                             qwen4_k.pups_unpack_experts_to_nvfp4_opt(
                                 &gpu.compute, wp, ub, step_lut_ptr, p_cnt, h, i,
                             )?;
@@ -3613,17 +4346,17 @@ impl Qwen4Runner {
                         if pups_omma_v3 {
                             qwen4_k.pups_moe_omma_gu_v3(
                                 &gpu.compute,
-                                scratch.x_q_codes.ptr(),
-                                scratch.x_q_scales.ptr(),
-                                scratch.x_q_s2.ptr(),
+                                scratch.p_x_q_codes(),
+                                scratch.p_x_q_scales(),
+                                scratch.p_x_q_s2(),
                                 tp, sp, dp, scratch.moe_mid.ptr(), t_cnt, h, i,
                             )?;
                         } else {
                             qwen4_k.pups_moe_omma_gu_v2(
                                 &gpu.compute,
-                                scratch.x_q_codes.ptr(),
-                                scratch.x_q_scales.ptr(),
-                                scratch.x_q_s2.ptr(),
+                                scratch.p_x_q_codes(),
+                                scratch.p_x_q_scales(),
+                                scratch.p_x_q_s2(),
                                 tp, sp, dp, scratch.moe_mid.ptr(), t_cnt, h, i,
                             )?;
                         }
@@ -3642,7 +4375,7 @@ impl Qwen4Runner {
                                 scratch.mid_q_codes.ptr(),
                                 scratch.mid_q_scales.ptr(),
                                 scratch.mid_q_s2.ptr(),
-                                tp, dp, sp, wtp, scratch.routed_f32.ptr(), t_cnt, h, i,
+                                tp, dp, sp, wtp, scratch.p_routed_f32(m), t_cnt, h, i,
                             )?;
                         } else {
                             qwen4_k.pups_moe_omma_dn_v2(
@@ -3650,14 +4383,14 @@ impl Qwen4Runner {
                                 scratch.mid_q_codes.ptr(),
                                 scratch.mid_q_scales.ptr(),
                                 scratch.mid_q_s2.ptr(),
-                                tp, dp, sp, wtp, scratch.routed_f32.ptr(), t_cnt, h, i,
+                                tp, dp, sp, wtp, scratch.p_routed_f32(m), t_cnt, h, i,
                             )?;
                         }
                     } else {
                         qwen4_k.pups_moe_s8_grouped_gate_up_swiglu(
                             &gpu.compute,
-                            scratch.pups_s8_x.as_ref().unwrap().ptr(),
-                            scratch.pups_s8_sc.as_ref().unwrap().ptr(),
+                            scratch.p_pups_s8_x(),
+                            scratch.p_pups_s8_sc(),
                             tp, sp, dp, scratch.moe_mid.ptr(), t_cnt, h, i,
                         )?;
                         let mid_s8 = scratch.pups_mid_s8.as_ref().unwrap().ptr();
@@ -3670,7 +4403,7 @@ impl Qwen4Runner {
                         )?;
                         qwen4_k.pups_moe_s8_grouped_down_accum(
                             &gpu.compute,
-                            mid_s8, mid_sc, tp, dp, sp, wtp, scratch.routed_f32.ptr(), t_cnt, h, i,
+                            mid_s8, mid_sc, tp, dp, sp, wtp, scratch.p_routed_f32(m), t_cnt, h, i,
                         )?;
                     }
                     if pups_unpack_overlap {
@@ -3724,10 +4457,10 @@ impl Qwen4Runner {
                     std::slice::from_raw_parts(wts.as_ptr() as *const u8, s_bytes)
                 });
                 let pin_ro = scratch.omma_meta_pin[bank].as_slice();
-                gpu.h2d(scratch.omma_tiles[bank].ptr(), &pin_ro[..o1], &gpu.compute)?;
-                gpu.h2d(scratch.omma_src[bank].ptr(), &pin_ro[o1..o2], &gpu.compute)?;
-                gpu.h2d(scratch.omma_dst[bank].ptr(), &pin_ro[o2..o3], &gpu.compute)?;
-                gpu.h2d(scratch.omma_wts[bank].ptr(), &pin_ro[o3..o3 + s_bytes], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_tiles(bank), &pin_ro[..o1], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_src(bank), &pin_ro[o1..o2], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_dst(bank), &pin_ro[o2..o3], &gpu.compute)?;
+                gpu.h2d(scratch.p_omma_wts(bank), &pin_ro[o3..o3 + s_bytes], &gpu.compute)?;
 
                 let tg = if prof_moe && bank == 0 {
                     Some(Instant::now())
@@ -3736,11 +4469,11 @@ impl Qwen4Runner {
                 };
                 qwen4_k.pups_moe_grouped_gate_up_swiglu(
                     &gpu.compute,
-                    scratch.pups_s8_x.as_ref().unwrap().ptr(),
-                    scratch.pups_s8_sc.as_ref().unwrap().ptr(),
-                    scratch.omma_tiles[bank].ptr(),
-                    scratch.omma_src[bank].ptr(),
-                    scratch.omma_dst[bank].ptr(),
+                    scratch.p_pups_s8_x(),
+                    scratch.p_pups_s8_sc(),
+                    scratch.p_omma_tiles(bank),
+                    scratch.p_omma_src(bank),
+                    scratch.p_omma_dst(bank),
                     step_lut_ptr,
                     scratch.moe_mid.ptr(),
                     n_tiles,
@@ -3759,7 +4492,7 @@ impl Qwen4Runner {
                     scratch.moe_mid.ptr(),
                     s512_ptr,
                     0,
-                    scratch.work_8192_b.ptr(),
+                    scratch.p_work_8192_b(),
                     n_routes,
                     i,
                 )?;
@@ -3768,7 +4501,7 @@ impl Qwen4Runner {
                 qwen4_k.pups_quant_to_s8_k128(
                     &gpu.compute,
                     0,
-                    scratch.work_8192_b.ptr(),
+                    scratch.p_work_8192_b(),
                     mid_s8,
                     mid_sc,
                     0,
@@ -3786,12 +4519,12 @@ impl Qwen4Runner {
                     &gpu.compute,
                     mid_s8,
                     mid_sc,
-                    scratch.omma_tiles[bank].ptr(),
-                    scratch.omma_dst[bank].ptr(),
-                    scratch.omma_src[bank].ptr(),
-                    scratch.omma_wts[bank].ptr(),
+                    scratch.p_omma_tiles(bank),
+                    scratch.p_omma_dst(bank),
+                    scratch.p_omma_src(bank),
+                    scratch.p_omma_wts(bank),
                     step_lut_ptr,
-                    scratch.routed_f32.ptr(),
+                    scratch.p_routed_f32(m),
                     n_tiles,
                     h,
                     i,
@@ -3846,10 +4579,23 @@ impl Qwen4Runner {
                             scratch.slot_out_ids[bank].ptr(),
                         )
                     };
-                if pups_moe_dec_v3 {
+                if pups_dec_moe_v4 {
+                    qwen4_k.pups_moe_decode_gate_up_swiglu_v4(
+                        &gpu.compute,
+                        scratch.p_work_8192_a(),
+                        ptrs_dev,
+                        tids_dev,
+                        step_lut_ptr,
+                        scratch.moe_mid.ptr(),
+                        n,
+                        h,
+                        i,
+                        false,
+                    )?;
+                } else if pups_moe_dec_v3 {
                     qwen4_k.pups_moe_decode_gate_up_swiglu_v3(
                         &gpu.compute,
-                        scratch.work_8192_a.ptr(),
+                        scratch.p_work_8192_a(),
                         ptrs_dev,
                         tids_dev,
                         step_lut_ptr,
@@ -3862,7 +4608,7 @@ impl Qwen4Runner {
                 } else if pups_moe_dec_v2 {
                     qwen4_k.pups_moe_decode_gate_up_swiglu_v2(
                         &gpu.compute,
-                        scratch.work_8192_a.ptr(),
+                        scratch.p_work_8192_a(),
                         ptrs_dev,
                         tids_dev,
                         step_lut_ptr,
@@ -3875,7 +4621,7 @@ impl Qwen4Runner {
                 } else {
                     qwen4_k.pups_moe_decode_gate_up_swiglu(
                         &gpu.compute,
-                        scratch.work_8192_a.ptr(),
+                        scratch.p_work_8192_a(),
                         ptrs_dev,
                         tids_dev,
                         step_lut_ptr,
@@ -3891,20 +4637,36 @@ impl Qwen4Runner {
                     scratch.moe_mid.ptr(),
                     s512_ptr,
                     0,
-                    scratch.work_8192_b.ptr(),
+                    scratch.p_work_8192_b(),
                     n,
                     i,
                 )?;
-                if pups_moe_dec_v3 {
-                    qwen4_k.pups_moe_decode_down_accum_v3(
+                if pups_dec_moe_v4 {
+                    qwen4_k.pups_moe_decode_down_accum_v4(
                         &gpu.compute,
-                        scratch.work_8192_b.ptr(),
+                        scratch.p_work_8192_b(),
                         ptrs_dev,
                         0,
                         wts_dev,
                         oids_dev,
                         step_lut_ptr,
-                        scratch.routed_f32.ptr(),
+                        scratch.p_routed_f32(m),
+                        n,
+                        h,
+                        i,
+                        use_det_slots,
+                        false,
+                    )?;
+                } else if pups_moe_dec_v3 {
+                    qwen4_k.pups_moe_decode_down_accum_v3(
+                        &gpu.compute,
+                        scratch.p_work_8192_b(),
+                        ptrs_dev,
+                        0,
+                        wts_dev,
+                        oids_dev,
+                        step_lut_ptr,
+                        scratch.p_routed_f32(m),
                         n,
                         h,
                         i,
@@ -3914,13 +4676,13 @@ impl Qwen4Runner {
                 } else if pups_moe_dec_v2 {
                     qwen4_k.pups_moe_decode_down_accum_v2(
                         &gpu.compute,
-                        scratch.work_8192_b.ptr(),
+                        scratch.p_work_8192_b(),
                         ptrs_dev,
                         0,
                         wts_dev,
                         oids_dev,
                         step_lut_ptr,
-                        scratch.routed_f32.ptr(),
+                        scratch.p_routed_f32(m),
                         n,
                         h,
                         i,
@@ -3930,13 +4692,13 @@ impl Qwen4Runner {
                 } else {
                     qwen4_k.pups_moe_decode_down_accum(
                         &gpu.compute,
-                        scratch.work_8192_b.ptr(),
+                        scratch.p_work_8192_b(),
                         ptrs_dev,
                         0,
                         wts_dev,
                         oids_dev,
                         step_lut_ptr,
-                        scratch.routed_f32.ptr(),
+                        scratch.p_routed_f32(m),
                         n,
                         h,
                         i,
@@ -4062,11 +4824,11 @@ impl Qwen4Runner {
 
         self.qwen4_k.moe_combine_shared(
             &self.gpu.compute,
-            self.scratch.routed_f32.ptr(),
+            self.scratch.p_routed_f32(m),
             0,
-            self.scratch.shared_out.ptr(),
-            self.scratch.shared_gate_raw.ptr(),
-            self.scratch.sub_out.ptr(),
+            self.scratch.p_shared_out(),
+            self.scratch.p_shared_gate_raw(),
+            self.scratch.p_sub_out(),
             m,
             h,
             use_det_slots,
@@ -4117,7 +4879,6 @@ impl Qwen4Runner {
         };
         let rb = pw.expert_layout.total_bytes;
         let pool_ptr = pw.vram_expert_pool.as_ref().unwrap().ptr();
-        let ram_pool = pw.ram_expert_pool.as_mut().unwrap().as_mut_slice();
         let mut swaps: Vec<(usize, usize, u32, usize, u32)> = Vec::with_capacity(num_layers * max_per_layer);
         let mut hot_ram: Vec<(usize, u32, u32)> = Vec::with_capacity(num_e);
         let mut cold_vram: Vec<(usize, u32, u32)> = Vec::with_capacity(num_e);
@@ -4134,7 +4895,14 @@ impl Qwen4Runner {
                             hot_ram.push((e, rs, hits));
                         }
                     }
-                    ExpertLoc::Vram(vs) => cold_vram.push((e, vs, hits)),
+                    ExpertLoc::Vram(vs) => {
+                        // Protect top-75% static-prior core from dynamic churn (#303).
+                        // If no slack slots exist for O(1) shadow rotation, also skip elastic tail slots.
+                        let skip_tail = pw.ram_free_slots.is_empty() && pw.elastic_shadow_idx(vs).is_some();
+                        if !skip_tail && !pw.static_core.get(g).copied().unwrap_or(false) {
+                            cold_vram.push((e, vs, hits));
+                        }
+                    }
                     ExpertLoc::Disk(_) => {}
                 }
             }
@@ -4163,32 +4931,38 @@ impl Qwen4Runner {
             };
             for chunk in swaps.chunks(cap) {
                 let mut evs: Vec<nemochonk_cuda::Event> = Vec::with_capacity(chunk.len().div_ceil(20));
-                for (sub_idx, sub) in chunk.chunks(20).enumerate() {
-                    let base_idx = sub_idx * 20;
-                    for (j, &(_l, _veid, vslot, _reid, _rslot)) in sub.iter().enumerate() {
-                        let fslot = pw.ram_free_slots[base_idx + j] as usize;
-                        let vram_ptr = pool_ptr + (vslot as usize * rb) as u64;
-                        let foff = fslot * rb;
-                        self.gpu.d2h(&mut ram_pool[foff..foff + rb], vram_ptr, &self.gpu.dma)?;
+                {
+                    let ram_pool = pw.ram_expert_pool.as_mut().unwrap().as_mut_slice();
+                    for (sub_idx, sub) in chunk.chunks(20).enumerate() {
+                        let base_idx = sub_idx * 20;
+                        for (j, &(_l, _veid, vslot, _reid, _rslot)) in sub.iter().enumerate() {
+                            let fslot = pw.ram_free_slots[base_idx + j] as usize;
+                            let vram_ptr = pool_ptr + (vslot as usize * rb) as u64;
+                            let foff = fslot * rb;
+                            self.gpu.d2h(&mut ram_pool[foff..foff + rb], vram_ptr, &self.gpu.dma)?;
+                        }
+                        let ev = nemochonk_cuda::Event::new_sync()?;
+                        ev.record(&self.gpu.dma)?;
+                        self.gpu.compute.wait_event(&ev)?;
+                        evs.push(ev);
+                        for &(_l, _veid, vslot, _reid, rslot) in sub {
+                            let vram_ptr = pool_ptr + (vslot as usize * rb) as u64;
+                            let roff = rslot as usize * rb;
+                            self.gpu.h2d(vram_ptr, &ram_pool[roff..roff + rb], &self.gpu.compute)?;
+                        }
                     }
-                    let ev = nemochonk_cuda::Event::new()?;
-                    ev.record(&self.gpu.dma)?;
-                    self.gpu.compute.wait_event(&ev)?;
-                    evs.push(ev);
-                    for &(_l, _veid, vslot, _reid, rslot) in sub {
-                        let vram_ptr = pool_ptr + (vslot as usize * rb) as u64;
-                        let roff = rslot as usize * rb;
-                        self.gpu.h2d(vram_ptr, &ram_pool[roff..roff + rb], &self.gpu.compute)?;
-                    }
+                    self.gpu.dma.synchronize()?;
+                    self.gpu.compute.synchronize()?;
                 }
-                self.gpu.dma.synchronize()?;
-                self.gpu.compute.synchronize()?;
                 drop(evs);
                 for (idx, &(l, veid, vslot, reid, rslot)) in chunk.iter().enumerate() {
                     let fslot = pw.ram_free_slots[idx];
+                    let g_new = l * num_e + reid;
                     pw.expert_locs[l * num_e + veid] = ExpertLoc::Ram(fslot);
-                    pw.expert_locs[l * num_e + reid] = ExpertLoc::Vram(vslot);
-                    pw.ram_free_slots[idx] = rslot;
+                    pw.expert_locs[g_new] = ExpertLoc::Vram(vslot);
+                    // O(1) zero-copy shadow rotation keeps elastic 4K tail backups 100% bit-exact!
+                    let recycle = pw.rotate_shadow_slot(vslot, g_new, rslot).unwrap_or(rslot);
+                    pw.ram_free_slots[idx] = recycle;
                     self.total_lru_promotions += 1;
                 }
             }
@@ -4201,6 +4975,7 @@ impl Qwen4Runner {
             }
             return Ok(());
         }
+        let ram_pool = pw.ram_expert_pool.as_mut().unwrap().as_mut_slice();
         let Some(pin_buf) = self.scratch.pups_promo_pin.as_mut() else {
             return Ok(());
         };
@@ -4251,40 +5026,40 @@ impl Qwen4Runner {
             if let Some(ple_w) = &pw.layers[l].ple {
                 self.qwen4_k.hc_grouped_norm(
                     &self.gpu.compute,
-                    self.scratch.streams.ptr(),
+                    self.p_streams_cur(),
                     ple_w.norm_query.ptr(),
-                    self.scratch.work_8192_a.ptr(),
+                    self.scratch.p_work_8192_a(),
                     m,
                     h,
                     hc_cnt,
                     eps,
                 )?;
-                self.pups_q8_linear(&ple_w.key_proj, ple_dev_ptr, self.scratch.work_8192_b.ptr(), m, false)?;
+                self.pups_q8_linear(&ple_w.key_proj, ple_dev_ptr, self.scratch.p_work_8192_b(), m, false)?;
                 self.qwen4_k.hc_grouped_norm(
                     &self.gpu.compute,
-                    self.scratch.work_8192_b.ptr(),
+                    self.scratch.p_work_8192_b(),
                     ple_w.norm_key.ptr(),
-                    self.scratch.work_8192_b.ptr(),
+                    self.scratch.p_work_8192_b(),
                     m,
                     h,
                     hc_cnt,
                     eps,
                 )?;
-                self.pups_q8_linear(&ple_w.value_proj, ple_dev_ptr, self.scratch.sub_in.ptr(), m, false)?;
+                self.pups_q8_linear(&ple_w.value_proj, ple_dev_ptr, self.scratch.p_sub_in(), m, false)?;
                 self.qwen4_k.ple_gate_expand(
                     &self.gpu.compute,
-                    self.scratch.work_8192_a.ptr(),
-                    self.scratch.work_8192_b.ptr(),
-                    self.scratch.sub_in.ptr(),
-                    self.scratch.streams_norm.ptr(),
+                    self.scratch.p_work_8192_a(),
+                    self.scratch.p_work_8192_b(),
+                    self.scratch.p_sub_in(),
+                    self.scratch.p_streams_norm(),
                     m,
                     h,
                 )?;
                 self.qwen4_k.hc_grouped_norm(
                     &self.gpu.compute,
-                    self.scratch.streams_norm.ptr(),
+                    self.scratch.p_streams_norm(),
                     ple_w.norm_conv.ptr(),
-                    self.scratch.work_8192_a.ptr(),
+                    self.scratch.p_work_8192_a(),
                     m,
                     h,
                     hc_cnt,
@@ -4292,18 +5067,18 @@ impl Qwen4Runner {
                 )?;
                 self.qwen4_k.ple_conv1d(
                     &self.gpu.compute,
-                    self.scratch.work_8192_a.ptr(),
+                    self.scratch.p_work_8192_a(),
                     ple_w.conv1d.ptr(),
                     self.state.ple_conv_state.ptr(),
-                    self.scratch.work_8192_b.ptr(),
+                    self.scratch.p_work_8192_b(),
                     m,
                     hc_dim,
                 )?;
                 self.qwen4_k.ple_residual_add(
                     &self.gpu.compute,
-                    self.scratch.streams.ptr(),
-                    self.scratch.streams_norm.ptr(),
-                    self.scratch.work_8192_b.ptr(),
+                    self.p_streams_cur(),
+                    self.scratch.p_streams_norm(),
+                    self.scratch.p_work_8192_b(),
                     m * hc_dim,
                 )?;
             }
@@ -4321,10 +5096,10 @@ impl Qwen4Runner {
                     prev_merge,
                     &pw.layers[l].attn_hc,
                     m,
-                    self.scratch.sub_in.ptr(),
+                    self.scratch.p_sub_in(),
                 )?;
             } else {
-                self.run_hc_pre_pups(&pw.layers[l].attn_hc, m, self.scratch.sub_in.ptr())?;
+                self.run_hc_pre_pups(&pw.layers[l].attn_hc, m, self.scratch.p_sub_in())?;
             }
         }
 
@@ -4337,16 +5112,29 @@ impl Qwen4Runner {
             match &pw.layers[l].attn {
                 Qwen4PupsAttnWeights::Gdn(gdn_w) => {
                     let gst = &self.state.gdn[s_idx];
-                    self.pups_q8_linear(&gdn_w.in_proj_qkv, self.scratch.sub_in.ptr(), self.scratch.work_8192_a.ptr(), m, false)?;
-                    self.pups_q8_linear_prequant(&gdn_w.in_proj_z, self.scratch.sub_in.ptr(), self.scratch.work_4096_a.ptr(), m, false)?;
-                    self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_a.ptr(), self.scratch.sub_in.ptr(), self.scratch.gdn_a.ptr(), m, 32, h, false)?;
-                    self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_b.ptr(), self.scratch.sub_in.ptr(), self.scratch.gdn_b.ptr(), m, 32, h, false)?;
+                    self.pups_q8_linear(&gdn_w.in_proj_qkv, self.scratch.p_sub_in(), self.scratch.p_work_8192_a(), m, false)?;
+                    self.pups_q8_linear_prequant(&gdn_w.in_proj_z, self.scratch.p_sub_in(), self.scratch.p_work_4096_a(), m, false)?;
+                    if m == 1 && self.pups_sh_fused_gu && (h & 7) == 0 {
+                        self.qwen4_k.pups_bf16_gemv_pair_m1(
+                            &self.gpu.compute,
+                            gdn_w.in_proj_a.ptr(),
+                            gdn_w.in_proj_b.ptr(),
+                            self.scratch.p_sub_in(),
+                            self.scratch.p_gdn_a(),
+                            self.scratch.p_gdn_b(),
+                            32,
+                            h,
+                        )?;
+                    } else {
+                        self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_a.ptr(), self.scratch.p_sub_in(), self.scratch.p_gdn_a(), m, 32, h, false)?;
+                        self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_b.ptr(), self.scratch.p_sub_in(), self.scratch.p_gdn_b(), m, 32, h, false)?;
+                    }
                     self.qwen4_k.pups_gdn_conv1d_silu_tiled(
                         &self.gpu.compute,
-                        self.scratch.work_8192_a.ptr(),
+                        self.scratch.p_work_8192_a(),
                         gdn_w.conv1d.ptr(),
                         gst.conv_state.ptr(),
-                        self.scratch.work_8192_b.ptr(),
+                        self.scratch.p_work_8192_b(),
                         m,
                         8192,
                     )?;
@@ -4354,63 +5142,63 @@ impl Qwen4Runner {
                         if self.pups_r2 && self.pups_wy_v3 {
                             self.qwen4_k.pups_gdn_wy_prefill_v3(
                                 &self.gpu.compute,
-                                self.scratch.work_8192_b.ptr(),
-                                self.scratch.gdn_a.ptr(),
-                                self.scratch.gdn_b.ptr(),
+                                self.scratch.p_work_8192_b(),
+                                self.scratch.p_gdn_a(),
+                                self.scratch.p_gdn_b(),
                                 gdn_w.a_log.ptr(),
                                 gdn_w.dt_bias.ptr(),
                                 gst.ssm_state.ptr(),
-                                self.scratch.work_4096_b.ptr(),
+                                self.scratch.p_work_4096_b(),
                                 m,
                             )?;
                             self.qwen4_k.pups_gdn_sigmoid_norm(
                                 &self.gpu.compute,
-                                self.scratch.work_4096_b.ptr(),
-                                self.scratch.work_4096_a.ptr(),
+                                self.scratch.p_work_4096_b(),
+                                self.scratch.p_work_4096_a(),
                                 gdn_w.norm.ptr(),
-                                self.scratch.work_4096_b.ptr(),
+                                self.scratch.p_work_4096_b(),
                                 m,
                                 eps,
                             )?;
                         } else if self.pups_r2 && self.pups_wy_v2 {
                             self.qwen4_k.pups_gdn_wy_prefill_v2(
                                 &self.gpu.compute,
-                                self.scratch.work_8192_b.ptr(),
-                                self.scratch.gdn_a.ptr(),
-                                self.scratch.gdn_b.ptr(),
+                                self.scratch.p_work_8192_b(),
+                                self.scratch.p_gdn_a(),
+                                self.scratch.p_gdn_b(),
                                 gdn_w.a_log.ptr(),
                                 gdn_w.dt_bias.ptr(),
                                 gst.ssm_state.ptr(),
-                                self.scratch.work_4096_b.ptr(),
+                                self.scratch.p_work_4096_b(),
                                 m,
                             )?;
                             self.qwen4_k.pups_gdn_sigmoid_norm(
                                 &self.gpu.compute,
-                                self.scratch.work_4096_b.ptr(),
-                                self.scratch.work_4096_a.ptr(),
+                                self.scratch.p_work_4096_b(),
+                                self.scratch.p_work_4096_a(),
                                 gdn_w.norm.ptr(),
-                                self.scratch.work_4096_b.ptr(),
+                                self.scratch.p_work_4096_b(),
                                 m,
                                 eps,
                             )?;
                         } else {
                             self.qwen4_k.pups_gdn_wy_prefill(
                                 &self.gpu.compute,
-                                self.scratch.work_8192_b.ptr(),
-                                self.scratch.gdn_a.ptr(),
-                                self.scratch.gdn_b.ptr(),
+                                self.scratch.p_work_8192_b(),
+                                self.scratch.p_gdn_a(),
+                                self.scratch.p_gdn_b(),
                                 gdn_w.a_log.ptr(),
                                 gdn_w.dt_bias.ptr(),
                                 gst.ssm_state.ptr(),
-                                self.scratch.work_4096_b.ptr(),
+                                self.scratch.p_work_4096_b(),
                                 m,
                             )?;
                             self.recurrent.qwen4_gdn_sigmoid_norm(
                                 &self.gpu.compute,
-                                self.scratch.work_4096_b.ptr(),
-                                self.scratch.work_4096_a.ptr(),
+                                self.scratch.p_work_4096_b(),
+                                self.scratch.p_work_4096_a(),
                                 gdn_w.norm.ptr(),
-                                self.scratch.work_4096_b.ptr(),
+                                self.scratch.p_work_4096_b(),
                                 m,
                                 eps,
                             )?;
@@ -4418,52 +5206,52 @@ impl Qwen4Runner {
                     } else if self.pups_r2 {
                         self.qwen4_k.pups_gdn_decode_fused(
                             &self.gpu.compute,
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.work_4096_a.ptr(),
+                            self.scratch.p_work_8192_b(),
+                            self.scratch.p_work_4096_a(),
                             gdn_w.norm.ptr(),
-                            self.scratch.gdn_a.ptr(),
-                            self.scratch.gdn_b.ptr(),
+                            self.scratch.p_gdn_a(),
+                            self.scratch.p_gdn_b(),
                             gdn_w.a_log.ptr(),
                             gdn_w.dt_bias.ptr(),
                             gst.ssm_state.ptr(),
-                            self.scratch.work_4096_b.ptr(),
+                            self.scratch.p_work_4096_b(),
                             m,
                             eps,
                         )?;
                     } else {
                         self.qwen4_k.gdn_decode_fused(
                             &self.gpu.compute,
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.work_4096_a.ptr(),
+                            self.scratch.p_work_8192_b(),
+                            self.scratch.p_work_4096_a(),
                             gdn_w.norm.ptr(),
-                            self.scratch.gdn_a.ptr(),
-                            self.scratch.gdn_b.ptr(),
+                            self.scratch.p_gdn_a(),
+                            self.scratch.p_gdn_b(),
                             gdn_w.a_log.ptr(),
                             gdn_w.dt_bias.ptr(),
                             gst.ssm_state.ptr(),
-                            self.scratch.work_4096_b.ptr(),
+                            self.scratch.p_work_4096_b(),
                             m,
                             eps,
                         )?;
                     }
-                    self.pups_q8_linear(&gdn_w.out_proj, self.scratch.work_4096_b.ptr(), self.scratch.sub_out.ptr(), m, false)?;
+                    self.pups_q8_linear(&gdn_w.out_proj, self.scratch.p_work_4096_b(), self.scratch.p_sub_out(), m, false)?;
                 }
                 Qwen4PupsAttnWeights::Qsa(qsa_w) => {
                     let kv = &self.state.qsa[s_idx];
-                    self.pups_q8_linear(&qsa_w.q_proj, self.scratch.sub_in.ptr(), self.scratch.work_8192_a.ptr(), m, false)?;
-                    self.pups_q8_linear_prequant(&qsa_w.k_proj, self.scratch.sub_in.ptr(), self.scratch.qsa_k_raw.ptr(), m, false)?;
-                    self.pups_q8_linear_prequant(&qsa_w.v_proj, self.scratch.sub_in.ptr(), self.scratch.qsa_v_raw.ptr(), m, false)?;
+                    self.pups_q8_linear(&qsa_w.q_proj, self.scratch.p_sub_in(), self.scratch.p_work_8192_a(), m, false)?;
+                    self.pups_q8_linear_prequant(&qsa_w.k_proj, self.scratch.p_sub_in(), self.scratch.p_qsa_k_raw(), m, false)?;
+                    self.pups_q8_linear_prequant(&qsa_w.v_proj, self.scratch.p_sub_in(), self.scratch.p_qsa_v_raw(), m, false)?;
                     if graph_mode {
                         let d_pos = self.scratch.pups_d_pos.as_ref().unwrap().ptr();
                         self.qwen4_k.pups_qsa_qkv_prep_fp4_store_pos(
                             &self.gpu.compute,
-                            self.scratch.work_8192_a.ptr(),
-                            self.scratch.qsa_k_raw.ptr(),
-                            self.scratch.qsa_v_raw.ptr(),
+                            self.scratch.p_work_8192_a(),
+                            self.scratch.p_qsa_k_raw(),
+                            self.scratch.p_qsa_v_raw(),
                             qsa_w.q_norm.ptr(),
                             qsa_w.k_norm.ptr(),
-                            self.scratch.work_4096_a.ptr(),
-                            self.scratch.work_4096_b.ptr(),
+                            self.scratch.p_work_4096_a(),
+                            self.scratch.p_work_4096_b(),
                             kv.k_codes.ptr(),
                             kv.k_scales.ptr(),
                             kv.v_codes.ptr(),
@@ -4474,30 +5262,30 @@ impl Qwen4Runner {
                         )?;
                         self.qwen4_k.pups_qsa_fp4_decode_and_gate_pos(
                             &self.gpu.compute,
-                            self.scratch.work_4096_a.ptr(),
+                            self.scratch.p_work_4096_a(),
                             kv.k_codes.ptr(),
                             kv.k_scales.ptr(),
                             kv.v_codes.ptr(),
                             kv.v_scales.ptr(),
-                            self.scratch.work_4096_b.ptr(),
-                            self.scratch.qsa_part_out.ptr(),
+                            self.scratch.p_work_4096_b(),
+                            self.scratch.p_qsa_part_out(),
                             self.scratch.qsa_part_m.ptr(),
                             self.scratch.qsa_part_l.ptr(),
                             d_pos,
-                            self.scratch.work_4096_c.ptr(),
+                            self.scratch.p_work_4096_c(),
                             QSA_DECODE_SPLITS,
                         )?;
                     } else {
-                        self.pups_q8_linear_prequant(&qsa_w.index_qk_proj, self.scratch.sub_in.ptr(), self.scratch.qsa_idx_qk.ptr(), m, false)?;
+                        self.pups_q8_linear_prequant(&qsa_w.index_qk_proj, self.scratch.p_sub_in(), self.scratch.p_qsa_idx_qk(), m, false)?;
                         self.qwen4_k.qsa_qkv_prep_fp4_store(
                             &self.gpu.compute,
-                            self.scratch.work_8192_a.ptr(),
-                            self.scratch.qsa_k_raw.ptr(),
-                            self.scratch.qsa_v_raw.ptr(),
+                            self.scratch.p_work_8192_a(),
+                            self.scratch.p_qsa_k_raw(),
+                            self.scratch.p_qsa_v_raw(),
                             qsa_w.q_norm.ptr(),
                             qsa_w.k_norm.ptr(),
-                            self.scratch.work_4096_a.ptr(),
-                            self.scratch.work_4096_b.ptr(),
+                            self.scratch.p_work_4096_a(),
+                            self.scratch.p_work_4096_b(),
                             kv.k_codes.ptr(),
                             kv.k_scales.ptr(),
                             kv.v_codes.ptr(),
@@ -4515,10 +5303,10 @@ impl Qwen4Runner {
                         if m >= TC_ATTN_MIN_TOKENS {
                             self.qwen4_k.pups_qsa_indexer_prep(
                                 &self.gpu.compute,
-                                self.scratch.qsa_idx_qk.ptr(),
+                                self.scratch.p_qsa_idx_qk(),
                                 qsa_w.idx_q_ln.ptr(),
                                 qsa_w.idx_k_ln.ptr(),
-                                self.scratch.qsa_idx_q.ptr(),
+                                self.scratch.p_qsa_idx_q(),
                                 kv.idx_k_tail.ptr(),
                                 kv.idx_k_blocks.ptr(),
                                 m,
@@ -4530,62 +5318,135 @@ impl Qwen4Runner {
                                 if self.pups_r2 && self.pups_qsa_gqa4 {
                                     self.qwen4_k.pups_qsa_fp4_prefill_gqa4_dense(
                                         &self.gpu.compute,
-                                        self.scratch.work_4096_a.ptr(),
+                                        self.scratch.p_work_4096_a(),
                                         kv.k_codes.ptr(),
                                         kv.k_scales.ptr(),
                                         kv.v_codes.ptr(),
                                         kv.v_scales.ptr(),
-                                        self.scratch.work_4096_b.ptr(),
-                                        self.scratch.work_4096_c.ptr(),
+                                        self.scratch.p_work_4096_b(),
+                                        self.scratch.p_work_4096_c(),
                                         m,
                                         start_pos,
                                     )?;
                                 } else if self.pups_r2 && self.pups_qsa_v3 {
                                     self.qwen4_k.pups_qsa_fp4_prefill_tc_v3(
                                         &self.gpu.compute,
-                                        self.scratch.work_4096_a.ptr(),
+                                        self.scratch.p_work_4096_a(),
                                         kv.k_codes.ptr(),
                                         kv.k_scales.ptr(),
                                         kv.v_codes.ptr(),
                                         kv.v_scales.ptr(),
-                                        self.scratch.work_4096_b.ptr(),
-                                        self.scratch.work_4096_c.ptr(),
+                                        self.scratch.p_work_4096_b(),
+                                        self.scratch.p_work_4096_c(),
                                         m,
                                         start_pos,
                                     )?;
                                 } else {
                                     self.qwen4_k.pups_qsa_fp4_prefill_tc_v2(
                                         &self.gpu.compute,
-                                        self.scratch.work_4096_a.ptr(),
+                                        self.scratch.p_work_4096_a(),
                                         kv.k_codes.ptr(),
                                         kv.k_scales.ptr(),
                                         kv.v_codes.ptr(),
                                         kv.v_scales.ptr(),
-                                        self.scratch.work_4096_b.ptr(),
-                                        self.scratch.work_4096_c.ptr(),
+                                        self.scratch.p_work_4096_b(),
+                                        self.scratch.p_work_4096_c(),
                                         m,
                                         start_pos,
                                     )?;
                                 }
                             } else if num_full_blocks <= 1024 {
-                                let mut off = 0usize;
-                                while off < m {
-                                    let sub_m = (m - off).min(QSA_SPARSE_CHUNK);
-                                    let sub_start = start_pos + off;
-                                    self.qwen4_k.qsa_indexer_scores(
-                                        &self.gpu.compute,
-                                        self.scratch.qsa_idx_q.ptr() + (off * 512 * 2) as u64,
-                                        kv.idx_k_blocks.ptr(),
-                                        self.scratch.qsa_idx_scores.ptr(),
-                                        sub_m,
-                                        sub_start,
-                                        num_full_blocks,
-                                    )?;
-                                    self.qwen4_k.qsa_select_top_blocks(
-                                        &self.gpu.compute,
+                                let dense_prefix = if start_pos == 0 && m > self.cfg.indexer_budget {
+                                    self.cfg.indexer_budget
+                                } else {
+                                    0
+                                };
+                                if dense_prefix > 0 {
+                                    if self.pups_r2 && self.pups_qsa_gqa4 {
+                                        self.qwen4_k.pups_qsa_fp4_prefill_gqa4_dense(
+                                            &self.gpu.compute,
+                                            self.scratch.p_work_4096_a(),
+                                            kv.k_codes.ptr(),
+                                            kv.k_scales.ptr(),
+                                            kv.v_codes.ptr(),
+                                            kv.v_scales.ptr(),
+                                            self.scratch.p_work_4096_b(),
+                                            self.scratch.p_work_4096_c(),
+                                            dense_prefix,
+                                            0,
+                                        )?;
+                                    } else if self.pups_r2 && self.pups_qsa_v3 {
+                                        self.qwen4_k.pups_qsa_fp4_prefill_tc_v3(
+                                            &self.gpu.compute,
+                                            self.scratch.p_work_4096_a(),
+                                            kv.k_codes.ptr(),
+                                            kv.k_scales.ptr(),
+                                            kv.v_codes.ptr(),
+                                            kv.v_scales.ptr(),
+                                            self.scratch.p_work_4096_b(),
+                                            self.scratch.p_work_4096_c(),
+                                            dense_prefix,
+                                            0,
+                                        )?;
+                                    } else {
+                                        self.qwen4_k.pups_qsa_fp4_prefill_tc_v2(
+                                            &self.gpu.compute,
+                                            self.scratch.p_work_4096_a(),
+                                            kv.k_codes.ptr(),
+                                            kv.k_scales.ptr(),
+                                            kv.v_codes.ptr(),
+                                            kv.v_scales.ptr(),
+                                            self.scratch.p_work_4096_b(),
+                                            self.scratch.p_work_4096_c(),
+                                            dense_prefix,
+                                            0,
+                                        )?;
+                                    }
+                                }
+                                let use_big = self.pups_qsa_bigchunk && m >= 2048 && top_k_blocks <= 512;
+                                let chunk_cap = if use_big { 2048 } else { QSA_SPARSE_CHUNK };
+                                let (sc_ptr, sb_ptr, cnt_ptr) = if use_big {
+                                    // `p_work_8192_a` (`>= 32 MiB`) is 100% dead after `qsa_qkv_prep_fp4_store`;
+                                    // `scores=8 MiB`, `sel_blocks=4 MiB`, `sel_counts=8 KiB` (`12.01 MiB` total).
+                                    let base = self.scratch.p_work_8192_a();
+                                    (base, base + (8 << 20), base + (12 << 20))
+                                } else {
+                                    (
                                         self.scratch.qsa_idx_scores.ptr(),
                                         self.scratch.qsa_sel_blocks.ptr(),
                                         self.scratch.qsa_sel_counts.ptr(),
+                                    )
+                                };
+                                let mut off = dense_prefix;
+                                while off < m {
+                                    let sub_m = (m - off).min(chunk_cap);
+                                    let sub_start = start_pos + off;
+                                    if self.pups_idx_tc {
+                                        self.qwen4_k.qsa_indexer_scores_tc(
+                                            &self.gpu.compute,
+                                            self.scratch.p_qsa_idx_q() + (off * 512 * 2) as u64,
+                                            kv.idx_k_blocks.ptr(),
+                                            sc_ptr,
+                                            sub_m,
+                                            sub_start,
+                                            num_full_blocks,
+                                        )?;
+                                    } else {
+                                        self.qwen4_k.qsa_indexer_scores(
+                                            &self.gpu.compute,
+                                            self.scratch.p_qsa_idx_q() + (off * 512 * 2) as u64,
+                                            kv.idx_k_blocks.ptr(),
+                                            sc_ptr,
+                                            sub_m,
+                                            sub_start,
+                                            num_full_blocks,
+                                        )?;
+                                    }
+                                    self.qwen4_k.qsa_select_top_blocks(
+                                        &self.gpu.compute,
+                                        sc_ptr,
+                                        sb_ptr,
+                                        cnt_ptr,
                                         sub_m,
                                         num_full_blocks,
                                         top_k_blocks,
@@ -4593,15 +5454,15 @@ impl Qwen4Runner {
                                     if self.pups_r2 && self.pups_qsa_gqa4 {
                                         self.qwen4_k.pups_qsa_fp4_prefill_gqa4_sparse(
                                             &self.gpu.compute,
-                                            self.scratch.work_4096_a.ptr() + (off * 4096 * 2) as u64,
+                                            self.scratch.p_work_4096_a() + (off * 4096 * 2) as u64,
                                             kv.k_codes.ptr(),
                                             kv.k_scales.ptr(),
                                             kv.v_codes.ptr(),
                                             kv.v_scales.ptr(),
-                                            self.scratch.qsa_sel_blocks.ptr(),
-                                            self.scratch.qsa_sel_counts.ptr(),
-                                            self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64,
-                                            self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64,
+                                            sb_ptr,
+                                            cnt_ptr,
+                                            self.scratch.p_work_4096_b() + (off * 4096 * 2) as u64,
+                                            self.scratch.p_work_4096_c() + (off * 4096 * 2) as u64,
                                             sub_m,
                                             sub_start,
                                             num_full_blocks,
@@ -4610,15 +5471,15 @@ impl Qwen4Runner {
                                     } else if self.pups_r2 && self.pups_qsa_v3 {
                                         self.qwen4_k.pups_qsa_fp4_prefill_tc_sparse_v2(
                                             &self.gpu.compute,
-                                            self.scratch.work_4096_a.ptr() + (off * 4096 * 2) as u64,
+                                            self.scratch.p_work_4096_a() + (off * 4096 * 2) as u64,
                                             kv.k_codes.ptr(),
                                             kv.k_scales.ptr(),
                                             kv.v_codes.ptr(),
                                             kv.v_scales.ptr(),
-                                            self.scratch.qsa_sel_blocks.ptr(),
-                                            self.scratch.qsa_sel_counts.ptr(),
-                                            self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64,
-                                            self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64,
+                                            sb_ptr,
+                                            cnt_ptr,
+                                            self.scratch.p_work_4096_b() + (off * 4096 * 2) as u64,
+                                            self.scratch.p_work_4096_c() + (off * 4096 * 2) as u64,
                                             sub_m,
                                             sub_start,
                                             num_full_blocks,
@@ -4627,15 +5488,15 @@ impl Qwen4Runner {
                                     } else {
                                         self.qwen4_k.pups_qsa_fp4_prefill_tc_sparse(
                                             &self.gpu.compute,
-                                            self.scratch.work_4096_a.ptr() + (off * 4096 * 2) as u64,
+                                            self.scratch.p_work_4096_a() + (off * 4096 * 2) as u64,
                                             kv.k_codes.ptr(),
                                             kv.k_scales.ptr(),
                                             kv.v_codes.ptr(),
                                             kv.v_scales.ptr(),
-                                            self.scratch.qsa_sel_blocks.ptr(),
-                                            self.scratch.qsa_sel_counts.ptr(),
-                                            self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64,
-                                            self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64,
+                                            sb_ptr,
+                                            cnt_ptr,
+                                            self.scratch.p_work_4096_b() + (off * 4096 * 2) as u64,
+                                            self.scratch.p_work_4096_c() + (off * 4096 * 2) as u64,
                                             sub_m,
                                             sub_start,
                                             num_full_blocks,
@@ -4651,7 +5512,7 @@ impl Qwen4Runner {
                             self.run_qsa_core(qsa_w.idx_q_ln.ptr(), qsa_w.idx_k_ln.ptr(), kv, m, start_pos, false)?;
                         }
                     }
-                    self.pups_q8_linear(&qsa_w.o_proj, self.scratch.work_4096_c.ptr(), self.scratch.sub_out.ptr(), m, false)?;
+                    self.pups_q8_linear(&qsa_w.o_proj, self.scratch.p_work_4096_c(), self.scratch.p_sub_out(), m, false)?;
                 }
             }
         }
@@ -4665,21 +5526,21 @@ impl Qwen4Runner {
                 true,
                 &pw.layers[l].mlp_hc,
                 m,
-                self.scratch.sub_in.ptr(),
+                self.scratch.p_sub_in(),
             )?;
         } else {
             self.qwen4_k.pups_hc_merge_v2(
                 &self.gpu.compute,
-                self.scratch.streams.ptr(),
-                self.scratch.sub_out.ptr(),
-                self.scratch.hc_inject_gates.ptr(),
+                self.p_streams_cur(),
+                self.scratch.p_sub_out(),
+                self.scratch.p_hc_inject_gates(),
                 m,
                 h,
             )?;
             let Qwen4WeightsKind::PackOfPups(pw) = &self.weights.kind else {
                 unreachable!();
             };
-            self.run_hc_pre_pups(&pw.layers[l].mlp_hc, m, self.scratch.sub_in.ptr())?;
+            self.run_hc_pre_pups(&pw.layers[l].mlp_hc, m, self.scratch.p_sub_in())?;
         }
 
         // Direct-ternary 256E MoE
@@ -4690,9 +5551,9 @@ impl Qwen4Runner {
         if !use_hc_r2 || l == 0 {
             self.qwen4_k.pups_hc_merge_v2(
                 &self.gpu.compute,
-                self.scratch.streams.ptr(),
-                self.scratch.sub_out.ptr(),
-                self.scratch.hc_inject_gates.ptr(),
+                self.p_streams_cur(),
+                self.scratch.p_sub_out(),
+                self.scratch.p_hc_inject_gates(),
                 m,
                 h,
             )?;
@@ -4717,19 +5578,20 @@ impl Qwen4Runner {
 
         if can_graph {
             let d_pos = self.scratch.pups_d_pos.as_ref().unwrap().ptr();
-            let ple_ptr = self.scratch.emb_bf16.ptr() + 4096;
+            let ple_ptr = self.scratch.p_emb_bf16() + 4096;
             let pos_bytes = (start_pos as i32).to_le_bytes();
             self.gpu.h2d(d_pos, &pos_bytes, &self.gpu.compute)?;
 
             if self.pups_graph_l0.is_none() || self.pups_graph_l1_39.is_none() {
+                self.pups_stream_off.set(0);
                 // Capture 2-segment CUDA Graph (L0 overlaps async 464 B PLE read; L1..39 + final HC + lm_head!)
                 self.gpu.compute.synchronize()?;
                 self.gpu.compute.begin_capture(nemochonk_cuda::CaptureMode::ThreadLocal)?;
                 let cap0 = (|| -> EResult<()> {
                     self.qwen4_k.hc_broadcast_embed(
                         &self.gpu.compute,
-                        self.scratch.emb_bf16.ptr(),
-                        self.scratch.streams.ptr(),
+                        self.scratch.p_emb_bf16(),
+                        self.scratch.p_streams(),
                         1,
                         h,
                     )?;
@@ -4750,13 +5612,13 @@ impl Qwen4Runner {
                         unreachable!();
                     };
                     if self.pups_r2 && self.pups_hc_dec_fused {
-                        self.run_hc_merge_and_pre_pups(true, &pw.final_hc, 1, self.scratch.final_hidden.ptr())?;
+                        self.run_hc_merge_and_pre_pups(true, &pw.final_hc, 1, self.scratch.p_final_hidden())?;
                     } else {
-                        self.run_hc_pre_pups(&pw.final_hc, 1, self.scratch.final_hidden.ptr())?;
+                        self.run_hc_pre_pups(&pw.final_hc, 1, self.scratch.p_final_hidden())?;
                     }
                     self.pups_q8_linear(
                         &pw.lm_head,
-                        self.scratch.final_hidden.ptr(),
+                        self.scratch.p_final_hidden(),
                         self.scratch.logits_f32.ptr(),
                         1,
                         true,
@@ -4807,10 +5669,11 @@ impl Qwen4Runner {
         let t_head: f64;
 
         // Eager path (prefill chunks, cold-RAM LRU fallback, or ctx > 2048)
+        self.pups_stream_off.set(0);
         self.qwen4_k.hc_broadcast_embed(
             &self.gpu.compute,
-            self.scratch.emb_bf16.ptr(),
-            self.scratch.streams.ptr(),
+            self.scratch.p_emb_bf16(),
+            self.scratch.p_streams(),
             m,
             h,
         )?;
@@ -4827,8 +5690,8 @@ impl Qwen4Runner {
                         std::slice::from_raw_parts(ple_bf16.as_ptr() as *const u8, ple_bf16.len() * 2)
                     };
                     self.gpu
-                        .h2d(self.scratch.emb_bf16.ptr(), ple_bytes, &self.gpu.compute)?;
-                    self.scratch.emb_bf16.ptr()
+                        .h2d(self.scratch.p_emb_bf16(), ple_bytes, &self.gpu.compute)?;
+                    self.scratch.p_emb_bf16()
                 } else {
                     0
                 }
@@ -4855,14 +5718,14 @@ impl Qwen4Runner {
             unreachable!();
         };
         if self.pups_r2 && (m >= 64 || (m == 1 && self.pups_hc_dec_fused)) {
-            self.run_hc_merge_and_pre_pups(true, &pw.final_hc, m, self.scratch.final_hidden.ptr())?;
+            self.run_hc_merge_and_pre_pups(true, &pw.final_hc, m, self.scratch.p_final_hidden())?;
         } else {
-            self.run_hc_pre_pups(&pw.final_hc, m, self.scratch.final_hidden.ptr())?;
+            self.run_hc_pre_pups(&pw.final_hc, m, self.scratch.p_final_hidden())?;
         }
         let (rows, x_ptr) = if capture_all_logits {
-            (m.min(MAX_VERIFY_ROWS), self.scratch.final_hidden.ptr())
+            (m.min(MAX_VERIFY_ROWS), self.scratch.p_final_hidden())
         } else {
-            (1, self.scratch.final_hidden.ptr() + ((m - 1) * h * 2) as u64)
+            (1, self.scratch.p_final_hidden() + ((m - 1) * h * 2) as u64)
         };
         self.pups_q8_linear(&pw.lm_head, x_ptr, self.scratch.logits_f32.ptr(), rows, true)?;
         if let Some(t0) = th {
@@ -4897,14 +5760,14 @@ impl Qwen4Runner {
                 unreachable!();
             };
             if let Some(ple_w) = &pw.layers[l].ple {
-                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.streams.ptr(), ple_w.norm_query.ptr(), self.scratch.work_8192_a.ptr(), m, h, hc_cnt, eps)?;
-                self.pups_q8_linear(&ple_w.key_proj, ple_dev_ptr, self.scratch.work_8192_b.ptr(), m, false)?;
-                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.work_8192_b.ptr(), ple_w.norm_key.ptr(), self.scratch.work_8192_b.ptr(), m, h, hc_cnt, eps)?;
-                self.pups_q8_linear(&ple_w.value_proj, ple_dev_ptr, self.scratch.sub_in.ptr(), m, false)?;
-                self.qwen4_k.ple_gate_expand(&self.gpu.compute, self.scratch.work_8192_a.ptr(), self.scratch.work_8192_b.ptr(), self.scratch.sub_in.ptr(), self.scratch.streams_norm.ptr(), m, h)?;
-                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.streams_norm.ptr(), ple_w.norm_conv.ptr(), self.scratch.work_8192_a.ptr(), m, h, hc_cnt, eps)?;
-                self.qwen4_k.ple_conv1d(&self.gpu.compute, self.scratch.work_8192_a.ptr(), ple_w.conv1d.ptr(), self.state.ple_conv_state.ptr(), self.scratch.work_8192_b.ptr(), m, hc_dim)?;
-                self.qwen4_k.ple_residual_add(&self.gpu.compute, self.scratch.streams.ptr(), self.scratch.streams_norm.ptr(), self.scratch.work_8192_b.ptr(), m * hc_dim)?;
+                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.p_streams_cur(), ple_w.norm_query.ptr(), self.scratch.p_work_8192_a(), m, h, hc_cnt, eps)?;
+                self.pups_q8_linear(&ple_w.key_proj, ple_dev_ptr, self.scratch.p_work_8192_b(), m, false)?;
+                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.p_work_8192_b(), ple_w.norm_key.ptr(), self.scratch.p_work_8192_b(), m, h, hc_cnt, eps)?;
+                self.pups_q8_linear(&ple_w.value_proj, ple_dev_ptr, self.scratch.p_sub_in(), m, false)?;
+                self.qwen4_k.ple_gate_expand(&self.gpu.compute, self.scratch.p_work_8192_a(), self.scratch.p_work_8192_b(), self.scratch.p_sub_in(), self.scratch.p_streams_norm(), m, h)?;
+                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.p_streams_norm(), ple_w.norm_conv.ptr(), self.scratch.p_work_8192_a(), m, h, hc_cnt, eps)?;
+                self.qwen4_k.ple_conv1d(&self.gpu.compute, self.scratch.p_work_8192_a(), ple_w.conv1d.ptr(), self.state.ple_conv_state.ptr(), self.scratch.p_work_8192_b(), m, hc_dim)?;
+                self.qwen4_k.ple_residual_add(&self.gpu.compute, self.p_streams_cur(), self.scratch.p_streams_norm(), self.scratch.p_work_8192_b(), m * hc_dim)?;
             }
         }
         let t0 = Instant::now();
@@ -4924,22 +5787,22 @@ impl Qwen4Runner {
             let Qwen4WeightsKind::PackOfPups(pw) = &self.weights.kind else { unreachable!(); };
             let hc = &pw.layers[l].attn_hc;
             if use_hc_r2 {
-                self.run_hc_merge_and_pre_pups(l >= 2, hc, m, self.scratch.sub_in.ptr())?;
+                self.run_hc_merge_and_pre_pups(l >= 2, hc, m, self.scratch.p_sub_in())?;
                 mark("hc_fused_pre", &mut td, &self.gpu)?;
             } else {
-                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.streams.ptr(), hc.hc_norm.ptr(), self.scratch.streams_norm.ptr(), m, h, hc_cnt, eps)?;
+                self.qwen4_k.hc_grouped_norm(&self.gpu.compute, self.scratch.p_streams(), hc.hc_norm.ptr(), self.scratch.p_streams_norm(), m, h, hc_cnt, eps)?;
                 mark("hc_norm", &mut td, &self.gpu)?;
-                self.pups_q8_linear(&hc.mix_down, self.scratch.streams_norm.ptr(), self.scratch.hc_lowrank.ptr(), m, false)?;
+                self.pups_q8_linear(&hc.mix_down, self.scratch.p_streams_norm(), self.scratch.p_hc_lowrank(), m, false)?;
                 mark("hc_mix_down", &mut td, &self.gpu)?;
-                self.qwen4_k.silu_scaled_inplace(&self.gpu.compute, self.scratch.hc_lowrank.ptr(), m * hc.mix_down.n_dim, 1.0 / (hc_cnt as f32))?;
-                self.pups_q8_linear(&hc.mix_up, self.scratch.hc_lowrank.ptr(), self.scratch.work_8192_a.ptr(), m, false)?;
+                self.qwen4_k.silu_scaled_inplace(&self.gpu.compute, self.scratch.p_hc_lowrank(), m * hc.mix_down.n_dim, 1.0 / (hc_cnt as f32))?;
+                self.pups_q8_linear(&hc.mix_up, self.scratch.p_hc_lowrank(), self.scratch.p_work_8192_a(), m, false)?;
                 mark("hc_mix_up", &mut td, &self.gpu)?;
                 if let Some(inj_w) = &hc.block_inject {
-                    self.qwen4_k.pups_hc_block_inject(&self.gpu.compute, self.scratch.streams_norm.ptr(), inj_w.ptr(), self.scratch.hc_inject_raw.ptr(), m, hc_dim)?;
+                    self.qwen4_k.pups_hc_block_inject(&self.gpu.compute, self.scratch.p_streams_norm(), inj_w.ptr(), self.scratch.p_hc_inject_raw(), m, hc_dim)?;
                     mark("hc_block_inject", &mut td, &self.gpu)?;
-                    self.qwen4_k.pups_hc_mix_split_v2(&self.gpu.compute, self.scratch.work_8192_a.ptr(), self.scratch.streams_norm.ptr(), self.scratch.hc_inject_raw.ptr(), self.scratch.sub_in.ptr(), self.scratch.hc_inject_gates.ptr(), m, h)?;
+                    self.qwen4_k.pups_hc_mix_split_v2(&self.gpu.compute, self.scratch.p_work_8192_a(), self.scratch.p_streams_norm(), self.scratch.p_hc_inject_raw(), self.scratch.p_sub_in(), self.scratch.p_hc_inject_gates(), m, h)?;
                 } else {
-                    self.qwen4_k.pups_hc_mix_split_v2(&self.gpu.compute, self.scratch.work_8192_a.ptr(), self.scratch.streams_norm.ptr(), 0, self.scratch.sub_in.ptr(), 0, m, h)?;
+                    self.qwen4_k.pups_hc_mix_split_v2(&self.gpu.compute, self.scratch.p_work_8192_a(), self.scratch.p_streams_norm(), 0, self.scratch.p_sub_in(), 0, m, h)?;
                 }
                 mark("hc_mix_split", &mut td, &self.gpu)?;
             }
@@ -4955,77 +5818,120 @@ impl Qwen4Runner {
             match &pw.layers[l].attn {
                 Qwen4PupsAttnWeights::Gdn(gdn_w) => {
                     let gst = &self.state.gdn[s_idx];
-                    self.pups_q8_linear(&gdn_w.in_proj_qkv, self.scratch.sub_in.ptr(), self.scratch.work_8192_a.ptr(), m, false)?;
+                    self.pups_q8_linear(&gdn_w.in_proj_qkv, self.scratch.p_sub_in(), self.scratch.p_work_8192_a(), m, false)?;
                     mark("gdn_qkv", &mut td, &self.gpu)?;
-                    self.pups_q8_linear_prequant(&gdn_w.in_proj_z, self.scratch.sub_in.ptr(), self.scratch.work_4096_a.ptr(), m, false)?;
+                    self.pups_q8_linear_prequant(&gdn_w.in_proj_z, self.scratch.p_sub_in(), self.scratch.p_work_4096_a(), m, false)?;
                     mark("gdn_z", &mut td, &self.gpu)?;
-                    self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_a.ptr(), self.scratch.sub_in.ptr(), self.scratch.gdn_a.ptr(), m, 32, h, false)?;
-                    self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_b.ptr(), self.scratch.sub_in.ptr(), self.scratch.gdn_b.ptr(), m, 32, h, false)?;
+                    if m == 1 && self.pups_sh_fused_gu && (h & 7) == 0 {
+                        self.qwen4_k.pups_bf16_gemv_pair_m1(
+                            &self.gpu.compute,
+                            gdn_w.in_proj_a.ptr(),
+                            gdn_w.in_proj_b.ptr(),
+                            self.scratch.p_sub_in(),
+                            self.scratch.p_gdn_a(),
+                            self.scratch.p_gdn_b(),
+                            32,
+                            h,
+                        )?;
+                    } else {
+                        self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_a.ptr(), self.scratch.p_sub_in(), self.scratch.p_gdn_a(), m, 32, h, false)?;
+                        self.bf16.linear(&self.gpu.compute, gdn_w.in_proj_b.ptr(), self.scratch.p_sub_in(), self.scratch.p_gdn_b(), m, 32, h, false)?;
+                    }
                     mark("gdn_ab", &mut td, &self.gpu)?;
-                    self.qwen4_k.pups_gdn_conv1d_silu_tiled(&self.gpu.compute, self.scratch.work_8192_a.ptr(), gdn_w.conv1d.ptr(), gst.conv_state.ptr(), self.scratch.work_8192_b.ptr(), m, 8192)?;
+                    self.qwen4_k.pups_gdn_conv1d_silu_tiled(&self.gpu.compute, self.scratch.p_work_8192_a(), gdn_w.conv1d.ptr(), gst.conv_state.ptr(), self.scratch.p_work_8192_b(), m, 8192)?;
                     mark("gdn_conv", &mut td, &self.gpu)?;
                     if m >= TC_ATTN_MIN_TOKENS {
                         if self.pups_r2 && self.pups_wy_v3 {
-                            self.qwen4_k.pups_gdn_wy_prefill_v3(&self.gpu.compute, self.scratch.work_8192_b.ptr(), self.scratch.gdn_a.ptr(), self.scratch.gdn_b.ptr(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.work_4096_b.ptr(), m)?;
+                            self.qwen4_k.pups_gdn_wy_prefill_v3(&self.gpu.compute, self.scratch.p_work_8192_b(), self.scratch.p_gdn_a(), self.scratch.p_gdn_b(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.p_work_4096_b(), m)?;
                             mark("gdn_wy_v3", &mut td, &self.gpu)?;
-                            self.qwen4_k.pups_gdn_sigmoid_norm(&self.gpu.compute, self.scratch.work_4096_b.ptr(), self.scratch.work_4096_a.ptr(), gdn_w.norm.ptr(), self.scratch.work_4096_b.ptr(), m, eps)?;
+                            self.qwen4_k.pups_gdn_sigmoid_norm(&self.gpu.compute, self.scratch.p_work_4096_b(), self.scratch.p_work_4096_a(), gdn_w.norm.ptr(), self.scratch.p_work_4096_b(), m, eps)?;
                             mark("gdn_norm", &mut td, &self.gpu)?;
                         } else if self.pups_r2 && self.pups_wy_v2 {
-                            self.qwen4_k.pups_gdn_wy_prefill_v2(&self.gpu.compute, self.scratch.work_8192_b.ptr(), self.scratch.gdn_a.ptr(), self.scratch.gdn_b.ptr(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.work_4096_b.ptr(), m)?;
+                            self.qwen4_k.pups_gdn_wy_prefill_v2(&self.gpu.compute, self.scratch.p_work_8192_b(), self.scratch.p_gdn_a(), self.scratch.p_gdn_b(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.p_work_4096_b(), m)?;
                             mark("gdn_wy_v2", &mut td, &self.gpu)?;
-                            self.qwen4_k.pups_gdn_sigmoid_norm(&self.gpu.compute, self.scratch.work_4096_b.ptr(), self.scratch.work_4096_a.ptr(), gdn_w.norm.ptr(), self.scratch.work_4096_b.ptr(), m, eps)?;
+                            self.qwen4_k.pups_gdn_sigmoid_norm(&self.gpu.compute, self.scratch.p_work_4096_b(), self.scratch.p_work_4096_a(), gdn_w.norm.ptr(), self.scratch.p_work_4096_b(), m, eps)?;
                             mark("gdn_norm", &mut td, &self.gpu)?;
                         } else {
-                            self.qwen4_k.pups_gdn_wy_prefill(&self.gpu.compute, self.scratch.work_8192_b.ptr(), self.scratch.gdn_a.ptr(), self.scratch.gdn_b.ptr(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.work_4096_b.ptr(), m)?;
+                            self.qwen4_k.pups_gdn_wy_prefill(&self.gpu.compute, self.scratch.p_work_8192_b(), self.scratch.p_gdn_a(), self.scratch.p_gdn_b(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.p_work_4096_b(), m)?;
                             mark("gdn_wy", &mut td, &self.gpu)?;
-                            self.recurrent.qwen4_gdn_sigmoid_norm(&self.gpu.compute, self.scratch.work_4096_b.ptr(), self.scratch.work_4096_a.ptr(), gdn_w.norm.ptr(), self.scratch.work_4096_b.ptr(), m, eps)?;
+                            self.recurrent.qwen4_gdn_sigmoid_norm(&self.gpu.compute, self.scratch.p_work_4096_b(), self.scratch.p_work_4096_a(), gdn_w.norm.ptr(), self.scratch.p_work_4096_b(), m, eps)?;
                             mark("gdn_norm", &mut td, &self.gpu)?;
                         }
                     } else if self.pups_r2 {
-                        self.qwen4_k.pups_gdn_decode_fused(&self.gpu.compute, self.scratch.work_8192_b.ptr(), self.scratch.work_4096_a.ptr(), gdn_w.norm.ptr(), self.scratch.gdn_a.ptr(), self.scratch.gdn_b.ptr(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.work_4096_b.ptr(), m, eps)?;
+                        self.qwen4_k.pups_gdn_decode_fused(&self.gpu.compute, self.scratch.p_work_8192_b(), self.scratch.p_work_4096_a(), gdn_w.norm.ptr(), self.scratch.p_gdn_a(), self.scratch.p_gdn_b(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.p_work_4096_b(), m, eps)?;
                     } else {
-                        self.qwen4_k.gdn_decode_fused(&self.gpu.compute, self.scratch.work_8192_b.ptr(), self.scratch.work_4096_a.ptr(), gdn_w.norm.ptr(), self.scratch.gdn_a.ptr(), self.scratch.gdn_b.ptr(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.work_4096_b.ptr(), m, eps)?;
+                        self.qwen4_k.gdn_decode_fused(&self.gpu.compute, self.scratch.p_work_8192_b(), self.scratch.p_work_4096_a(), gdn_w.norm.ptr(), self.scratch.p_gdn_a(), self.scratch.p_gdn_b(), gdn_w.a_log.ptr(), gdn_w.dt_bias.ptr(), gst.ssm_state.ptr(), self.scratch.p_work_4096_b(), m, eps)?;
                     }
-                    self.pups_q8_linear(&gdn_w.out_proj, self.scratch.work_4096_b.ptr(), self.scratch.sub_out.ptr(), m, false)?;
+                    self.pups_q8_linear(&gdn_w.out_proj, self.scratch.p_work_4096_b(), self.scratch.p_sub_out(), m, false)?;
                     mark("gdn_out", &mut td, &self.gpu)?;
                 }
                 Qwen4PupsAttnWeights::Qsa(qsa_w) => {
                     let kv = &self.state.qsa[s_idx];
-                    self.pups_q8_linear(&qsa_w.q_proj, self.scratch.sub_in.ptr(), self.scratch.work_8192_a.ptr(), m, false)?;
-                    self.pups_q8_linear_prequant(&qsa_w.k_proj, self.scratch.sub_in.ptr(), self.scratch.qsa_k_raw.ptr(), m, false)?;
-                    self.pups_q8_linear_prequant(&qsa_w.v_proj, self.scratch.sub_in.ptr(), self.scratch.qsa_v_raw.ptr(), m, false)?;
-                    self.pups_q8_linear_prequant(&qsa_w.index_qk_proj, self.scratch.sub_in.ptr(), self.scratch.qsa_idx_qk.ptr(), m, false)?;
+                    self.pups_q8_linear(&qsa_w.q_proj, self.scratch.p_sub_in(), self.scratch.p_work_8192_a(), m, false)?;
+                    self.pups_q8_linear_prequant(&qsa_w.k_proj, self.scratch.p_sub_in(), self.scratch.p_qsa_k_raw(), m, false)?;
+                    self.pups_q8_linear_prequant(&qsa_w.v_proj, self.scratch.p_sub_in(), self.scratch.p_qsa_v_raw(), m, false)?;
+                    self.pups_q8_linear_prequant(&qsa_w.index_qk_proj, self.scratch.p_sub_in(), self.scratch.p_qsa_idx_qk(), m, false)?;
                     mark("qsa_qkv+idx_proj", &mut td, &self.gpu)?;
-                    self.qwen4_k.qsa_qkv_prep_fp4_store(&self.gpu.compute, self.scratch.work_8192_a.ptr(), self.scratch.qsa_k_raw.ptr(), self.scratch.qsa_v_raw.ptr(), qsa_w.q_norm.ptr(), qsa_w.k_norm.ptr(), self.scratch.work_4096_a.ptr(), self.scratch.work_4096_b.ptr(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), m, start_pos, eps, rope_theta)?;
+                    self.qwen4_k.qsa_qkv_prep_fp4_store(&self.gpu.compute, self.scratch.p_work_8192_a(), self.scratch.p_qsa_k_raw(), self.scratch.p_qsa_v_raw(), qsa_w.q_norm.ptr(), qsa_w.k_norm.ptr(), self.scratch.p_work_4096_a(), self.scratch.p_work_4096_b(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), m, start_pos, eps, rope_theta)?;
                     let end_pos = start_pos + m;
                     let num_full_blocks = end_pos / self.cfg.indexer_compress_ratio;
                     let top_k_blocks = self.cfg.indexer_top_blocks();
                     let use_sparse = end_pos > self.cfg.indexer_budget
                         && num_full_blocks > top_k_blocks;
                     if m >= TC_ATTN_MIN_TOKENS {
-                        self.qwen4_k.pups_qsa_indexer_prep(&self.gpu.compute, self.scratch.qsa_idx_qk.ptr(), qsa_w.idx_q_ln.ptr(), qsa_w.idx_k_ln.ptr(), self.scratch.qsa_idx_q.ptr(), kv.idx_k_tail.ptr(), kv.idx_k_blocks.ptr(), m, start_pos, eps, rope_theta)?;
+                        self.qwen4_k.pups_qsa_indexer_prep(&self.gpu.compute, self.scratch.p_qsa_idx_qk(), qsa_w.idx_q_ln.ptr(), qsa_w.idx_k_ln.ptr(), self.scratch.p_qsa_idx_q(), kv.idx_k_tail.ptr(), kv.idx_k_blocks.ptr(), m, start_pos, eps, rope_theta)?;
                         mark("qsa_prep", &mut td, &self.gpu)?;
                         if !use_sparse {
                             if self.pups_r2 && self.pups_qsa_gqa4 {
-                                self.qwen4_k.pups_qsa_fp4_prefill_gqa4_dense(&self.gpu.compute, self.scratch.work_4096_a.ptr(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.work_4096_b.ptr(), self.scratch.work_4096_c.ptr(), m, start_pos)?;
+                                self.qwen4_k.pups_qsa_fp4_prefill_gqa4_dense(&self.gpu.compute, self.scratch.p_work_4096_a(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.p_work_4096_b(), self.scratch.p_work_4096_c(), m, start_pos)?;
                             } else if self.pups_r2 && self.pups_qsa_v3 {
-                                self.qwen4_k.pups_qsa_fp4_prefill_tc_v3(&self.gpu.compute, self.scratch.work_4096_a.ptr(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.work_4096_b.ptr(), self.scratch.work_4096_c.ptr(), m, start_pos)?;
+                                self.qwen4_k.pups_qsa_fp4_prefill_tc_v3(&self.gpu.compute, self.scratch.p_work_4096_a(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.p_work_4096_b(), self.scratch.p_work_4096_c(), m, start_pos)?;
                             } else {
-                                self.qwen4_k.pups_qsa_fp4_prefill_tc_v2(&self.gpu.compute, self.scratch.work_4096_a.ptr(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.work_4096_b.ptr(), self.scratch.work_4096_c.ptr(), m, start_pos)?;
+                                self.qwen4_k.pups_qsa_fp4_prefill_tc_v2(&self.gpu.compute, self.scratch.p_work_4096_a(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.p_work_4096_b(), self.scratch.p_work_4096_c(), m, start_pos)?;
                             }
                         } else if num_full_blocks <= 1024 {
-                            let mut off = 0usize;
-                            while off < m {
-                                let sub_m = (m - off).min(QSA_SPARSE_CHUNK);
-                                let sub_start = start_pos + off;
-                                self.qwen4_k.qsa_indexer_scores(&self.gpu.compute, self.scratch.qsa_idx_q.ptr() + (off * 512 * 2) as u64, kv.idx_k_blocks.ptr(), self.scratch.qsa_idx_scores.ptr(), sub_m, sub_start, num_full_blocks)?;
-                                self.qwen4_k.qsa_select_top_blocks(&self.gpu.compute, self.scratch.qsa_idx_scores.ptr(), self.scratch.qsa_sel_blocks.ptr(), self.scratch.qsa_sel_counts.ptr(), sub_m, num_full_blocks, top_k_blocks)?;
+                            let dense_prefix = if start_pos == 0 && m > self.cfg.indexer_budget {
+                                self.cfg.indexer_budget
+                            } else {
+                                0
+                            };
+                            if dense_prefix > 0 {
                                 if self.pups_r2 && self.pups_qsa_gqa4 {
-                                    self.qwen4_k.pups_qsa_fp4_prefill_gqa4_sparse(&self.gpu.compute, self.scratch.work_4096_a.ptr() + (off * 4096 * 2) as u64, kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.qsa_sel_blocks.ptr(), self.scratch.qsa_sel_counts.ptr(), self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64, self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64, sub_m, sub_start, num_full_blocks, top_k_blocks)?;
+                                    self.qwen4_k.pups_qsa_fp4_prefill_gqa4_dense(&self.gpu.compute, self.scratch.p_work_4096_a(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.p_work_4096_b(), self.scratch.p_work_4096_c(), dense_prefix, 0)?;
                                 } else if self.pups_r2 && self.pups_qsa_v3 {
-                                    self.qwen4_k.pups_qsa_fp4_prefill_tc_sparse_v2(&self.gpu.compute, self.scratch.work_4096_a.ptr() + (off * 4096 * 2) as u64, kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.qsa_sel_blocks.ptr(), self.scratch.qsa_sel_counts.ptr(), self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64, self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64, sub_m, sub_start, num_full_blocks, top_k_blocks)?;
+                                    self.qwen4_k.pups_qsa_fp4_prefill_tc_v3(&self.gpu.compute, self.scratch.p_work_4096_a(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.p_work_4096_b(), self.scratch.p_work_4096_c(), dense_prefix, 0)?;
                                 } else {
-                                    self.qwen4_k.pups_qsa_fp4_prefill_tc_sparse(&self.gpu.compute, self.scratch.work_4096_a.ptr() + (off * 4096 * 2) as u64, kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.qsa_sel_blocks.ptr(), self.scratch.qsa_sel_counts.ptr(), self.scratch.work_4096_b.ptr() + (off * 4096 * 2) as u64, self.scratch.work_4096_c.ptr() + (off * 4096 * 2) as u64, sub_m, sub_start, num_full_blocks, top_k_blocks)?;
+                                    self.qwen4_k.pups_qsa_fp4_prefill_tc_v2(&self.gpu.compute, self.scratch.p_work_4096_a(), kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), self.scratch.p_work_4096_b(), self.scratch.p_work_4096_c(), dense_prefix, 0)?;
+                                }
+                            }
+                            let use_big = self.pups_qsa_bigchunk && m >= 2048 && top_k_blocks <= 512;
+                            let chunk_cap = if use_big { 2048 } else { QSA_SPARSE_CHUNK };
+                            let (sc_ptr, sb_ptr, cnt_ptr) = if use_big {
+                                let base = self.scratch.p_work_8192_a();
+                                (base, base + (8 << 20), base + (12 << 20))
+                            } else {
+                                (
+                                    self.scratch.qsa_idx_scores.ptr(),
+                                    self.scratch.qsa_sel_blocks.ptr(),
+                                    self.scratch.qsa_sel_counts.ptr(),
+                                )
+                            };
+                            let mut off = dense_prefix;
+                            while off < m {
+                                let sub_m = (m - off).min(chunk_cap);
+                                let sub_start = start_pos + off;
+                                if self.pups_idx_tc {
+                                    self.qwen4_k.qsa_indexer_scores_tc(&self.gpu.compute, self.scratch.p_qsa_idx_q() + (off * 512 * 2) as u64, kv.idx_k_blocks.ptr(), sc_ptr, sub_m, sub_start, num_full_blocks)?;
+                                } else {
+                                    self.qwen4_k.qsa_indexer_scores(&self.gpu.compute, self.scratch.p_qsa_idx_q() + (off * 512 * 2) as u64, kv.idx_k_blocks.ptr(), sc_ptr, sub_m, sub_start, num_full_blocks)?;
+                                }
+                                self.qwen4_k.qsa_select_top_blocks(&self.gpu.compute, sc_ptr, sb_ptr, cnt_ptr, sub_m, num_full_blocks, top_k_blocks)?;
+                                if self.pups_r2 && self.pups_qsa_gqa4 {
+                                    self.qwen4_k.pups_qsa_fp4_prefill_gqa4_sparse(&self.gpu.compute, self.scratch.p_work_4096_a() + (off * 4096 * 2) as u64, kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), sb_ptr, cnt_ptr, self.scratch.p_work_4096_b() + (off * 4096 * 2) as u64, self.scratch.p_work_4096_c() + (off * 4096 * 2) as u64, sub_m, sub_start, num_full_blocks, top_k_blocks)?;
+                                } else if self.pups_r2 && self.pups_qsa_v3 {
+                                    self.qwen4_k.pups_qsa_fp4_prefill_tc_sparse_v2(&self.gpu.compute, self.scratch.p_work_4096_a() + (off * 4096 * 2) as u64, kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), sb_ptr, cnt_ptr, self.scratch.p_work_4096_b() + (off * 4096 * 2) as u64, self.scratch.p_work_4096_c() + (off * 4096 * 2) as u64, sub_m, sub_start, num_full_blocks, top_k_blocks)?;
+                                } else {
+                                    self.qwen4_k.pups_qsa_fp4_prefill_tc_sparse(&self.gpu.compute, self.scratch.p_work_4096_a() + (off * 4096 * 2) as u64, kv.k_codes.ptr(), kv.k_scales.ptr(), kv.v_codes.ptr(), kv.v_scales.ptr(), sb_ptr, cnt_ptr, self.scratch.p_work_4096_b() + (off * 4096 * 2) as u64, self.scratch.p_work_4096_c() + (off * 4096 * 2) as u64, sub_m, sub_start, num_full_blocks, top_k_blocks)?;
                                 }
                                 off += sub_m;
                             }
@@ -5037,7 +5943,7 @@ impl Qwen4Runner {
                         self.run_qsa_core(qsa_w.idx_q_ln.ptr(), qsa_w.idx_k_ln.ptr(), kv, m, start_pos, false)?;
                     }
                     mark("qsa_attn_tc", &mut td, &self.gpu)?;
-                    self.pups_q8_linear(&qsa_w.o_proj, self.scratch.work_4096_c.ptr(), self.scratch.sub_out.ptr(), m, false)?;
+                    self.pups_q8_linear(&qsa_w.o_proj, self.scratch.p_work_4096_c(), self.scratch.p_sub_out(), m, false)?;
                     mark("qsa_o_proj", &mut td, &self.gpu)?;
                 }
             }
@@ -5048,11 +5954,11 @@ impl Qwen4Runner {
         let t2 = Instant::now();
         if use_hc_r2 {
             let Qwen4WeightsKind::PackOfPups(pw) = &self.weights.kind else { unreachable!(); };
-            self.run_hc_merge_and_pre_pups(true, &pw.layers[l].mlp_hc, m, self.scratch.sub_in.ptr())?;
+            self.run_hc_merge_and_pre_pups(true, &pw.layers[l].mlp_hc, m, self.scratch.p_sub_in())?;
         } else {
-            self.qwen4_k.pups_hc_merge_v2(&self.gpu.compute, self.scratch.streams.ptr(), self.scratch.sub_out.ptr(), self.scratch.hc_inject_gates.ptr(), m, h)?;
+            self.qwen4_k.pups_hc_merge_v2(&self.gpu.compute, self.p_streams_cur(), self.scratch.p_sub_out(), self.scratch.p_hc_inject_gates(), m, h)?;
             let Qwen4WeightsKind::PackOfPups(pw) = &self.weights.kind else { unreachable!(); };
-            self.run_hc_pre_pups(&pw.layers[l].mlp_hc, m, self.scratch.sub_in.ptr())?;
+            self.run_hc_pre_pups(&pw.layers[l].mlp_hc, m, self.scratch.p_sub_in())?;
         }
         self.gpu.compute.synchronize()?;
         t_hc += t2.elapsed().as_secs_f64() * 1000.0;
@@ -5064,7 +5970,7 @@ impl Qwen4Runner {
 
         let t4 = Instant::now();
         if !use_hc_r2 || l == 0 {
-            self.qwen4_k.pups_hc_merge_v2(&self.gpu.compute, self.scratch.streams.ptr(), self.scratch.sub_out.ptr(), self.scratch.hc_inject_gates.ptr(), m, h)?;
+            self.qwen4_k.pups_hc_merge_v2(&self.gpu.compute, self.p_streams_cur(), self.scratch.p_sub_out(), self.scratch.p_hc_inject_gates(), m, h)?;
         }
         self.gpu.compute.synchronize()?;
         t_hc += t4.elapsed().as_secs_f64() * 1000.0;
@@ -5078,7 +5984,12 @@ impl Qwen4Runner {
         capture_all_logits: bool,
     ) -> EResult<()> {
         let m = tokens.len();
-        assert!((1..=self.prefill_chunk).contains(&m));
+        let max_allowed = if self.scratch.elastic.is_some() {
+            4096
+        } else {
+            self.prefill_chunk
+        };
+        assert!((1..=max_allowed).contains(&m));
         let h = self.cfg.hidden_size;
         let hc_dim = self.cfg.hc_dim();
         let hc_cnt = self.cfg.hc_count;
@@ -5092,13 +6003,14 @@ impl Qwen4Runner {
 
         // 1. CPU embed_tokens lookup -> pinned H2D -> broadcast to 4-stream HC [M, 4, 2048]
         {
+            let emb_ptr = self.scratch.p_emb_bf16();
             let pin = self.scratch.emb_pin.as_mut_slice();
             let dst_u16 = unsafe {
                 std::slice::from_raw_parts_mut(pin.as_mut_ptr() as *mut u16, m * h)
             };
             self.weights.fill_embed_bf16(tokens, dst_u16, h);
             self.gpu.h2d(
-                self.scratch.emb_bf16.ptr(),
+                emb_ptr,
                 &pin[..m * h * 2],
                 &self.gpu.compute,
             )?;
@@ -6184,37 +7096,80 @@ impl ModelRunner for Qwen4Runner {
             .into());
         }
         self.reset_sequence()?;
+        let is_pups_elastic = self.pups_elastic_4k
+            && self.prefill_chunk < 4096
+            && prompt_ids.len() > self.prefill_chunk
+            && matches!(
+                &self.weights.kind,
+                Qwen4WeightsKind::PackOfPups(pw) if pw.elastic_lend_slots > 0 && pw.elastic_pending_refill.is_empty()
+            );
         let mut pos = 0usize;
-        while pos < prompt_ids.len() {
-            let end = (pos + self.prefill_chunk).min(prompt_ids.len());
-            self.forward_target(&prompt_ids[pos..end], pos, false)?;
-            if self.weights.mtp.is_some() && pos + 1 < prompt_ids.len() {
-                let next_end = (end + 1).min(prompt_ids.len());
-                let next_slice = &prompt_ids[pos + 1..next_end];
-                if !next_slice.is_empty() {
-                    let prof = std::env::var("NEMOCHONK_PROFILE").as_deref() == Ok("1");
-                    let t_mtp = if prof {
-                        self.gpu.compute.synchronize()?;
-                        Some(Instant::now())
-                    } else {
-                        None
+        if is_pups_elastic {
+            while pos < prompt_ids.len() {
+                let rem = prompt_ids.len() - pos;
+                let use_4k = rem > self.prefill_chunk;
+                if use_4k {
+                    let end = (pos + 4096).min(prompt_ids.len());
+                    let lent_base = {
+                        let Qwen4WeightsKind::PackOfPups(pw) = &mut self.weights.kind else {
+                            unreachable!();
+                        };
+                        pw.lend_tail_for_4k()
                     };
-                    self.mtp_populate_kv(self.scratch.streams.ptr(), next_slice, pos)?;
-                    if let Some(t0) = t_mtp {
+                    if let Some(base) = lent_base {
                         self.gpu.compute.synchronize()?;
-                        eprintln!(
-                            "[qwen4_prof mtp_pop m={}] {:.2}ms",
-                            next_slice.len(),
-                            t0.elapsed().as_secs_f64() * 1000.0
-                        );
+                        self.scratch.elastic = Some(Elastic4kView::from_base(base));
+                        let res = self.forward_target(&prompt_ids[pos..end], pos, false);
+                        self.gpu.compute.synchronize()?;
+                        self.scratch.elastic = None;
+                        let imm = if self.pups_lazy_refill { 128usize } else { usize::MAX };
+                        {
+                            let Qwen4WeightsKind::PackOfPups(pw) = &mut self.weights.kind else {
+                                unreachable!();
+                            };
+                            pw.restore_tail_after_4k(&self.gpu.dma, imm)?;
+                        }
+                        res?;
+                        pos = end;
+                        continue;
                     }
                 }
+                let end = (pos + self.prefill_chunk).min(prompt_ids.len());
+                self.forward_target(&prompt_ids[pos..end], pos, false)?;
+                pos = end;
             }
-            pos = end;
+        } else {
+            while pos < prompt_ids.len() {
+                let end = (pos + self.prefill_chunk).min(prompt_ids.len());
+                self.forward_target(&prompt_ids[pos..end], pos, false)?;
+                if self.weights.mtp.is_some() && pos + 1 < prompt_ids.len() {
+                    let next_end = (end + 1).min(prompt_ids.len());
+                    let next_slice = &prompt_ids[pos + 1..next_end];
+                    if !next_slice.is_empty() {
+                        let prof = std::env::var("NEMOCHONK_PROFILE").as_deref() == Ok("1");
+                        let t_mtp = if prof {
+                            self.gpu.compute.synchronize()?;
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        self.mtp_populate_kv(self.scratch.streams.ptr(), next_slice, pos)?;
+                        if let Some(t0) = t_mtp {
+                            self.gpu.compute.synchronize()?;
+                            eprintln!(
+                                "[qwen4_prof mtp_pop m={}] {:.2}ms",
+                                next_slice.len(),
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                }
+                pos = end;
+            }
         }
         self.gpu.compute.synchronize()?;
-        if self.pups_r2 && prompt_ids.len() >= 64 {
-            self.promote_hot_experts_after_prefill_pups(4)?;
+        if self.pups_r2 && prompt_ids.len() >= 64 && self.pups_promote_per_layer > 0 {
+            self.promote_hot_experts_after_prefill_pups(self.pups_promote_per_layer)?;
         }
         self.pos = pos;
         Ok(pos)
@@ -6326,7 +7281,12 @@ impl ModelRunner for Qwen4Runner {
                         continue;
                     } else {
                         self.restore_recurrent_state(&snap)?;
-                        self.forward_target(&[next_tok], self.pos, false)?;
+                        if let Qwen4WeightsKind::PackOfPups(pw) = &mut self.weights.kind {
+                if !pw.elastic_pending_refill.is_empty() {
+                    pw.flush_pending_refill(&self.gpu.dma, 32)?;
+                }
+            }
+            self.forward_target(&[next_tok], self.pos, false)?;
                         self.pos += 1;
                         next_tok = t1;
                         if !push_token(next_tok, &mut emitted, &mut out_text, &mut finish, on_token)? {
@@ -6337,6 +7297,11 @@ impl ModelRunner for Qwen4Runner {
                 }
             }
 
+            if let Qwen4WeightsKind::PackOfPups(pw) = &mut self.weights.kind {
+                if !pw.elastic_pending_refill.is_empty() {
+                    pw.flush_pending_refill(&self.gpu.dma, 32)?;
+                }
+            }
             self.forward_target(&[next_tok], self.pos, false)?;
             self.pos += 1;
             let logits = self.download_logits(1)?;

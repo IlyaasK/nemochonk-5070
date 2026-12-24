@@ -119,6 +119,19 @@ pub struct Qwen4Sm120Kernels {
     pups_moe_decode_down_accum_v3: Function,
     pups_hc_merge_norm_inject_m1: Function,
     pups_hc_silu_mix_up_split_m1: Function,
+    // Lock #27 Pups-Push kernels
+    pups_unpack_experts_to_nvfp4_opt_v2: Function,
+    pups_q8_gemm_tma_64x128_bf16: Function,
+    pups_silu_scaled_quant_s8_k128: Function,
+    pups_moe_decode_gate_up_swiglu_v4: Function,
+    pups_moe_decode_down_accum_v4: Function,
+    pups_q8_gemv_splitk_v3: Function,
+    pups_hc_silu_mix_up_split_m1_v2: Function,
+    pups_q8_gemv_stream_m1_nodep: Function,
+    qsa_indexer_scores_tc: Function,
+    pups_hc_merge_norm_inject_mix_down_m1: Function,
+    pups_q8_gate_up_swiglu_m1: Function,
+    pups_bf16_gemv_pair_m1: Function,
 }
 
 impl Qwen4Sm120Kernels {
@@ -137,6 +150,9 @@ impl Qwen4Sm120Kernels {
         let pups_q8_gemm_tma_128_f32 =
             module.function("qwen4_pups_q8_gemm_tma_128x128x128_3s_f32_kernel")?;
         pups_q8_gemm_tma_128_f32.set_max_dynamic_shared(98_304)?;
+        let pups_q8_gemm_tma_64x128_bf16 =
+            module.function("qwen4_pups_q8_gemm_tma_64x128x128_4s_bf16_kernel")?;
+        pups_q8_gemm_tma_64x128_bf16.set_max_dynamic_shared(98_304)?;
         let pups_moe_s8_grouped_gate_up_swiglu =
             module.function("qwen4_pups_moe_s8_grouped_gate_up_swiglu_kernel")?;
         pups_moe_s8_grouped_gate_up_swiglu.set_max_dynamic_shared(50_432)?;
@@ -262,6 +278,28 @@ impl Qwen4Sm120Kernels {
                 .function("qwen4_pups_hc_merge_norm_inject_m1_kernel")?,
             pups_hc_silu_mix_up_split_m1: module
                 .function("qwen4_pups_hc_silu_mix_up_split_m1_kernel")?,
+            pups_unpack_experts_to_nvfp4_opt_v2: module
+                .function("qwen4_pups_unpack_experts_to_nvfp4_opt_v2_kernel")?,
+            pups_q8_gemm_tma_64x128_bf16,
+            pups_silu_scaled_quant_s8_k128: module
+                .function("qwen4_pups_silu_scaled_quant_s8_k128_kernel")?,
+            pups_moe_decode_gate_up_swiglu_v4: module
+                .function("qwen4_pups_moe_decode_gate_up_swiglu_v4_kernel")?,
+            pups_moe_decode_down_accum_v4: module
+                .function("qwen4_pups_moe_decode_down_accum_v4_kernel")?,
+            pups_q8_gemv_splitk_v3: module.function("qwen4_pups_q8_gemv_splitk_v3_kernel")?,
+            pups_hc_silu_mix_up_split_m1_v2: module
+                .function("qwen4_pups_hc_silu_mix_up_split_m1_v2_kernel")?,
+            pups_q8_gemv_stream_m1_nodep: module
+                .function("qwen4_pups_q8_gemv_stream_m1_nodep_kernel")?,
+            qsa_indexer_scores_tc: module
+                .function("qwen4_qsa_indexer_scores_tc_kernel")?,
+            pups_hc_merge_norm_inject_mix_down_m1: module
+                .function("qwen4_pups_hc_merge_norm_inject_mix_down_m1_kernel")?,
+            pups_q8_gate_up_swiglu_m1: module
+                .function("qwen4_pups_q8_gate_up_swiglu_m1_kernel")?,
+            pups_bf16_gemv_pair_m1: module
+                .function("qwen4_pups_bf16_gemv_pair_m1_kernel")?,
             _module: module,
         })
     }
@@ -547,6 +585,143 @@ impl Qwen4Sm120Kernels {
                 &self.qsa_indexer_scores,
                 (num_blocks as u32, t_rows as u32, 1),
                 (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn qsa_indexer_scores_tc(
+        &self,
+        stream: &Stream,
+        q_idx: u64,
+        k_block_cache: u64,
+        scores: u64,
+        t_rows: usize,
+        start_pos: usize,
+        num_blocks: usize,
+    ) -> EResult<()> {
+        if num_blocks == 0 || t_rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(q_idx)
+            .p(k_block_cache)
+            .p(scores)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .i(num_blocks as i32)
+            .launch(
+                &self.qsa_indexer_scores_tc,
+                (ceil_div(num_blocks, 64), ceil_div(t_rows, 16), 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_merge_norm_inject_mix_down_m1(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        streams_in: u64,
+        streams_out: u64,
+        sub_out: u64,
+        prev_gates: u64,
+        norm_w: u64,
+        inj_w: u64,
+        streams_norm: u64,
+        inj_part: u64,
+        out_lr: u64,
+        n: usize,
+        h: usize,
+        eps: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(streams_in)
+            .p(streams_out)
+            .p(sub_out)
+            .p(prev_gates)
+            .p(norm_w)
+            .p(inj_w)
+            .p(streams_norm)
+            .p(inj_part)
+            .p(out_lr)
+            .i(n as i32)
+            .i(h as i32)
+            .f(eps)
+            .launch(
+                &self.pups_hc_merge_norm_inject_mix_down_m1,
+                (n as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gate_up_swiglu_m1(
+        &self,
+        stream: &Stream,
+        g_q: u64,
+        g_s: u64,
+        u_q: u64,
+        u_s: u64,
+        sg_w: u64,
+        x: u64,
+        mid_out: u64,
+        sg_out: u64,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let grid_x = (n + usize::from(sg_w != 0 && sg_out != 0)) as u32;
+        KernelArgs::new()
+            .p(g_q)
+            .p(g_s)
+            .p(u_q)
+            .p(u_s)
+            .p(sg_w)
+            .p(x)
+            .p(mid_out)
+            .p(sg_out)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(
+                &self.pups_q8_gate_up_swiglu_m1,
+                (grid_x, 1, 1),
+                (64, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_bf16_gemv_pair_m1(
+        &self,
+        stream: &Stream,
+        wa: u64,
+        wb: u64,
+        x: u64,
+        out_a: u64,
+        out_b: u64,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(wa)
+            .p(wb)
+            .p(x)
+            .p(out_a)
+            .p(out_b)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(
+                &self.pups_bf16_gemv_pair_m1,
+                ((n * 2) as u32, 1, 1),
+                (128, 1, 1),
                 0,
                 stream,
             )
@@ -2863,6 +3038,294 @@ impl Qwen4Sm120Kernels {
             .launch(
                 &self.pups_hc_silu_mix_up_split_m1,
                 (ceil_div(h, 8), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn pups_unpack_experts_to_nvfp4_opt_v2(
+        &self,
+        stream: &Stream,
+        rec_ptrs: u64,
+        wave_nvfp4_buf: u64,
+        step_lut: u64,
+        num_wave_experts: usize,
+        h: usize,
+        i: usize,
+    ) -> EResult<()> {
+        if num_wave_experts == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(rec_ptrs)
+            .p(wave_nvfp4_buf)
+            .p(step_lut)
+            .i(num_wave_experts as i32)
+            .i(h as i32)
+            .i(i as i32)
+            .launch(
+                &self.pups_unpack_experts_to_nvfp4_opt_v2,
+                (64, num_wave_experts as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemm_tma_64x128_4s(
+        &self,
+        stream: &Stream,
+        b_map: &nemochonk_cuda::CUtensorMap,
+        s_w: u64,
+        x_s8: u64,
+        x_sc: u64,
+        x_sum: u64,
+        out_bf16: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let mut a_m = nemochonk_cuda::encode_tensor_map_2d_u8(
+            x_s8,
+            m,
+            k,
+            64,
+            128,
+            nemochonk_cuda::CU_TENSOR_MAP_SWIZZLE_128B,
+        )?;
+        let mut b_m = *b_map;
+        let mut p_sw = s_w;
+        let mut p_xs = x_sc;
+        let mut p_xm = x_sum;
+        let mut p_out = out_bf16;
+        let mut mi = m as i32;
+        let mut ni = n as i32;
+        let mut ki = k as i32;
+        let total_tiles = ceil_div(m, 64) * ceil_div(n, 128);
+        let grid_x = total_tiles.min(48);
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            (&mut a_m as *mut nemochonk_cuda::CUtensorMap).cast(),
+            (&mut b_m as *mut nemochonk_cuda::CUtensorMap).cast(),
+            (&mut p_sw as *mut u64).cast(),
+            (&mut p_xs as *mut u64).cast(),
+            (&mut p_xm as *mut u64).cast(),
+            (&mut p_out as *mut u64).cast(),
+            (&mut mi as *mut i32).cast(),
+            (&mut ni as *mut i32).cast(),
+            (&mut ki as *mut i32).cast(),
+        ];
+        self.pups_q8_gemm_tma_64x128_bf16.launch(
+            (grid_x, 1, 1),
+            (384, 1, 1),
+            98_304,
+            Some(stream),
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_silu_scaled_quant_s8_k128(
+        &self,
+        stream: &Stream,
+        x_bf16: u64,
+        out_s8: u64,
+        out_sc: u64,
+        out_sum: u64,
+        rows: usize,
+        k: usize,
+        inv_scale: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x_bf16)
+            .p(out_s8)
+            .p(out_sc)
+            .p(out_sum)
+            .i(rows as i32)
+            .i(k as i32)
+            .f(inv_scale)
+            .launch(
+                &self.pups_silu_scaled_quant_s8_k128,
+                (rows as u32, (k / 128) as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_decode_gate_up_swiglu_v4(
+        &self,
+        stream: &Stream,
+        x_rot: u64,
+        rec_ptrs: u64,
+        tok_or_top_ids: u64,
+        step_lut: u64,
+        mid_out: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+        indirect_mode: bool,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x_rot)
+            .p(rec_ptrs)
+            .p(tok_or_top_ids)
+            .p(step_lut)
+            .p(mid_out)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .i(if indirect_mode { 1 } else { 0 })
+            .launch(
+                &self.pups_moe_decode_gate_up_swiglu_v4,
+                (ceil_div(i_dim, 16), num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_moe_decode_down_accum_v4(
+        &self,
+        stream: &Stream,
+        mid_rot: u64,
+        rec_ptrs: u64,
+        top_ids: u64,
+        weights: u64,
+        out_ids: u64,
+        step_lut: u64,
+        out_f32: u64,
+        num_slots: usize,
+        h_dim: usize,
+        i_dim: usize,
+        det_slots: bool,
+        indirect_mode: bool,
+    ) -> EResult<()> {
+        if num_slots == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(mid_rot)
+            .p(rec_ptrs)
+            .p(top_ids)
+            .p(weights)
+            .p(out_ids)
+            .p(step_lut)
+            .p(out_f32)
+            .i(num_slots as i32)
+            .i(h_dim as i32)
+            .i(i_dim as i32)
+            .i(if det_slots { 1 } else { 0 })
+            .i(if indirect_mode { 1 } else { 0 })
+            .launch(
+                &self.pups_moe_decode_down_accum_v4,
+                (ceil_div(h_dim, 32), num_slots as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemv_splitk_v3(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        n: usize,
+        k: usize,
+    ) -> EResult<()> {
+        let threads: u32 = if k >= 8192 {
+            256
+        } else if k >= 4096 {
+            128
+        } else {
+            64
+        };
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(x)
+            .p(out_bf16)
+            .p(out_f32)
+            .i(n as i32)
+            .i(k as i32)
+            .launch(&self.pups_q8_gemv_splitk_v3, (n as u32, 1, 1), (threads, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_hc_silu_mix_up_split_m1_v2(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        lowrank: u64,
+        norm_x: u64,
+        inj_part: u64,
+        sub_in: u64,
+        inject_gates: u64,
+        h: usize,
+        k: usize,
+        lr_scale: f32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(lowrank)
+            .p(norm_x)
+            .p(inj_part)
+            .p(sub_in)
+            .p(inject_gates)
+            .i(h as i32)
+            .i(k as i32)
+            .f(lr_scale)
+            .launch(
+                &self.pups_hc_silu_mix_up_split_m1_v2,
+                (ceil_div(h, 16), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pups_q8_gemv_stream_m1_nodep(
+        &self,
+        stream: &Stream,
+        q_w: u64,
+        s_w: u64,
+        x_or_rep4: u64,
+        out_bf16: u64,
+        out_f32: u64,
+        n: usize,
+        k: usize,
+        rep_stride: usize,
+        use_rep4: bool,
+    ) -> EResult<()> {
+        let blocks = ceil_div(n, 8).min(384);
+        KernelArgs::new()
+            .p(q_w)
+            .p(s_w)
+            .p(x_or_rep4)
+            .p(out_bf16)
+            .p(out_f32)
+            .i(n as i32)
+            .i(k as i32)
+            .i(rep_stride as i32)
+            .i(if use_rep4 { 1 } else { 0 })
+            .launch(
+                &self.pups_q8_gemv_stream_m1_nodep,
+                (blocks, 1, 1),
                 (256, 1, 1),
                 0,
                 stream,

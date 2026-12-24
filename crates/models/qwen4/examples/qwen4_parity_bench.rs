@@ -87,11 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (vfree, vtot) = nemochonk_cuda::mem_get_info().unwrap_or((0, 0));
     let mavail = nemochonk_cuda::mem_available_bytes().unwrap_or(0);
     println!(
-        "Loaded Qwen4 in {:.2}s | vram_e={} ram_e={} disk_e={} | PLE={} ({:.3} GiB) | VRAM free={:.3}/{:.3} GiB | MemAvail={:.3} GiB",
+        "Loaded Qwen4 in {:.2}s | vram_e={} ram_e={} disk_e={} thp={} elastic={} | PLE={} ({:.3} GiB) | VRAM free={:.3}/{:.3} GiB | MemAvail={:.3} GiB",
         t0.elapsed().as_secs_f64(),
         runner.vram_hot_experts(),
         runner.ram_cold_experts(),
         runner.disk_cold_experts(),
+        runner.pups_thp_arena(),
+        runner.pups_elastic_slots(),
         if runner.ple_is_ram_resident() { "RAM-mmap" } else { "SSD-pread" },
         runner.ple_ram_bytes() as f64 / (1u64 << 30) as f64,
         vfree as f64 / (1u64 << 30) as f64,

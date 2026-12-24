@@ -3,9 +3,97 @@
 //! All 29 kernels in `csrc/inkling2_sm120.cu` compile with `STACK:0` and `0` spills
 //! (strictly NO `--use_fast_math`).
 
-use nemochonk_cuda::{Function, Module, Stream};
+use nemochonk_cuda::{
+    CUtensorMap, Function, Module, Stream, CU_TENSOR_MAP_DATA_TYPE_UINT8,
+    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE, CU_TENSOR_MAP_INTERLEAVE_NONE,
+    CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_SWIZZLE_128B,
+};
 use nemochonk_kernels::{EResult, KernelArgs};
-use std::ffi::c_void;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock};
+
+const INKLING_FA4_VTMA_SMEM: usize = 69_632 + 24_576;
+
+type FnTensorMapEncodeTiled3d = unsafe extern "C" fn(
+    *mut CUtensorMap,
+    u32,
+    u32,
+    *mut c_void,
+    *const u64,
+    *const u64,
+    *const u32,
+    *const u32,
+    u32,
+    u32,
+    u32,
+    u32,
+) -> i32;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+fn encode_tensor_map_3d_u8_swiz128_cached(
+    base: u64,
+    n_kv: usize,
+    cap: usize,
+) -> Option<CUtensorMap> {
+    if !base.is_multiple_of(16) || n_kv == 0 || cap < 64 {
+        return None;
+    }
+    type Tma3dCache = HashMap<(u64, usize, usize), CUtensorMap>;
+    static CACHE: OnceLock<Mutex<Tma3dCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(&m) = g.get(&(base, n_kv, cap)) {
+            return Some(m);
+        }
+    }
+    static FN_ENC: OnceLock<Option<FnTensorMapEncodeTiled3d>> = OnceLock::new();
+    let enc = (*FN_ENC.get_or_init(|| unsafe {
+        let lib = dlopen(c"libcuda.so.1".as_ptr(), 1 /* RTLD_LAZY */);
+        if lib.is_null() {
+            return None;
+        }
+        let sym = dlsym(lib, c"cuTensorMapEncodeTiled".as_ptr());
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, FnTensorMapEncodeTiled3d>(sym))
+        }
+    }))?;
+    let mut map = CUtensorMap::ZERO;
+    let dims: [u64; 3] = [128, n_kv as u64, cap as u64];
+    let strides: [u64; 2] = [128, 128 * n_kv as u64];
+    let box_dims: [u32; 3] = [128, 1, 64];
+    let elem_strides: [u32; 3] = [1, 1, 1];
+    let rc = unsafe {
+        enc(
+            &mut map,
+            CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            3,
+            base as *mut c_void,
+            dims.as_ptr(),
+            strides.as_ptr(),
+            box_dims.as_ptr(),
+            elem_strides.as_ptr(),
+            CU_TENSOR_MAP_INTERLEAVE_NONE,
+            CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    };
+    if rc == 0 {
+        if let Ok(mut g) = cache.lock() {
+            g.insert((base, n_kv, cap), map);
+        }
+        Some(map)
+    } else {
+        None
+    }
+}
 
 pub const INKLING2_SM120_CUBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/inkling2_sm120.cubin"));
@@ -72,8 +160,10 @@ pub struct Inkling2Kernels {
     rms_norm_bf16: Function,
     rms_norm_f32_to_bf16: Function,
     block_attn_res: Function,
+    block_attn_res_fast: Function,
     controller_norm: Function,
     controller_mix: Function,
+    controller_mix_vec: Function,
     controller_mix_tc: Function,
     bf16_gemm_tc: Function,
     bf16_gemm_tc_64x128: Function,
@@ -82,6 +172,7 @@ pub struct Inkling2Kernels {
     sconv_commit_state: Function,
     attn_prep_kv_store: Function,
     rel_logits_proj: Function,
+    rel_logits_proj_tc: Function,
     attn_decode_split: Function,
     attn_decode_merge_gate: Function,
     attn_prefill: Function,
@@ -115,6 +206,8 @@ pub struct Inkling2Kernels {
     lamq_rht_in_batch5: Function,
     lamq_rht_out_batch5: Function,
     lamq_moe_direct_gemv_r2: Function,
+    build_moe_dedup: Function,
+    lamq_moe_direct_gemv_dedup4: Function,
     lamq_moe_grouped_qmma: Function,
     lamq_rht_in_batch8: Function,
     lamq_rht_out_combine_top8: Function,
@@ -137,14 +230,18 @@ pub struct Inkling2Kernels {
     attn_prep_kv_store_fp8: Function,
     attn_decode_split_fp8: Function,
     attn_prefill_fp8_qmma: Function,
+    attn_prefill_fp8_qmma_fa4_vtma: Function,
     dspark_rope_kv_store_fp8: Function,
     dspark_noncausal_attn_fp8: Function,
     lamq_moe_direct_gemv_v3_f32_smem: Function,
     lamq_moe_direct_gemv_v3_ldg_f16: Function,
     lamq_moe_direct_gemv_v3_ldg_f32: Function,
     q4_g64_quant_bf16: Function,
+    q4_g64_gemv_m1_k256_bf16: Function,
     q4_g64_gemm_bf16: Function,
-    q4_g64_gemm_hmma_m8_bf16: Function,
+    q4_g64_gemm_hmma_m8_kw4_bf16: Function,
+    q4_g64_gemm_hmma_m8_kw8_bf16: Function,
+    q4_g64_gemm_hmma_m64x32_bf16: Function,
     q4_g64_gemm_m32_bf16: Function,
 }
 
@@ -155,8 +252,10 @@ impl Inkling2Kernels {
             rms_norm_bf16: module.function("inkling2_rms_norm_bf16_kernel")?,
             rms_norm_f32_to_bf16: module.function("inkling2_rms_norm_f32_to_bf16_kernel")?,
             block_attn_res: module.function("inkling2_block_attn_res_kernel")?,
+            block_attn_res_fast: module.function("inkling2_block_attn_res_fast_kernel")?,
             controller_norm: module.function("inkling2_controller_norm_kernel")?,
             controller_mix: module.function("inkling2_controller_mix_kernel")?,
+            controller_mix_vec: module.function("inkling2_controller_mix_vec_kernel")?,
             controller_mix_tc: module.function("inkling2_controller_mix_tc_kernel")?,
             bf16_gemm_tc: module.function("inkling2_bf16_gemm_tc_kernel")?,
             bf16_gemm_tc_64x128: module.function("inkling2_bf16_gemm_tc_64x128_kernel")?,
@@ -165,6 +264,7 @@ impl Inkling2Kernels {
             sconv_commit_state: module.function("inkling2_sconv_commit_state_kernel")?,
             attn_prep_kv_store: module.function("inkling2_attn_prep_kv_store_kernel")?,
             rel_logits_proj: module.function("inkling2_rel_logits_proj_kernel")?,
+            rel_logits_proj_tc: module.function("inkling2_rel_logits_proj_tc_kernel")?,
             attn_decode_split: module.function("inkling2_attn_decode_split_kernel")?,
             attn_decode_merge_gate: module.function("inkling2_attn_decode_merge_gate_kernel")?,
             attn_prefill: module.function("inkling2_attn_prefill_kernel")?,
@@ -200,6 +300,9 @@ impl Inkling2Kernels {
             lamq_rht_in_batch5: module.function("inkling2_lamq_rht_in_batch5_kernel")?,
             lamq_rht_out_batch5: module.function("inkling2_lamq_rht_out_batch5_kernel")?,
             lamq_moe_direct_gemv_r2: module.function("inkling2_lamq_moe_direct_gemv_r2_kernel")?,
+            build_moe_dedup: module.function("inkling2_build_moe_dedup_kernel")?,
+            lamq_moe_direct_gemv_dedup4: module
+                .function("inkling2_lamq_moe_direct_gemv_dedup4_kernel")?,
             lamq_moe_grouped_qmma: module.function("inkling2_lamq_moe_grouped_qmma_kernel")?,
             lamq_rht_in_batch8: module.function("inkling2_lamq_rht_in_batch8_kernel")?,
             lamq_rht_out_combine_top8: module
@@ -226,6 +329,12 @@ impl Inkling2Kernels {
             attn_prep_kv_store_fp8: module.function("inkling2_attn_prep_kv_store_fp8_kernel")?,
             attn_decode_split_fp8: module.function("inkling2_attn_decode_split_fp8_kernel")?,
             attn_prefill_fp8_qmma: module.function("inkling2_attn_prefill_fp8_qmma_kernel")?,
+            attn_prefill_fp8_qmma_fa4_vtma: {
+                let f = module
+                    .function("inkling2_attn_prefill_fp8_qmma_fa4_w16_vtma_t2_kernel")?;
+                f.set_max_dynamic_shared(INKLING_FA4_VTMA_SMEM as i32)?;
+                f
+            },
             dspark_rope_kv_store_fp8: module
                 .function("inkling2_dspark_rope_kv_store_fp8_kernel")?,
             dspark_noncausal_attn_fp8: module
@@ -237,9 +346,15 @@ impl Inkling2Kernels {
             lamq_moe_direct_gemv_v3_ldg_f32: module
                 .function("inkling2_lamq_moe_direct_gemv_v3_ldg_f32_kernel")?,
             q4_g64_quant_bf16: module.function("inkling2_q4_g64_quant_bf16_kernel")?,
+            q4_g64_gemv_m1_k256_bf16: module
+                .function("inkling2_q4_g64_gemv_m1_k256_bf16_kernel")?,
             q4_g64_gemm_bf16: module.function("inkling2_q4_g64_gemm_bf16_kernel")?,
-            q4_g64_gemm_hmma_m8_bf16: module
-                .function("inkling2_q4_g64_gemm_hmma_m8_bf16_kernel")?,
+            q4_g64_gemm_hmma_m8_kw4_bf16: module
+                .function("inkling2_q4_g64_gemm_hmma_m8_kw4_bf16_kernel")?,
+            q4_g64_gemm_hmma_m8_kw8_bf16: module
+                .function("inkling2_q4_g64_gemm_hmma_m8_kw8_bf16_kernel")?,
+            q4_g64_gemm_hmma_m64x32_bf16: module
+                .function("inkling2_q4_g64_gemm_hmma_m64x32_bf16_kernel")?,
             q4_g64_gemm_m32_bf16: module.function("inkling2_q4_g64_gemm_m32_bf16_kernel")?,
             _module: module,
         })
@@ -310,7 +425,37 @@ impl Inkling2Kernels {
         let mut out_ptr = out;
         let mut rows_i = rows as i32;
         let mut dim_i = dim as i32;
+        let mut nq_i = num_queries as i32;
         let mut norm_i = i32::from(normalize_values);
+        if (1..=6).contains(&sources.len())
+            && (1..=4).contains(&num_queries)
+            && dim.is_multiple_of(8)
+            && dim <= 4096
+        {
+            let has_add = partial_addend != 0;
+            let bf16_src = sources.len() - usize::from(has_add);
+            let last_off = (bf16_src * dim * 2).next_multiple_of(16);
+            let smem = (last_off + if has_add { dim * 4 } else { 0 }) as u32;
+            let mut params: [*mut c_void; 9] = [
+                (&mut pack as *mut SrcPtrPack6).cast(),
+                (&mut num_src as *mut i32).cast(),
+                (&mut addend as *mut u64).cast(),
+                (&mut q_ptr as *mut u64).cast(),
+                (&mut out_ptr as *mut u64).cast(),
+                (&mut rows_i as *mut i32).cast(),
+                (&mut dim_i as *mut i32).cast(),
+                (&mut nq_i as *mut i32).cast(),
+                (&mut norm_i as *mut i32).cast(),
+            ];
+            self.block_attn_res_fast.launch(
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                smem,
+                Some(stream),
+                &mut params,
+            )?;
+            return Ok(());
+        }
         let mut params: [*mut c_void; 8] = [
             (&mut pack as *mut SrcPtrPack6).cast(),
             (&mut num_src as *mut i32).cast(),
@@ -385,6 +530,24 @@ impl Inkling2Kernels {
                     &self.controller_mix_tc,
                     (ceil_div(dim, 64), ceil_div(rows, 64), 1),
                     (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
+        if rank == 64 {
+            return KernelArgs::new()
+                .p(hidden)
+                .p(gain_w)
+                .p(forget_w)
+                .p(dest)
+                .p(msg)
+                .p(out)
+                .i(rows as i32)
+                .i(dim as i32)
+                .launch(
+                    &self.controller_mix_vec,
+                    (ceil_div(dim, 32), rows as u32, 1),
+                    (256, 1, 1),
                     0,
                     stream,
                 );
@@ -663,6 +826,22 @@ impl Inkling2Kernels {
         n_q: usize,
         rel_extent: usize,
     ) -> EResult<()> {
+        let m_tot = rows * n_q;
+        if m_tot > 0 && rel_extent.is_multiple_of(128) && rel_extent >= 128 {
+            return KernelArgs::new()
+                .p(r_out)
+                .p(rel_proj)
+                .p(rel_logits)
+                .i(m_tot as i32)
+                .i(rel_extent as i32)
+                .launch(
+                    &self.rel_logits_proj_tc,
+                    ((rel_extent / 128) as u32, ceil_div(m_tot, 64), 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         KernelArgs::new()
             .p(r_out)
             .p(rel_proj)
@@ -1997,6 +2176,58 @@ impl Inkling2Kernels {
             )
     }
 
+    pub fn build_moe_dedup(
+        &self,
+        stream: &Stream,
+        expert_ids: u64,
+        dedup_buf: u64,
+        routes: usize,
+    ) -> EResult<()> {
+        debug_assert!(routes <= 64);
+        KernelArgs::new()
+            .p(expert_ids)
+            .p(dedup_buf)
+            .i(routes as i32)
+            .launch(&self.build_moe_dedup, (1, 1, 1), (32, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_moe_direct_gemv_dedup4(
+        &self,
+        stream: &Stream,
+        x_unrot: u64,
+        x_rot: u64,
+        dedup_buf: u64,
+        exp_map: u64,
+        table: u64,
+        y_rot: u64,
+        y_final: u64,
+        routes: usize,
+        src_div: usize,
+        m_out: usize,
+        n_in: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x_unrot)
+            .p(x_rot)
+            .p(dedup_buf)
+            .p(exp_map)
+            .p(table)
+            .p(y_rot)
+            .p(y_final)
+            .i(src_div as i32)
+            .i(m_out as i32)
+            .i(n_in as i32)
+            .u(0u32)
+            .launch(
+                &self.lamq_moe_direct_gemv_dedup4,
+                (ceil_div(m_out, 32), routes as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn lamq_moe_grouped_qmma(
         &self,
@@ -2498,11 +2729,76 @@ impl Inkling2Kernels {
         window_size: usize,
         rel_extent: usize,
         ring_cap: usize,
+        tma_cap: usize,
         gate_stride: usize,
         gate_col_off: usize,
         sink_stride: usize,
         sink_col_off: usize,
     ) -> EResult<()> {
+        let use_fa4_vtma = {
+            static V: OnceLock<bool> = OnceLock::new();
+            *V.get_or_init(|| std::env::var("NEMOCHONK_INKLING_FA4_VTMA").as_deref() != Ok("0"))
+        };
+        let eff_tma_cap = if ring_cap > 0 { ring_cap } else { tma_cap };
+        if use_fa4_vtma && n_q == n_kv * 3 && eff_tma_cap >= 64 && t_q >= 64 {
+            if let (Some(mut k_map), Some(mut v_map)) = (
+                encode_tensor_map_3d_u8_swiz128_cached(k_fp8, n_kv, eff_tma_cap),
+                encode_tensor_map_3d_u8_swiz128_cached(v_fp8, n_kv, eff_tma_cap),
+            ) {
+                let mut q = q;
+                let mut k_fp8 = k_fp8;
+                let mut v_fp8 = v_fp8;
+                let mut k_scale = k_scale;
+                let mut v_scale = v_scale;
+                let mut rel_logits = rel_logits;
+                let mut gate_buf = gate_buf;
+                let mut sink_buf = sink_buf;
+                let mut out = out;
+                let mut t_q_i = t_q as i32;
+                let mut start_pos_i = start_pos as i32;
+                let mut n_q_i = n_q as i32;
+                let mut n_kv_i = n_kv as i32;
+                let mut win_i = window_size as i32;
+                let mut rel_i = rel_extent as i32;
+                let mut ring_i = ring_cap as i32;
+                let mut gs_i = gate_stride as i32;
+                let mut go_i = gate_col_off as i32;
+                let mut ss_i = sink_stride as i32;
+                let mut so_i = sink_col_off as i32;
+                let mut params: [*mut c_void; 22] = [
+                    (&mut q as *mut u64).cast(),
+                    (&mut k_fp8 as *mut u64).cast(),
+                    (&mut v_fp8 as *mut u64).cast(),
+                    (&mut k_map as *mut CUtensorMap).cast(),
+                    (&mut v_map as *mut CUtensorMap).cast(),
+                    (&mut k_scale as *mut u64).cast(),
+                    (&mut v_scale as *mut u64).cast(),
+                    (&mut rel_logits as *mut u64).cast(),
+                    (&mut gate_buf as *mut u64).cast(),
+                    (&mut sink_buf as *mut u64).cast(),
+                    (&mut out as *mut u64).cast(),
+                    (&mut t_q_i as *mut i32).cast(),
+                    (&mut start_pos_i as *mut i32).cast(),
+                    (&mut n_q_i as *mut i32).cast(),
+                    (&mut n_kv_i as *mut i32).cast(),
+                    (&mut win_i as *mut i32).cast(),
+                    (&mut rel_i as *mut i32).cast(),
+                    (&mut ring_i as *mut i32).cast(),
+                    (&mut gs_i as *mut i32).cast(),
+                    (&mut go_i as *mut i32).cast(),
+                    (&mut ss_i as *mut i32).cast(),
+                    (&mut so_i as *mut i32).cast(),
+                ];
+                self.attn_prefill_fp8_qmma_fa4_vtma.launch(
+                    (ceil_div(t_q, 64), n_kv as u32, 1),
+                    (512, 1, 1),
+                    INKLING_FA4_VTMA_SMEM as u32,
+                    Some(stream),
+                    &mut params,
+                )?;
+                return Ok(());
+            }
+        }
         KernelArgs::new()
             .p(q)
             .p(k_fp8)
@@ -2705,6 +3001,28 @@ impl Inkling2Kernels {
         k_in: usize,
     ) -> EResult<()> {
         debug_assert!(k_in.is_multiple_of(64));
+        if m_rows >= 16
+            && k_in >= 64
+            && k_in.is_multiple_of(64)
+            && w_codes.is_multiple_of(8)
+            && x_bf16.is_multiple_of(16)
+        {
+            return KernelArgs::new()
+                .p(w_codes)
+                .p(w_scales)
+                .p(x_bf16)
+                .p(y_bf16)
+                .i(m_rows as i32)
+                .i(n_out as i32)
+                .i(k_in as i32)
+                .launch(
+                    &self.q4_g64_gemm_hmma_m64x32_bf16,
+                    (ceil_div(n_out, 32), ceil_div(m_rows, 64), 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         if m_rows >= 16 && k_in.is_multiple_of(64) && k_in >= 512 && w_codes.is_multiple_of(16) {
             return KernelArgs::new()
                 .p(w_codes)
@@ -2722,12 +3040,32 @@ impl Inkling2Kernels {
                     stream,
                 );
         }
+        if m_rows == 1 && k_in == 256 && w_codes.is_multiple_of(16) && x_bf16.is_multiple_of(16) {
+            return KernelArgs::new()
+                .p(w_codes)
+                .p(w_scales)
+                .p(x_bf16)
+                .p(y_bf16)
+                .i(n_out as i32)
+                .launch(
+                    &self.q4_g64_gemv_m1_k256_bf16,
+                    (ceil_div(n_out, 128), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                );
+        }
         if (2..=8).contains(&m_rows)
             && k_in >= 512
             && k_in.is_multiple_of(64)
             && w_codes.is_multiple_of(16)
             && x_bf16.is_multiple_of(16)
         {
+            let (func, block_x) = if k_in >= 4096 {
+                (&self.q4_g64_gemm_hmma_m8_kw8_bf16, 256u32)
+            } else {
+                (&self.q4_g64_gemm_hmma_m8_kw4_bf16, 128u32)
+            };
             return KernelArgs::new()
                 .p(w_codes)
                 .p(w_scales)
@@ -2737,9 +3075,9 @@ impl Inkling2Kernels {
                 .i(n_out as i32)
                 .i(k_in as i32)
                 .launch(
-                    &self.q4_g64_gemm_hmma_m8_bf16,
-                    (ceil_div(n_out, 32), 1, 1),
-                    (128, 1, 1),
+                    func,
+                    (ceil_div(n_out, 16), 1, 1),
+                    (block_x, 1, 1),
                     0,
                     stream,
                 );

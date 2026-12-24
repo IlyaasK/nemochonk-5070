@@ -49,8 +49,8 @@ fn attn_rel_subchunk() -> usize {
         std::env::var("NEMOCHONK_ATTN_REL_SUB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v == 128 || v == 256 || v == 512)
-            .unwrap_or(256)
+            .filter(|&v| v == 128 || v == 256 || v == 512 || v == 1024)
+            .unwrap_or(512)
     })
 }
 const ATTN_DECODE_SPLITS: usize = 16;
@@ -81,6 +81,17 @@ fn env_lamq_tma() -> bool {
 #[inline]
 fn env_lamq_tma_moe() -> bool {
     std::env::var("NEMOCHONK_LAMQ_TMA_MOE").as_deref() != Ok("0")
+}
+
+fn env_lamq_max_wave_e() -> usize {
+    static WE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WE.get_or_init(|| {
+        std::env::var("NEMOCHONK_LAMQ_MAX_WAVE_E")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(1, 8))
+            .unwrap_or(2)
+    })
 }
 
 #[inline]
@@ -546,6 +557,7 @@ impl KvBuf {
 
 struct TargetKvAndState {
     fp8_kv: bool,
+    max_ctx: usize,
     /// 40 local visits: `[SWA_RING_CAP, 8, 128]` BF16 or FP8+F32-scale.
     local_k: Vec<KvBuf>,
     local_v: Vec<KvBuf>,
@@ -588,6 +600,7 @@ impl TargetKvAndState {
         zero_device_buf(&sconv_state)?;
         Ok(TargetKvAndState {
             fp8_kv,
+            max_ctx,
             local_k,
             local_v,
             global_k,
@@ -876,6 +889,7 @@ struct LamqScratch {
     lin_x_mxfp8_scales: DeviceBuf, // [pa_max, max_lin/32] u8 (dedicated!)
     lin_fp8_w_scratch: DeviceBuf,  // [3072 * 2304] u8 (dedicated: L2-hot FP8 scratch, never aliases Phase A!)
     moe_direct_rot: DeviceBuf,  // [MAX_VERIFY_COLS * 8, 2*F] BF16 (288 KiB, zero-sync decode/verify!)
+    moe_dedup_buf: DeviceBuf,   // [4 + 64 + 64 + 256] i32 (1.5 KiB, zero-sync MoE expert dedup!)
     combine_done_cnt: DeviceBuf,// [MAX_VERIFY_COLS] u32 zero-init last-finisher counter
     // R3 Double-buffered L2-hot FP8 wave buffers (`2 * 10.125 MiB` inside Phase B!)
     wave_w_fp8: [AliasedBuf; 2],
@@ -895,6 +909,8 @@ struct LamqScratch {
     wave_gammas_dev: DeviceBuf,
     wave_toks_dev: DeviceBuf,
     wave_meta_pin: PinnedBuf,
+    wave_ids_pin: PinnedBuf,
+    wave_weights_pin: PinnedBuf,
 }
 
 impl TargetScratch {
@@ -989,11 +1005,18 @@ impl TargetScratch {
             pb += align256(bytes.max(256));
             off
         };
-        let off_wave_w0 = next_b(if is_lamq { 2 * 2304 * 2304 } else { 256 });
-        let off_wave_w1 = next_b(if is_lamq { 2 * 2304 * 2304 } else { 256 });
+        let max_we = if is_lamq { env_lamq_max_wave_e() } else { 2 };
+        let off_wave_w0 = next_b(if is_lamq { max_we * 2304 * 2304 } else { 256 });
+        let off_wave_w1 = next_b(if is_lamq {
+            (max_we * 2304 * 1152).max(2 * 2304 * 2304)
+        } else {
+            256
+        });
         let off_wave_a_fp8 = next_b(if is_lamq { wave_a_pad_max * 2304 } else { 256 });
         let off_wave_a_scales = next_b(if is_lamq { wave_a_pad_max * (2304 / 32) } else { 256 });
-        let off_mlp_x_norm = if is_lamq && max_m * h * 2 <= 4 * 2304 * 2304 {
+        let off_mlp_x_norm = if is_lamq
+            && max_m * h * 2 <= max_we * 2304 * 2304 + (max_we * 2304 * 1152).max(2 * 2304 * 2304)
+        {
             off_wave_w0
         } else {
             next_b(if max_m > pa_max { max_m * h * 2 } else { 256 })
@@ -1037,6 +1060,7 @@ impl TargetScratch {
                 moe_direct_rot: DeviceBuf::alloc(
                     MAX_VERIFY_COLS * cfg.experts_per_token * (2 * f).max(h) * 2,
                 )?,
+                moe_dedup_buf: DeviceBuf::alloc(2048)?,
                 combine_done_cnt: {
                     let b = DeviceBuf::alloc(MAX_VERIFY_COLS * 4)?;
                     zero_device_buf(&b)?;
@@ -1075,6 +1099,8 @@ impl TargetScratch {
                 wave_meta_pin: PinnedBuf::alloc(
                     ((max_a_pad_all * 2 + max_routes * 3) * 4).next_multiple_of(4096),
                 )?,
+                wave_ids_pin: PinnedBuf::alloc((max_routes * 4).next_multiple_of(4096))?,
+                wave_weights_pin: PinnedBuf::alloc((max_routes * 4).next_multiple_of(4096))?,
             })
         } else {
             None
@@ -2630,7 +2656,31 @@ impl Inkling2Runner {
                     h,
                 )?;
                 if self.lamq_r2_decode {
-                    if self.lamq_lut_mode > 0 {
+                    let use_dedup = m >= 2
+                        && self.lamq_lut_mode == 0
+                        && std::env::var("NEMOCHONK_LAMQ_DEDUP").as_deref() != Ok("0");
+                    if use_dedup {
+                        self.k.build_moe_dedup(
+                            &self.gpu.compute,
+                            self.scratch.expert_ids.ptr(),
+                            ls.moe_dedup_buf.ptr(),
+                            routes,
+                        )?;
+                        self.k.lamq_moe_direct_gemv_dedup4(
+                            &self.gpu.compute,
+                            x_norm_ptr,
+                            ls.moe_x_rot.ptr(),
+                            ls.moe_dedup_buf.ptr(),
+                            moe.gu_map_gpu.ptr(),
+                            moe.gu_table_gpu.ptr(),
+                            ls.moe_direct_rot.ptr(),
+                            self.scratch.w13_out.ptr(),
+                            routes,
+                            top_k,
+                            2 * f,
+                            h,
+                        )?;
+                    } else if self.lamq_lut_mode > 0 {
                         self.k.lamq_moe_direct_gemv_v3(
                             &self.gpu.compute,
                             x_norm_ptr,
@@ -2701,7 +2751,22 @@ impl Inkling2Runner {
                             self.cfg.mlp_up_softcap,
                         )?;
                     }
-                    if self.lamq_lut_mode > 0 {
+                    if use_dedup {
+                        self.k.lamq_moe_direct_gemv_dedup4(
+                            &self.gpu.compute,
+                            self.scratch.mid_bf16.ptr(),
+                            ls.moe_mid_rot.ptr(),
+                            ls.moe_dedup_buf.ptr(),
+                            moe.dn_map_gpu.ptr(),
+                            moe.dn_table_gpu.ptr(),
+                            ls.moe_direct_rot.ptr(),
+                            self.scratch.w2_out.ptr(),
+                            routes,
+                            1,
+                            h,
+                            f,
+                        )?;
+                    } else if self.lamq_lut_mode > 0 {
                         self.k.lamq_moe_direct_gemv_v3(
                             &self.gpu.compute,
                             self.scratch.mid_bf16.ptr(),
@@ -2943,23 +3008,39 @@ impl Inkling2Runner {
             }
         }
 
-        // Read compact expert_ids [M*8] (and expert_weights for LAMQ TMA waves) to schedule waves!
-        let mut host_ids = vec![0i32; routes];
-        let id_bytes =
-            unsafe { std::slice::from_raw_parts_mut(host_ids.as_mut_ptr() as *mut u8, routes * 4) };
-        self.gpu.d2h(id_bytes, self.scratch.expert_ids.ptr(), &self.gpu.compute)?;
-        let mut host_weights_lamq = if use_lamq_tma_wave {
-            vec![0.0f32; routes]
+        // Read compact expert_ids [M*8] (and expert_weights for LAMQ TMA waves) into pinned RAM!
+        let (host_ids_owned, host_ids_slice_ptr, host_weights_ptr) = if use_lamq_tma_wave {
+            let ls = self.scratch.lamq.as_mut().unwrap();
+            let id_bytes = &mut ls.wave_ids_pin.as_mut_slice()[..routes * 4];
+            self.gpu.d2h(id_bytes, self.scratch.expert_ids.ptr(), &self.gpu.compute)?;
+            let w_bytes = &mut ls.wave_weights_pin.as_mut_slice()[..routes * 4];
+            self.gpu.d2h(w_bytes, self.scratch.expert_weights.ptr(), &self.gpu.compute)?;
+            self.gpu.compute.synchronize()?;
+            (
+                Vec::new(),
+                ls.wave_ids_pin.as_slice().as_ptr() as *const i32,
+                ls.wave_weights_pin.as_slice().as_ptr() as *const f32,
+            )
         } else {
-            Vec::new()
-        };
-        if use_lamq_tma_wave {
-            let wb = unsafe {
-                std::slice::from_raw_parts_mut(host_weights_lamq.as_mut_ptr() as *mut u8, routes * 4)
+            let mut host_ids = vec![0i32; routes];
+            let id_bytes = unsafe {
+                std::slice::from_raw_parts_mut(host_ids.as_mut_ptr() as *mut u8, routes * 4)
             };
-            self.gpu.d2h(wb, self.scratch.expert_weights.ptr(), &self.gpu.compute)?;
-        }
-        self.gpu.compute.synchronize()?;
+            self.gpu.d2h(id_bytes, self.scratch.expert_ids.ptr(), &self.gpu.compute)?;
+            self.gpu.compute.synchronize()?;
+            let ptr = host_ids.as_ptr();
+            (host_ids, ptr, std::ptr::null())
+        };
+        let host_ids: &[i32] = if use_lamq_tma_wave {
+            unsafe { std::slice::from_raw_parts(host_ids_slice_ptr, routes) }
+        } else {
+            &host_ids_owned
+        };
+        let host_weights_lamq: &[f32] = if use_lamq_tma_wave {
+            unsafe { std::slice::from_raw_parts(host_weights_ptr, routes) }
+        } else {
+            &[]
+        };
 
         match &self.weights {
             WeightBackend::Lamq(lw) if use_lamq_tma_wave => {
@@ -2975,25 +3056,40 @@ impl Inkling2Runner {
                     64usize
                 };
                 let wave_rcap = self.scratch.wave_routes_max;
-                let max_wave_e = 2usize; // 2 * 2304 * 2304 = 10.125 MiB/bank (2 banks = 20.25 MiB < 48 MiB L2!)
+                let max_wave_e = env_lamq_max_wave_e();
 
-                // Group routes by expert ID, then slice into waves of `<= 2` experts & `<= wave_rcap` routes.
-                let mut by_exp: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                for (r_idx, &eid) in host_ids.iter().enumerate() {
-                    by_exp.entry(eid as usize).or_default().push(r_idx);
+                // Flat O(routes) counting-sort CSR (0 BTreeMap, 0 per-expert heap allocs, 0 rlist cloning!).
+                let n_exp = moe.gu_map.len();
+                let mut counts = vec![0usize; n_exp];
+                for &eid in host_ids {
+                    counts[eid as usize] += 1;
                 }
-                let mut wave_groups: Vec<Vec<(usize, Vec<usize>)>> = Vec::new();
-                let mut cur_w: Vec<(usize, Vec<usize>)> = Vec::new();
+                let mut offsets = vec![0usize; n_exp + 1];
+                for e in 0..n_exp {
+                    offsets[e + 1] = offsets[e] + counts[e];
+                }
+                let mut cursor = offsets[..n_exp].to_vec();
+                let mut sorted_r = vec![0usize; routes];
+                for (r_idx, &eid) in host_ids.iter().enumerate() {
+                    let e = eid as usize;
+                    sorted_r[cursor[e]] = r_idx;
+                    cursor[e] += 1;
+                }
+                let mut wave_groups: Vec<Vec<(usize, &[usize])>> =
+                    Vec::with_capacity(n_exp / max_wave_e + 8);
+                let mut cur_w: Vec<(usize, &[usize])> = Vec::with_capacity(max_wave_e);
                 let mut cur_r = 0usize;
-                for (eid, rlist) in by_exp {
+                for eid in 0..n_exp {
+                    let rlist = &sorted_r[offsets[eid]..offsets[eid + 1]];
                     let mut off = 0usize;
                     while off < rlist.len() {
                         if cur_w.len() >= max_wave_e || cur_r >= wave_rcap {
-                            wave_groups.push(std::mem::take(&mut cur_w));
+                            wave_groups
+                                .push(std::mem::replace(&mut cur_w, Vec::with_capacity(max_wave_e)));
                             cur_r = 0;
                         }
                         let take = (rlist.len() - off).min(wave_rcap - cur_r);
-                        cur_w.push((eid, rlist[off..off + take].to_vec()));
+                        cur_w.push((eid, &rlist[off..off + take]));
                         cur_r += take;
                         off += take;
                     }
@@ -3030,17 +3126,22 @@ impl Inkling2Runner {
                     has_dn_nv: bool,
                 }
 
-                let mut all_unpack: Vec<LamqWaveUnpackItem> = Vec::new();
-                let mut all_tma_tiles: Vec<LamqTmaMoeTile> = Vec::new();
-                let mut all_fused_tiles: Vec<LamqFusedRtrMoeTile> = Vec::new();
-                let mut all_a_src: Vec<i32> = Vec::new();
-                let mut all_a_dst: Vec<i32> = Vec::new();
-                let mut all_eids: Vec<i32> = Vec::new();
-                let mut all_gammas: Vec<f32> = Vec::new();
-                let mut all_toks: Vec<i32> = Vec::new();
-                let mut all_nv_tiles: Vec<MoeTile> = Vec::new();
-                let mut all_nv_src: Vec<i32> = Vec::new();
-                let mut all_nv_dst: Vec<i32> = Vec::new();
+                let mut all_unpack: Vec<LamqWaveUnpackItem> = Vec::with_capacity(n_exp * 2);
+                let mut all_tma_tiles: Vec<LamqTmaMoeTile> =
+                    Vec::with_capacity(routes / bm * 2 + n_exp * 2);
+                let mut all_fused_tiles: Vec<LamqFusedRtrMoeTile> = if fused_mode > 0 {
+                    Vec::with_capacity(routes / bm * 2 + n_exp * 2)
+                } else {
+                    Vec::new()
+                };
+                let mut all_a_src: Vec<i32> = Vec::with_capacity(routes * 2 + n_exp * bm * 2);
+                let mut all_a_dst: Vec<i32> = Vec::with_capacity(routes * 2 + n_exp * bm * 2);
+                let mut all_eids: Vec<i32> = Vec::with_capacity(routes);
+                let mut all_gammas: Vec<f32> = Vec::with_capacity(routes);
+                let mut all_toks: Vec<i32> = Vec::with_capacity(routes);
+                let mut all_nv_tiles: Vec<MoeTile> = Vec::with_capacity(64);
+                let mut all_nv_src: Vec<i32> = Vec::with_capacity(routes / 4 + 64);
+                let mut all_nv_dst: Vec<i32> = Vec::with_capacity(routes / 4 + 64);
                 let mut prep: Vec<PreparedWave> = Vec::with_capacity(wave_groups.len());
 
                 let lookup_rtr = |buckets: &BTreeMap<i16, crate::lamq_weights::LamqExpertBucket>,
@@ -3089,13 +3190,13 @@ impl Inkling2Runner {
                     let mut spans: Vec<(usize, usize, usize, &[usize])> = Vec::with_capacity(grp.len());
                     for (eid, rlist) in grp {
                         let c0 = c_cursor;
-                        for &r in rlist {
+                        for &r in *rlist {
                             all_eids.push(*eid as i32);
                             all_gammas.push(host_weights_lamq[r]);
                             all_toks.push((r / top_k) as i32);
                         }
                         c_cursor += rlist.len();
-                        spans.push((*eid, c0, rlist.len(), rlist.as_slice()));
+                        spans.push((*eid, c0, rlist.len(), *rlist));
                     }
                     let w_routes = c_cursor;
 
@@ -3525,6 +3626,21 @@ impl Inkling2Runner {
                             )?;
                         } else {
                             self.gpu.compute.wait_event(&self.gpu.stage_done[0])?;
+                            // Enqueue `dn(wi)` unpack on `gpu.dma` (bank 1) BEFORE `tma_moe(gu(wi))`
+                            // so `unpack(dn)` immediately fills idle SMs on `tma_moe(gu)`'s tail wave!
+                            if pw.dn_unpack_cnt > 0 {
+                                if bank_busy[1] {
+                                    self.gpu.dma.wait_event(&comp_done[1])?;
+                                }
+                                lb.lamq_unpack_wave_rtr_to_e4m3(
+                                    &self.gpu.dma,
+                                    items_dev + (pw.dn_unpack_off as u64) * item_sz,
+                                    h,
+                                    f,
+                                    pw.dn_unpack_cnt,
+                                )?;
+                                self.gpu.stage_done[1].record(&self.gpu.dma)?;
+                            }
                             lb.lamq_mxfp8_tma_moe(
                                 &self.gpu.compute,
                                 a_wave_fp8,
@@ -3550,9 +3666,7 @@ impl Inkling2Runner {
                             comp_done[0].record(&self.gpu.compute)?;
                             bank_busy[0] = true;
                         }
-                    }
-                    // Immediately enqueue `dn(wi)` unpack on `gpu.dma` (bank 1) behind `mid_fused_r3`!
-                    if fused_mode == 0 && pw.dn_unpack_cnt > 0 {
+                    } else if fused_mode == 0 && pw.dn_unpack_cnt > 0 {
                         if bank_busy[1] {
                             self.gpu.dma.wait_event(&comp_done[1])?;
                         }
@@ -3654,6 +3768,23 @@ impl Inkling2Runner {
                             )?;
                         } else {
                             self.gpu.compute.wait_event(&self.gpu.stage_done[1])?;
+                            // Enqueue `gu(wi+1)` unpack on `gpu.dma` (bank 0) BEFORE `tma_moe(dn(wi))`
+                            // so `unpack(gu+1)` overlaps `tma_moe(dn)`'s tail wave + `rht_out_scatter`!
+                            if let Some(pn) = prep.get(wi + 1) {
+                                if pn.gu_unpack_cnt > 0 {
+                                    if bank_busy[0] {
+                                        self.gpu.dma.wait_event(&comp_done[0])?;
+                                    }
+                                    lb.lamq_unpack_wave_rtr_to_e4m3(
+                                        &self.gpu.dma,
+                                        items_dev + (pn.gu_unpack_off as u64) * item_sz,
+                                        2 * f,
+                                        h,
+                                        pn.gu_unpack_cnt,
+                                    )?;
+                                    self.gpu.stage_done[0].record(&self.gpu.dma)?;
+                                }
+                            }
                             lb.lamq_mxfp8_tma_moe(
                                 &self.gpu.compute,
                                 a_wave_fp8,
@@ -3679,9 +3810,7 @@ impl Inkling2Runner {
                             comp_done[1].record(&self.gpu.compute)?;
                             bank_busy[1] = true;
                         }
-                    }
-                    // Immediately enqueue `gu(wi+1)` unpack on `gpu.dma` (bank 0)!
-                    if fused_mode == 0 {
+                    } else if fused_mode == 0 {
                         if let Some(pn) = prep.get(wi + 1) {
                             if pn.gu_unpack_cnt > 0 {
                                 if bank_busy[0] {
@@ -3788,7 +3917,7 @@ impl Inkling2Runner {
                 if routes > self.scratch.wave_routes_max {
                     // Wave-bounded fallback for `NEMOCHONK_LAMQ_TMA_MOE=0` A/B at pchunk=2048/4096!
                     let waves = build_moe_wave_plan_bounded(
-                        &host_ids,
+                        host_ids,
                         top_k,
                         128,
                         self.scratch.wave_routes_max,
@@ -4055,7 +4184,7 @@ impl Inkling2Runner {
                     );
                 }
                 let (tiles, w13_src, w13_dst, w2_rows) =
-                    build_vram_moe_tiles_cap(&host_ids, top_k, tile_cap);
+                    build_vram_moe_tiles_cap(host_ids, top_k, tile_cap);
                 upload_tile_meta_async(
                     &self.gpu,
                     &mut self.scratch,
@@ -4267,7 +4396,7 @@ impl Inkling2Runner {
                 let wave_rcap = self.scratch.wave_routes_max;
                 if routes > wave_rcap && use_omma {
                     // Wave-bounded OMMA.SF: direct FP32 atomicAdd into mlp_raw_f32 -> ZERO oversized w13/w2 buffers!
-                    let waves = build_moe_wave_plan_bounded(&host_ids, top_k, 128, wave_rcap, tile_cap);
+                    let waves = build_moe_wave_plan_bounded(host_ids, top_k, 128, wave_rcap, tile_cap);
                     self.k.zero_f32(&self.gpu.compute, self.scratch.mlp_raw_f32.ptr(), m * h)?;
                     self.k.nvfp4_quant_fouroversix(
                         &self.gpu.compute,
@@ -4374,7 +4503,7 @@ impl Inkling2Runner {
                     );
                 }
                 let (tiles, w13_src, w13_dst, w2_rows) =
-                    build_vram_moe_tiles_cap(&host_ids, top_k, tile_cap);
+                    build_vram_moe_tiles_cap(host_ids, top_k, tile_cap);
                 upload_tile_meta_async(
                     &self.gpu,
                     &mut self.scratch,
@@ -5013,7 +5142,7 @@ impl Inkling2Runner {
                 let wave_rcap = self.scratch.wave_routes_max;
                 let use_f32_accum = use_qmma && routes > wave_rcap;
                 let waves = build_moe_wave_plan_bounded(
-                    &host_ids,
+                    host_ids,
                     top_k,
                     sl.mxfp8_cap,
                     if use_f32_accum { wave_rcap } else { usize::MAX },
@@ -6851,7 +6980,11 @@ impl Inkling2Runner {
                 )?;
                 let splits = if pos_ptr != 0 {
                     // Static splits for CUDA graph capture (empty splits cleanly emit l=0, m=-INF!)
-                    if v.is_local { 5 } else { ATTN_DECODE_SPLITS }
+                    if v.is_local {
+                        if self.kv_state.fp8_kv { 6 } else { 5 }
+                    } else {
+                        ATTN_DECODE_SPLITS
+                    }
                 } else {
                     let kv_len = if v.is_local {
                         (start_pos + m).min(self.cfg.sliding_window_size)
@@ -6859,7 +6992,13 @@ impl Inkling2Runner {
                         start_pos + m
                     };
                     if v.is_local {
-                        if kv_len <= 256 { 1 } else { 5 }
+                        if kv_len <= 256 {
+                            1
+                        } else if self.kv_state.fp8_kv {
+                            6
+                        } else {
+                            5
+                        }
                     } else if kv_len <= 256 {
                         1
                     } else if kv_len <= 1024 {
@@ -6962,6 +7101,7 @@ impl Inkling2Runner {
                             win,
                             self.cfg.rel_extent,
                             rcap,
+                            self.kv_state.max_ctx,
                             q_stride,
                             gate_col_off,
                             q_stride,
