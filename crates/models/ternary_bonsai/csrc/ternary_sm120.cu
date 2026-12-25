@@ -5623,7 +5623,7 @@ DEV void q4_0_gemv_q8_impl(
             int c0 = tid - r0 * 9;
             int gr = min(n_cta + r0, N - 1);
             asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
-                         "cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }"
+                         "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0],[%1],16,p; }"
                          ::"r"(sm_u32(&sm_w[st][r0][c0 * 16])),
                          "l"(w_q4 + (size_t)gr * row_bytes + (size_t)step * 144u + c0 * 16)
                          : "memory");
@@ -5634,7 +5634,7 @@ DEV void q4_0_gemv_q8_impl(
             int c1 = idx - r1 * 9;
             int gr = min(n_cta + r1, N - 1);
             asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
-                         "cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }"
+                         "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0],[%1],16,p; }"
                          ::"r"(sm_u32(&sm_w[st][r1][c1 * 16])),
                          "l"(w_q4 + (size_t)gr * row_bytes + (size_t)step * 144u + c1 * 16)
                          : "memory");
@@ -5777,7 +5777,7 @@ DEV void q4_0_gemv_q8_st3_impl(
             int r0 = tid / 9;
             int c0 = tid - r0 * 9;
             int gr = min(n_cta + r0, N - 1);
-            asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,%2;"
+            asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0],[%1],16,%2;"
                          ::"r"(sm_u32(&sm_w[st][r0][c0 * 16])),
                          "l"(w_q4 + (size_t)gr * row_bytes + (size_t)step * 144u + c0 * 16),
                          "l"(pol_f) : "memory");
@@ -5787,7 +5787,7 @@ DEV void q4_0_gemv_q8_st3_impl(
             int r1 = idx / 9;
             int c1 = idx - r1 * 9;
             int gr = min(n_cta + r1, N - 1);
-            asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,%2;"
+            asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0],[%1],16,%2;"
                          ::"r"(sm_u32(&sm_w[st][r1][c1 * 16])),
                          "l"(w_q4 + (size_t)gr * row_bytes + (size_t)step * 144u + c1 * 16),
                          "l"(pol_f) : "memory");
@@ -6151,7 +6151,8 @@ void bonsai_q4_0_prefill_qmmasf_v2_kernel(
             int gm = m_base + xr;
             uint32_t dst = sm_u32(&sm_x[st][xr][xc * 4]);
             if (gm < M) {
-                asm volatile("cp.async.cg.shared.global [%0],[%1],16;" ::
+                asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_normal.b64 p, 1.0; "
+                             "cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" ::
                              "r"(dst), "l"(x_e4m3 + (size_t)gm * K + (size_t)kb0 * 32u + xc * 16) : "memory");
             } else {
                 *reinterpret_cast<uint4*>(&sm_x[st][xr][xc * 4]) = make_uint4(0u, 0u, 0u, 0u);
@@ -6285,7 +6286,8 @@ void bonsai_q4_0_prefill_qmmasf_v3_kernel(
             int gm = m_base + xr;
             uint32_t dst = sm_u32(&sm_x[st][xr][xc * 4]);
             if (gm < M) {
-                asm volatile("cp.async.cg.shared.global [%0],[%1],16;" ::
+                asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_normal.b64 p, 1.0; "
+                             "cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" ::
                              "r"(dst), "l"(x_e4m3 + (size_t)gm * K + (size_t)kb0 * 32u + xc * 16) : "memory");
             } else {
                 *reinterpret_cast<uint4*>(&sm_x[st][xr][xc * 4]) = make_uint4(0u, 0u, 0u, 0u);
@@ -6425,7 +6427,8 @@ void bonsai_q4_0_prefill_qmmasf_v4_kernel(
             int gm = m_base + xr;
             uint32_t dst = sm_u32(&sm_x[st][xr][xc * 4]);
             if (gm < M) {
-                asm volatile("cp.async.cg.shared.global [%0],[%1],16;" ::
+                asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_normal.b64 p, 1.0; "
+                             "cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" ::
                              "r"(dst), "l"(x_e4m3 + (size_t)gm * K + (size_t)kb0 * 32u + xc * 16) : "memory");
             } else {
                 *reinterpret_cast<uint4*>(&sm_x[st][xr][xc * 4]) = make_uint4(0u, 0u, 0u, 0u);
@@ -6632,13 +6635,13 @@ void bonsai_mxfp8_gemm_qmmasf_128x128_kernel(
         const size_t k_byte = (size_t)ks * 64u;
         const int kb = ks * 2;
         const uint32_t base_st = (uint32_t)(st * 8192);
-        if (vn0) asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(sm_a0 + base_st + oa0), "l"(wa0 + k_byte) : "memory");
+        if (vn0) asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" :: "r"(sm_a0 + base_st + oa0), "l"(wa0 + k_byte) : "memory");
         else sm_a[st][r0][cs0] = make_uint4(0u, 0u, 0u, 0u);
-        if (vn1) asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(sm_a0 + base_st + oa1), "l"(wa1 + k_byte) : "memory");
+        if (vn1) asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" :: "r"(sm_a0 + base_st + oa1), "l"(wa1 + k_byte) : "memory");
         else sm_a[st][r1][cs1] = make_uint4(0u, 0u, 0u, 0u);
-        if (vm0) asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(sm_b0 + base_st + oa0), "l"(xb0 + k_byte) : "memory");
+        if (vm0) asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_normal.b64 p, 1.0; cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" :: "r"(sm_b0 + base_st + oa0), "l"(xb0 + k_byte) : "memory");
         else sm_b[st][r0][cs0] = make_uint4(0u, 0u, 0u, 0u);
-        if (vm1) asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(sm_b0 + base_st + oa1), "l"(xb1 + k_byte) : "memory");
+        if (vm1) asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_normal.b64 p, 1.0; cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,p; }" :: "r"(sm_b0 + base_st + oa1), "l"(xb1 + k_byte) : "memory");
         else sm_b[st][r1][cs1] = make_uint4(0u, 0u, 0u, 0u);
         if (tid < 128) {
             const int gn = n_cta + tid;
@@ -8754,7 +8757,8 @@ DEV void consume(const Step& s, State (&st)[8], int t, int T, int h, int w, int 
         int row = j * 16 + lane % 16;
         const void* p = values + (size_t)(t + row) * 10240u + 4096u + (size_t)h * 128u + w * 16 + (lane / 16) * 8;
         U dst = smptr(addr(vbuf, row, w * 4 + (lane / 16) * 2));
-        asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;" ::"r"(dst), "l"(p),
+        asm volatile("{ .reg .b64 p; createpolicy.fractional.L2::evict_normal.b64 p, 1.0; "
+                     "cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,%2,p; }" ::"r"(dst), "l"(p),
                      "r"(t + row < T ? 16 : 0) : "memory");
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
@@ -10902,18 +10906,13 @@ DEV void l2_bar_48(
     ++step;
     uint32_t* cp = w->bar_cnt + slot * 256u;
     if (threadIdx.x == 0) {
-        asm volatile("fence.acq_rel.gpu;" ::: "memory");
-        asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(cp) : "memory");
-    }
-    if (threadIdx.x < 32) {
-        uint32_t done;
+        // Opus 5.6 Alpha #6 (ACQ+POL1+CSPR): single-poller release/acquire (eliminates 32-lane poll storm + 2 MEMBAR/ERRBAR!).
+        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(cp) : "memory");
+        uint32_t cur;
 #pragma unroll 1
         do {
-            uint32_t cur;
-            asm volatile("ld.global.relaxed.gpu.u32 %0, [%1];" : "=r"(cur) : "l"(cp) : "memory");
-            done = (int32_t)(cur - tgt) >= 0;
-        } while (__any_sync(0xffffffffu, !done));
-        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(cp) : "memory");
+        } while ((int32_t)(cur - tgt) < 0);
     }
     __syncthreads();
 }

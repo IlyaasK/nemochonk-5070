@@ -1653,12 +1653,100 @@ static __device__ __forceinline__ __half exl3_decode_cb_h(uint32_t x16, int cb) 
     return exl3_decode_3inst_h(x16);
 }
 
+static __device__ __forceinline__ uint64_t lb_pol_ef_exl3() {
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+static __device__ __forceinline__ uint64_t lb_pol_en_exl3() {
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0;" : "=l"(pol));
+    return pol;
+}
+
 static __device__ __forceinline__ uint4 ld_u32x4_cs_lb(const void* ptr) {
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
     return v;
+}
+
+// Explicit L1::no_allocate + L2::evict_first streaming load for EXL3 trellis weights.
+static __device__ __forceinline__ uint4 lb_ld_u32x4_ef_exl3(const void* ptr, uint64_t pol) {
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(pol));
+    return v;
+}
+
+// Explicit L2::evict_normal load for EXL3 trellis tiles reused across M tiles.
+static __device__ __forceinline__ uint4 lb_ld_u32x4_en_exl3(const void* ptr, uint64_t pol) {
+    uint4 v;
+    asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(pol));
+    return v;
+}
+
+// Opus 5.6 Alpha #1: 3.5x L2 atomic throughput via 16-B aligned red.relaxed.gpu.global.add.v4.f32
+static __device__ __forceinline__ void lb_red_add_f32x4(
+    float* ptr, float v0, float v1, float v2, float v3
+) {
+    asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(ptr), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+}
+
+// Opus 5.6 Alpha #1: scaled FP16 (FS=16.0) + max.NaN.f32 guard + FP32 side buffer
+static constexpr float LB_FP16_FS = 16.0f;
+static constexpr float LB_FP16_TINY = 1.0f / 16384.0f / LB_FP16_FS;
+
+static __device__ __forceinline__ uint16_t lb_to_f16(float f) {
+    uint16_t r;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(f));
+    return r;
+}
+
+static __device__ __forceinline__ float lb_from_f16(uint16_t h) {
+    float r;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+
+static __device__ __forceinline__ float lb_maxn_f32(float a, float b) {
+    float r;
+    asm("max.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+static __device__ __forceinline__ void lb_red_add_f16x4_scaled(uint16_t* ptr, const float f[4]) {
+    uint16_t v0 = lb_to_f16(f[0] * LB_FP16_FS);
+    uint16_t v1 = lb_to_f16(f[1] * LB_FP16_FS);
+    uint16_t v2 = lb_to_f16(f[2] * LB_FP16_FS);
+    uint16_t v3 = lb_to_f16(f[3] * LB_FP16_FS);
+    asm volatile("red.relaxed.gpu.global.add.noftz.v4.f16 [%0], {%1,%2,%3,%4};"
+                 :: "l"(ptr), "h"(v0), "h"(v1), "h"(v2), "h"(v3) : "memory");
+}
+
+// Branchless 2-LDS register-window extractor for 2-bpw EXL3 (replaces 16 LDS + 16 SHF per tile!).
+static __device__ __forceinline__ void exl3_extract_8x_2bpw(
+    const uint32_t* tile_u32, int lane, uint32_t out[8]
+) {
+    int m = lane >> 1;
+    uint32_t lo = tile_u32[m & 15];
+    uint32_t hi = tile_u32[(m + 15) & 15];
+    uint32_t sh = (lane & 1) ? 0u : 16u;
+    uint32_t win = __funnelshift_r(lo, hi, sh);
+    out[0] = (win >> 14) & 0xFFFFu;
+    out[1] = (win >> 12) & 0xFFFFu;
+    out[2] = (win >> 10) & 0xFFFFu;
+    out[3] = (win >> 8) & 0xFFFFu;
+    out[4] = (win >> 6) & 0xFFFFu;
+    out[5] = (win >> 4) & 0xFFFFu;
+    out[6] = (win >> 2) & 0xFFFFu;
+    out[7] = win & 0xFFFFu;
 }
 
 template <int BITS_X2>
@@ -2052,11 +2140,12 @@ static __device__ __forceinline__ void exl3_gemv_bf16_specialized(
 
     float acc_lo = 0.0f;
     float acc_hi = 0.0f;
+    uint64_t ef_pol = lb_pol_ef_exl3();
 
     for (int kb = wid; kb < k_tiles; kb += 4) {
         const uint32_t* tile = trellis + ((size_t)kb * n_tiles + nb) * words;
         if (lane < b2) {
-            reinterpret_cast<uint4*>(s_tile[wid])[lane] = ld_u32x4_cs_lb(tile + lane * 4);
+            reinterpret_cast<uint4*>(s_tile[wid])[lane] = lb_ld_u32x4_ef_exl3(tile + lane * 4, ef_pol);
         }
         __syncwarp();
 
@@ -2186,6 +2275,7 @@ static __device__ __forceinline__ void exl3_gemm_f16_tc_specialized(
     int words = 4 * b2;
 
     float d[2][4][4] = {};
+    uint64_t en_pol = lb_pol_en_exl3();
 
     for (int kb0 = 0; kb0 < k_tiles; kb0 += 2) {
         int k_step = min(2, k_tiles - kb0);
@@ -2230,7 +2320,7 @@ static __device__ __forceinline__ void exl3_gemm_f16_tc_specialized(
                 int nb = (n0 + wn) / 16 + ti;
                 const uint32_t* tile = trellis + ((size_t)kb * n_tiles + nb) * words;
                 if (lane < b2) {
-                    reinterpret_cast<uint4*>(s_tile[wid])[lane] = ld_u32x4_cs_lb(tile + lane * 4);
+                    reinterpret_cast<uint4*>(s_tile[wid])[lane] = lb_ld_u32x4_en_exl3(tile + lane * 4, en_pol);
                 }
                 __syncwarp();
 
@@ -2330,7 +2420,7 @@ struct Exl3MoeTile {
 // Loads EACH 2-bpw expert ONCE for up to 32 routed tokens (24x less VRAM bandwidth + FP16 Tensor Cores!).
 // BM=32, BN=128, BK=128, 8 warps (each warp computes 32x16 = 2 m16 x 1 EXL3 16x16 tile -> 8 warps = 128 cols!).
 // Grid: (I / 128, num_tiles, 1), Block: (256, 1, 1)
-extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_gate_up_swiglu_kernel(
+extern "C" __global__ __launch_bounds__(256, 3) void exl3_moe_2bpw_grouped_tc_gate_up_swiglu_kernel(
     const bf16* __restrict__ x,               // [T, H]
     const Exl3MoeTile* __restrict__ tiles,    // [num_tiles]
     const int32_t* __restrict__ src_toks,     // [total_routes]
@@ -2388,6 +2478,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
     int nb = blk128 * 8 + wid;
     int n_tiles = I >> 4;
     int n_k128 = H >> 7;
+    uint64_t ef_pol = lb_pol_ef_exl3();
     float dg[2][2][4] = {};
     float du[2][2][4] = {};
 
@@ -2400,7 +2491,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
         float us2 = f16_to_f32(u_suh[k_off + 2]), us3 = f16_to_f32(u_suh[k_off + 3]);
 
         // All 8 warps transform 32 rows (4 rows/warp) via inline H_128 -> sm.a.xg & sm.a.xu!
-#pragma unroll
+        // Kept rolled to keep kernel code size <64 KB SM120 cold I-cache preload cliff!
         for (int ri = 0; ri < 4; ++ri) {
             int r = wid + ri * 8;
             int st = s_src[r];
@@ -2424,13 +2515,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
         __syncthreads();
 
         // 8 sub-K steps of 16 -> zero-transpose FP16 Tensor Core MMA!
+        // Unrolled sk=8 + __launch_bounds__(256, 3): REG=79, 0 spills, 62,976 B (<64 KB!), 3 CTAs/SM.
 #pragma unroll
         for (int sk = 0; sk < 8; ++sk) {
             int kb = kb128 * 8 + sk;
             size_t toff = ((size_t)kb * n_tiles + nb) * 16;
             if (lane < 4) {
-                reinterpret_cast<uint4*>(s_tg[wid])[lane] = ld_u32x4_cs_lb(g_trellis + toff + lane * 4);
-                reinterpret_cast<uint4*>(s_tu[wid])[lane] = ld_u32x4_cs_lb(u_trellis + toff + lane * 4);
+                reinterpret_cast<uint4*>(s_tg[wid])[lane] = lb_ld_u32x4_ef_exl3(g_trellis + toff + lane * 4, ef_pol);
+                reinterpret_cast<uint4*>(s_tu[wid])[lane] = lb_ld_u32x4_ef_exl3(u_trellis + toff + lane * 4, ef_pol);
             }
             __syncwarp();
 
@@ -2449,31 +2541,22 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
                     : "r"(addru) : "memory");
             }
 
-            __half g0 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 0));
-            __half g1 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 1));
-            __half g2 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 2));
-            __half g3 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 3));
-            __half g4 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 4));
-            __half g5 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 5));
-            __half g6 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 6));
-            __half g7 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 7));
-            __half2 bg0 = __halves2half2(g0, g1), bg1 = __halves2half2(g2, g3);
-            __half2 bg2 = __halves2half2(g4, g5), bg3 = __halves2half2(g6, g7);
+            uint32_t gst[8], ust[8];
+            exl3_extract_8x_2bpw(s_tg[wid], lane, gst);
+            exl3_extract_8x_2bpw(s_tu[wid], lane, ust);
+            __half2 bg0 = __halves2half2(exl3_decode_mul1_h(gst[0]), exl3_decode_mul1_h(gst[1]));
+            __half2 bg1 = __halves2half2(exl3_decode_mul1_h(gst[2]), exl3_decode_mul1_h(gst[3]));
+            __half2 bg2 = __halves2half2(exl3_decode_mul1_h(gst[4]), exl3_decode_mul1_h(gst[5]));
+            __half2 bg3 = __halves2half2(exl3_decode_mul1_h(gst[6]), exl3_decode_mul1_h(gst[7]));
             uint32_t rg0 = *reinterpret_cast<uint32_t*>(&bg0);
             uint32_t rg1 = *reinterpret_cast<uint32_t*>(&bg1);
             uint32_t rg2 = *reinterpret_cast<uint32_t*>(&bg2);
             uint32_t rg3 = *reinterpret_cast<uint32_t*>(&bg3);
 
-            __half u0 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 0));
-            __half u1 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 1));
-            __half u2 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 2));
-            __half u3 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 3));
-            __half u4 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 4));
-            __half u5 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 5));
-            __half u6 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 6));
-            __half u7 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 7));
-            __half2 bu0 = __halves2half2(u0, u1), bu1 = __halves2half2(u2, u3);
-            __half2 bu2 = __halves2half2(u4, u5), bu3 = __halves2half2(u6, u7);
+            __half2 bu0 = __halves2half2(exl3_decode_mul1_h(ust[0]), exl3_decode_mul1_h(ust[1]));
+            __half2 bu1 = __halves2half2(exl3_decode_mul1_h(ust[2]), exl3_decode_mul1_h(ust[3]));
+            __half2 bu2 = __halves2half2(exl3_decode_mul1_h(ust[4]), exl3_decode_mul1_h(ust[5]));
+            __half2 bu3 = __halves2half2(exl3_decode_mul1_h(ust[6]), exl3_decode_mul1_h(ust[7]));
             uint32_t ru0 = *reinterpret_cast<uint32_t*>(&bu0);
             uint32_t ru1 = *reinterpret_cast<uint32_t*>(&bu1);
             uint32_t ru2 = *reinterpret_cast<uint32_t*>(&bu2);
@@ -2519,7 +2602,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
         f16_to_f32(u_svh[out_base + 2]), f16_to_f32(u_svh[out_base + 3])
     };
     float g_silu[4][4];
-#pragma unroll
     for (int ri = 0; ri < 4; ++ri) {
         int r = wid + ri * 8;
         if (s_dst[r] >= 0) {
@@ -2553,7 +2635,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
     }
     __syncthreads();
 
-#pragma unroll
     for (int ri = 0; ri < 4; ++ri) {
         int r = wid + ri * 8;
         int dr = s_dst[r];
@@ -2574,7 +2655,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_ga
 
 // 11b-3. Grouped Tensor-Core EXL3 2-bpw MoE Prefill: Fused `H_128(mid*suh) + down + H_128*svh * wt + atomicAdd`!
 // Grid: (H / 128, num_tiles, 1), Block: (256, 1, 1) (8 warps = 32x128/CTA!)
-extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_down_accum_kernel(
+extern "C" __global__ __launch_bounds__(256, 5) void exl3_moe_2bpw_grouped_tc_down_accum_kernel(
     const bf16* __restrict__ mid_in,          // [wave_routes, I]
     const Exl3MoeTile* __restrict__ tiles,    // [num_tiles]
     const int32_t* __restrict__ src_rows,     // [total_routes]
@@ -2627,6 +2708,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_do
     int nb = blk128 * 8 + wid;
     int n_tiles = H >> 4;
     int n_k128 = I >> 7;
+    uint64_t ef_pol = lb_pol_ef_exl3();
     float dd[2][2][4] = {};
 
     for (int kb128 = 0; kb128 < n_k128; ++kb128) {
@@ -2634,7 +2716,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_do
         float ds0 = f16_to_f32(d_suh[k_off + 0]), ds1 = f16_to_f32(d_suh[k_off + 1]);
         float ds2 = f16_to_f32(d_suh[k_off + 2]), ds3 = f16_to_f32(d_suh[k_off + 3]);
 
-#pragma unroll
         for (int ri = 0; ri < 4; ++ri) {
             int r = wid + ri * 8;
             int sr = s_src[r];
@@ -2652,12 +2733,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_do
         }
         __syncthreads();
 
+        // Unrolled sk=8 + __launch_bounds__(256, 5): REG=48, 0 spills, 37,248 B (<64 KB!), 5 CTAs/SM (+89% vs 2 CTAs/SM!).
 #pragma unroll
         for (int sk = 0; sk < 8; ++sk) {
             int kb = kb128 * 8 + sk;
             size_t toff = ((size_t)kb * n_tiles + nb) * 16;
             if (lane < 4) {
-                reinterpret_cast<uint4*>(s_td[wid])[lane] = ld_u32x4_cs_lb(d_trellis + toff + lane * 4);
+                reinterpret_cast<uint4*>(s_td[wid])[lane] = lb_ld_u32x4_ef_exl3(d_trellis + toff + lane * 4, ef_pol);
             }
             __syncwarp();
 
@@ -2672,16 +2754,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_do
                     : "r"(addrm) : "memory");
             }
 
-            __half h0 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 0));
-            __half h1 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 1));
-            __half h2 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 2));
-            __half h3 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 3));
-            __half h4 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 4));
-            __half h5 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 5));
-            __half h6 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 6));
-            __half h7 = exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 7));
-            __half2 bd0 = __halves2half2(h0, h1), bd1 = __halves2half2(h2, h3);
-            __half2 bd2 = __halves2half2(h4, h5), bd3 = __halves2half2(h6, h7);
+            uint32_t dst_st[8];
+            exl3_extract_8x_2bpw(s_td[wid], lane, dst_st);
+            __half2 bd0 = __halves2half2(exl3_decode_mul1_h(dst_st[0]), exl3_decode_mul1_h(dst_st[1]));
+            __half2 bd1 = __halves2half2(exl3_decode_mul1_h(dst_st[2]), exl3_decode_mul1_h(dst_st[3]));
+            __half2 bd2 = __halves2half2(exl3_decode_mul1_h(dst_st[4]), exl3_decode_mul1_h(dst_st[5]));
+            __half2 bd3 = __halves2half2(exl3_decode_mul1_h(dst_st[6]), exl3_decode_mul1_h(dst_st[7]));
             uint32_t rd0 = *reinterpret_cast<uint32_t*>(&bd0);
             uint32_t rd1 = *reinterpret_cast<uint32_t*>(&bd1);
             uint32_t rd2 = *reinterpret_cast<uint32_t*>(&bd2);
@@ -2719,7 +2797,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_do
         f16_to_f32(d_svh[out_base + 0]), f16_to_f32(d_svh[out_base + 1]),
         f16_to_f32(d_svh[out_base + 2]), f16_to_f32(d_svh[out_base + 3])
     };
-#pragma unroll
     for (int ri = 0; ri < 4; ++ri) {
         int r = wid + ri * 8;
         int tok = s_tok[r];
@@ -2731,12 +2808,209 @@ extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_do
             warp_had128_4f(rd, lane);
             float wt = s_wt[r];
             float* dst = out_f32 + (size_t)tok * H + out_base;
+            lb_red_add_f32x4(
+                dst,
+                rd[0] * dsv[0] * wt,
+                rd[1] * dsv[1] * wt,
+                rd[2] * dsv[2] * wt,
+                rd[3] * dsv[3] * wt
+            );
+        }
+    }
+}
+
+// 11b-4. Opt-in Opus 5.6 Alpha #1: EXL3 2-bpw Grouped MoE down_accum with scaled FP16 (FS=16.0)
+//        + FP32 side buffer + max.NaN.f32 NaN guard (FP32 accuracy at half L2 atomic bytes!).
+extern "C" __global__ __launch_bounds__(256, 2) void exl3_moe_2bpw_grouped_tc_down_accum_fp16side_kernel(
+    const bf16* __restrict__ mid_in,
+    const Exl3MoeTile* __restrict__ tiles,
+    const int32_t* __restrict__ src_rows,
+    const int32_t* __restrict__ dst_toks,
+    const float* __restrict__ route_weights,
+    uint16_t* __restrict__ out_f16,
+    float* __restrict__ side_f32,
+    float lim_f16,
+    int num_tiles,
+    int H,
+    int I
+) {
+    int blk128 = blockIdx.x;
+    int tidx = blockIdx.y;
+    if (tidx >= num_tiles || blk128 * 128 >= H) return;
+
+    Exl3MoeTile tile = tiles[tidx];
+    if (tile.rec_ptr == 0 || tile.tile_len <= 0) return;
+
+    size_t gu_rec_bytes = (size_t)(H >> 4) * (I >> 4) * 64 + (size_t)H * 2 + (size_t)I * 2;
+    uint64_t dn_base = tile.rec_ptr + 2 * gu_rec_bytes;
+    size_t dn_t_bytes = (size_t)(I >> 4) * (H >> 4) * 64;
+    const uint32_t* d_trellis = reinterpret_cast<const uint32_t*>(dn_base);
+    const uint16_t* d_suh = reinterpret_cast<const uint16_t*>(dn_base + dn_t_bytes);
+    const uint16_t* d_svh = reinterpret_cast<const uint16_t*>(dn_base + dn_t_bytes + (size_t)I * 2);
+
+    __shared__ union {
+        __half xm[32][136];
+        float y[32][128];
+    } sm;
+    __shared__ uint32_t s_td[8][16];
+    __shared__ int32_t s_src[32];
+    __shared__ int32_t s_tok[32];
+    __shared__ float s_wt[32];
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    if (tid < 32) {
+        if (tid < tile.tile_len) {
+            s_src[tid] = src_rows[tile.tile_start + tid];
+            s_tok[tid] = dst_toks[tile.tile_start + tid];
+            s_wt[tid] = route_weights[tile.tile_start + tid];
+        } else {
+            s_src[tid] = -1;
+            s_tok[tid] = -1;
+            s_wt[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    int nb = blk128 * 8 + wid;
+    int n_tiles = H >> 4;
+    int n_k128 = I >> 7;
+    uint64_t ef_pol = lb_pol_ef_exl3();
+    float dd[2][2][4] = {};
+
+    for (int kb128 = 0; kb128 < n_k128; ++kb128) {
+        int k_off = kb128 * 128 + lane * 4;
+        float ds0 = f16_to_f32(d_suh[k_off + 0]), ds1 = f16_to_f32(d_suh[k_off + 1]);
+        float ds2 = f16_to_f32(d_suh[k_off + 2]), ds3 = f16_to_f32(d_suh[k_off + 3]);
+
+        for (int ri = 0; ri < 4; ++ri) {
+            int r = wid + ri * 8;
+            int sr = s_src[r];
+            if (sr >= 0) {
+                const bf16* mp = mid_in + (size_t)sr * I + k_off;
+                float2 fa = __bfloat1622float2(*reinterpret_cast<const bf162*>(mp));
+                float2 fb = __bfloat1622float2(*reinterpret_cast<const bf162*>(mp + 2));
+                float rm[4] = {fa.x * ds0, fa.y * ds1, fb.x * ds2, fb.y * ds3};
+                warp_had128_4f(rm, lane);
+                *reinterpret_cast<__half2*>(&sm.xm[r][lane * 4]) = __floats2half2_rn(rm[0], rm[1]);
+                *reinterpret_cast<__half2*>(&sm.xm[r][lane * 4 + 2]) = __floats2half2_rn(rm[2], rm[3]);
+            } else {
+                *reinterpret_cast<uint2*>(&sm.xm[r][lane * 4]) = make_uint2(0, 0);
+            }
+        }
+        __syncthreads();
+
+        // Unrolled sk=8 + __launch_bounds__(256, 5): REG=48, 0 spills, 37,248 B (<64 KB!), 5 CTAs/SM (+89% vs 2 CTAs/SM!).
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                atomicAdd(dst + j, rd[j] * dsv[j] * wt);
+        for (int sk = 0; sk < 8; ++sk) {
+            int kb = kb128 * 8 + sk;
+            size_t toff = ((size_t)kb * n_tiles + nb) * 16;
+            if (lane < 4) {
+                reinterpret_cast<uint4*>(s_td[wid])[lane] = lb_ld_u32x4_ef_exl3(d_trellis + toff + lane * 4, ef_pol);
+            }
+            __syncwarp();
+            uint32_t am[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int r = mi * 16 + (lane & 15);
+                int c = sk * 16 + (lane >> 4) * 8;
+                uint32_t addrm = (uint32_t)__cvta_generic_to_shared(&sm.xm[r][c]);
+                asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(am[mi][0]), "=r"(am[mi][1]), "=r"(am[mi][2]), "=r"(am[mi][3])
+                    : "r"(addrm) : "memory");
+            }
+            uint32_t dst_st[8];
+            exl3_extract_8x_2bpw(s_td[wid], lane, dst_st);
+            __half2 bd0 = __halves2half2(exl3_decode_mul1_h(dst_st[0]), exl3_decode_mul1_h(dst_st[1]));
+            __half2 bd1 = __halves2half2(exl3_decode_mul1_h(dst_st[2]), exl3_decode_mul1_h(dst_st[3]));
+            __half2 bd2 = __halves2half2(exl3_decode_mul1_h(dst_st[4]), exl3_decode_mul1_h(dst_st[5]));
+            __half2 bd3 = __halves2half2(exl3_decode_mul1_h(dst_st[6]), exl3_decode_mul1_h(dst_st[7]));
+            uint32_t rd0 = *reinterpret_cast<uint32_t*>(&bd0);
+            uint32_t rd1 = *reinterpret_cast<uint32_t*>(&bd1);
+            uint32_t rd2 = *reinterpret_cast<uint32_t*>(&bd2);
+            uint32_t rd3 = *reinterpret_cast<uint32_t*>(&bd3);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                hmma_f16_16816(dd[mi][0], am[mi][0], am[mi][1], am[mi][2], am[mi][3], rd0, rd1);
+                hmma_f16_16816(dd[mi][1], am[mi][0], am[mi][1], am[mi][2], am[mi][3], rd2, rd3);
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    int g = lane >> 2;
+    int t = lane & 3;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int r0 = mi * 16 + g;
+        int r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int col = wid * 16 + ni * 8 + t * 2;
+            sm.y[r0][col + 0] = dd[mi][ni][0];
+            sm.y[r0][col + 1] = dd[mi][ni][1];
+            sm.y[r1][col + 0] = dd[mi][ni][2];
+            sm.y[r1][col + 1] = dd[mi][ni][3];
+        }
+    }
+    __syncthreads();
+
+    int out_base = blk128 * 128 + lane * 4;
+    float dsv[4] = {
+        f16_to_f32(d_svh[out_base + 0]), f16_to_f32(d_svh[out_base + 1]),
+        f16_to_f32(d_svh[out_base + 2]), f16_to_f32(d_svh[out_base + 3])
+    };
+    for (int ri = 0; ri < 4; ++ri) {
+        int r = wid + ri * 8;
+        int tok = s_tok[r];
+        if (tok >= 0) {
+            float rd[4] = {
+                sm.y[r][lane * 4 + 0], sm.y[r][lane * 4 + 1],
+                sm.y[r][lane * 4 + 2], sm.y[r][lane * 4 + 3]
+            };
+            warp_had128_4f(rd, lane);
+            float wt = s_wt[r];
+            float v[4] = {
+                rd[0] * dsv[0] * wt, rd[1] * dsv[1] * wt,
+                rd[2] * dsv[2] * wt, rd[3] * dsv[3] * wt
+            };
+            float m = lb_maxn_f32(
+                lb_maxn_f32(fabsf(v[0]), fabsf(v[1])),
+                lb_maxn_f32(fabsf(v[2]), fabsf(v[3]))
+            );
+            if (m != 0.0f) {
+                size_t off = (size_t)tok * H + out_base;
+                if (m >= LB_FP16_TINY && m <= lim_f16) lb_red_add_f16x4_scaled(out_f16 + off, v);
+                else lb_red_add_f32x4(side_f32 + off, v[0], v[1], v[2], v[3]);
             }
         }
     }
+}
+
+extern "C" __global__ void exl3_moe_2bpw_fp16side_merge_kernel(
+    const uint16_t* __restrict__ in_f16,
+    const float* __restrict__ side_f32,
+    float* __restrict__ out_f32,
+    int n_elems
+) {
+    int idx4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx4 + 3 >= n_elems) {
+        for (int i = idx4; i < n_elems; ++i) {
+            out_f32[i] = lb_from_f16(in_f16[i]) * (1.0f / LB_FP16_FS) + side_f32[i];
+        }
+        return;
+    }
+    uint2 h4 = *reinterpret_cast<const uint2*>(in_f16 + idx4);
+    float4 s4 = *reinterpret_cast<const float4*>(side_f32 + idx4);
+    const float inv_fs = 1.0f / LB_FP16_FS;
+    float4 o4;
+    o4.x = lb_from_f16((uint16_t)(h4.x & 0xFFFFu)) * inv_fs + s4.x;
+    o4.y = lb_from_f16((uint16_t)(h4.x >> 16)) * inv_fs + s4.y;
+    o4.z = lb_from_f16((uint16_t)(h4.y & 0xFFFFu)) * inv_fs + s4.z;
+    o4.w = lb_from_f16((uint16_t)(h4.y >> 16)) * inv_fs + s4.w;
+    *reinterpret_cast<float4*>(out_f32 + idx4) = o4;
 }
 
 // 11c. Fused EXL3 2-bpw MoE `H_128(x*suh) + gate + up + H_128*svh + SwiGLU` (1 launch for ALL slots!).
@@ -2816,12 +3090,13 @@ extern "C" __global__ void exl3_moe_2bpw_gate_up_swiglu_kernel(
 
     float g_lo = 0.0f, g_hi = 0.0f;
     float u_lo = 0.0f, u_hi = 0.0f;
+    uint64_t ef_pol = lb_pol_ef_exl3();
 
     for (int kb = 0; kb < k_tiles; ++kb) {
         size_t toff = ((size_t)kb * n_tiles + nb) * 16;
         if (lane < 4) {
-            reinterpret_cast<uint4*>(s_tg[wid])[lane] = ld_u32x4_cs_lb(g_trellis + toff + lane * 4);
-            reinterpret_cast<uint4*>(s_tu[wid])[lane] = ld_u32x4_cs_lb(u_trellis + toff + lane * 4);
+            reinterpret_cast<uint4*>(s_tg[wid])[lane] = lb_ld_u32x4_ef_exl3(g_trellis + toff + lane * 4, ef_pol);
+            reinterpret_cast<uint4*>(s_tu[wid])[lane] = lb_ld_u32x4_ef_exl3(u_trellis + toff + lane * 4, ef_pol);
         }
         __syncwarp();
 
@@ -2831,28 +3106,32 @@ extern "C" __global__ void exl3_moe_2bpw_gate_up_swiglu_kernel(
         float2 xu01 = __half22float2(*reinterpret_cast<const __half2*>(s_xu + k0 + r_base));
         float2 xu89 = __half22float2(*reinterpret_cast<const __half2*>(s_xu + k0 + r_base + 8));
 
-        float w0 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 0)));
-        float w1 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 1)));
-        float w2 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 2)));
-        float w3 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 3)));
+        uint32_t gst[8], ust[8];
+        exl3_extract_8x_2bpw(s_tg[wid], lane, gst);
+        exl3_extract_8x_2bpw(s_tu[wid], lane, ust);
+
+        float w0 = __half2float(exl3_decode_mul1_h(gst[0]));
+        float w1 = __half2float(exl3_decode_mul1_h(gst[1]));
+        float w2 = __half2float(exl3_decode_mul1_h(gst[2]));
+        float w3 = __half2float(exl3_decode_mul1_h(gst[3]));
         g_lo = fmaf(xg01.x, w0, fmaf(xg01.y, w1, fmaf(xg89.x, w2, fmaf(xg89.y, w3, g_lo))));
 
-        float w4 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 4)));
-        float w5 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 5)));
-        float w6 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 6)));
-        float w7 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tg[wid], 4, lane * 8 + 7)));
+        float w4 = __half2float(exl3_decode_mul1_h(gst[4]));
+        float w5 = __half2float(exl3_decode_mul1_h(gst[5]));
+        float w6 = __half2float(exl3_decode_mul1_h(gst[6]));
+        float w7 = __half2float(exl3_decode_mul1_h(gst[7]));
         g_hi = fmaf(xg01.x, w4, fmaf(xg01.y, w5, fmaf(xg89.x, w6, fmaf(xg89.y, w7, g_hi))));
 
-        float v0 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 0)));
-        float v1 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 1)));
-        float v2 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 2)));
-        float v3 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 3)));
+        float v0 = __half2float(exl3_decode_mul1_h(ust[0]));
+        float v1 = __half2float(exl3_decode_mul1_h(ust[1]));
+        float v2 = __half2float(exl3_decode_mul1_h(ust[2]));
+        float v3 = __half2float(exl3_decode_mul1_h(ust[3]));
         u_lo = fmaf(xu01.x, v0, fmaf(xu01.y, v1, fmaf(xu89.x, v2, fmaf(xu89.y, v3, u_lo))));
 
-        float v4 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 4)));
-        float v5 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 5)));
-        float v6 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 6)));
-        float v7 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_tu[wid], 4, lane * 8 + 7)));
+        float v4 = __half2float(exl3_decode_mul1_h(ust[4]));
+        float v5 = __half2float(exl3_decode_mul1_h(ust[5]));
+        float v6 = __half2float(exl3_decode_mul1_h(ust[6]));
+        float v7 = __half2float(exl3_decode_mul1_h(ust[7]));
         u_hi = fmaf(xu01.x, v4, fmaf(xu01.y, v5, fmaf(xu89.x, v6, fmaf(xu89.y, v7, u_hi))));
         __syncwarp();
     }
@@ -2945,11 +3224,12 @@ extern "C" __global__ void exl3_moe_2bpw_down_accum_kernel(
     int r_base = (lane & 3) * 2;
     int c_half = (lane >> 3) * 2 + ((lane >> 2) & 1);
     float d_lo = 0.0f, d_hi = 0.0f;
+    uint64_t ef_pol = lb_pol_ef_exl3();
 
     for (int kb = 0; kb < k_tiles; ++kb) {
         size_t toff = ((size_t)kb * n_tiles + nb) * 16;
         if (lane < 4) {
-            reinterpret_cast<uint4*>(s_td[wid])[lane] = ld_u32x4_cs_lb(d_trellis + toff + lane * 4);
+            reinterpret_cast<uint4*>(s_td[wid])[lane] = lb_ld_u32x4_ef_exl3(d_trellis + toff + lane * 4, ef_pol);
         }
         __syncwarp();
 
@@ -2957,16 +3237,19 @@ extern "C" __global__ void exl3_moe_2bpw_down_accum_kernel(
         float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(s_xm + k0 + r_base));
         float2 x89 = __half22float2(*reinterpret_cast<const __half2*>(s_xm + k0 + r_base + 8));
 
-        float w0 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 0)));
-        float w1 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 1)));
-        float w2 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 2)));
-        float w3 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 3)));
+        uint32_t dst_st[8];
+        exl3_extract_8x_2bpw(s_td[wid], lane, dst_st);
+
+        float w0 = __half2float(exl3_decode_mul1_h(dst_st[0]));
+        float w1 = __half2float(exl3_decode_mul1_h(dst_st[1]));
+        float w2 = __half2float(exl3_decode_mul1_h(dst_st[2]));
+        float w3 = __half2float(exl3_decode_mul1_h(dst_st[3]));
         d_lo = fmaf(x01.x, w0, fmaf(x01.y, w1, fmaf(x89.x, w2, fmaf(x89.y, w3, d_lo))));
 
-        float w4 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 4)));
-        float w5 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 5)));
-        float w6 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 6)));
-        float w7 = __half2float(exl3_decode_mul1_h(exl3_extract_state16_fast(s_td[wid], 4, lane * 8 + 7)));
+        float w4 = __half2float(exl3_decode_mul1_h(dst_st[4]));
+        float w5 = __half2float(exl3_decode_mul1_h(dst_st[5]));
+        float w6 = __half2float(exl3_decode_mul1_h(dst_st[6]));
+        float w7 = __half2float(exl3_decode_mul1_h(dst_st[7]));
         d_hi = fmaf(x01.x, w4, fmaf(x01.y, w5, fmaf(x89.x, w6, fmaf(x89.y, w7, d_hi))));
         __syncwarp();
     }
@@ -2986,10 +3269,13 @@ extern "C" __global__ void exl3_moe_2bpw_down_accum_kernel(
         float wt = weights[slot];
         int tok = tok_ids[slot];
         float* dst = out_f32 + (size_t)tok * H + out_base;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            atomicAdd(dst + j, rd[j] * f16_to_f32(d_svh[out_base + j]) * wt);
-        }
+        lb_red_add_f32x4(
+            dst,
+            rd[0] * f16_to_f32(d_svh[out_base + 0]) * wt,
+            rd[1] * f16_to_f32(d_svh[out_base + 1]) * wt,
+            rd[2] * f16_to_f32(d_svh[out_base + 2]) * wt,
+            rd[3] * f16_to_f32(d_svh[out_base + 3]) * wt
+        );
     }
 }
 

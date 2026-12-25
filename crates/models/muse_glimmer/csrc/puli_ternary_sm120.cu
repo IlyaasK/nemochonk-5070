@@ -178,9 +178,21 @@ DEV void imma_s8(int d[4], uint4 a, uint2 b) {
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
+DEV uint64_t puli_pol_normal() {
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
 DEV void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                 ::"r"(smem_u32(smem_ptr)), "l"(glob_ptr) : "memory");
+    uint64_t p = puli_pol_normal();
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 ::"r"(smem_u32(smem_ptr)), "l"(glob_ptr), "l"(p) : "memory");
+}
+DEV void cp_async_cg_16_ef_256B(void* smem_ptr, const void* glob_ptr) {
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 ::"r"(smem_u32(smem_ptr)), "l"(glob_ptr), "l"(p) : "memory");
 }
 // {10, 14, 18, 24} / 16 * 0.989222 vs exact {0.62, 0.86, 1.12, 1.48}: RMS rel err = 0.492%!
 static constexpr float INV_GAIN_16 = 0.989222f * (1.0f / 16.0f);
@@ -1175,14 +1187,13 @@ DEV void dot_row_ternary_m4(
                 }
             }
         };
-        run_word(pack.r0, j_base + 0, 0);
-        run_word(pack.r1, j_base + 4, 0);
-        run_word(pack.r2, j_base + 8, 0);
-        run_word(pack.r3, j_base + 12, 0);
-        run_word(pack.r4, j_base + 16, 1);
-        run_word(pack.r5, j_base + 20, 1);
-        run_word(pack.r6, j_base + 24, 1);
-        run_word(pack.r7, j_base + 28, 1);
+#pragma unroll 1
+        for (int wi = 0; wi < 8; ++wi) {
+            U uw = (wi < 4)
+                ? ((wi < 2) ? ((wi == 0) ? pack.r0 : pack.r1) : ((wi == 2) ? pack.r2 : pack.r3))
+                : ((wi < 6) ? ((wi == 4) ? pack.r4 : pack.r5) : ((wi == 6) ? pack.r6 : pack.r7));
+            run_word(uw, j_base + (wi << 2), wi >> 2);
+        }
     }
 
     out_acc[0] = warp_sum_f32(out_acc[0]) * r_scale;
@@ -1366,10 +1377,13 @@ puli_ternary_swiglu_m1_4_kernel(
                 }
             }
         };
-        run_g(pg.r0, j_base + 0, 0); run_g(pg.r1, j_base + 4, 0);
-        run_g(pg.r2, j_base + 8, 0); run_g(pg.r3, j_base + 12, 0);
-        run_g(pg.r4, j_base + 16, 1); run_g(pg.r5, j_base + 20, 1);
-        run_g(pg.r6, j_base + 24, 1); run_g(pg.r7, j_base + 28, 1);
+#pragma unroll 1
+        for (int wi = 0; wi < 8; ++wi) {
+            U uw = (wi < 4)
+                ? ((wi < 2) ? ((wi == 0) ? pg.r0 : pg.r1) : ((wi == 2) ? pg.r2 : pg.r3))
+                : ((wi < 6) ? ((wi == 4) ? pg.r4 : pg.r5) : ((wi == 6) ? pg.r6 : pg.r7));
+            run_g(uw, j_base + (wi << 2), wi >> 2);
+        }
 
         U32x8 pu = ld_stream_v8(qu_pack + (size_t(row) * num_blks + blk) * 64 + j_base);
         Byte gb_u[5]; float sp_u[5];
@@ -1401,10 +1415,13 @@ puli_ternary_swiglu_m1_4_kernel(
                 }
             }
         };
-        run_u(pu.r0, j_base + 0, 0); run_u(pu.r1, j_base + 4, 0);
-        run_u(pu.r2, j_base + 8, 0); run_u(pu.r3, j_base + 12, 0);
-        run_u(pu.r4, j_base + 16, 1); run_u(pu.r5, j_base + 20, 1);
-        run_u(pu.r6, j_base + 24, 1); run_u(pu.r7, j_base + 28, 1);
+#pragma unroll 1
+        for (int wi = 0; wi < 8; ++wi) {
+            U uw = (wi < 4)
+                ? ((wi < 2) ? ((wi == 0) ? pu.r0 : pu.r1) : ((wi == 2) ? pu.r2 : pu.r3))
+                : ((wi < 6) ? ((wi == 4) ? pu.r4 : pu.r5) : ((wi == 6) ? pu.r6 : pu.r7));
+            run_u(uw, j_base + (wi << 2), wi >> 2);
+        }
     }
 
     auto emit_m = [&](int m, float ag, float au) {
@@ -1858,7 +1875,7 @@ puli_ternary_imma_g8_verify_kernel(
         }
         for (int i = tid; i < N_CTA * 4; i += 128) {
             int wr = i >> 2, wc = (i & 3) * 16;
-            if (wr < n_valid) cp_async_cg_16(&sq[st][wr][wc], q_pack + (size_t(n0 + wr) * nb_tot + blk) * 64 + wc);
+            if (wr < n_valid) cp_async_cg_16_ef_256B(&sq[st][wr][wc], q_pack + (size_t(n0 + wr) * nb_tot + blk) * 64 + wc);
         }
         for (int i = tid; i < N_CTA * 5; i += 128) {
             int wr = i / 5, p = i - wr * 5;
@@ -3927,7 +3944,7 @@ puli_q4_gemm_m64_n64_cp_kernel(
         }
         if (tid < 128) {
             int wr = tid >> 1, wc = (tid & 1) * 16;
-            if (wr < n_valid_cta) cp_async_cg_16(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp * 32 + wc);
+            if (wr < n_valid_cta) cp_async_cg_16_ef_256B(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp * 32 + wc);
             else *reinterpret_cast<uint4*>(&sq[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < 64) {
@@ -4239,7 +4256,7 @@ puli_q4_gemm_bf16_mma_kernel(
         {
             int wr = tid >> 2, wc = (tid & 3) * 16;
             if (wr < n_valid_cta && (wc < 32 || has_g1))
-                cp_async_cg_16(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp0 * 32 + wc);
+                cp_async_cg_16_ef_256B(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp0 * 32 + wc);
             else *reinterpret_cast<uint4*>(&sq[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < 64) {
@@ -5357,28 +5374,14 @@ puli_r2_swiglu_m1_stream_kernel(
             // Process gate first (64 DRAM lines/SM), then up (64 DRAM lines/SM) to stay <=64!
             U32x8 pkg = {0, 0, 0, 0, 0, 0, 0, 0};
             if (valid) pkg = ld_stream_v8(after_ptr(qg_r + size_t(blk) * 64 + (half << 5), dep, zero));
-            int gb0 = blk0 * 5, gn = n_pass * 5;
-            U gg0 = (lane < gn) ? U(ld_u8_ef(gg_r + gb0 + lane, pol_ef)) : 0u;
-            U gg1 = (lane + 32 < gn) ? U(ld_u8_ef(gg_r + gb0 + lane + 32, pol_ef)) : 0u;
-            U gg2 = (lane + 64 < gn) ? U(ld_u8_ef(gg_r + gb0 + lane + 64, pol_ef)) : 0u;
-            int sb0 = (blk0 * 320) >> 7;
-            int sb_end = min(s_stride, (((blk0 + n_pass - 1) * 320 + 256) >> 7) + 1);
-            int sn = sb_end - sb0;
-            U sg0 = (lane < sn) ? U(ld_u8_ef(sg_r + sb0 + lane, pol_ef)) : 0u;
-            U sg1 = (lane + 32 < sn) ? U(ld_u8_ef(sg_r + sb0 + lane + 32, pol_ef)) : 0u;
+            int gb0 = blk0 * 5;
             int k_g0 = blk_l * 5, k0_w = blk * 320;
             Byte g_bg[5]; float sp_g[5];
 #pragma unroll
             for (int p = 0; p < 5; ++p) {
-                int gi = k_g0 + p;
-                U g0v = __shfl_sync(0xffffffffu, gg0, gi & 31);
-                U g1v = __shfl_sync(0xffffffffu, gg1, gi & 31);
-                U g2v = __shfl_sync(0xffffffffu, gg2, gi & 31);
-                g_bg[p] = Byte((gi < 32) ? g0v : ((gi < 64) ? g1v : g2v));
-                int si = max(0, ((k0_w + p * 64) >> 7) - sb0);
-                U s0v = __shfl_sync(0xffffffffu, sg0, si & 31);
-                U s1v = __shfl_sync(0xffffffffu, sg1, si & 31);
-                sp_g[p] = valid ? (s_exp[((si < 32) ? s0v : s1v) & 255u] * sxs_g[blk * 5 + p]) : 0.0f;
+                g_bg[p] = valid ? ld_u8_ef(gg_r + gb0 + k_g0 + p, pol_ef) : 0u;
+                int sb = (k0_w + p * 64) >> 7;
+                sp_g[p] = valid ? (s_exp[ld_u8_ef(sg_r + sb, pol_ef) & 255u] * sxs_g[blk * 5 + p]) : 0.0f;
             }
             int td_g[5] = {0, 0, 0, 0, 0};
             if (valid) {
@@ -5398,23 +5401,12 @@ puli_r2_swiglu_m1_stream_kernel(
             }
             accum_sk4_16blks_full(dg_sk, f_bg, blk0, nb_tot, lane);
 
-            U gu0 = (lane < gn) ? U(ld_u8_ef(gu_r + gb0 + lane, pol_ef)) : 0u;
-            U gu1 = (lane + 32 < gn) ? U(ld_u8_ef(gu_r + gb0 + lane + 32, pol_ef)) : 0u;
-            U gu2 = (lane + 64 < gn) ? U(ld_u8_ef(gu_r + gb0 + lane + 64, pol_ef)) : 0u;
-            U su0 = (lane < sn) ? U(ld_u8_ef(su_r + sb0 + lane, pol_ef)) : 0u;
-            U su1 = (lane + 32 < sn) ? U(ld_u8_ef(su_r + sb0 + lane + 32, pol_ef)) : 0u;
             Byte g_bu[5]; float sp_u[5];
 #pragma unroll
             for (int p = 0; p < 5; ++p) {
-                int gi = k_g0 + p;
-                U g0v = __shfl_sync(0xffffffffu, gu0, gi & 31);
-                U g1v = __shfl_sync(0xffffffffu, gu1, gi & 31);
-                U g2v = __shfl_sync(0xffffffffu, gu2, gi & 31);
-                g_bu[p] = Byte((gi < 32) ? g0v : ((gi < 64) ? g1v : g2v));
-                int si = max(0, ((k0_w + p * 64) >> 7) - sb0);
-                U s0v = __shfl_sync(0xffffffffu, su0, si & 31);
-                U s1v = __shfl_sync(0xffffffffu, su1, si & 31);
-                sp_u[p] = valid ? (s_exp[((si < 32) ? s0v : s1v) & 255u] * sxs_u[blk * 5 + p]) : 0.0f;
+                g_bu[p] = valid ? ld_u8_ef(gu_r + gb0 + k_g0 + p, pol_ef) : 0u;
+                int sb = (k0_w + p * 64) >> 7;
+                sp_u[p] = valid ? (s_exp[ld_u8_ef(su_r + sb, pol_ef) & 255u] * sxs_u[blk * 5 + p]) : 0.0f;
             }
             int td_u[5] = {0, 0, 0, 0, 0};
             if (valid) {
@@ -5644,28 +5636,14 @@ puli_r2_qkvg_m1_fused_kernel(
             bool valid = (blk_l < n_pass);
             U32x8 pk = {0, 0, 0, 0, 0, 0, 0, 0};
             if (valid) pk = ld_stream_v8(after_ptr(q_row + size_t(blk) * 64 + (half << 5), dep, zero));
-            int gb0 = blk0 * 5, gn = n_pass * 5;
-            U gw0 = (lane < gn) ? U(ld_u8_ef(g_row + gb0 + lane, pol_ef)) : 0u;
-            U gw1 = (lane + 32 < gn) ? U(ld_u8_ef(g_row + gb0 + lane + 32, pol_ef)) : 0u;
-            U gw2 = (lane + 64 < gn) ? U(ld_u8_ef(g_row + gb0 + lane + 64, pol_ef)) : 0u;
-            int sb0 = (blk0 * 320) >> 7;
-            int sb_end = min(s_stride, (((blk0 + n_pass - 1) * 320 + 256) >> 7) + 1);
-            int sn = sb_end - sb0;
-            U sw0 = (lane < sn) ? U(ld_u8_ef(s_row + sb0 + lane, pol_ef)) : 0u;
-            U sw1 = (lane + 32 < sn) ? U(ld_u8_ef(s_row + sb0 + lane + 32, pol_ef)) : 0u;
+            int gb0 = blk0 * 5;
             Byte g_b[5]; float sp_xs[5];
             int k_g0 = blk_l * 5, k0_w = blk * 320;
 #pragma unroll
             for (int p = 0; p < 5; ++p) {
-                int gi = k_g0 + p;
-                U g0v = __shfl_sync(0xffffffffu, gw0, gi & 31);
-                U g1v = __shfl_sync(0xffffffffu, gw1, gi & 31);
-                U g2v = __shfl_sync(0xffffffffu, gw2, gi & 31);
-                g_b[p] = Byte((gi < 32) ? g0v : ((gi < 64) ? g1v : g2v));
-                int si = max(0, ((k0_w + p * 64) >> 7) - sb0);
-                U s0v = __shfl_sync(0xffffffffu, sw0, si & 31);
-                U s1v = __shfl_sync(0xffffffffu, sw1, si & 31);
-                sp_xs[p] = valid ? (s_exp[((si < 32) ? s0v : s1v) & 255u] * sxs[blk * 5 + p]) : 0.0f;
+                g_b[p] = valid ? ld_u8_ef(g_row + gb0 + k_g0 + p, pol_ef) : 0u;
+                int sb = (k0_w + p * 64) >> 7;
+                sp_xs[p] = valid ? (s_exp[ld_u8_ef(s_row + sb, pol_ef) & 255u] * sxs[blk * 5 + p]) : 0.0f;
             }
             int td[5] = {0, 0, 0, 0, 0};
             if (valid) {
@@ -6495,7 +6473,7 @@ puli_r2_q4_gemm_m64_n64_cp_kernel(
         }
         if (tid < 128) {
             int wr = tid >> 1, wc = (tid & 1) * 16;
-            if (wr < n_valid_cta) cp_async_cg_16(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp * 32 + wc);
+            if (wr < n_valid_cta) cp_async_cg_16_ef_256B(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp * 32 + wc);
             else *reinterpret_cast<uint4*>(&sq[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < 64) {
@@ -6611,7 +6589,7 @@ puli_r2_i8_gemm_m64_n64_cp_kernel(
         }
         {
             int wr = tid >> 2, wc = (tid & 3) * 16;
-            if (wr < n_valid_cta) cp_async_cg_16(&sw[st][wr][wc], w_i8 + size_t(n0 + wr) * K + k0 + wc);
+            if (wr < n_valid_cta) cp_async_cg_16_ef_256B(&sw[st][wr][wc], w_i8 + size_t(n0 + wr) * K + k0 + wc);
             else *reinterpret_cast<uint4*>(&sw[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < 64) {
@@ -8073,16 +8051,25 @@ puli_r3_ternary_m2_16_imma_fast_kernel(
         r3_cp_wait0();
         __syncthreads();
         bool hi = ((blk0 & 4) != 0);
-        if (!hi) {
-            if (blk0 + 0 < nb_tot) compute_blk(blk0 + 0, 0, p0.qr, p0.g0, p0.g1, p0.g2, p0.g3, p0.g4, p0.s0, p0.s1, p0.s2, db0);
-            if (blk0 + 1 < nb_tot) compute_blk(blk0 + 1, 1, p1.qr, p1.g0, p1.g1, p1.g2, p1.g3, p1.g4, p1.s0, p1.s1, p1.s2, db1);
-            if (blk0 + 2 < nb_tot) compute_blk(blk0 + 2, 2, p2.qr, p2.g0, p2.g1, p2.g2, p2.g3, p2.g4, p2.s0, p2.s1, p2.s2, db2);
-            if (blk0 + 3 < nb_tot) compute_blk(blk0 + 3, 3, p3.qr, p3.g0, p3.g1, p3.g2, p3.g3, p3.g4, p3.s0, p3.s1, p3.s2, db3);
-        } else {
-            if (blk0 + 0 < nb_tot) compute_blk(blk0 + 0, 0, p0.qr, p0.g0, p0.g1, p0.g2, p0.g3, p0.g4, p0.s0, p0.s1, p0.s2, db4);
-            if (blk0 + 1 < nb_tot) compute_blk(blk0 + 1, 1, p1.qr, p1.g0, p1.g1, p1.g2, p1.g3, p1.g4, p1.s0, p1.s1, p1.s2, db5);
-            if (blk0 + 2 < nb_tot) compute_blk(blk0 + 2, 2, p2.qr, p2.g0, p2.g1, p2.g2, p2.g3, p2.g4, p2.s0, p2.s1, p2.s2, db6);
-            if (blk0 + 3 < nb_tot) compute_blk(blk0 + 3, 3, p3.qr, p3.g0, p3.g1, p3.g2, p3.g3, p3.g4, p3.s0, p3.s1, p3.s2, db7);
+        // Single-copy rolled dispatch (116 KB -> ~27 KB, inside 64 KB SM120 I-cache preload, 0 spills, bit-exact tree!).
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            if (blk0 + s < nb_tot) {
+                QgsPf px = (s == 0) ? p0 : ((s == 1) ? p1 : ((s == 2) ? p2 : p3));
+                float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                compute_blk(blk0 + s, s, px.qr, px.g0, px.g1, px.g2, px.g3, px.g4, px.s0, px.s1, px.s2, tmp);
+                if (!hi) {
+                    if (s == 0) { db0[0] += tmp[0]; db0[1] += tmp[1]; db0[2] += tmp[2]; db0[3] += tmp[3]; }
+                    else if (s == 1) { db1[0] += tmp[0]; db1[1] += tmp[1]; db1[2] += tmp[2]; db1[3] += tmp[3]; }
+                    else if (s == 2) { db2[0] += tmp[0]; db2[1] += tmp[1]; db2[2] += tmp[2]; db2[3] += tmp[3]; }
+                    else { db3[0] += tmp[0]; db3[1] += tmp[1]; db3[2] += tmp[2]; db3[3] += tmp[3]; }
+                } else {
+                    if (s == 0) { db4[0] += tmp[0]; db4[1] += tmp[1]; db4[2] += tmp[2]; db4[3] += tmp[3]; }
+                    else if (s == 1) { db5[0] += tmp[0]; db5[1] += tmp[1]; db5[2] += tmp[2]; db5[3] += tmp[3]; }
+                    else if (s == 2) { db6[0] += tmp[0]; db6[1] += tmp[1]; db6[2] += tmp[2]; db6[3] += tmp[3]; }
+                    else { db7[0] += tmp[0]; db7[1] += tmp[1]; db7[2] += tmp[2]; db7[3] += tmp[3]; }
+                }
+            }
         }
         __syncthreads();
     }
@@ -8838,7 +8825,7 @@ puli_r4_ternary_m2_16_imma_cp_kernel(
         }
         {
             int wr = tid >> 2, wc = (tid & 3) * 16;
-            if (wr < n_valid) cp_async_cg_16(&sq[st][wr][wc], q_pack + (size_t(n0 + wr) * nb_tot + blk) * 64 + wc);
+            if (wr < n_valid) cp_async_cg_16_ef_256B(&sq[st][wr][wc], q_pack + (size_t(n0 + wr) * nb_tot + blk) * 64 + wc);
         }
         for (int i = tid; i < 160; i += 128) {
             int wr = i / 5, p = i - wr * 5;
@@ -8922,14 +8909,21 @@ puli_r4_ternary_m2_16_imma_cp_kernel(
 
     if (nb_tot > 0) issue(0, 0);
     for (int blk0 = 0; blk0 < nb_tot; blk0 += 8) {
-        if (blk0 + 0 < nb_tot) body(blk0 + 0, db0);
-        if (blk0 + 1 < nb_tot) body(blk0 + 1, db1);
-        if (blk0 + 2 < nb_tot) body(blk0 + 2, db2);
-        if (blk0 + 3 < nb_tot) body(blk0 + 3, db3);
-        if (blk0 + 4 < nb_tot) body(blk0 + 4, db4);
-        if (blk0 + 5 < nb_tot) body(blk0 + 5, db5);
-        if (blk0 + 6 < nb_tot) body(blk0 + 6, db6);
-        if (blk0 + 7 < nb_tot) body(blk0 + 7, db7);
+#pragma unroll 1
+        for (int s = 0; s < 8; ++s) {
+            if (blk0 + s < nb_tot) {
+                float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                body(blk0 + s, tmp);
+                if (s == 0) { db0[0] += tmp[0]; db0[1] += tmp[1]; db0[2] += tmp[2]; db0[3] += tmp[3]; }
+                else if (s == 1) { db1[0] += tmp[0]; db1[1] += tmp[1]; db1[2] += tmp[2]; db1[3] += tmp[3]; }
+                else if (s == 2) { db2[0] += tmp[0]; db2[1] += tmp[1]; db2[2] += tmp[2]; db2[3] += tmp[3]; }
+                else if (s == 3) { db3[0] += tmp[0]; db3[1] += tmp[1]; db3[2] += tmp[2]; db3[3] += tmp[3]; }
+                else if (s == 4) { db4[0] += tmp[0]; db4[1] += tmp[1]; db4[2] += tmp[2]; db4[3] += tmp[3]; }
+                else if (s == 5) { db5[0] += tmp[0]; db5[1] += tmp[1]; db5[2] += tmp[2]; db5[3] += tmp[3]; }
+                else if (s == 6) { db6[0] += tmp[0]; db6[1] += tmp[1]; db6[2] += tmp[2]; db6[3] += tmp[3]; }
+                else { db7[0] += tmp[0]; db7[1] += tmp[1]; db7[2] += tmp[2]; db7[3] += tmp[3]; }
+            }
+        }
     }
 
     int nr = n0 + nr_l;
@@ -8991,7 +8985,7 @@ puli_r4_q4_m1_16_mma_kernel(
         {
             int wr = tid >> 2, wc = (tid & 3) * 16;
             if (wr < n_valid_cta && (wc < 32 || has_g1))
-                cp_async_cg_16(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp0 * 32 + wc);
+                cp_async_cg_16_ef_256B(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp0 * 32 + wc);
             else *reinterpret_cast<uint4*>(&sq[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < 128) {
@@ -9079,7 +9073,7 @@ puli_r4_i8_m1_16_mma_kernel(
         }
         {
             int wr = tid >> 2, wc = (tid & 3) * 16;
-            if (wr < n_valid_cta) cp_async_cg_16(&sw[st][wr][wc], w_i8 + size_t(n0 + wr) * K + k0 + wc);
+            if (wr < n_valid_cta) cp_async_cg_16_ef_256B(&sw[st][wr][wc], w_i8 + size_t(n0 + wr) * K + k0 + wc);
             else *reinterpret_cast<uint4*>(&sw[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < 32) {
@@ -11162,7 +11156,7 @@ puli_q4_gemm_m64_n64_fast_kernel(
         }
         if (tid < 128) {
             int wr = tid >> 1, wc = tid & 1;
-            if (wr < n_valid_cta) cp_async_cg_16(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp * 32 + wc * 16);
+            if (wr < n_valid_cta) cp_async_cg_16_ef_256B(&sq[st][wr][wc], q4 + size_t(n0 + wr) * row_b + grp * 32 + wc * 16);
             else sq[st][wr][wc] = make_uint4(0, 0, 0, 0);
         }
         if (tid < BN) {
@@ -11286,7 +11280,7 @@ puli_i8_gemm_m64_n64_fast_kernel(
         }
         {
             int wr = tid >> 2, wc = (tid & 3) * 16;
-            if (wr < n_valid_cta) cp_async_cg_16(&sw[st][wr][wc], w_i8 + size_t(n0 + wr) * K + k0 + wc);
+            if (wr < n_valid_cta) cp_async_cg_16_ef_256B(&sw[st][wr][wc], w_i8 + size_t(n0 + wr) * K + k0 + wc);
             else *reinterpret_cast<uint4*>(&sw[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         if (tid < BN) {
@@ -12756,7 +12750,7 @@ puli_w1b_q4_kv_imma_64x256_3s_kernel(
             sxs[st][i] = (m0 + i < M) ? xs[size_t(m0 + i) * n_grp + g_idx] : 0.0f;
         for (int i = tid; i < BN * 2; i += 256) {
             int wr = i >> 1, wc = i & 1;
-            if (wr < n_valid) cp_async_cg_16(&sw[st][wr][wc * 16], w + size_t(n0 + wr) * row_wb + g_idx * 32 + wc * 16);
+            if (wr < n_valid) cp_async_cg_16_ef_256B(&sw[st][wr][wc * 16], w + size_t(n0 + wr) * row_wb + g_idx * 32 + wc * 16);
             else *reinterpret_cast<uint4*>(&sw[st][wr][wc * 16]) = make_uint4(0, 0, 0, 0);
         }
         for (int i = tid; i < BN; i += 256)
@@ -12861,7 +12855,7 @@ puli_w1b_i8_kv_imma_64x64_3s_kernel(
             sxs[st][i] = (m0 + i < M) ? xs[size_t(m0 + i) * n_grp + g_idx] : 0.0f;
         for (int i = tid; i < BN * 4; i += 256) {
             int wr = i >> 2, wc = (i & 3) * 16;
-            if (wr < n_valid) cp_async_cg_16(&sw[st][wr][wc], w + size_t(n0 + wr) * K + k0 + wc);
+            if (wr < n_valid) cp_async_cg_16_ef_256B(&sw[st][wr][wc], w + size_t(n0 + wr) * K + k0 + wc);
             else *reinterpret_cast<uint4*>(&sw[st][wr][wc]) = make_uint4(0, 0, 0, 0);
         }
         for (int i = tid; i < BN; i += 256)

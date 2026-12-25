@@ -2,6 +2,17 @@
 #include "common.cuh"
 #include <float.h>
 
+// Fire-and-forget SMEM histogram increment (no return-value stall vs atomicAdd).
+__device__ __forceinline__ void sm120_sadd_u32(unsigned* p, unsigned v) {
+    asm volatile("red.relaxed.cta.shared.add.u32 [%0], %1;"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(p)), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void sm120_sadd_i32(int* p, int v) {
+    asm volatile("red.relaxed.cta.shared.add.u32 [%0], %1;"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(p)), "r"((uint32_t)v) : "memory");
+}
+
 __device__ __forceinline__ float warp_sum_all(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -127,7 +138,7 @@ __device__ __forceinline__ int claim_token(
         unsigned expected = 0;
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            unsigned old = atomicAdd(tags + set + w, 0u);
+            unsigned old = sm120_ld_relaxed_u32(tags + set + w);
             if (old == (Claimed | key)) return set + w;
             if (old == key || (!(old & Claimed) && expected != key &&
                                (victim < 0 || old == 0))) {
@@ -749,7 +760,7 @@ extern "C" __global__ void dsa_topk_hist_kernel(
         int digit = float_to_ordered_u32(scores[i]) >> 21;
         int sign = digit >> 10;
         int bin = max(0, min(127, (digit & 1023) - 448));
-        atomicAdd(&hist[sign * 128 + bin], 1u);
+        sm120_sadd_u32(&hist[sign * 128 + bin], 1u);
     }
     __syncthreads();
     auto dst = reinterpret_cast<uint16_t*>(out_indices + blockIdx.y * topk);
@@ -807,14 +818,14 @@ __device__ __forceinline__ void select_topk(
                 for (int j = 0; j < 4; ++j) {
                     uint32_t key = float_to_ordered_u32(data[j]);
                     if ((key & mask) == prefix)
-                        atomicAdd(&hist[(key >> shift) & 2047], 1);
+                        sm120_sadd_i32(&hist[(key >> shift) & 2047], 1);
                 }
             }
         }
         for (int j = base + tid; j < n_keys; j += Threads) {
             uint32_t key = compact ? (uint32_t)candidates[j].y : float_to_ordered_u32(scores[j]);
             if ((key & mask) == prefix)
-                atomicAdd(&hist[(key >> shift) & 2047], 1);
+                sm120_sadd_i32(&hist[(key >> shift) & 2047], 1);
         }
         __syncthreads();
         int count = 0;
@@ -1002,7 +1013,7 @@ __device__ __forceinline__ int stream_prune_fast_256(
     __syncthreads();
     for (int j = tid; j < n; j += 256) {
         uint32_t key = (uint32_t)buf[j].y;
-        atomicAdd(&hist[(key >> 21) & 2047], 1);
+        sm120_sadd_i32(&hist[(key >> 21) & 2047], 1);
     }
     __syncthreads();
     int count = 0;
@@ -1067,7 +1078,7 @@ __device__ __forceinline__ int stream_prune_fast_256(
         for (int j = tid; j < n; j += 256) {
             uint32_t key = (uint32_t)buf[j].y;
             if ((key & mask) == prefix)
-                atomicAdd(&hist[(key >> shift) & 2047], 1);
+                sm120_sadd_i32(&hist[(key >> shift) & 2047], 1);
         }
         __syncthreads();
         int c2 = 0;
@@ -1112,7 +1123,7 @@ __device__ __forceinline__ int stream_prune_fast_256(
                 int2 v = buf[j];
                 uint32_t ix = (uint32_t)v.x;
                 if ((uint32_t)v.y == cut_ord && (ix & imask) == iprefix)
-                    atomicAdd(&hist[(ix >> shift) & 2047], 1);
+                    sm120_sadd_i32(&hist[(ix >> shift) & 2047], 1);
             }
             __syncthreads();
             int c2 = 0;
@@ -1484,7 +1495,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void dsa_indexer_coarse_select_t
         __syncthreads();
         for (int j = tid; j < n_mid; j += 512) {
             uint32_t key = float_to_ordered_u32(ts[j]);
-            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 2047], 1);
+            if ((key & mask) == prefix) sm120_sadd_i32(&hist[(key >> shift) & 2047], 1);
         }
         __syncthreads();
         int count = 0;
@@ -1747,7 +1758,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void dsa_topk_merge_splits_kerne
             for (int j = tid; j < len; j += 512) {
                 uint32_t key = (uint32_t)sp[j].y;
                 if ((key & mask) == prefix)
-                    atomicAdd(&hist[(key >> shift) & 2047], 1);
+                    sm120_sadd_i32(&hist[(key >> shift) & 2047], 1);
             }
         }
         __syncthreads();
@@ -1800,7 +1811,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void dsa_topk_merge_splits_kerne
                     int2 v = sp[j];
                     uint32_t ix = (uint32_t)v.x;
                     if ((uint32_t)v.y == cut_ord && (ix & imask) == iprefix)
-                        atomicAdd(&hist[(ix >> shift) & 2047], 1);
+                        sm120_sadd_i32(&hist[(ix >> shift) & 2047], 1);
                 }
             }
             __syncthreads();
@@ -2576,4 +2587,398 @@ extern "C" __global__ void dsa_mqa_merge4_kernel(const float* partials, uint16_t
     }
     reinterpret_cast<uint32_t*>(out + head * 256)[threadIdx.x] =
         sum > 0 ? pack_bf16(num.x / sum, num.y / sum) : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Opus 5.6 SM120 Opt-in DSA Primitives:
+// 1. dsa_block_sum_ones_bf16_kernel: all-ones 0x3f803f80u tensor-core block summation
+// 2. dsa_mqa_merge_take128_kernel: lock-free atom.relaxed.cta.shared.exch.b128 split merge
+// 3. dsa_mqa_top2048_qmma_opt_kernel: optimistic 1-pass softmax (WFRAC=13 + chk += p*0.f)
+//    with cold exact fallback at end marked with .pragma "frequency 1"!
+// ---------------------------------------------------------------------------
+
+// Sums blocks of 64 BF16 keys [n_blocks, 64, 64] -> [n_blocks, 64] FP32 using
+// all-ones 0x3f803f80u m16n8k16 BF16 tensor-core MMA (no shfl+fadd chains!).
+extern "C" __global__ __launch_bounds__(256, 2) void dsa_block_sum_ones_bf16_kernel(
+    const uint16_t* __restrict__ keys_bf16,
+    float* __restrict__ sums_f32,
+    int n_blocks) {
+    int blk = blockIdx.x;
+    if (blk >= n_blocks) return;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int p = lane & 3;
+    const uint16_t* base = keys_bf16 + (size_t)blk * 4096;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const uint64_t pol = sm120_evict_normal_policy();
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        int k0 = step * 16 + 2 * p;
+        int k1 = k0 + 8;
+        int d = wid * 8 + g;
+        uint16_t x0, x1, y0, y1;
+        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;"
+                     : "=h"(x0) : "l"(base + (k0 + 0) * 64 + d), "l"(pol));
+        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;"
+                     : "=h"(x1) : "l"(base + (k0 + 1) * 64 + d), "l"(pol));
+        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;"
+                     : "=h"(y0) : "l"(base + (k1 + 0) * 64 + d), "l"(pol));
+        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;"
+                     : "=h"(y1) : "l"(base + (k1 + 1) * 64 + d), "l"(pol));
+        uint32_t b0 = (uint32_t)x0 | ((uint32_t)x1 << 16);
+        uint32_t b1 = (uint32_t)y0 | ((uint32_t)y1 << 16);
+        sm120_mma_ones_f32_bf16(acc, b0, b1);
+    }
+    if (g == 0) {
+        sums_f32[(size_t)blk * 64 + wid * 8 + 2 * p + 0] = acc[0];
+        sums_f32[(size_t)blk * 64 + wid * 8 + 2 * p + 1] = acc[1];
+    }
+}
+
+// Lock-free SMEM exch.b128 (take128) split-KV FP16 merge (separate m & v regs, -1 NaN sentinel).
+extern "C" __global__ __launch_bounds__(128, 4) void dsa_mqa_merge_take128_kernel(
+    const float* __restrict__ partials, int splits, uint16_t* __restrict__ out) {
+    __shared__ __align__(16) uint4 s_acc[32];
+    int head = blockIdx.y * 16 + blockIdx.x;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    if (tid < 32) s_acc[tid] = make_uint4(0u, 0u, 0u, 0u);
+    __syncthreads();
+
+    const float* src = partials + (size_t)head * splits * PartialStride;
+    auto stats = reinterpret_cast<const float2*>(src + splits * 256);
+    float2 ml = lane < splits ? stats[lane] : make_float2(-INFINITY, 0.f);
+    float m_max = warp_max_all(ml.x);
+    float weight = (ml.x > -INFINITY) ? sm120_ex2_approx_ftz((ml.x - m_max) * 1.44269504f) : 0.f;
+    float sum = warp_sum_all(ml.y * weight);
+
+    for (int s = wid; s < splits; s += 4) {
+        float w = __shfl_sync(0xffffffffu, weight, s);
+        int chunk = (lane + wid) & 31;
+        const float* sp = src + (size_t)s * 256 + chunk * 8;
+        uint32_t pk[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pk[j] = sm120_pack_f16x2(sp[2 * j] * w, sp[2 * j + 1] * w);
+        }
+        uint32_t addr = (uint32_t)__cvta_generic_to_shared(&s_acc[chunk]);
+        bool done = false;
+        while (__any_sync(0xffffffffu, !done)) {
+            uint4 old = done ? make_uint4(~0u, 0u, 0u, 0u) : sm120_take128_exch(addr);
+            bool ok = !done && (old.x != ~0u);
+            uint4 next = make_uint4(
+                sm120_add_f16x2_u32(old.x, pk[0]),
+                sm120_add_f16x2_u32(old.y, pk[1]),
+                sm120_add_f16x2_u32(old.z, pk[2]),
+                sm120_add_f16x2_u32(old.w, pk[3]));
+            sm120_release128_exch(addr, next, ok);
+            if (ok) done = true;
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        uint4 v = s_acc[tid];
+        uint32_t words[4] = {v.x, v.y, v.z, v.w};
+        float inv = (sum > 0.f) ? sm120_rcp_approx_ftz(sum) : 0.f;
+        uint16_t* dst = out + (size_t)head * 256 + tid * 8;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float lo = f16_to_f32_dev((uint16_t)(words[j] & 0xffffu)) * inv;
+            float hi = f16_to_f32_dev((uint16_t)(words[j] >> 16)) * inv;
+            reinterpret_cast<uint32_t*>(dst)[j] = pack_bf16(lo, hi);
+        }
+    }
+}
+
+// Optimistic 1-pass softmax QMMA top-2048 split attention (WFRAC=13 + chk += p*0.f,
+// cold exact online-softmax fallback at end with .pragma "frequency 1").
+extern "C" __global__ __launch_bounds__(128, 4) void dsa_mqa_top2048_qmma_opt_kernel(
+    const uint16_t* q, const unsigned* kq, const uint16_t* ks,
+    const unsigned* vq, const uint16_t* vs, const int* indices, float* partials) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r = lane / 4, p = lane % 4;
+    q += blockIdx.y * 4096;
+    indices += blockIdx.y * 2048;
+    partials += blockIdx.y * 16 * gridDim.x * PartialStride;
+    __shared__ uint2 keys[32][34], values[32][34];
+    __shared__ float qscale[16], vscale[32];
+    __shared__ float4 logits[4][32];
+    __shared__ unsigned s_bad;
+    if (threadIdx.x == 0) s_bad = 0u;
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int h = 4*warp + j;
+        uint4 b = reinterpret_cast<const uint4*>(q)[h*32 + lane];
+        float v[8];
+        unsigned mx = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned x = reinterpret_cast<uint16_t*>(&b)[i];
+            v[i] = bf16_to_f32_dev(x);
+            mx = max(mx, x & 32767u);
+        }
+        float unit = fmaxf(bf16_to_f32_dev(__reduce_max_sync(0xffffffffu, mx)) / 448.f, 1e-20f);
+        if (!lane) qscale[h] = unit * 0.09016844005556021f;
+        float inv = sm120_rcp_approx_ftz(unit);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] *= inv;
+        keys[h][lane] = make_uint2(mqa_pack4(v), mqa_pack4(v+4));
+    }
+    __syncthreads();
+
+    const uint64_t pol_kv = sm120_evict_normal_policy();
+    const uint32_t rt_zero = (uint32_t)(gridDim.x == 0);
+    uint4 query[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint4 qm = load_matrix4(&keys[lane%16][i*4 + (lane/16)*2]);
+        query[i] = make_uint4(qm.x ^ rt_zero, qm.y ^ rt_zero, qm.z ^ rt_zero, qm.w ^ rt_zero);
+    }
+    const float qs0 = qscale[r], qs1 = qscale[r+8];
+    const uint32_t base0_u = sm120_opq(blockIdx.x * 32u);
+    const uint32_t gstep_u = sm120_opq(gridDim.x * 32u);
+    const float opt_bias = 0.0f;
+    const float ws_mul = (float)(1u << (int)SM120_WFRAC);
+    float4 acc[8] = {};
+    uint32_t wsum0 = 0u, wsum1 = 0u;
+    float chk = 0.0f;
+    float prev_v = 1.0f;
+    int next = indices[base0_u + lane];
+
+    for (int base = (int)base0_u; base < 2048; base += (int)gstep_u) {
+        int pos = next;
+        if (base + (int)gstep_u < 2048) next = indices[base + (int)gstep_u + lane];
+        unsigned kk[8], vv[8];
+        uint16_t sk[8], sv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned row = __shfl_sync(0xffffffffu, pos, warp*8+i);
+            unsigned d = row*32 + lane, scale = row*16 + lane/2;
+            asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(kk[i]) : "l"(kq + d), "l"(pol_kv));
+            asm("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;"
+                : "=h"(sk[i]) : "l"(ks + scale), "l"(pol_kv));
+            asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(vv[i]) : "l"(vq + d), "l"(pol_kv));
+            asm("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;"
+                : "=h"(sv[i]) : "l"(vs + scale), "l"(pol_kv));
+        }
+        __syncthreads();
+        float unit = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row = warp*8 + i;
+            float kstep, vstep;
+            keys[row][lane] = mqa_decode_fp8(kk[i], sk[i], kstep);
+            if (lane == i) unit = kstep;
+            int vrow = warp/2*16 + (i/2)*4 + (warp&1)*2 + (i&1);
+            values[vrow][lane] = mqa_decode_fp8(vv[i], sv[i], vstep);
+            if (!lane) vscale[row] = vstep;
+        }
+        __syncwarp();
+        float4 dot = {};
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            uint4 b = load_matrix4(&keys[warp*8 + lane%8][i*4 + lane/8*2]);
+            index_qmma32(dot, query[i], make_uint2(b.x, b.y));
+            index_qmma32(dot, query[i+1], make_uint2(b.z, b.w));
+        }
+        float lk = __shfl_sync(0xffffffffu, unit, p*2), rk = __shfl_sync(0xffffffffu, unit, p*2+1);
+        logits[warp][lane] = make_float4(dot.x*(qs0*lk), dot.y*(qs0*rk), dot.z*(qs1*lk), dot.w*(qs1*rk));
+        __syncthreads();
+
+        float scores[2][8];
+        float rl0 = 0.f, rl1 = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 a = logits[i][lane];
+            float p0 = sm120_ex2_approx_ftz(a.x - opt_bias);
+            float p1 = sm120_ex2_approx_ftz(a.y - opt_bias);
+            float p2 = sm120_ex2_approx_ftz(a.z - opt_bias);
+            float p3 = sm120_ex2_approx_ftz(a.w - opt_bias);
+            // Guard BOTH NaN/Inf (p*0.f) AND FP8 E4M3 saturation (p > 1.0 => p*448 > 448!).
+            chk = fmaf(p0, 0.f, fmaf(p1, 0.f, fmaf(p2, 0.f, fmaf(p3, 0.f, chk))));
+            chk += fmaxf(p0 - 1.f, 0.f) + fmaxf(p1 - 1.f, 0.f)
+                 + fmaxf(p2 - 1.f, 0.f) + fmaxf(p3 - 1.f, 0.f);
+            scores[0][i*2] = p0; scores[0][i*2+1] = p1;
+            scores[1][i*2] = p2; scores[1][i*2+1] = p3;
+            rl0 += p0 + p1;
+            rl1 += p2 + p3;
+        }
+        wsum0 += (uint32_t)__float2uint_rn(fminf(rl0 * ws_mul, SM120_WCLAMP));
+        wsum1 += (uint32_t)__float2uint_rn(fminf(rl1 * ws_mul, SM120_WCLAMP));
+
+        unsigned top_bits = __reduce_max_sync(0xffffffffu, __float_as_uint(vscale[lane]));
+        float inv = __uint_as_float(0x7f000000u - top_bits);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float scale = vscale[j/2*8 + 2*p + (j&1)] * (448.f * inv);
+            scores[0][j] *= scale;
+            scores[1][j] *= scale;
+        }
+        float alpha = prev_v * inv;
+        prev_v = __uint_as_float(top_bits);
+        uint4 prob = make_uint4(mqa_pack4(scores[0]), mqa_pack4(scores[1]),
+                                mqa_pack4(scores[0]+4), mqa_pack4(scores[1]+4));
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            unsigned addr = __cvta_generic_to_shared(&values[lane][warp*8+j]);
+            uint4 v;
+            asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                float4& z = acc[j+u];
+                z.x *= alpha; z.y *= alpha; z.z *= alpha; z.w *= alpha;
+                index_qmma32(z, prob, u ? make_uint2(v.y, v.w) : make_uint2(v.x, v.z));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 2; off >= 1; off >>= 1) {
+        wsum0 += __shfl_xor_sync(0xffffffffu, wsum0, off);
+        wsum1 += __shfl_xor_sync(0xffffffffu, wsum1, off);
+    }
+    const bool row_bad = (chk != 0.0f) || isnan(chk)
+        || (wsum0 < SM120_WMIN) || (wsum0 >= SM120_WMAX)
+        || (wsum1 < SM120_WMIN) || (wsum1 >= SM120_WMAX);
+    if (__any_sync(0xffffffffu, row_bad)) {
+        if (lane == 0) atomicOr(&s_bad, 1u);
+    }
+    __syncthreads();
+
+    if (s_bad == 0u) {
+        const uint32_t post_tid = sm120_relane();
+        const uint32_t post_warp = post_tid >> 5;
+        const uint32_t post_lane = post_tid & 31u;
+        const uint32_t post_r = post_lane >> 2;
+        const uint32_t post_p = post_lane & 3u;
+        const float sum_inv = 1.0f / ws_mul;
+        float wsums[2] = {(float)wsum0 * sum_inv, (float)wsum1 * sum_inv};
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float* dst = partials + (post_r + 8*h)*gridDim.x*PartialStride;
+            if (!post_warp && !post_p) {
+                reinterpret_cast<float2*>(dst + gridDim.x*256)[blockIdx.x] =
+                    make_float2(opt_bias, wsums[h]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float4 v = acc[j];
+                v.x *= prev_v/448.f; v.y *= prev_v/448.f; v.z *= prev_v/448.f; v.w *= prev_v/448.f;
+                reinterpret_cast<float2*>(dst + blockIdx.x*256)[post_warp*32 + j*4 + post_p] =
+                    h ? make_float2(v.z, v.w) : make_float2(v.x, v.y);
+            }
+        }
+        return;
+    }
+
+    // ---- Cold exact online-softmax fallback (.pragma "frequency 1") ----
+    SM120_COLD_BLOCK
+    float4 facc[8] = {};
+    float maximum[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {}, prev = 1.f;
+    for (int base = (int)base0_u; base < 2048; base += (int)gstep_u) {
+        int pos = indices[base + lane];
+        unsigned kk[8], vv[8];
+        uint16_t sk[8], sv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned row = __shfl_sync(0xffffffffu, pos, warp*8+i);
+            unsigned d = row*32 + lane, scale = row*16 + lane/2;
+            kk[i] = kq[d]; sk[i] = ks[scale];
+            vv[i] = vq[d]; sv[i] = vs[scale];
+        }
+        __syncthreads();
+        float unit = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row = warp*8 + i;
+            float kstep, vstep;
+            keys[row][lane] = mqa_decode_fp8(kk[i], sk[i], kstep);
+            if (lane == i) unit = kstep;
+            int vrow = warp/2*16 + (i/2)*4 + (warp&1)*2 + (i&1);
+            values[vrow][lane] = mqa_decode_fp8(vv[i], sv[i], vstep);
+            if (!lane) vscale[row] = vstep;
+        }
+        __syncwarp();
+        float4 dot = {};
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            uint4 b = load_matrix4(&keys[warp*8 + lane%8][i*4 + lane/8*2]);
+            index_qmma32(dot, query[i], make_uint2(b.x, b.y));
+            index_qmma32(dot, query[i+1], make_uint2(b.z, b.w));
+        }
+        float lk = __shfl_sync(0xffffffffu, unit, p*2), rk = __shfl_sync(0xffffffffu, unit, p*2+1);
+        logits[warp][lane] = make_float4(dot.x*(qs0*lk), dot.y*(qs0*rk), dot.z*(qs1*lk), dot.w*(qs1*rk));
+        __syncthreads();
+        float scores[2][8], alpha[2];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 a = logits[i][lane];
+            scores[0][i*2] = a.x; scores[0][i*2+1] = a.y;
+            scores[1][i*2] = a.z; scores[1][i*2+1] = a.w;
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float* s = scores[h];
+            float m = maximum[h];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) m = fmaxf(m, s[j]);
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            alpha[h] = sm120_ex2_approx_ftz(maximum[h] - m);
+            maximum[h] = m;
+            float z = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s[j] = sm120_ex2_approx_ftz(s[j] - m);
+                z += s[j];
+            }
+            z += __shfl_xor_sync(0xffffffffu, z, 2);
+            z += __shfl_xor_sync(0xffffffffu, z, 1);
+            sum[h] = sum[h]*alpha[h] + z;
+        }
+        unsigned top_bits = __reduce_max_sync(0xffffffffu, __float_as_uint(vscale[lane]));
+        float inv = __uint_as_float(0x7f000000u - top_bits);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float scale = vscale[j/2*8 + 2*p + (j&1)] * (448.f * inv);
+            scores[0][j] *= scale;
+            scores[1][j] *= scale;
+        }
+        alpha[0] *= prev * inv;
+        alpha[1] *= prev * inv;
+        prev = __uint_as_float(top_bits);
+        uint4 prob = make_uint4(mqa_pack4(scores[0]), mqa_pack4(scores[1]),
+                                mqa_pack4(scores[0]+4), mqa_pack4(scores[1]+4));
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            unsigned addr = __cvta_generic_to_shared(&values[lane][warp*8+j]);
+            uint4 v;
+            asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                float4& z = facc[j+u];
+                z.x *= alpha[0]; z.y *= alpha[0]; z.z *= alpha[1]; z.w *= alpha[1];
+                index_qmma32(z, prob, u ? make_uint2(v.y, v.w) : make_uint2(v.x, v.z));
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float* dst = partials + (r + 8*h)*gridDim.x*PartialStride;
+        if (!warp && !p) reinterpret_cast<float2*>(dst + gridDim.x*256)[blockIdx.x] =
+            make_float2(maximum[h], sum[h]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float4 v = facc[j];
+            v.x *= prev/448.f; v.y *= prev/448.f; v.z *= prev/448.f; v.w *= prev/448.f;
+            reinterpret_cast<float2*>(dst + blockIdx.x*256)[warp*32 + j*4 + p] =
+                h ? make_float2(v.z, v.w) : make_float2(v.x, v.y);
+        }
+    }
 }

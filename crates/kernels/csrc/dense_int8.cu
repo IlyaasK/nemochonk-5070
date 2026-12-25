@@ -384,6 +384,16 @@ __device__ __forceinline__ void copy_async(void* dst, const void* src) {
                  :: "r"(addr), "l"(src) : "memory");
 }
 
+__device__ __forceinline__ void copy_async_hint(void* dst, const void* src, uint64_t pol) {
+    uint32_t addr = __cvta_generic_to_shared(dst);
+    sm120_cp_async_16_evict_normal_256B(addr, src, pol);
+}
+
+__device__ __forceinline__ void copy_async_stream(void* dst, const void* src, uint64_t pol) {
+    uint32_t addr = __cvta_generic_to_shared(dst);
+    sm120_cp_async_16_evict_first_256B(addr, src, pol);
+}
+
 __device__ __forceinline__ void commit_stage() {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -912,10 +922,11 @@ struct alignas(16) ImmaTile {
 
 // One warp copies four complete rows. The XOR maps the eight rows of
 // each LDSM matrix to distinct 16-byte bank groups.
-template <bool Predicated, int Rows>
+template <bool Predicated, int Rows, bool StreamWeight = false>
 __device__ __forceinline__ void copy_imma(int8_t (&dst)[Rows][128],
                                           const int8_t* src, int K, int g) {
     int p = threadIdx.x % 8 * 16;
+    const uint64_t pol = StreamWeight ? sm120_evict_first_policy() : sm120_evict_normal_policy();
     #pragma unroll
     for (int i = 0; i < Rows; i += 16) {
         int r = i + threadIdx.x / 8;
@@ -928,10 +939,14 @@ __device__ __forceinline__ void copy_imma(int8_t (&dst)[Rows][128],
             unsigned offset = r * (unsigned)K + g * 128 + p;
             uintptr_t input = (uintptr_t)src + offset;
             asm volatile("{ .reg .pred valid; setp.lt.s32 valid, %2, %3; "
-                         "@valid cp.async.cg.shared.global.L2::256B [%0], [%1], 16; }"
-                         :: "r"(addr), "l"(input), "r"(g), "r"(K / 128) : "memory");
+                         "@valid cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %4; }"
+                         :: "r"(addr), "l"(input), "r"(g), "r"(K / 128), "l"(pol) : "memory");
         } else {
-            copy_async(ptr, src + (size_t)r * K + g * 128 + p);
+            if constexpr (StreamWeight) {
+                copy_async_stream(ptr, src + (size_t)r * K + g * 128 + p, pol);
+            } else {
+                copy_async_hint(ptr, src + (size_t)r * K + g * 128 + p, pol);
+            }
         }
     }
 }
@@ -940,12 +955,12 @@ template <bool Full, int BN>
 __device__ __forceinline__ void stage_imma(ImmaTile<BN>& tile, const int8_t* w,
                                            const int8_t* x, int M, int N, int K, int g) {
     if constexpr (Full && BN == 64) {
-        copy_imma<true>(tile.x, x, K, g);
-        copy_imma<true>(tile.w, w, K, g);
+        copy_imma<true, 64, false>(tile.x, x, K, g);
+        copy_imma<true, BN, true>(tile.w, w, K, g);
     } else if (g < K / 128) {
         if constexpr (Full) {
-            copy_imma<false>(tile.x, x, K, g);
-            copy_imma<false>(tile.w, w, K, g);
+            copy_imma<false, 64, false>(tile.x, x, K, g);
+            copy_imma<false, BN, true>(tile.w, w, K, g);
         } else {
             load_panel<true, 7, 4>(tile.x, x, 0, M, K, g * 128);
             load_panel<true, 7, 4>(tile.w, w, 0, N, K, g * 128);

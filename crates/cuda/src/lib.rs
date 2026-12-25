@@ -12,6 +12,13 @@ use std::fmt;
 use std::path::Path;
 use std::sync::LazyLock;
 
+pub mod telemetry;
+pub mod topology;
+pub mod vmm;
+pub use telemetry::{NvmlSample, NvmlTelemetry, NVML_THROTTLE_SW_POWER_CAP};
+pub use topology::GpuTopology;
+pub use vmm::{l2_color_enabled_env, L2ColorConfig, L2ColoredArena, L2_COLOR_PAGE_BYTES, L2_COLOR_XOR_ALIGN};
+
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
 pub type CUdeviceptr = u64;
@@ -51,6 +58,12 @@ pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_uint = 2;
 /// `CUlaunchAttributeID` values (CUDA 13.5 `cuda.h`).
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
 pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 0x06;
+
+/// `extra` buffer tags for `cuLaunchKernel` packed-parameter fast path
+/// (bypasses double-copying `void*` parameter pointer arrays).
+pub const CU_LAUNCH_PARAM_END: *mut c_void = std::ptr::null_mut();
+pub const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = std::ptr::without_provenance_mut(1);
+pub const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = std::ptr::without_provenance_mut(2);
 
 /// `CUlaunchAttribute` (72 bytes: 4-byte id, 4-byte pad, 64-byte value union).
 #[repr(C)]
@@ -1374,6 +1387,49 @@ impl Function {
         })
     }
 
+    /// Fast packed-buffer `cuLaunchKernel` using `CU_LAUNCH_PARAM_BUFFER_POINTER`
+    /// pointing directly at a caller-owned `#[repr(C)]` argument struct (no
+    /// `void*` pointer array double-copy; matches Opus 5.6 `Pkg V` launch path).
+    ///
+    /// **ABI note**: `size_of::<A>()` must match the kernel's exact CUDA `.param`
+    /// bank size (no trailing struct padding). Use `#[repr(C, packed)]` (with
+    /// manual internal alignment if needed) when the final parameter is narrower
+    /// than the struct's alignment (e.g., `(u64, u64, u32)` -> 20 bytes, not 24).
+    pub fn launch_packed_buf<A: Copy>(
+        &self,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: u32,
+        stream: Option<&Stream>,
+        args: &mut A,
+    ) -> Result<()> {
+        let d = driver()?;
+        let stream_raw = stream.map_or(std::ptr::null_mut(), |s| s.raw);
+        let mut size: usize = std::mem::size_of::<A>();
+        let mut extra: [*mut c_void; 5] = [
+            CU_LAUNCH_PARAM_BUFFER_POINTER,
+            (args as *mut A).cast(),
+            CU_LAUNCH_PARAM_BUFFER_SIZE,
+            (&mut size as *mut usize).cast(),
+            CU_LAUNCH_PARAM_END,
+        ];
+        check("cuLaunchKernel(packed)", unsafe {
+            (d.cuLaunchKernel)(
+                self.raw,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                shared_bytes,
+                stream_raw,
+                std::ptr::null_mut(),
+                extra.as_mut_ptr(),
+            )
+        })
+    }
+
     /// Extended launch (`cuLaunchKernelEx`) with an explicit attribute list.
     pub fn launch_ex(
         &self,
@@ -1462,6 +1518,43 @@ pub fn memcpy_d2d_async(
             stream.map_or(std::ptr::null_mut(), |s| s.raw),
         )
     })
+}
+
+/// Cache-line-aligned direct driver launcher holding a `CUfunction` handle and
+/// an inline `#[repr(C)]` argument struct. Passes `CU_LAUNCH_PARAM_BUFFER_POINTER`
+/// straight to `cuLaunchKernel` without heap allocations or pointer-array copies
+/// (Opus 5.6 `02_deepseek_nsa` `Pkg V`: saves 0.5–0.75 us under busy CPU load).
+#[repr(C, align(64))]
+pub struct DirectLauncher<A: Copy> {
+    pub func: Function,
+    pub grid: (u32, u32, u32),
+    pub block: (u32, u32, u32),
+    pub shared_bytes: u32,
+    pub args: A,
+}
+
+impl<A: Copy> DirectLauncher<A> {
+    pub fn new(
+        func: Function,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: u32,
+        args: A,
+    ) -> Self {
+        Self {
+            func,
+            grid,
+            block,
+            shared_bytes,
+            args,
+        }
+    }
+
+    #[inline]
+    pub fn launch(&mut self, stream: Option<&Stream>) -> Result<()> {
+        self.func
+            .launch_packed_buf(self.grid, self.block, self.shared_bytes, stream, &mut self.args)
+    }
 }
 
 #[cfg(test)]

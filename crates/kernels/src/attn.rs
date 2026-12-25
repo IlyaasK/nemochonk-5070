@@ -15,6 +15,11 @@ pub struct AttnSm120Kernels {
     gqa_merge_gate: Function,
     gqa_prefill: Function,
     gqa_prefill_mma16: Function,
+    gqa_prefill_mma16_opt: Function,
+    kvc_encode_e4m7: Function,
+    kvc_decode_e4m7: Function,
+    kvc_encode_eg: Function,
+    kvc_decode_eg: Function,
     swiglu: Function,
     add_inplace: Function,
     dflash2_dyn_conv: Function,
@@ -41,6 +46,11 @@ impl AttnSm120Kernels {
             gqa_merge_gate: module.function("glimmer_gqa_merge_gate_bf16_kernel")?,
             gqa_prefill: module.function("glimmer_gqa_prefill_bf16_kernel")?,
             gqa_prefill_mma16: module.function("glimmer_gqa_prefill_mma16_bf16_kernel")?,
+            gqa_prefill_mma16_opt: module.function("glimmer_gqa_prefill_mma16_opt_bf16_kernel")?,
+            kvc_encode_e4m7: module.function("kvc_encode_e4m7_kernel")?,
+            kvc_decode_e4m7: module.function("kvc_decode_e4m7_kernel")?,
+            kvc_encode_eg: module.function("kvc_encode_eg_kernel")?,
+            kvc_decode_eg: module.function("kvc_decode_eg_kernel")?,
             swiglu: module.function("glimmer_swiglu_bf16_kernel")?,
             add_inplace: module.function("glimmer_add_inplace_bf16_kernel")?,
             dflash2_dyn_conv: module.function("dflash2_dynamic_conv_bf16_kernel")?,
@@ -631,5 +641,155 @@ impl AttnSm120Kernels {
                 0,
                 stream,
             )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_prefill_opt(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_cache: u64,
+        v_cache: u64,
+        gate_in: u64,
+        out: u64,
+        t_rows: usize,
+        start_pos: usize,
+        n_q: usize,
+        n_kv: usize,
+        window_size: usize,
+        ring_cap: usize,
+        gate_stride: usize,
+        gate_col_offset: usize,
+    ) -> EResult<()> {
+        let col_groups = ceil_div(t_rows, 4);
+        KernelArgs::new()
+            .p(q)
+            .p(k_cache)
+            .p(v_cache)
+            .p(gate_in)
+            .p(out)
+            .i(t_rows as i32)
+            .i(start_pos as i32)
+            .i(n_q as i32)
+            .i(n_kv as i32)
+            .i(window_size as i32)
+            .i(ring_cap as i32)
+            .i(gate_stride as i32)
+            .i(gate_col_offset as i32)
+            .launch(
+                &self.gqa_prefill_mma16_opt,
+                (col_groups, n_kv as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn kvc_encode_e4m7(
+        &self,
+        stream: &Stream,
+        in_bf16x2: u64,
+        out_e4m7: u64,
+        n_tiles: usize,
+        exp_bias_shift: i32,
+    ) -> EResult<()> {
+        if n_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(in_bf16x2)
+            .p(out_e4m7)
+            .i(n_tiles as i32)
+            .i(exp_bias_shift)
+            .launch(&self.kvc_encode_e4m7, (n_tiles as u32, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    pub fn kvc_decode_e4m7(
+        &self,
+        stream: &Stream,
+        in_e4m7: u64,
+        out_bf16x2: u64,
+        n_tiles: usize,
+        exp_bias_shift: i32,
+    ) -> EResult<()> {
+        if n_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(in_e4m7)
+            .p(out_bf16x2)
+            .i(n_tiles as i32)
+            .i(exp_bias_shift)
+            .launch(&self.kvc_decode_e4m7, (n_tiles as u32, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    pub fn kvc_encode_eg(
+        &self,
+        stream: &Stream,
+        raw_tiles: u64,
+        out_coded: u64,
+        tab_ptr: u64,
+        n_tiles: usize,
+    ) -> EResult<()> {
+        if n_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(raw_tiles)
+            .p(out_coded)
+            .p(tab_ptr)
+            .i(n_tiles as i32)
+            .launch(&self.kvc_encode_eg, (ceil_div(n_tiles, 64), 1, 1), (64, 1, 1), 0, stream)
+    }
+
+    pub fn kvc_decode_eg(
+        &self,
+        stream: &Stream,
+        coded_tiles: u64,
+        raw_fallback: u64,
+        tab_ptr: u64,
+        out_e4m7: u64,
+        n_tiles: usize,
+    ) -> EResult<()> {
+        if n_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(coded_tiles)
+            .p(raw_fallback)
+            .p(tab_ptr)
+            .p(out_e4m7)
+            .i(n_tiles as i32)
+            .launch(&self.kvc_decode_eg, (n_tiles as u32, 1, 1), (32, 1, 1), 0, stream)
+    }
+}
+
+/// Crossover & rewind state for lossless 12-bit `e4m7` + bidirectional Exp-Golomb KV coding.
+/// Always call [`KvCodecState::on_rewind`] when truncating/rewinding sequence position
+/// so stale coded tiles past `pos >> 4` are invalidated (`03_megaqwen_decode` v124 bugfix!).
+#[derive(Debug, Clone, Copy)]
+pub struct KvCodecState {
+    pub coded: usize,
+    pub eg_crossover_tokens: usize,
+}
+
+impl Default for KvCodecState {
+    fn default() -> Self {
+        Self {
+            coded: 0,
+            eg_crossover_tokens: 13_312,
+        }
+    }
+}
+
+impl KvCodecState {
+    #[inline]
+    pub fn should_use_eg(&self, seq_len: usize) -> bool {
+        seq_len >= self.eg_crossover_tokens
+    }
+
+    #[inline]
+    pub fn on_rewind(&mut self, pos: usize) {
+        self.coded = self.coded.min(pos >> 4);
     }
 }

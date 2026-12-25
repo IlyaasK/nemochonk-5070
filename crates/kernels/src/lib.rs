@@ -299,6 +299,9 @@ kernels! {
         i64_to_f32_scale_kernel,
         vec_add_bf16_kernel,
         vec_add3_bf16_kernel,
+        sm120_init_u32_kernel,
+        sm120_l2_color_scan_kernel,
+        sm120_gpu_topology_probe_kernel,
     ],
     _moe: MOE_CUBIN => [
         fwht_256_vec_kernel,
@@ -477,6 +480,35 @@ impl Gpu {
     pub fn d2d(&self, dst: u64, src: u64, len: usize, stream: &Stream) -> EResult<()> {
         cuda::memcpy_d2d_async(dst, src, len, Some(stream))?;
         Ok(())
+    }
+
+    /// Expose the SM120 L2 physical-page color scan & init kernels for `L2ColoredArena`.
+    pub fn alloc_l2_colored_arena(&self, bytes: usize) -> EResult<cuda::L2ColoredArena> {
+        let num_sms = Device::get(0)?.attribute(cuda::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
+        let cfg = cuda::L2ColorConfig {
+            num_sms,
+            ..cuda::L2ColorConfig::default()
+        };
+        Ok(cuda::L2ColoredArena::alloc_with_scan(
+            bytes,
+            0,
+            &self.k.sm120_l2_color_scan_kernel,
+            Some(&self.k.sm120_init_u32_kernel),
+            &self.compute,
+            cfg,
+        )?)
+    }
+
+    /// Probe and cache `%smid` GPC boundaries + light-load L2 read latency once per device.
+    pub fn gpu_topology(&self, smax_bytes: i32) -> EResult<cuda::GpuTopology> {
+        let num_sms = Device::get(0)?.attribute(cuda::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
+        Ok(cuda::GpuTopology::probe_or_cached(
+            0,
+            num_sms,
+            smax_bytes,
+            &self.k.sm120_gpu_topology_probe_kernel,
+            &self.compute,
+        )?)
     }
 
     // ------------------------------------------------------------------

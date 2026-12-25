@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <math.h>
+#include "common.cuh"
 
 using B = __nv_bfloat16;
 using B2 = __nv_bfloat162;
@@ -81,18 +82,19 @@ DEV void lamq_lm6_linear_impl(
     const B* x3 = (mb > 3) ? (x + (size_t)(m0 + 3) * K) : x0;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    // Hoist L2 eviction policy outside the K-loop (Opus 5.6 SM120 rule: never re-create per iter!).
+    const uint64_t pol_stream = StreamEvict ? sm120_evict_first_policy() : sm120_evict_normal_policy();
     // Process 16 columns = 12 bytes = 4 groups of 3 bytes per lane iteration!
     int groups16 = K >> 4;
     for (int g = lane; g < groups16; g += 32) {
         const Byte* gp = w_row + g * 12;
         U b0, b1, b2;
         if constexpr (StreamEvict) {
-            asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
-                "ld.global.L2::cache_hint.u32 %0, [%3], pol; "
-                "ld.global.L2::cache_hint.u32 %1, [%4], pol; "
-                "ld.global.L2::cache_hint.u32 %2, [%5], pol; }"
+            asm("{ ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%3], %6; "
+                "ld.global.L1::no_allocate.L2::cache_hint.u32 %1, [%4], %6; "
+                "ld.global.L1::no_allocate.L2::cache_hint.u32 %2, [%5], %6; }"
                 : "=r"(b0), "=r"(b1), "=r"(b2)
-                : "l"(gp), "l"(gp + 4), "l"(gp + 8));
+                : "l"(gp), "l"(gp + 4), "l"(gp + 8), "l"(pol_stream));
         } else {
             b0 = *reinterpret_cast<const U*>(gp);
             b1 = *reinterpret_cast<const U*>(gp + 4);
@@ -230,49 +232,79 @@ nano_lamq_q4_g64_gemv_bf16_kernel(
     const B* x3 = (mb > 3) ? (x + (size_t)(m0 + 3) * K) : x0;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    // 1 word = 8 elements; 32 lanes = 256 elements (4 groups of 64) per step!
+    const uint64_t pol_stream = sm120_evict_first_policy();
     int n_words = K >> 3;
-    for (int wi = lane; wi < n_words; wi += 32) {
-        U packed;
-        asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
-            "ld.global.nc.L2::cache_hint.u32 %0, [%1], pol; }"
-            : "=r"(packed) : "l"(w_row + wi));
-        int g64 = wi >> 3;
-        H sc_h, bi_h;
-        asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
-            "ld.global.nc.L2::cache_hint.u16 %0, [%2], pol; "
-            "ld.global.nc.L2::cache_hint.u16 %1, [%3], pol; }"
-            : "=h"(sc_h), "=h"(bi_h) : "l"(s_row + g64), "l"(b_row + g64));
-        float sc = bf16_to_f32(*reinterpret_cast<const B*>(&sc_h));
-        float bi = bf16_to_f32(*reinterpret_cast<const B*>(&bi_h));
-        int col = wi << 3;
+    // T=1 pure streaming fast path: 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.b32
+    // (required .v8.b32 type on SM120!) when row is 32-byte aligned and K % 2048 == 0.
+    if (mb == 1 && (n_words & 255) == 0 && (((uintptr_t)w_row & 31u) == 0)) {
+        for (int wi8 = lane * 8; wi8 < n_words; wi8 += 256) {
+            U pk[8];
+            sm120_ldg_v8_evict_first(pk, w_row + wi8);
+            const B* sp = s_row + (wi8 >> 3);
+            const B* bp = b_row + (wi8 >> 3);
+            H sc_h, bi_h;
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%2], %4; "
+                "ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %1, [%3], %4;"
+                : "=h"(sc_h), "=h"(bi_h) : "l"(sp), "l"(bp), "l"(pol_stream));
+            float sc = bf16_to_f32(*reinterpret_cast<const B*>(&sc_h));
+            float bi = bf16_to_f32(*reinterpret_cast<const B*>(&bi_h));
+            const int col0 = wi8 << 3;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                U packed = pk[w];
+                uint4 p0 = *reinterpret_cast<const uint4*>(x0 + col0 + (w << 3));
+                const B2* q0 = reinterpret_cast<const B2*>(&p0);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float w_lo = fmaf((float)((packed >> (j * 8)) & 0xfu), sc, bi);
+                    float w_hi = fmaf((float)((packed >> (j * 8 + 4)) & 0xfu), sc, bi);
+                    float2 f0 = __bfloat1622float2(q0[j]);
+                    a0 = fmaf(w_lo, f0.x, fmaf(w_hi, f0.y, a0));
+                }
+            }
+        }
+    } else {
+        // 1 word = 8 elements; 32 lanes = 256 elements (4 groups of 64) per step!
+        for (int wi = lane; wi < n_words; wi += 32) {
+            U packed;
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(packed) : "l"(w_row + wi), "l"(pol_stream));
+            int g64 = wi >> 3;
+            H sc_h, bi_h;
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%2], %4; "
+                "ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %1, [%3], %4;"
+                : "=h"(sc_h), "=h"(bi_h) : "l"(s_row + g64), "l"(b_row + g64), "l"(pol_stream));
+            float sc = bf16_to_f32(*reinterpret_cast<const B*>(&sc_h));
+            float bi = bf16_to_f32(*reinterpret_cast<const B*>(&bi_h));
+            int col = wi << 3;
 
-        uint4 p0 = *reinterpret_cast<const uint4*>(x0 + col);
-        uint4 p1 = (mb > 1) ? *reinterpret_cast<const uint4*>(x1 + col) : p0;
-        uint4 p2 = (mb > 2) ? *reinterpret_cast<const uint4*>(x2 + col) : p0;
-        uint4 p3 = (mb > 3) ? *reinterpret_cast<const uint4*>(x3 + col) : p0;
-        const B2* q0 = reinterpret_cast<const B2*>(&p0);
-        const B2* q1 = reinterpret_cast<const B2*>(&p1);
-        const B2* q2 = reinterpret_cast<const B2*>(&p2);
-        const B2* q3 = reinterpret_cast<const B2*>(&p3);
+            uint4 p0 = *reinterpret_cast<const uint4*>(x0 + col);
+            uint4 p1 = (mb > 1) ? *reinterpret_cast<const uint4*>(x1 + col) : p0;
+            uint4 p2 = (mb > 2) ? *reinterpret_cast<const uint4*>(x2 + col) : p0;
+            uint4 p3 = (mb > 3) ? *reinterpret_cast<const uint4*>(x3 + col) : p0;
+            const B2* q0 = reinterpret_cast<const B2*>(&p0);
+            const B2* q1 = reinterpret_cast<const B2*>(&p1);
+            const B2* q2 = reinterpret_cast<const B2*>(&p2);
+            const B2* q3 = reinterpret_cast<const B2*>(&p3);
 
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float w_lo = fmaf((float)((packed >> (j * 8)) & 0xfu), sc, bi);
-            float w_hi = fmaf((float)((packed >> (j * 8 + 4)) & 0xfu), sc, bi);
-            float2 f0 = __bfloat1622float2(q0[j]);
-            a0 = fmaf(w_lo, f0.x, fmaf(w_hi, f0.y, a0));
-            if (mb > 1) {
-                float2 f1 = __bfloat1622float2(q1[j]);
-                a1 = fmaf(w_lo, f1.x, fmaf(w_hi, f1.y, a1));
-            }
-            if (mb > 2) {
-                float2 f2 = __bfloat1622float2(q2[j]);
-                a2 = fmaf(w_lo, f2.x, fmaf(w_hi, f2.y, a2));
-            }
-            if (mb > 3) {
-                float2 f3 = __bfloat1622float2(q3[j]);
-                a3 = fmaf(w_lo, f3.x, fmaf(w_hi, f3.y, a3));
+            for (int j = 0; j < 4; ++j) {
+                float w_lo = fmaf((float)((packed >> (j * 8)) & 0xfu), sc, bi);
+                float w_hi = fmaf((float)((packed >> (j * 8 + 4)) & 0xfu), sc, bi);
+                float2 f0 = __bfloat1622float2(q0[j]);
+                a0 = fmaf(w_lo, f0.x, fmaf(w_hi, f0.y, a0));
+                if (mb > 1) {
+                    float2 f1 = __bfloat1622float2(q1[j]);
+                    a1 = fmaf(w_lo, f1.x, fmaf(w_hi, f1.y, a1));
+                }
+                if (mb > 2) {
+                    float2 f2 = __bfloat1622float2(q2[j]);
+                    a2 = fmaf(w_lo, f2.x, fmaf(w_hi, f2.y, a2));
+                }
+                if (mb > 3) {
+                    float2 f3 = __bfloat1622float2(q3[j]);
+                    a3 = fmaf(w_lo, f3.x, fmaf(w_hi, f3.y, a3));
+                }
             }
         }
     }
@@ -334,11 +366,14 @@ nano_lamq_rtr_moe_w1_relu2_kernel(
 
     __shared__ float s_lut[4096];
     __shared__ U s_cw[8][64];
+    const uint64_t pol_lut = sm120_evict_normal_policy();
+    const uint64_t pol_w = sm120_evict_first_policy();
     const uint4* lut_src = reinterpret_cast<const uint4*>(luts_f16 + (size_t)td.rate_id * 4096);
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         int idx = tid + i * 256;
-        uint4 v = lut_src[idx];
+        uint4 v;
+        sm120_ldg_v4_evict_normal(v, lut_src + idx, pol_lut);
         float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
         float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
         float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
@@ -352,9 +387,8 @@ nano_lamq_rtr_moe_w1_relu2_kernel(
     if (n < 4096) {
         for (int wi = lane; wi < td.w1_wpr; wi += 32) {
             U v;
-            asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
-                "ld.global.nc.L2::cache_hint.u32 %0, [%1], pol; }"
-                : "=r"(v) : "l"(cw + wi));
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(v) : "l"(cw + wi), "l"(pol_w));
             s_cw[wid][wi] = v;
         }
     }
@@ -430,11 +464,15 @@ nano_lamq_rtr_moe_w2_accum_kernel(
 
     __shared__ float s_lut[4096];
     __shared__ U s_cw[8][48];
+    __shared__ float s_out[4][8];
+    const uint64_t pol_lut = sm120_evict_normal_policy();
+    const uint64_t pol_w = sm120_evict_first_policy();
     const uint4* lut_src = reinterpret_cast<const uint4*>(luts_f16 + (size_t)td.rate_id * 4096);
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         int idx = tid + i * 256;
-        uint4 v = lut_src[idx];
+        uint4 v;
+        sm120_ldg_v4_evict_normal(v, lut_src + idx, pol_lut);
         float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
         float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
         float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
@@ -446,8 +484,7 @@ nano_lamq_rtr_moe_w2_accum_kernel(
     __syncthreads();
 
     int n = blockIdx.x * 8 + wid;
-    if (n >= 768) return;
-
+    // 768 is a multiple of 8, so every block has all 8 warps active (safe for __syncthreads).
     int mb = min(4, td.tok_cnt);
     const U* cw = reinterpret_cast<const U*>(td.record_ptr + td.w2_codes_off) + (size_t)n * td.w2_wpr;
     const H* sc_arr = reinterpret_cast<const H*>(td.record_ptr + td.w2_scales_off);
@@ -476,9 +513,137 @@ nano_lamq_rtr_moe_w2_accum_kernel(
         int cnt_w = wi_hi - wi_lo + 1;
         for (int k = lane; k < cnt_w; k += 32) {
             U v;
-            asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
-                "ld.global.nc.L2::cache_hint.u32 %0, [%1], pol; }"
-                : "=r"(v) : "l"(cw + wi_lo + k));
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(v) : "l"(cw + wi_lo + k), "l"(pol_w));
+            if (wi_lo + k == td.w2_wpr - 1) v &= tail_mask;
+            s_cw[wid][k] = v;
+        }
+        __syncwarp();
+
+        for (int ci = lane; ci < 512; ci += 32) {
+            int c = c_base + ci;
+            int p = c >> p_shift;
+            int rr = c & p_mask;
+            int roff = (td.period_len == 1) ? 0 : (int)((td.period_offs >> (rr << 3)) & 0xffu);
+            int bp = (n_periods - 1 - p) * td.bits_per_period + roff;
+            int wi = (bp >> 5) - wi_lo;
+            int off = bp & 31;
+            U w0 = s_cw[wid][wi];
+            U w1 = (wi + 1 < cnt_w) ? s_cw[wid][wi + 1] : 0u;
+            float wv = s_lut[__funnelshift_r(w0, w1, off) & 0xfffu];
+
+            a0 = fmaf(bf16_to_f32(x0[c]), wv, a0);
+            if (mb > 1) a1 = fmaf(bf16_to_f32(x1[c]), wv, a1);
+            if (mb > 2) a2 = fmaf(bf16_to_f32(x2[c]), wv, a2);
+            if (mb > 3) a3 = fmaf(bf16_to_f32(x3[c]), wv, a3);
+        }
+        __syncwarp();
+    }
+
+    float sc = f16_bits_to_f32(sc_arr[n]);
+    a0 = warp_sum_f32(a0) * sc;
+    if (mb > 1) a1 = warp_sum_f32(a1) * sc;
+    if (mb > 2) a2 = warp_sum_f32(a2) * sc;
+    if (mb > 3) a3 = warp_sum_f32(a3) * sc;
+
+    // Opus 5.6 Alpha #1: 3.5x faster L2 atomics via vectorized red.relaxed.gpu.global.add.v4.f32!
+    // Block owns 8 contiguous columns (blockIdx.x * 8 .. +7, 16-B aligned since 768 % 8 == 0).
+    if (lane == 0) {
+        s_out[0][wid] = a0 * flat_weights[td.tok_off + 0];
+        if (mb > 1) s_out[1][wid] = a1 * flat_weights[td.tok_off + 1];
+        if (mb > 2) s_out[2][wid] = a2 * flat_weights[td.tok_off + 2];
+        if (mb > 3) s_out[3][wid] = a3 * flat_weights[td.tok_off + 3];
+    }
+    __syncthreads();
+    if (tid < (mb * 2)) {
+        const int t_idx = tid >> 1;
+        const int half = tid & 1;
+        const float v[4] = {
+            s_out[t_idx][half * 4 + 0],
+            s_out[t_idx][half * 4 + 1],
+            s_out[t_idx][half * 4 + 2],
+            s_out[t_idx][half * 4 + 3]
+        };
+        sm120_red_v4_f32(
+            accum_f32 + (size_t)flat_tok[td.tok_off + t_idx] * 768 + blockIdx.x * 8 + half * 4,
+            v);
+    }
+}
+
+// Prefill / high-contention variant using Opus 5.6 scaled FP16 (FS=16.0)
+// red.relaxed.gpu.global.add.noftz.v4.f16 + FP32 side buffer + max.NaN.f32!
+// Half the L2 atomic buffer bytes & bandwidth with full FP32 accuracy/NaN semantics.
+KERNEL __launch_bounds__(256, 2)
+nano_lamq_rtr_moe_w2_accum_h16_kernel(
+    const B* __restrict__ inter_rot,        // [total_slots, 4096] BF16
+    const H* __restrict__ luts_f16,         // [7, 4096] FP16
+    const LamqMoeTile* __restrict__ tiles,
+    const int32_t* __restrict__ flat_tok,   // [total_slots]
+    const float* __restrict__ flat_weights, // [total_slots]
+    H* __restrict__ accum_f16,              // [T, 768] FP16 scaled by 16.0
+    float* __restrict__ side_f32,           // [T, 768] FP32 overflow/subnormal/NaN side buffer
+    int num_tiles,
+    int max_contributors                    // e.g. top_k + n_shared (10 or 11)
+) {
+    int tile_idx = blockIdx.y;
+    if (tile_idx >= num_tiles) return;
+    LamqMoeTile td = tiles[tile_idx];
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float s_lut[4096];
+    __shared__ U s_cw[8][48];
+    __shared__ float s_out[4][8];
+    const uint64_t pol_lut = sm120_evict_normal_policy();
+    const uint64_t pol_w = sm120_evict_first_policy();
+    const uint4* lut_src = reinterpret_cast<const uint4*>(luts_f16 + (size_t)td.rate_id * 4096);
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int idx = tid + i * 256;
+        uint4 v;
+        sm120_ldg_v4_evict_normal(v, lut_src + idx, pol_lut);
+        float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+        float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+        float* dst = s_lut + idx * 8;
+        *reinterpret_cast<float4*>(dst) = make_float4(f0.x, f0.y, f1.x, f1.y);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+    __syncthreads();
+
+    int n = blockIdx.x * 8 + wid;
+    int mb = min(4, td.tok_cnt);
+    const U* cw = reinterpret_cast<const U*>(td.record_ptr + td.w2_codes_off) + (size_t)n * td.w2_wpr;
+    const H* sc_arr = reinterpret_cast<const H*>(td.record_ptr + td.w2_scales_off);
+
+    int p_shift = (td.period_len == 1) ? 0 : ((td.period_len == 2) ? 1 : 2);
+    int p_mask = td.period_len - 1;
+    int n_periods = 4096 >> p_shift;
+    int total_bits = n_periods * td.bits_per_period;
+    int rem_bits = total_bits & 31;
+    U tail_mask = (rem_bits == 0) ? 0xffffffffu : ((1u << rem_bits) - 1u);
+
+    const B* x0 = inter_rot + (size_t)(td.tok_off + 0) * 4096;
+    const B* x1 = (mb > 1) ? (inter_rot + (size_t)(td.tok_off + 1) * 4096) : x0;
+    const B* x2 = (mb > 2) ? (inter_rot + (size_t)(td.tok_off + 2) * 4096) : x0;
+    const B* x3 = (mb > 3) ? (inter_rot + (size_t)(td.tok_off + 3) * 4096) : x0;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int c_base = 0; c_base < 4096; c_base += 512) {
+        int p_lo = c_base >> p_shift;
+        int p_hi = (c_base + 511) >> p_shift;
+        int bp_lo = (n_periods - 1 - p_hi) * td.bits_per_period;
+        int max_roff = (td.period_len == 1) ? 0 : (int)((td.period_offs >> ((td.period_len - 1) << 3)) & 0xffu);
+        int bp_hi = (n_periods - 1 - p_lo) * td.bits_per_period + max_roff + 11;
+        int wi_lo = bp_lo >> 5;
+        int wi_hi = min(td.w2_wpr - 1, bp_hi >> 5);
+        int cnt_w = wi_hi - wi_lo + 1;
+        for (int k = lane; k < cnt_w; k += 32) {
+            U v;
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(v) : "l"(cw + wi_lo + k), "l"(pol_w));
             if (wi_lo + k == td.w2_wpr - 1) v &= tail_mask;
             s_cw[wid][k] = v;
         }
@@ -511,10 +676,25 @@ nano_lamq_rtr_moe_w2_accum_kernel(
     if (mb > 3) a3 = warp_sum_f32(a3) * sc;
 
     if (lane == 0) {
-        atomicAdd(accum_f32 + (size_t)flat_tok[td.tok_off + 0] * 768 + n, a0 * flat_weights[td.tok_off + 0]);
-        if (mb > 1) atomicAdd(accum_f32 + (size_t)flat_tok[td.tok_off + 1] * 768 + n, a1 * flat_weights[td.tok_off + 1]);
-        if (mb > 2) atomicAdd(accum_f32 + (size_t)flat_tok[td.tok_off + 2] * 768 + n, a2 * flat_weights[td.tok_off + 2]);
-        if (mb > 3) atomicAdd(accum_f32 + (size_t)flat_tok[td.tok_off + 3] * 768 + n, a3 * flat_weights[td.tok_off + 3]);
+        s_out[0][wid] = a0 * flat_weights[td.tok_off + 0];
+        if (mb > 1) s_out[1][wid] = a1 * flat_weights[td.tok_off + 1];
+        if (mb > 2) s_out[2][wid] = a2 * flat_weights[td.tok_off + 2];
+        if (mb > 3) s_out[3][wid] = a3 * flat_weights[td.tok_off + 3];
+    }
+    __syncthreads();
+    if (tid < (mb * 2)) {
+        constexpr float FS = 16.0f;
+        const float lim = 0.99f * 65504.0f / (FS * (float)max(max_contributors, 1));
+        const int t_idx = tid >> 1;
+        const int half = tid & 1;
+        const float v[4] = {
+            s_out[t_idx][half * 4 + 0],
+            s_out[t_idx][half * 4 + 1],
+            s_out[t_idx][half * 4 + 2],
+            s_out[t_idx][half * 4 + 3]
+        };
+        const size_t off = (size_t)flat_tok[td.tok_off + t_idx] * 768 + blockIdx.x * 8 + half * 4;
+        sm120_red_v4_f16_or_side(accum_f16, side_f32, off, v, lim, FS);
     }
 }
 

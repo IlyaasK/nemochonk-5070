@@ -140,11 +140,20 @@ DEV float fa4_exp2(float x) {
 }
 DEV unsigned long long pol_keep_b64() {
     unsigned long long p;
-    asm("createpolicy.fractional.L2::evict_normal.b64 %0;" : "=l"(p));
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+DEV unsigned long long pol_ef_b64() {
+    unsigned long long p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return p;
 }
 DEV void cp_async_cg_16_pol(void* smem_ptr, const void* glob_ptr, unsigned long long pol) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(smem_u32(smem_ptr)), "l"(glob_ptr), "l"(pol) : "memory");
+}
+DEV void cp_async_cg_16_ef_256B(void* smem_ptr, const void* glob_ptr, unsigned long long pol) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
                  :: "r"(smem_u32(smem_ptr)), "l"(glob_ptr), "l"(pol) : "memory");
 }
 DEV void discard_l2_128(const void* p) {
@@ -1311,8 +1320,9 @@ muse_gqa_prefill_fp8_qmma_kernel(
                 int kpos = kb + r;
                 int slot = (ring_cap > 0) ? (kpos % ring_cap) : kpos;
                 size_t off = ((size_t)slot * n_kv + kv_h) * 128 + c16 * 16;
-                cp_async_ca_16(&smem_k[st][r][c16 ^ (r & 7)], k_fp8 + off);
-                cp_async_ca_16(&smem_v[st][rp][c16 ^ (rp & 7)], v_fp8 + off);
+                unsigned long long pol_kv = pol_keep_b64();
+                cp_async_cg_16_pol(&smem_k[st][r][c16 ^ (r & 7)], k_fp8 + off, pol_kv);
+                cp_async_cg_16_pol(&smem_v[st][rp][c16 ^ (rp & 7)], v_fp8 + off, pol_kv);
             } else {
                 smem_k[st][r][c16 ^ (r & 7)] = make_uint4(0, 0, 0, 0);
                 smem_v[st][rp][c16 ^ (rp & 7)] = make_uint4(0, 0, 0, 0);
@@ -2200,8 +2210,9 @@ DEV void muse_gqa_prefill_fp8_qmma_fa4_lsv16_impl(
             if (r < tile_n) {
                 int slot = fast_ring_slot(kb + r, ring_cap, ring_mask);
                 size_t off = ((size_t)slot * n_kv + kv_h) * 128 + c16 * 16;
-                cp_async_ca_16(&smem_k[st][r][c16 ^ (r & 7)], k_fp8 + off);
-                cp_async_ca_16(&smem_v[st][rp][c16 ^ (rp & 7)], v_fp8 + off);
+                unsigned long long pol_kv = pol_keep_b64();
+                cp_async_cg_16_pol(&smem_k[st][r][c16 ^ (r & 7)], k_fp8 + off, pol_kv);
+                cp_async_cg_16_pol(&smem_v[st][rp][c16 ^ (rp & 7)], v_fp8 + off, pol_kv);
             } else {
                 smem_k[st][r][c16 ^ (r & 7)] = make_uint4(0, 0, 0, 0);
                 smem_v[st][rp][c16 ^ (rp & 7)] = make_uint4(0, 0, 0, 0);
@@ -2493,8 +2504,9 @@ DEV void muse_gqa_prefill_fp8_qmma_fa4_m32_impl(
             if (r < tile_n) {
                 int slot = fast_ring_slot(kb + r, ring_cap, ring_mask);
                 size_t off = ((size_t)slot * n_kv + kv_h) * 128 + c16 * 16;
-                cp_async_ca_16(&smem_k[st][r][c16 ^ (r & 7)], k_fp8 + off);
-                cp_async_ca_16(&smem_v[st][rp][c16 ^ (rp & 7)], v_fp8 + off);
+                unsigned long long pol_kv = pol_keep_b64();
+                cp_async_cg_16_pol(&smem_k[st][r][c16 ^ (r & 7)], k_fp8 + off, pol_kv);
+                cp_async_cg_16_pol(&smem_v[st][rp][c16 ^ (rp & 7)], v_fp8 + off, pol_kv);
             } else {
                 smem_k[st][r][c16 ^ (r & 7)] = make_uint4(0, 0, 0, 0);
                 smem_v[st][rp][c16 ^ (rp & 7)] = make_uint4(0, 0, 0, 0);
@@ -3592,14 +3604,14 @@ muse_nvfp4_w4a8_fp8_gemm_kernel(
             int swiz = c4 ^ ((r >> 1) & 3);
             int gm = m0 + r;
             if (gm < M) {
-                cp_async_16_mfu(&sx[st][r][swiz], x_fp8 + (size_t)gm * K + step * 64 + c4 * 16);
+                cp_async_cg_16_pol(&sx[st][r][swiz], x_fp8 + (size_t)gm * K + step * 64 + c4 * 16, pol_keep_b64());
             } else {
                 sx[st][r][swiz] = make_uint4(0, 0, 0, 0);
             }
         }
         int wr = tid >> 1;
         int wc = tid & 1;
-        cp_async_16_mfu(&sw[st][wr][wc * 4], w_codes + (size_t)(n0 + wr) * (K / 2) + step * 32 + wc * 16);
+        cp_async_cg_16_pol(&sw[st][wr][wc * 4], w_codes + (size_t)(n0 + wr) * (K / 2) + step * 32 + wc * 16, pol_ef_b64());
         if (tid < 64) {
             ss[st][tid] = ((const U*)w_scales)[sf_word(n0 + tid, step, K)];
         }

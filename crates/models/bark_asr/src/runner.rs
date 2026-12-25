@@ -3307,7 +3307,7 @@ impl BarkAsrEngine {
             && self.weights.decoder.i8.is_some()
             && !matches!(dec_env.as_str(), "bf16" | "i8_bf16joint" | "i8_seq");
         let imma_ws = if use_imma_batch_dec {
-            Some(a(64 + (6 * 32 * hd + 32 * 4 * hd + 64 + 4 * 2 * 48 * 32) * 4 + 2 * 32 * hd + 256)?)
+            Some(a(2048 + (6 * 32 * hd + 32 * 4 * hd + 64 + 4 * 2 * 32 * 64) * 4 + 2 * 32 * hd + 256)?)
         } else {
             None
         };
@@ -3797,6 +3797,7 @@ impl BarkAsrEngine {
                 let i8 = self.weights.decoder.i8.as_ref().unwrap();
                 let ws = imma_ws.as_ref().unwrap();
                 nemochonk_cuda::memcpy_h2d_async(ws.ptr(), self.scratch.zero_hdr.as_ptr(), 64, Some(&self.stream)).map_err(|err| err.to_string())?;
+                nemochonk_cuda::memcpy_h2d_async(ws.ptr() + 1024, self.scratch.zero_hdr.as_ptr(), 64, Some(&self.stream)).map_err(|err| err.to_string())?;
                 self.kernels.tdt_greedy_decode_i8_batch_imma(
                     &self.stream,
                     enc_proj.ptr(),

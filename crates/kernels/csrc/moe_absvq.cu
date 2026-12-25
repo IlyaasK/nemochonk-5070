@@ -195,11 +195,12 @@ __device__ __forceinline__ void w1_vq_decode(const float* z_rot, const uint8_t* 
     __shared__ __align__(16) uint8_t first_rows[8][Size];
     if constexpr (Stage) {
         const uint8_t* src = record + (chunk * 256 + warp * 32) * 3 * Stride;
+        const uint64_t pol_w = sm120_evict_first_policy();
         #pragma unroll
         for (int p = lane * 16; p < Size; p += 512) {
-            asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
-                         :: "r"((uint32_t)__cvta_generic_to_shared(&first_rows[warp][p])),
-                            "l"(src + p) : "memory");
+            sm120_cp_async_16_evict_first_256B(
+                (uint32_t)__cvta_generic_to_shared(&first_rows[warp][p]),
+                src + p, pol_w);
         }
     }
     uint2 z[3][2];
@@ -780,13 +781,14 @@ template<int Tiles, class Input>
 __device__ __forceinline__ void stage_down(const Input* h, const int (&slot)[Tiles],
                                            int c, uint4 (*stage)[32]) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const uint64_t pol_act = (sizeof(Input) == 2) ? sm120_evict_normal_policy() : 0ull;
     #pragma unroll
     for (int i = 0; i < Tiles; ++i) {
         const Input* p = h + (size_t)slot[i] * 4096 + c * 256 + lane * 8;
         uint4* dst = &stage[i * 8 + warp][stage_col(warp, lane)];
         if constexpr (sizeof(Input) == 2) {
-            asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;"
-                         :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(p) : "memory");
+            sm120_cp_async_16_evict_normal_256B(
+                (uint32_t)__cvta_generic_to_shared(dst), p, pol_act);
         } else {
             float4 a, b;
             load_eight(p, a, b);

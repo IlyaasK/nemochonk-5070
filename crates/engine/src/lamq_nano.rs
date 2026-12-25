@@ -9,7 +9,7 @@
 //! - Strictly VEX-encoded AVX2+FMA+F16C CPU `rtr*` expert lane + SM120 `nano_mfu_sm120.cubin` GPU kernels!
 
 use crate::ops::EResult;
-use nemochonk_cuda::{DeviceBuf, Function, Module, PinnedBuf, Stream};
+use nemochonk_cuda::{Function, L2ColorConfig, L2ColoredArena, Module, PinnedBuf, Stream};
 use nemochonk_kernels::KernelArgs;
 use nemochonk_quant_lowbit::lamq::{f16_bits_to_f32, mt19937_signs, LamqFormat, RtrSpec};
 use serde::Deserialize;
@@ -396,6 +396,7 @@ pub struct NanoMfuKernels {
     rtr_moe_w1_relu2: Function,
     fwht4096_bf16: Function,
     rtr_moe_w2_accum: Function,
+    rtr_moe_w2_accum_h16: Function,
 }
 
 impl NanoMfuKernels {
@@ -408,6 +409,7 @@ impl NanoMfuKernels {
             rtr_moe_w1_relu2: module.function("nano_lamq_rtr_moe_w1_relu2_kernel")?,
             fwht4096_bf16: module.function("nano_lamq_fwht4096_bf16_kernel")?,
             rtr_moe_w2_accum: module.function("nano_lamq_rtr_moe_w2_accum_kernel")?,
+            rtr_moe_w2_accum_h16: module.function("nano_lamq_rtr_moe_w2_accum_h16_kernel")?,
             _module: module,
         })
     }
@@ -573,6 +575,42 @@ impl NanoMfuKernels {
                 stream,
             )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rtr_moe_w2_accum_h16(
+        &self,
+        stream: &Stream,
+        inter_rot: u64,
+        luts_f16: u64,
+        tiles: u64,
+        flat_tok: u64,
+        flat_weights: u64,
+        accum_f16: u64,
+        side_f32: u64,
+        num_tiles: usize,
+        max_contributors: i32,
+    ) -> EResult<()> {
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(inter_rot)
+            .p(luts_f16)
+            .p(tiles)
+            .p(flat_tok)
+            .p(flat_weights)
+            .p(accum_f16)
+            .p(side_f32)
+            .i(num_tiles as i32)
+            .i(max_contributors)
+            .launch(
+                &self.rtr_moe_w2_accum_h16,
+                (ceil_div(LAMQ_MOE_LATENT, 8), num_tiles as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+            )
+    }
 }
 
 /// 0-NVMe VRAM + Pinned DDR5 RAM Expert Store for `Mistral-5-Nano-LAMQ-24GB`.
@@ -584,13 +622,15 @@ pub struct LamqNanoZeroNvmeStore {
     pub manifest: LamqNanoManifest,
     pub layer_ids: Vec<usize>,
     pub rate_layouts: Vec<LamqExpertRateLayout>,
-    pub vram_layers: Vec<Option<DeviceBuf>>,
+    pub vram_layers: Vec<Option<L2ColoredArena>>,
     pub ram_layers: Vec<Option<PinnedBuf>>,
 }
 
 impl LamqNanoZeroNvmeStore {
     /// Load all 28 `experts_layer_*.bin` files (`20.80 GB`) into VRAM + pinned DDR5 RAM,
     /// strictly enforcing `>= 1 GiB` free VRAM and `>= 4 GiB` `MemAvailable` desktop floors!
+    /// Uses `L2ColoredArena` (2 MiB physical page L2 set-coloring when `NEMOCHONK_L2_COLOR!=0`
+    /// and VRAM permits, with automatic safe fallback to `DeviceBuf`).
     pub fn load_resident(model_dir: impl AsRef<Path>) -> EResult<Self> {
         let model_dir = model_dir.as_ref().to_path_buf();
         let manifest = LamqNanoManifest::load(&model_dir)?;
@@ -600,6 +640,23 @@ impl LamqNanoZeroNvmeStore {
         for (idx, fmt) in fmts.into_iter().enumerate() {
             rate_layouts.push(LamqExpertRateLayout::for_format(idx, fmt)?);
         }
+
+        // Optional L2 color scan helpers from engine_ops.cubin (best-effort; falls back cleanly).
+        let ops_mod = Module::load_data(nemochonk_kernels::OPS_CUBIN).ok();
+        let scan_fn = ops_mod
+            .as_ref()
+            .and_then(|m| m.function("sm120_l2_color_scan_kernel").ok());
+        let init_fn = ops_mod
+            .as_ref()
+            .and_then(|m| m.function("sm120_init_u32_kernel").ok());
+        let color_stream = Stream::non_blocking().ok();
+        let num_sms = nemochonk_cuda::Device::get(0)
+            .and_then(|d| d.attribute(nemochonk_cuda::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+            .unwrap_or(48) as u32;
+        let color_cfg = L2ColorConfig {
+            num_sms,
+            ..L2ColorConfig::default()
+        };
 
         let mut vram_layers = Vec::with_capacity(layer_ids.len());
         let mut ram_layers = Vec::with_capacity(layer_ids.len());
@@ -612,7 +669,17 @@ impl LamqNanoZeroNvmeStore {
                 Ok((free, _))
                     if free >= bytes.len() + nemochonk_cuda::MIN_FREE_VRAM + (256 << 20) =>
                 {
-                    let dev = DeviceBuf::alloc(bytes.len())?;
+                    let dev = match (&scan_fn, &color_stream) {
+                        (Some(sf), Some(st)) => L2ColoredArena::alloc_with_scan(
+                            bytes.len(),
+                            0,
+                            sf,
+                            init_fn.as_ref(),
+                            st,
+                            color_cfg,
+                        )?,
+                        _ => L2ColoredArena::alloc_plain(bytes.len())?,
+                    };
                     dev.copy_from_host(&bytes)?;
                     Some(dev)
                 }

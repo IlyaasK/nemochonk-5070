@@ -183,8 +183,8 @@ extern "C" __global__ void reap_saliency_accum_kernel(
     if (threadIdx.x == 0) {
         int e = slot_expert_ids[s];
         if (e >= 0 && e < 512 && layer >= 0 && layer < 28) {
-            atomicAdd(&saliency_28x512[(size_t)layer * 512 + e],
-                      sqrtf(fmaxf(sh[0], 0.0f)));
+            sm120_red_f32_global(&saliency_28x512[(size_t)layer * 512 + e],
+                                 sqrtf(fmaxf(sh[0], 0.0f)));
         }
     }
 }
@@ -250,5 +250,112 @@ extern "C" __global__ void i64_to_f32_scale_kernel(
     int stride = blockDim.x * gridDim.x;
     for (; i < n; i += stride) {
         dst_f32[i] = (float)((long long)src_i64[i]) * (1.0f / 16777216.0f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opus 5.6 SM120 Infrastructure Kernels (L2 color scan, %smid topology probe,
+// non-zero arena init to avoid SM120 zero-page L2 anomaly).
+// ---------------------------------------------------------------------------
+
+// Non-zero pseudo-random initializer (avoids SM120 memset L2 compression anomaly).
+extern "C" __global__ void sm120_init_u32_kernel(
+    uint32_t* __restrict__ dst, unsigned long long n_words, uint32_t seed) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long step = (unsigned long long)gridDim.x * blockDim.x;
+    for (; idx < n_words; idx += step) {
+        uint32_t x = seed ^ (uint32_t)idx;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        dst[idx] = x | 1u;
+    }
+}
+
+// L2 physical 2 MiB page set-color probe (Opus 5.6 k_scan, parameterized num_sms & slow_ns).
+// Reads `np` 2 MiB pages with explicit evict_normal policy and counts loads slower than slow_ns.
+extern "C" __global__ __launch_bounds__(256, 1) void sm120_l2_color_scan_kernel(
+    const uint64_t* __restrict__ pg, int np, int warm, int meas,
+    uint32_t* __restrict__ miss, int num_sms, uint32_t slow_ns) {
+    constexpr int MAXP = 96;
+    __shared__ uint64_t tab[MAXP];
+    __shared__ uint32_t cnt[MAXP];
+    const uint32_t t = threadIdx.x;
+    const uint32_t w = t >> 5;
+    const uint32_t l = t & 31u;
+    if (t < (uint32_t)MAXP) {
+        tab[t] = (t < (uint32_t)np) ? pg[t] : 0ull;
+        cnt[t] = 0u;
+    }
+    __syncthreads();
+    const uint32_t me = blockIdx.x * 8u + w;
+    const uint32_t all = (uint32_t)num_sms * 8u;
+    const uint32_t units = (uint32_t)np * 4096u;
+    const uint64_t pol = sm120_evict_normal_policy();
+    uint32_t x = 0u, slow = 0u;
+    const uint64_t c0 = clock64();
+    const uint64_t g0 = sm120_globaltimer();
+    for (int r = 0; r < warm + meas; ++r) {
+        if (r == warm) {
+            const float dc = (float)(clock64() - c0);
+            const float dg = fmaxf((float)(sm120_globaltimer() - g0), 1.0f);
+            slow = (uint32_t)((float)slow_ns * dc / dg);
+        }
+        for (uint32_t u = me; u < units; u += all) {
+            const uint32_t p = u >> 12;
+            const uint64_t a = tab[p] + (uint64_t)((u & 4095u) * 512u + l * 16u);
+            uint4 v;
+            const uint32_t t0 = (uint32_t)clock64();
+            sm120_ldg_v4_evict_normal(v, (const void*)(uintptr_t)a, pol);
+            x += v.x ^ v.y ^ v.z ^ v.w;
+            if (__any_sync(0xffffffffu, x == 0x9E3779B9u)) x += t;
+            if (r >= warm && l == 0u && ((uint32_t)clock64() - t0) > slow) {
+                atomicAdd(&cnt[p], 1u);
+            }
+        }
+        __syncthreads();
+    }
+    if (t < (uint32_t)np && cnt[t]) sm120_red_u32_global(miss + t, cnt[t]);
+    if (x == 0x9E3779B9u) sm120_red_u32_global(miss + MAXP, 1u);
+}
+
+// %smid GPC boundary & light-load L2 read latency probe (Opus 5.6 k_where + lat.cu).
+extern "C" __global__ __launch_bounds__(256, 1) void sm120_gpu_topology_probe_kernel(
+    uint32_t* __restrict__ out_smids,
+    uint32_t* __restrict__ out_lats,
+    const uint32_t* __restrict__ l2_buf,
+    uint32_t mask) {
+    uint32_t smid;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    if (threadIdx.x == 0) out_smids[blockIdx.x] = smid;
+    // Spin long enough so all persistent CTAs co-reside during %smid capture.
+    const uint32_t t_start = sm120_clk32();
+    while (sm120_clk32() - t_start < 100000u) {}
+    __syncthreads();
+    // Light-load pointer-chasing L2 read latency (1 thread per SM, evict_normal).
+    if (threadIdx.x == 0) {
+        const uint64_t pol = sm120_evict_normal_policy();
+        uint32_t idx = (blockIdx.x * 2654435761u) & mask;
+        uint32_t sink = 0u;
+        // Warm 8 dependent reads
+        #pragma unroll 1
+        for (int i = 0; i < 8; ++i) {
+            uint32_t val;
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                         : "=r"(val) : "l"(l2_buf + idx), "l"(pol));
+            sink ^= val;
+            idx = (idx + 128u + (val & 31u)) & mask;
+        }
+        const uint32_t c0 = sm120_clk32();
+        #pragma unroll 1
+        for (int i = 0; i < 64; ++i) {
+            uint32_t val;
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                         : "=r"(val) : "l"(l2_buf + idx), "l"(pol));
+            sink ^= val;
+            idx = (idx + 128u + (val & 31u)) & mask;
+        }
+        const uint32_t dt = sm120_clk32() - c0;
+        out_lats[blockIdx.x] = (dt >> 6) + (sink == 0xdeadbeefu ? 1u : 0u);
     }
 }

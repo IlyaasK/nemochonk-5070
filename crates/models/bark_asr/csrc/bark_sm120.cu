@@ -2151,21 +2151,18 @@ __device__ __forceinline__ void grid_barrier(TdtSyncState* st, uint32_t& local_e
     if (num_ctas <= 1) return;
     __syncthreads();
     if (threadIdx.x == 0) {
-        uint32_t target = local_epoch + 1u;
-        asm volatile("fence.acq_rel.gpu;" ::: "memory");
-        uint32_t old = atomicAdd(&st->arrive, 1u);
-        if (old == (uint32_t)(num_ctas - 1)) {
-            st->arrive = 0u;
-            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&st->epoch), "r"(target) : "memory");
-        } else {
+        uint32_t target = (local_epoch + 1u) * (uint32_t)num_ctas;
+        uint32_t old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old) : "l"(&st->arrive) : "memory");
+        if (old + 1u < target) {
             uint32_t cur;
-            // Opus 5.6 Soul Bible: spin on ld.relaxed (no CCTL.IVALL L1 flush per poll!),
-            // then run one fence.acq_rel.gpu on exit to match acquire semantics.
+            // 1-hop monotonic barrier: zero reset write, zero epoch line bounce, zero CCTL.IVALL in spin!
             #pragma unroll 1
             do {
-                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&st->epoch) : "memory");
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&st->arrive) : "memory");
             } while (cur < target);
-            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(&st->arrive) : "memory");
         }
     }
     local_epoch += 1u;
@@ -3045,10 +3042,51 @@ __device__ __forceinline__ void tdt_pred_step_i8(
         const __nv_bfloat16* bias = (layer == 0) ? b0 : b1;
         #pragma unroll 1
         for (int g = row_global; g < H4; g += row_stride) {
-            float val = ld_pin_bf16(bias + g, pol)
-                + dot_i8_dp4a_row8(wih + (size_t)g * H, ld_pin_f32(sih + g, pol), s_qx, xs, lane8, pol)
-                + dot_i8_dp4a_row8(whh + (size_t)g * H, ld_pin_f32(shh + g, pol), s_qh, hs, lane8, pol);
-            if (lane8 == 0) g_out[g] = val;
+            float b_v = ld_pin_bf16(bias + g, pol);
+            float si = ld_pin_f32(sih + g, pol);
+            float sh = ld_pin_f32(shh + g, pol);
+            // Interleave w_ih and w_hh dot products (both 5x uint4 L2-only -> 2x MLP!)
+            int b0 = lane8 * 16;
+            const int8_t* p_ih = wih + (size_t)g * H + b0;
+            const int8_t* p_hh = whh + (size_t)g * H + b0;
+            uint4 i0 = ld_pin_128_l2only(p_ih + 0,   pol);
+            uint4 h0 = ld_pin_128_l2only(p_hh + 0,   pol);
+            uint4 i1 = ld_pin_128_l2only(p_ih + 128, pol);
+            uint4 h1 = ld_pin_128_l2only(p_hh + 128, pol);
+            uint4 i2 = ld_pin_128_l2only(p_ih + 256, pol);
+            uint4 h2 = ld_pin_128_l2only(p_hh + 256, pol);
+            uint4 i3 = ld_pin_128_l2only(p_ih + 384, pol);
+            uint4 h3 = ld_pin_128_l2only(p_hh + 384, pol);
+            uint4 i4 = ld_pin_128_l2only(p_ih + 512, pol);
+            uint4 h4 = ld_pin_128_l2only(p_hh + 512, pol);
+            const int32_t* xq = s_qx + (b0 >> 2);
+            const int32_t* hq = s_qh + (b0 >> 2);
+            int32_t ai = 0, ah = 0;
+            ai = __dp4a((int32_t)i0.x, xq[0],   ai); ah = __dp4a((int32_t)h0.x, hq[0],   ah);
+            ai = __dp4a((int32_t)i0.y, xq[1],   ai); ah = __dp4a((int32_t)h0.y, hq[1],   ah);
+            ai = __dp4a((int32_t)i0.z, xq[2],   ai); ah = __dp4a((int32_t)h0.z, hq[2],   ah);
+            ai = __dp4a((int32_t)i0.w, xq[3],   ai); ah = __dp4a((int32_t)h0.w, hq[3],   ah);
+            ai = __dp4a((int32_t)i1.x, xq[32],  ai); ah = __dp4a((int32_t)h1.x, hq[32],  ah);
+            ai = __dp4a((int32_t)i1.y, xq[33],  ai); ah = __dp4a((int32_t)h1.y, hq[33],  ah);
+            ai = __dp4a((int32_t)i1.z, xq[34],  ai); ah = __dp4a((int32_t)h1.z, hq[34],  ah);
+            ai = __dp4a((int32_t)i1.w, xq[35],  ai); ah = __dp4a((int32_t)h1.w, hq[35],  ah);
+            ai = __dp4a((int32_t)i2.x, xq[64],  ai); ah = __dp4a((int32_t)h2.x, hq[64],  ah);
+            ai = __dp4a((int32_t)i2.y, xq[65],  ai); ah = __dp4a((int32_t)h2.y, hq[65],  ah);
+            ai = __dp4a((int32_t)i2.z, xq[66],  ai); ah = __dp4a((int32_t)h2.z, hq[66],  ah);
+            ai = __dp4a((int32_t)i2.w, xq[67],  ai); ah = __dp4a((int32_t)h2.w, hq[67],  ah);
+            ai = __dp4a((int32_t)i3.x, xq[96],  ai); ah = __dp4a((int32_t)h3.x, hq[96],  ah);
+            ai = __dp4a((int32_t)i3.y, xq[97],  ai); ah = __dp4a((int32_t)h3.y, hq[97],  ah);
+            ai = __dp4a((int32_t)i3.z, xq[98],  ai); ah = __dp4a((int32_t)h3.z, hq[98],  ah);
+            ai = __dp4a((int32_t)i3.w, xq[99],  ai); ah = __dp4a((int32_t)h3.w, hq[99],  ah);
+            ai = __dp4a((int32_t)i4.x, xq[128], ai); ah = __dp4a((int32_t)h4.x, hq[128], ah);
+            ai = __dp4a((int32_t)i4.y, xq[129], ai); ah = __dp4a((int32_t)h4.y, hq[129], ah);
+            ai = __dp4a((int32_t)i4.z, xq[130], ai); ah = __dp4a((int32_t)h4.z, hq[130], ah);
+            ai = __dp4a((int32_t)i4.w, xq[131], ai); ah = __dp4a((int32_t)h4.w, hq[131], ah);
+            uint32_t mask8 = 0xFFu << (tid & 24);
+            ai += __shfl_xor_sync(mask8, ai, 4); ah += __shfl_xor_sync(mask8, ah, 4);
+            ai += __shfl_xor_sync(mask8, ai, 2); ah += __shfl_xor_sync(mask8, ah, 2);
+            ai += __shfl_xor_sync(mask8, ai, 1); ah += __shfl_xor_sync(mask8, ah, 1);
+            if (lane8 == 0) g_out[g] = b_v + (float)ai * (si * xs) + (float)ah * (sh * hs);
         }
         grid_barrier(sync, local_epoch, num_ctas);
         float* c_cur = (layer == 0) ? c0_cur : c1_cur;
@@ -3109,6 +3147,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void bark_tdt_greedy_decode_i8_d
     __shared__ __align__(16) int32_t s_qjh[160];
     __shared__ float sw_val[32];
     __shared__ int32_t sw_idx[32];
+    __shared__ float sw_dval[32];
+    __shared__ int32_t sw_didx[32];
     int total_joint = vocab_size + num_durs;
     int t_local = 0, sym_local = 0, n_out_local = 0, step_parity = 0;
     int pending_tok = blank_id;
@@ -3162,47 +3202,41 @@ extern "C" __global__ __launch_bounds__(512, 1) void bark_tdt_greedy_decode_i8_d
                 }
             }
         }
+        // Only lane8==0 holds valid candidates -> only shuffle m=16,8; fuse tok+dur into 1 __syncthreads()!
         #pragma unroll
-        for (int m = 16; m > 0; m >>= 1) {
+        for (int m = 16; m >= 8; m >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, best_tv, m);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_ti, m);
             if (ov > best_tv || (ov == best_tv && oi < best_ti)) { best_tv = ov; best_ti = oi; }
+            float odv = __shfl_xor_sync(0xFFFFFFFFu, best_dv, m);
+            int32_t odi = __shfl_xor_sync(0xFFFFFFFFu, best_di, m);
+            if (odv > best_dv || (odv == best_dv && odi < best_di)) { best_dv = odv; best_di = odi; }
         }
         int lane = tid & 31, wid = tid >> 5;
-        if (lane == 0) { sw_val[wid] = best_tv; sw_idx[wid] = best_ti; }
+        if (lane == 0) {
+            sw_val[wid] = best_tv; sw_idx[wid] = best_ti;
+            sw_dval[wid] = best_dv; sw_didx[wid] = best_di;
+        }
         __syncthreads();
         if (wid == 0) {
             int nwarps = blockDim.x >> 5;
             float v = (lane < nwarps) ? sw_val[lane] : -INFINITY;
             int32_t ix = (lane < nwarps) ? sw_idx[lane] : vocab_size;
+            float dv = (lane < nwarps) ? sw_dval[lane] : -INFINITY;
+            int32_t dix = (lane < nwarps) ? sw_didx[lane] : num_durs;
             #pragma unroll
             for (int m = 16; m > 0; m >>= 1) {
                 float ov = __shfl_xor_sync(0xFFFFFFFFu, v, m);
                 int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, ix, m);
                 if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+                float odv = __shfl_xor_sync(0xFFFFFFFFu, dv, m);
+                int32_t odi = __shfl_xor_sync(0xFFFFFFFFu, dix, m);
+                if (odv > dv || (odv == dv && odi < dix)) { dv = odv; dix = odi; }
             }
-            if (lane == 0) { cta_tok_val[cta_id] = v; cta_tok_idx[cta_id] = ix; }
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int m = 16; m > 0; m >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_dv, m);
-            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_di, m);
-            if (ov > best_dv || (ov == best_dv && oi < best_di)) { best_dv = ov; best_di = oi; }
-        }
-        if (lane == 0) { sw_val[wid] = best_dv; sw_idx[wid] = best_di; }
-        __syncthreads();
-        if (wid == 0) {
-            int nwarps = blockDim.x >> 5;
-            float v = (lane < nwarps) ? sw_val[lane] : -INFINITY;
-            int32_t ix = (lane < nwarps) ? sw_idx[lane] : num_durs;
-            #pragma unroll
-            for (int m = 16; m > 0; m >>= 1) {
-                float ov = __shfl_xor_sync(0xFFFFFFFFu, v, m);
-                int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, ix, m);
-                if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+            if (lane == 0) {
+                cta_tok_val[cta_id] = v; cta_tok_idx[cta_id] = ix;
+                cta_dur_val[cta_id] = dv; cta_dur_idx[cta_id] = dix;
             }
-            if (lane == 0) { cta_dur_val[cta_id] = v; cta_dur_idx[cta_id] = ix; }
         }
         // Single grid_barrier per joint step! All CTAs deterministically reduce the 48 CTA winners.
         grid_barrier(sync, local_epoch, num_ctas);
@@ -8128,6 +8162,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_levels2_prmt_128x128_t
 //     100% BIT-EXACT match to bark_tdt_greedy_decode_i8_batched_kernel!
 // ============================================================================
 
+__device__ __forceinline__ uint4 ld_pin_v4_l2only(const void* p, uint64_t pol) {
+    uint4 v;
+    asm("ld.global.cg.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
+    return v;
+}
+
 __device__ __forceinline__ uint32_t ld_pin_u32_l2only(const void* p, uint64_t pol) {
     uint32_t v;
     asm("ld.global.cg.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
@@ -8183,12 +8224,43 @@ __device__ __forceinline__ void imma_batch_quant_rows(
     if (tid == 0) scales_all[cta_id] = sm * (1.0f / 127.0f);
 }
 
+__device__ __forceinline__ void grid_barrier_fast(
+    uint32_t* arrive_ptr,
+    uint32_t* epoch_ptr,
+    uint32_t& local_epoch,
+    int num_ctas
+) {
+    (void)epoch_ptr;
+    if (num_ctas <= 1) return;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t target = (local_epoch + 1u) * (uint32_t)num_ctas;
+        uint32_t old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old) : "l"(arrive_ptr) : "memory");
+        if (old + 1u < target) {
+            uint32_t cur;
+            // 1-hop monotonic barrier: eliminates 2nd hop (st.release.gpu -> epoch_ptr) & reset race!
+            #pragma unroll 1
+            do {
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(arrive_ptr) : "memory");
+            } while (cur < target);
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(cur) : "l"(arrive_ptr) : "memory");
+        }
+    }
+    local_epoch += 1u;
+    __syncthreads();
+}
+
 // Compute D[m, n] = W[n, K] @ Q[m, K]^T for m in [0..31], K=640, using IMMA.s8!
-// Loads W row-major [8, 32] ONCE per 32 batch items!
-__device__ __forceinline__ void imma_s8_dot_n8_batch32(
+// Uses uint4 (64 B/row -> clears GB205 20.2 req/clk L2 cliff!) + 4-shfl transpose
+// + 1-stage register prefetch + zero-bank-conflict sQ stride (656 B when K==640).
+template <int UNROLL_K>
+__device__ __forceinline__ void imma_s8_dot_n8_batch32_u(
     int32_t d[2][4],
-    const int8_t* __restrict__ w_base, // W + n_base * 640
-    const int8_t* __restrict__ sQ,     // [32, 640] in SMEM (20 KiB!)
+    const int8_t* __restrict__ w_base, // W + n_base * K
+    const int8_t* __restrict__ sQ,     // [32, sQ_stride] in SMEM
+    int sQ_stride,
     int n_base, int total_n, int K,
     int g, int t, uint64_t pol
 ) {
@@ -8197,26 +8269,71 @@ __device__ __forceinline__ void imma_s8_dot_n8_batch32(
     bool n_ok = (n_base + g < total_n);
     const uint8_t* wp = reinterpret_cast<const uint8_t*>(w_base + (size_t)min(n_base + g, total_n - 1) * K);
     const uint8_t* q0 = reinterpret_cast<const uint8_t*>(sQ);
-    const uint8_t* q1 = q0 + 16 * K;
-    #pragma unroll 4
-    for (int k0 = 0; k0 < K; k0 += 32) {
-        uint32_t b[2] = {0u, 0u};
-        if (n_ok) {
-            b[0] = ld_pin_u32_l2only(wp + k0 + t * 4, pol);
-            b[1] = ld_pin_u32_l2only(wp + k0 + 16 + t * 4, pol);
-        }
+    const uint8_t* q1 = q0 + 16 * sQ_stride;
+    auto step64 = [&](int k0, uint4 v_in) {
+        // Exact 4x4 uint4 transpose across quad (t=0..3) in 4 shfl.xor ops (8 clk on GB205)!
+        uint32_t s_a = (t & 1) ? v_in.x : v_in.y;
+        uint32_t s_b = (t & 1) ? v_in.z : v_in.w;
+        uint32_t p_a = __shfl_xor_sync(0xFFFFFFFFu, s_a, 1);
+        uint32_t p_b = __shfl_xor_sync(0xFFFFFFFFu, s_b, 1);
+        uint32_t e0 = (t & 1) ? p_a : v_in.x;
+        uint32_t e1 = (t & 1) ? v_in.y : p_a;
+        uint32_t e2 = (t & 1) ? p_b : v_in.z;
+        uint32_t e3 = (t & 1) ? v_in.w : p_b;
+        uint32_t q_0 = (t & 2) ? e0 : e2;
+        uint32_t q_1 = (t & 2) ? e1 : e3;
+        uint32_t pq0 = __shfl_xor_sync(0xFFFFFFFFu, q_0, 2);
+        uint32_t pq1 = __shfl_xor_sync(0xFFFFFFFFu, q_1, 2);
+        uint32_t b0[2] = { (t & 2) ? pq0 : e0, (t & 2) ? pq1 : e1 };
+        uint32_t b1[2] = { (t & 2) ? e2  : pq0, (t & 2) ? e3  : pq1 };
+
         uint32_t a0[4], a1[4];
-        a0[0] = *reinterpret_cast<const uint32_t*>(q0 + g * K + k0 + t * 4);
-        a0[1] = *reinterpret_cast<const uint32_t*>(q0 + (g + 8) * K + k0 + t * 4);
-        a0[2] = *reinterpret_cast<const uint32_t*>(q0 + g * K + k0 + 16 + t * 4);
-        a0[3] = *reinterpret_cast<const uint32_t*>(q0 + (g + 8) * K + k0 + 16 + t * 4);
-        a1[0] = *reinterpret_cast<const uint32_t*>(q1 + g * K + k0 + t * 4);
-        a1[1] = *reinterpret_cast<const uint32_t*>(q1 + (g + 8) * K + k0 + t * 4);
-        a1[2] = *reinterpret_cast<const uint32_t*>(q1 + g * K + k0 + 16 + t * 4);
-        a1[3] = *reinterpret_cast<const uint32_t*>(q1 + (g + 8) * K + k0 + 16 + t * 4);
-        imma_s8_m16n8k32(d[0], a0, b);
-        imma_s8_m16n8k32(d[1], a1, b);
+        int ko0 = k0 + t * 4;
+        a0[0] = *reinterpret_cast<const uint32_t*>(q0 + g * sQ_stride + ko0);
+        a0[1] = *reinterpret_cast<const uint32_t*>(q0 + (g + 8) * sQ_stride + ko0);
+        a0[2] = *reinterpret_cast<const uint32_t*>(q0 + g * sQ_stride + ko0 + 16);
+        a0[3] = *reinterpret_cast<const uint32_t*>(q0 + (g + 8) * sQ_stride + ko0 + 16);
+        a1[0] = *reinterpret_cast<const uint32_t*>(q1 + g * sQ_stride + ko0);
+        a1[1] = *reinterpret_cast<const uint32_t*>(q1 + (g + 8) * sQ_stride + ko0);
+        a1[2] = *reinterpret_cast<const uint32_t*>(q1 + g * sQ_stride + ko0 + 16);
+        a1[3] = *reinterpret_cast<const uint32_t*>(q1 + (g + 8) * sQ_stride + ko0 + 16);
+        imma_s8_m16n8k32(d[0], a0, b0);
+        imma_s8_m16n8k32(d[1], a1, b0);
+
+        int ko1 = k0 + 32 + t * 4;
+        a0[0] = *reinterpret_cast<const uint32_t*>(q0 + g * sQ_stride + ko1);
+        a0[1] = *reinterpret_cast<const uint32_t*>(q0 + (g + 8) * sQ_stride + ko1);
+        a0[2] = *reinterpret_cast<const uint32_t*>(q0 + g * sQ_stride + ko1 + 16);
+        a0[3] = *reinterpret_cast<const uint32_t*>(q0 + (g + 8) * sQ_stride + ko1 + 16);
+        a1[0] = *reinterpret_cast<const uint32_t*>(q1 + g * sQ_stride + ko1);
+        a1[1] = *reinterpret_cast<const uint32_t*>(q1 + (g + 8) * sQ_stride + ko1);
+        a1[2] = *reinterpret_cast<const uint32_t*>(q1 + g * sQ_stride + ko1 + 16);
+        a1[3] = *reinterpret_cast<const uint32_t*>(q1 + (g + 8) * sQ_stride + ko1 + 16);
+        imma_s8_m16n8k32(d[0], a0, b1);
+        imma_s8_m16n8k32(d[1], a1, b1);
+    };
+    // 2x uint4 (128 B full cache line!) in flight ahead of IMMA!
+    uint4 v0 = n_ok ? ld_pin_v4_l2only(wp + t * 16, pol) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 v1 = (n_ok && 64 < K) ? ld_pin_v4_l2only(wp + 64 + t * 16, pol) : make_uint4(0u, 0u, 0u, 0u);
+    #pragma unroll UNROLL_K
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        uint4 v0_n = (n_ok && (k0 + 128 < K)) ? ld_pin_v4_l2only(wp + k0 + 128 + t * 16, pol) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 v1_n = (n_ok && (k0 + 192 < K)) ? ld_pin_v4_l2only(wp + k0 + 192 + t * 16, pol) : make_uint4(0u, 0u, 0u, 0u);
+        step64(k0, v0);
+        if (k0 + 64 < K) step64(k0 + 64, v1);
+        v0 = v0_n;
+        v1 = v1_n;
     }
+}
+
+__device__ __forceinline__ void imma_s8_dot_n8_batch32(
+    int32_t d[2][4],
+    const int8_t* __restrict__ w_base,
+    const int8_t* __restrict__ sQ,
+    int n_base, int total_n, int K,
+    int g, int t, uint64_t pol
+) {
+    imma_s8_dot_n8_batch32_u<2>(d, w_base, sQ, K, n_base, total_n, K, g, t, pol);
 }
 
 extern "C" __global__ void bark_stft_mel_sparse_kernel(
@@ -8368,13 +8485,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
     int batch
 ) {
     // Workspace layout (H=640, B<=32):
-    //   sync (64 B)
-    //   h0, h1, c0, c1, dec, tmp: 6 * 32 * 640 f32 = 491,520 B
+    //   arrive (at +0, 4 B) + epoch (at +1024, 4 B) — 1 KB apart, zero cache-line sharing!
+    //   h0, h1, c0, c1, dec, tmp: 6 * 32 * 640 f32 = 491,520 B (at +2048)
     //   gates: 32 * 2560 f32 = 327,680 B
-    //   qx, qh: 2 * 32 * 640 i8 = 40,960 B
     //   xs, hs: 2 * 32 f32 = 256 B
-    //   win_tv, win_ti, win_dv, win_di: 2 * 48 * 32 * 4 B = 49,152 B each -> 196,608 B
-    //   Total: ~1.06 MB (100% L2-resident!)
+    //   win_tv, win_ti, win_dv, win_di: 2 * 32 * 64 * 4 B = 65,536 B each (transposed [b][c] -> 1 L2 line!)
+    //   qx, qh: 2 * 32 * 640 i8 = 40,960 B
+    //   Total: ~1.12 MB (100% L2-resident!)
     int num_ctas = gridDim.x; // 48
     int cta_id = blockIdx.x;
     int tid = threadIdx.x;
@@ -8383,8 +8500,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
     int gtid = cta_id * 256 + tid;
     int gstr = num_ctas * 256;
 
-    TdtSyncState* sync = reinterpret_cast<TdtSyncState*>(workspace);
-    float* fbase = reinterpret_cast<float*>(workspace + 64);
+    uint32_t* sync_arrive = reinterpret_cast<uint32_t*>(workspace);
+    uint32_t* sync_epoch  = reinterpret_cast<uint32_t*>(workspace + 1024);
+    float* fbase = reinterpret_cast<float*>(workspace + 2048);
     float* h0_all  = fbase + 0 * 32 * H;
     float* h1_all  = fbase + 1 * 32 * H;
     float* c0_all  = fbase + 2 * 32 * H;
@@ -8394,22 +8512,24 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
     float* gates_all = fbase + 6 * 32 * H; // [32, 4*H]
     float* xs_all = gates_all + 32 * 4 * H;
     float* hs_all = xs_all + 32;
-    float* win_tv_base = hs_all + 32;                 // [2][48][32]
-    int32_t* win_ti_base = reinterpret_cast<int32_t*>(win_tv_base + 2 * 48 * 32);
-    float* win_dv_base = reinterpret_cast<float*>(win_ti_base + 2 * 48 * 32);
-    int32_t* win_di_base = reinterpret_cast<int32_t*>(win_dv_base + 2 * 48 * 32);
-    int8_t* qx_all = reinterpret_cast<int8_t*>(win_di_base + 2 * 48 * 32);
+    float* win_tv_base = hs_all + 32;                 // [2][32][64] transposed for 1-line L2 read!
+    int32_t* win_ti_base = reinterpret_cast<int32_t*>(win_tv_base + 2 * 32 * 64);
+    float* win_dv_base = reinterpret_cast<float*>(win_ti_base + 2 * 32 * 64);
+    int32_t* win_di_base = reinterpret_cast<int32_t*>(win_dv_base + 2 * 32 * 64);
+    int8_t* qx_all = reinterpret_cast<int8_t*>(win_di_base + 2 * 32 * 64);
     int8_t* qh_all = qx_all + 32 * H;
 
-    // 20 KiB + 20 KiB = 40 KiB static SMEM (fits 48 KiB default easily, 1 CTA/SM -> 48 SMs!)
-    __shared__ __align__(16) int8_t sQ[20480]; // [32, 640]
-    __shared__ __align__(16) int8_t sH[20480]; // [32, 640]
+    // 20.5 KiB + 20.5 KiB = 41.0 KiB static SMEM (656 B row stride kills 8-way SMEM bank conflicts!)
+    constexpr int SQ_STRIDE = 656;
+    __shared__ __align__(16) int8_t sQ[32 * SQ_STRIDE]; // [32, 656]
+    __shared__ __align__(16) int8_t sH[32 * SQ_STRIDE]; // [32, 656]
     __shared__ int32_t s_t[32], s_sym[32], s_pend[32], s_nout[32];
     __shared__ float s_xs[32], s_hs[32];
     __shared__ float sw_tv[8][32], sw_dv[8][32];
     __shared__ int32_t sw_ti[8][32], sw_di[8][32];
 
-    uint64_t pol = pol_l2_last();
+    // evict_normal actively retains 17.5 MB decoder weights in unified 48 MiB L2 (persist=0)!
+    uint64_t pol = pol_l2_keep();
     for (int i = gtid; i < 5 * 32 * H; i += gstr) fbase[i] = 0.0f;
     for (int i = gtid; i < 32 * H; i += gstr) { qx_all[i] = 0; qh_all[i] = 0; }
     if (cta_id == 0 && tid < 32) { xs_all[tid] = 0.0f; hs_all[tid] = 0.0f; }
@@ -8421,7 +8541,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
     }
     __syncthreads();
     uint32_t local_epoch = 0u;
-    grid_barrier(sync, local_epoch, num_ctas);
+    grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
 
     int H4 = 4 * H;
     int total_joint = vocab_size + num_durs;
@@ -8455,16 +8575,24 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
                 imma_batch_quant_rows(tmp_all, qx_all, xs_all, H, batch, cta_id, tid, s_pend);
                 __syncthreads();
                 imma_batch_quant_rows(h_all, qh_all, hs_all, H, batch, cta_id, tid, s_pend);
-                grid_barrier(sync, local_epoch, num_ctas);
+                grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
 
-                // Broadcast qx, qh, xs, hs into SMEM ONCE per layer!
+                // Broadcast qx, qh, xs, hs into SMEM ONCE per layer (656 B stride -> 0 bank conflicts)!
+                int h16 = H >> 4;
+                int s16 = SQ_STRIDE >> 4;
                 uint4* sQ4 = reinterpret_cast<uint4*>(sQ);
                 uint4* sH4 = reinterpret_cast<uint4*>(sH);
                 const uint4* qx4 = reinterpret_cast<const uint4*>(qx_all);
                 const uint4* qh4 = reinterpret_cast<const uint4*>(qh_all);
-                for (int i = tid; i < (32 * H) / 16; i += 256) {
-                    sQ4[i] = qx4[i];
-                    sH4[i] = qh4[i];
+                for (int r = wid; r < 32; r += 8) {
+                    uint4* dq = sQ4 + r * s16;
+                    uint4* dh = sH4 + r * s16;
+                    const uint4* sq_g = qx4 + r * h16;
+                    const uint4* sh_g = qh4 + r * h16;
+                    for (int c = lane; c < h16; c += 32) {
+                        dq[c] = sq_g[c];
+                        dh[c] = sh_g[c];
+                    }
                 }
                 if (tid < 32) { s_xs[tid] = xs_all[tid]; s_hs[tid] = hs_all[tid]; }
                 __syncthreads();
@@ -8481,8 +8609,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
                 for (int nt = tile_global; nt < n_tiles_h4; nt += tile_stride) {
                     int n_base = nt * 8;
                     int32_t d_ih[2][4], d_hh[2][4];
-                    imma_s8_dot_n8_batch32(d_ih, wih, sQ, n_base, H4, H, g, t, pol);
-                    imma_s8_dot_n8_batch32(d_hh, whh, sH, n_base, H4, H, g, t, pol);
+                    imma_s8_dot_n8_batch32_u<1>(d_ih, wih, sQ, SQ_STRIDE, n_base, H4, H, g, t, pol);
+                    imma_s8_dot_n8_batch32_u<1>(d_hh, whh, sH, SQ_STRIDE, n_base, H4, H, g, t, pol);
                     int n0 = n_base + 2 * t, n1 = n0 + 1;
                     float bi0 = ld_pin_bf16(bias + n0, pol), bi1 = ld_pin_bf16(bias + n1, pol);
                     float si0 = ld_pin_f32(sih + n0, pol), si1 = ld_pin_f32(sih + n1, pol);
@@ -8502,7 +8630,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
                         }
                     }
                 }
-                grid_barrier(sync, local_epoch, num_ctas);
+                grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
 
                 if (cta_id < batch && s_pend[cta_id] >= 0) {
                     const float* gr = gates_all + (size_t)cta_id * H4;
@@ -8516,15 +8644,21 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
                         cr[i] = cn; hr[i] = hn; tr[i] = hn;
                     }
                 }
-                grid_barrier(sync, local_epoch, num_ctas);
+                grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
             }
 
             // Decoder projector: dec_all[b] = proj_w @ tmp_all[b] + proj_b
             imma_batch_quant_rows(tmp_all, qx_all, xs_all, H, batch, cta_id, tid, s_pend);
-            grid_barrier(sync, local_epoch, num_ctas);
+            grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
+            int h16 = H >> 4;
+            int s16 = SQ_STRIDE >> 4;
             uint4* sQ4 = reinterpret_cast<uint4*>(sQ);
             const uint4* qx4 = reinterpret_cast<const uint4*>(qx_all);
-            for (int i = tid; i < (32 * H) / 16; i += 256) sQ4[i] = qx4[i];
+            for (int r = wid; r < 32; r += 8) {
+                uint4* dq = sQ4 + r * s16;
+                const uint4* sq_g = qx4 + r * h16;
+                for (int c = lane; c < h16; c += 32) dq[c] = sq_g[c];
+            }
             if (tid < 32) s_xs[tid] = xs_all[tid];
             __syncthreads();
 
@@ -8535,7 +8669,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
             for (int nt = tile_global; nt < n_tiles_h; nt += tile_stride) {
                 int n_base = nt * 8;
                 int32_t dp[2][4];
-                imma_s8_dot_n8_batch32(dp, pw, sQ, n_base, H, H, g, t, pol);
+                imma_s8_dot_n8_batch32_u<1>(dp, pw, sQ, SQ_STRIDE, n_base, H, H, g, t, pol);
                 int n0 = n_base + 2 * t, n1 = n0 + 1;
                 float bi0 = ld_pin_bf16(w->proj_b + n0, pol), bi1 = ld_pin_bf16(w->proj_b + n1, pol);
                 float sp0 = ld_pin_f32(w->proj_s + n0, pol), sp1 = ld_pin_f32(w->proj_s + n1, pol);
@@ -8556,7 +8690,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
             }
             __syncthreads();
             if (tid < 32) s_pend[tid] = -1;
-            grid_barrier(sync, local_epoch, num_ctas);
+            grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
         }
 
         // Joint input: relu(enc_proj[b, t_local[b]] + dec_all[b]) -> qx_all[b]
@@ -8571,11 +8705,17 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
             __syncthreads();
             imma_batch_quant_rows(tmp_all, qx_all, xs_all, H, batch, cta_id, tid, nullptr);
         }
-        grid_barrier(sync, local_epoch, num_ctas);
+        grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
 
+        int h16 = H >> 4;
+        int s16 = SQ_STRIDE >> 4;
         uint4* sQ4 = reinterpret_cast<uint4*>(sQ);
         const uint4* qx4 = reinterpret_cast<const uint4*>(qx_all);
-        for (int i = tid; i < (32 * H) / 16; i += 256) sQ4[i] = qx4[i];
+        for (int r = wid; r < 32; r += 8) {
+            uint4* dq = sQ4 + r * s16;
+            const uint4* sq_g = qx4 + r * h16;
+            for (int c = lane; c < h16; c += 32) dq[c] = sq_g[c];
+        }
         if (tid < 32) s_xs[tid] = xs_all[tid];
         __syncthreads();
 
@@ -8590,7 +8730,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
         for (int nt = tile_global; nt < n_tiles_joint; nt += tile_stride) {
             int n_base = nt * 8;
             int32_t dj[2][4];
-            imma_s8_dot_n8_batch32(dj, jw, sQ, n_base, total_joint, H, g, t, pol);
+            imma_s8_dot_n8_batch32_u<2>(dj, jw, sQ, SQ_STRIDE, n_base, total_joint, H, g, t, pol);
             int n0 = n_base + 2 * t, n1 = n0 + 1;
             float bi0 = (n0 < total_joint) ? ld_pin_bf16(w->joint_b + n0, pol) : 0.0f;
             float bi1 = (n1 < total_joint) ? ld_pin_bf16(w->joint_b + n1, pol) : 0.0f;
@@ -8617,7 +8757,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
         }
 
         // Reduce across 4 lanes (t=0..3) inside each warp, then across 8 warps via SMEM.
-        int slot_off = (step_parity & 1) * (48 * 32);
+        int slot_off = (step_parity & 1) * (32 * 64);
         step_parity ^= 1;
         float* win_tv = win_tv_base + slot_off;
         int32_t* win_ti = win_ti_base + slot_off;
@@ -8654,23 +8794,24 @@ extern "C" __global__ __launch_bounds__(256, 1) void bark_tdt_greedy_decode_i8_b
                 float cdv = sw_dv[w0][b]; int32_t cdi = sw_di[w0][b];
                 if (cdv > dv || (cdv == dv && cdi < di)) { dv = cdv; di = cdi; }
             }
-            win_tv[cta_id * 32 + b] = tv;
-            win_ti[cta_id * 32 + b] = ti;
-            win_dv[cta_id * 32 + b] = dv;
-            win_di[cta_id * 32 + b] = di;
+            // Transposed [b * 64 + cta_id]: subsequent warp read is 1 coalesced 128B L2 line!
+            win_tv[b * 64 + cta_id] = tv;
+            win_ti[b * 64 + cta_id] = ti;
+            win_dv[b * 64 + cta_id] = dv;
+            win_di[b * 64 + cta_id] = di;
         }
-        // Single grid_barrier per joint step!
-        grid_barrier(sync, local_epoch, num_ctas);
+        // Single grid_barrier_fast per joint step!
+        grid_barrier_fast(sync_arrive, sync_epoch, local_epoch, num_ctas);
 
-        // Every CTA deterministically reduces the 48 CTA winners for all B items (warp 0..3 -> 8 items each? 1 warp/item for wid<8!).
+        // Every CTA deterministically reduces the 48 CTA winners for all B items (coalesced 4B stride!).
         for (int b = wid; b < batch; b += 8) {
             if (s_t[b] >= T_enc) continue;
             float tv = -INFINITY; int32_t ti = 0;
             float dv = -INFINITY; int32_t di = 0;
             for (int c = lane; c < num_ctas; c += 32) {
-                float cv = win_tv[c * 32 + b]; int32_t ci = win_ti[c * 32 + b];
+                float cv = win_tv[b * 64 + c]; int32_t ci = win_ti[b * 64 + c];
                 if (cv > tv || (cv == tv && ci < ti)) { tv = cv; ti = ci; }
-                float cdv = win_dv[c * 32 + b]; int32_t cdi = win_di[c * 32 + b];
+                float cdv = win_dv[b * 64 + c]; int32_t cdi = win_di[b * 64 + c];
                 if (cdv > dv || (cdv == dv && cdi < di)) { dv = cdv; di = cdi; }
             }
             #pragma unroll

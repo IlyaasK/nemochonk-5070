@@ -19,6 +19,7 @@ fn find_nvcc() -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/nano_mfu_sm120.cu");
+    println!("cargo:rerun-if-changed=../kernels/csrc/common.cuh");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
 
@@ -37,6 +38,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let nvcc = find_nvcc();
     let csrc_dir = manifest_dir.join("csrc");
+    let kernels_csrc_dir = workspace_root.join("crates/kernels/csrc");
     let src = csrc_dir.join("nano_mfu_sm120.cu");
     let out = out_dir.join("nano_mfu_sm120.cubin");
 
@@ -45,6 +47,8 @@ fn main() {
         .env("TMPDIR", &tmp_dir)
         .args(["-O3", "-arch=sm_120a", "-cubin", "-I"])
         .arg(&csrc_dir)
+        .arg("-I")
+        .arg(&kernels_csrc_dir)
         .arg("-o")
         .arg(&out)
         .arg(&src)
