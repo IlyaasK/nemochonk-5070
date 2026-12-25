@@ -119,6 +119,12 @@ fn env_lamq_fused_rtr() -> u8 {
 }
 
 #[inline]
+fn env_lamq_lut2() -> bool {
+    static L2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *L2.get_or_init(|| std::env::var("NEMOCHONK_LAMQ_LUT2").as_deref() != Ok("0"))
+}
+
+#[inline]
 fn env_lamq_lut_mode() -> u8 {
     match std::env::var("NEMOCHONK_LAMQ_LUT_MODE").as_deref() {
         Ok("1") => 1,
@@ -1388,6 +1394,7 @@ struct LamqExecCtx {
 
 fn lamq_gemv_only(
     lowbit: &LowbitSm120Kernels,
+    _k: &Inkling2Kernels,
     stream: &Stream,
     lw: &LamqInkling2Weights,
     lin: &LamqLinear,
@@ -1700,6 +1707,7 @@ fn lamq_gemv_only(
 
 fn lamq_linear_from_rot(
     lowbit: &LowbitSm120Kernels,
+    k: &Inkling2Kernels,
     stream: &Stream,
     lw: &LamqInkling2Weights,
     ls: &LamqScratch,
@@ -1710,7 +1718,7 @@ fn lamq_linear_from_rot(
     ctx: LamqExecCtx,
 ) -> EResult<()> {
     let gemv_dst = if lin.out_rot { ls.lin_u_buf.ptr() } else { dst };
-    lamq_gemv_only(lowbit, stream, lw, lin, x_rot, gemv_dst, rows, ctx)?;
+    lamq_gemv_only(lowbit, k, stream, lw, lin, x_rot, gemv_dst, rows, ctx)?;
     if lin.out_rot {
         let s_out = lin
             .signs_out
@@ -1724,6 +1732,7 @@ fn lamq_linear_from_rot(
 
 fn lamq_linear_exec(
     lowbit: &LowbitSm120Kernels,
+    k: &Inkling2Kernels,
     stream: &Stream,
     lw: &LamqInkling2Weights,
     ls: &LamqScratch,
@@ -1734,7 +1743,7 @@ fn lamq_linear_exec(
     ctx: LamqExecCtx,
 ) -> EResult<()> {
     lamq_rht_in(lowbit, stream, lw, x, lin.signs_in.ptr(), ls.rht_in_buf.ptr(), rows, lin.n)?;
-    lamq_linear_from_rot(lowbit, stream, lw, ls, lin, ls.rht_in_buf.ptr(), dst, rows, ctx)
+    lamq_linear_from_rot(lowbit, k, stream, lw, ls, lin, ls.rht_in_buf.ptr(), dst, rows, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1767,6 +1776,28 @@ fn lamq_head_project_fused(
     for (bi, b) in lw.head.buckets.iter().enumerate() {
         let xr = rbuf + (bi as u64) * h_bytes;
         if let Some(spec) = b.format.rtr_spec() {
+            if env_lamq_lut2() && lut_mode == 0 {
+                if let Some(lut2_p) = lw.lut2_f16_ptr(b.format) {
+                    k.lamq_rtr_gemv_lut2_f16(
+                        stream,
+                        xr,
+                        b.codes.ptr(),
+                        b.scales.ptr(),
+                        lw.lut_ptr(b.format)?,
+                        lut2_p,
+                        0,
+                        b.order.ptr(),
+                        dst_f32,
+                        softcap,
+                        b.rows,
+                        h,
+                        spec.wpr(h),
+                        spec.period_len,
+                        spec.bits_per_period,
+                    )?;
+                    continue;
+                }
+            }
             if lut_mode > 0 {
                 lowbit.lamq_rtr_gemv_v3(
                     stream,
@@ -2512,12 +2543,12 @@ impl Inkling2Runner {
                         p72_in,
                         rbuf,
                     )?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.q_proj, rbuf, y, 1, self.lamq_exec_ctx())?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.r_proj, rbuf + h_bytes, y, 1, self.lamq_exec_ctx())?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.gate_proj, rbuf + 2 * h_bytes, y, 1, self.lamq_exec_ctx())?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.k_proj, rbuf + 3 * h_bytes, y, 1, self.lamq_exec_ctx())?;
-                    lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &a.v_proj, rbuf + 4 * h_bytes, y, 1, self.lamq_exec_ctx())?;
-                    lamq_linear_exec(lb, &self.gpu.compute, lw, ls, &a.o_proj, self.scratch.attn_out.ptr(), self.scratch.attn_proj.ptr(), 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.k, &self.gpu.compute, lw, ls, &a.q_proj, rbuf, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.k, &self.gpu.compute, lw, ls, &a.r_proj, rbuf + h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.k, &self.gpu.compute, lw, ls, &a.gate_proj, rbuf + 2 * h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.k, &self.gpu.compute, lw, ls, &a.k_proj, rbuf + 3 * h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_from_rot(lb, &self.k, &self.gpu.compute, lw, ls, &a.v_proj, rbuf + 4 * h_bytes, y, 1, self.lamq_exec_ctx())?;
+                    lamq_linear_exec(lb, &self.k, &self.gpu.compute, lw, ls, &a.o_proj, self.scratch.attn_out.ptr(), self.scratch.attn_proj.ptr(), 1, self.lamq_exec_ctx())?;
                 }
             }
             self.gpu.compute.synchronize()?;
@@ -3542,7 +3573,7 @@ impl Inkling2Runner {
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
                             .map(|v| v.clamp(1, 16))
-                            .unwrap_or(2)
+                            .unwrap_or(1)
                     })
                 };
                 let discard_l2 = {
@@ -6423,11 +6454,11 @@ impl Inkling2Runner {
                         let kp = self.scratch.k_proj_buf.ptr();
                         let vp = self.scratch.v_proj_buf.ptr();
                         let lctx = self.lamq_exec_ctx();
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.q_proj, rbuf, qp, 1, lctx)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.r_proj, rbuf + h_bytes, rp, 1, lctx)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.gate_proj, rbuf + 2 * h_bytes, gp, 1, lctx)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.k_proj, rbuf + 3 * h_bytes, kp, 1, lctx)?;
-                        lamq_gemv_only(lb, &self.gpu.compute, lw, &attn.v_proj, rbuf + 4 * h_bytes, vp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.k, &self.gpu.compute, lw, &attn.q_proj, rbuf, qp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.k, &self.gpu.compute, lw, &attn.r_proj, rbuf + h_bytes, rp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.k, &self.gpu.compute, lw, &attn.gate_proj, rbuf + 2 * h_bytes, gp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.k, &self.gpu.compute, lw, &attn.k_proj, rbuf + 3 * h_bytes, kp, 1, lctx)?;
+                        lamq_gemv_only(lb, &self.k, &self.gpu.compute, lw, &attn.v_proj, rbuf + 4 * h_bytes, vp, 1, lctx)?;
                         self.k.lamq_rht_out_batch5(
                             &self.gpu.compute,
                             qp,
@@ -6468,9 +6499,10 @@ impl Inkling2Runner {
                         )?;
                         let qp = self.scratch.qkv_proj.ptr();
                         let lctx = self.lamq_exec_ctx();
-                        lamq_linear_from_rot(lb, &self.gpu.compute, lw, ls, &attn.q_proj, rbuf, qp, 1, lctx)?;
+                        lamq_linear_from_rot(lb, &self.k, &self.gpu.compute, lw, ls, &attn.q_proj, rbuf, qp, 1, lctx)?;
                         lamq_linear_from_rot(
                             lb,
+                            &self.k,
                             &self.gpu.compute,
                             lw,
                             ls,
@@ -6482,6 +6514,7 @@ impl Inkling2Runner {
                         )?;
                         lamq_linear_from_rot(
                             lb,
+                            &self.k,
                             &self.gpu.compute,
                             lw,
                             ls,
@@ -6504,6 +6537,7 @@ impl Inkling2Runner {
                     } else {
                         lamq_linear_exec(
                             lb,
+                            &self.k,
                             &self.gpu.compute,
                             lw,
                             ls,
@@ -6525,6 +6559,7 @@ impl Inkling2Runner {
 
                         lamq_linear_exec(
                             lb,
+                            &self.k,
                             &self.gpu.compute,
                             lw,
                             ls,
@@ -6546,6 +6581,7 @@ impl Inkling2Runner {
 
                         lamq_linear_exec(
                             lb,
+                            &self.k,
                             &self.gpu.compute,
                             lw,
                             ls,
@@ -6599,6 +6635,7 @@ impl Inkling2Runner {
                                 let lctx = self.lamq_exec_ctx();
                                 lamq_linear_from_rot(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6610,6 +6647,7 @@ impl Inkling2Runner {
                                 )?;
                                 lamq_linear_from_rot(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6622,6 +6660,7 @@ impl Inkling2Runner {
                             } else {
                                 lamq_linear_exec(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6633,6 +6672,7 @@ impl Inkling2Runner {
                                 )?;
                                 lamq_linear_exec(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6715,6 +6755,7 @@ impl Inkling2Runner {
                                 let lctx = self.lamq_exec_ctx();
                                 lamq_linear_from_rot(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6736,6 +6777,7 @@ impl Inkling2Runner {
                                 )?;
                                 lamq_linear_from_rot(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6758,6 +6800,7 @@ impl Inkling2Runner {
                             } else {
                                 lamq_linear_exec(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -6798,6 +6841,7 @@ impl Inkling2Runner {
 
                                 lamq_linear_exec(
                                     lb,
+                                    &self.k,
                                     &self.gpu.compute,
                                     lw,
                                     ls,
@@ -7228,6 +7272,7 @@ impl Inkling2Runner {
                     let ls = self.scratch.lamq.as_ref().unwrap();
                     lamq_linear_exec(
                         lb,
+                        &self.k,
                         &self.gpu.compute,
                         lw,
                         ls,

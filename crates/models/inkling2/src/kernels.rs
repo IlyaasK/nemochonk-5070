@@ -14,6 +14,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
 const INKLING_FA4_VTMA_SMEM: usize = 69_632 + 24_576;
+const INKLING_LUT2_SMEM: usize = 88_064;
 
 type FnTensorMapEncodeTiled3d = unsafe extern "C" fn(
     *mut CUtensorMap,
@@ -161,6 +162,8 @@ pub struct Inkling2Kernels {
     rms_norm_f32_to_bf16: Function,
     block_attn_res: Function,
     block_attn_res_fast: Function,
+    block_attn_res_2304_q1: [Function; 5],
+    block_attn_res_2304_q4: [Function; 5],
     controller_norm: Function,
     controller_mix: Function,
     controller_mix_vec: Function,
@@ -243,6 +246,8 @@ pub struct Inkling2Kernels {
     q4_g64_gemm_hmma_m8_kw8_bf16: Function,
     q4_g64_gemm_hmma_m64x32_bf16: Function,
     q4_g64_gemm_m32_bf16: Function,
+    // Wall #1 GB205 SM120 exact FP16 pair-LUT Head GEMV kernel
+    lamq_rtr_gemv_lut2_f16: Function,
 }
 
 impl Inkling2Kernels {
@@ -253,6 +258,20 @@ impl Inkling2Kernels {
             rms_norm_f32_to_bf16: module.function("inkling2_rms_norm_f32_to_bf16_kernel")?,
             block_attn_res: module.function("inkling2_block_attn_res_kernel")?,
             block_attn_res_fast: module.function("inkling2_block_attn_res_fast_kernel")?,
+            block_attn_res_2304_q1: [
+                module.function("inkling2_block_attn_res_2304_s2q1_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s3q1_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s4q1_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s5q1_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s6q1_kernel")?,
+            ],
+            block_attn_res_2304_q4: [
+                module.function("inkling2_block_attn_res_2304_s2q4_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s3q4_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s4q4_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s5q4_kernel")?,
+                module.function("inkling2_block_attn_res_2304_s6q4_kernel")?,
+            ],
             controller_norm: module.function("inkling2_controller_norm_kernel")?,
             controller_mix: module.function("inkling2_controller_mix_kernel")?,
             controller_mix_vec: module.function("inkling2_controller_mix_vec_kernel")?,
@@ -303,7 +322,11 @@ impl Inkling2Kernels {
             build_moe_dedup: module.function("inkling2_build_moe_dedup_kernel")?,
             lamq_moe_direct_gemv_dedup4: module
                 .function("inkling2_lamq_moe_direct_gemv_dedup4_kernel")?,
-            lamq_moe_grouped_qmma: module.function("inkling2_lamq_moe_grouped_qmma_kernel")?,
+            lamq_moe_grouped_qmma: {
+                let f = module.function("inkling2_lamq_moe_grouped_qmma_kernel")?;
+                f.set_max_dynamic_shared(65_536)?;
+                f
+            },
             lamq_rht_in_batch8: module.function("inkling2_lamq_rht_in_batch8_kernel")?,
             lamq_rht_out_combine_top8: module
                 .function("inkling2_lamq_rht_out_combine_top8_kernel")?,
@@ -356,6 +379,11 @@ impl Inkling2Kernels {
             q4_g64_gemm_hmma_m64x32_bf16: module
                 .function("inkling2_q4_g64_gemm_hmma_m64x32_bf16_kernel")?,
             q4_g64_gemm_m32_bf16: module.function("inkling2_q4_g64_gemm_m32_bf16_kernel")?,
+            lamq_rtr_gemv_lut2_f16: {
+                let f = module.function("inkling2_lamq_rtr_gemv_lut2_f16_kernel")?;
+                f.set_max_dynamic_shared(INKLING_LUT2_SMEM as i32)?;
+                f
+            },
             _module: module,
         })
     }
@@ -432,10 +460,6 @@ impl Inkling2Kernels {
             && dim.is_multiple_of(8)
             && dim <= 4096
         {
-            let has_add = partial_addend != 0;
-            let bf16_src = sources.len() - usize::from(has_add);
-            let last_off = (bf16_src * dim * 2).next_multiple_of(16);
-            let smem = (last_off + if has_add { dim * 4 } else { 0 }) as u32;
             let mut params: [*mut c_void; 9] = [
                 (&mut pack as *mut SrcPtrPack6).cast(),
                 (&mut num_src as *mut i32).cast(),
@@ -447,6 +471,20 @@ impl Inkling2Kernels {
                 (&mut nq_i as *mut i32).cast(),
                 (&mut norm_i as *mut i32).cast(),
             ];
+            if dim == 2304 {
+                let s_idx = sources.len().max(2) - 2;
+                let func = if num_queries == 1 {
+                    &self.block_attn_res_2304_q1[s_idx]
+                } else {
+                    &self.block_attn_res_2304_q4[s_idx]
+                };
+                func.launch((rows as u32, 1, 1), (256, 1, 1), 0, Some(stream), &mut params)?;
+                return Ok(());
+            }
+            let has_add = partial_addend != 0;
+            let bf16_src = sources.len() - usize::from(has_add);
+            let last_off = (bf16_src * dim * 2).next_multiple_of(16);
+            let smem = (last_off + if has_add { dim * 4 } else { 0 }) as u32;
             self.block_attn_res_fast.launch(
                 (rows as u32, 1, 1),
                 (256, 1, 1),
@@ -624,6 +662,17 @@ impl Inkling2Kernels {
         x_col_off: usize,
         state_stride: usize,
     ) -> EResult<()> {
+        let tpc: usize = {
+            static TPC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *TPC.get_or_init(|| {
+                std::env::var("NEMOCHONK_SCONV_TPC")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|v| v.clamp(1, 64))
+                    .unwrap_or(16)
+            })
+        };
+        let gy = ceil_div(tokens, tpc).max(1);
         KernelArgs::new()
             .p(x)
             .p(state_in)
@@ -640,7 +689,7 @@ impl Inkling2Kernels {
             .i(state_stride as i32)
             .launch(
                 &self.sconv_static,
-                (ceil_div(width, 256), tokens as u32, 1),
+                (ceil_div(width, 256), gy, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -1523,6 +1572,9 @@ impl Inkling2Kernels {
         dst_stride: usize,
         dst_col_off: usize,
     ) -> EResult<()> {
+        let aligned8 = ((src | dst) & 15) == 0
+            && (cols.is_multiple_of(8) && dst_stride.is_multiple_of(8) && dst_col_off.is_multiple_of(8));
+        let total = if aligned8 { rows * (cols / 8) } else { rows * cols };
         KernelArgs::new()
             .p(src)
             .p(dst)
@@ -1532,7 +1584,7 @@ impl Inkling2Kernels {
             .i(dst_col_off as i32)
             .launch(
                 &self.copy_strided_bf16,
-                (ceil_div(rows * cols, 256), 1, 1),
+                (ceil_div(total, 256), 1, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -1787,7 +1839,16 @@ impl Inkling2Kernels {
         if num_tiles == 0 {
             return Ok(());
         }
-        let use_128 = k.is_multiple_of(128) && num_tiles >= 16 && {
+        let omma_min: usize = {
+            static OM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *OM.get_or_init(|| {
+                std::env::var("NEMOCHONK_INKLING_OMMA_128_MIN")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(4)
+            })
+        };
+        let use_128 = k.is_multiple_of(128) && num_tiles >= omma_min && {
             static O128: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *O128.get_or_init(|| {
                 std::env::var("NEMOCHONK_INKLING_OMMA_128")
@@ -2450,6 +2511,17 @@ impl Inkling2Kernels {
             return Ok(());
         }
         let rb = r_batch.max(1);
+        let scat_cap: u32 = {
+            static SC: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *SC.get_or_init(|| {
+                std::env::var("NEMOCHONK_LAMQ_SCAT_CTAS")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(144)
+            })
+        };
+        let gx_raw = ceil_div(routes, rb);
+        let gx = if scat_cap > 0 { gx_raw.min(scat_cap) } else { gx_raw };
         KernelArgs::new()
             .p(u_rot)
             .p(signs_out)
@@ -2462,9 +2534,9 @@ impl Inkling2Kernels {
             .i(rb as i32)
             .launch(
                 &self.lamq_rht_out_scatter_f32,
-                (ceil_div(routes, rb), 1, 1),
+                (gx, 1, 1),
                 (256, 1, 1),
-                ((1280 + 32 * 73) * 4) as u32,
+                ((1280 + 32 * 76) * 4) as u32,
                 stream,
             )
     }
@@ -2491,6 +2563,17 @@ impl Inkling2Kernels {
         if routes == 0 {
             return Ok(());
         }
+        let w4_cap: u32 = {
+            static WC: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *WC.get_or_init(|| {
+                std::env::var("NEMOCHONK_LAMQ_MID_W4_CTAS")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(96)
+            })
+        };
+        let gx_raw = ceil_div(routes, 4);
+        let gx = if w4_cap > 0 { gx_raw.min(w4_cap) } else { gx_raw };
         KernelArgs::new()
             .p(gu_u_rot)
             .p(gu_y_nvfp4)
@@ -2508,7 +2591,7 @@ impl Inkling2Kernels {
             .f(up_cap)
             .launch(
                 &self.lamq_moe_mid_fused_w4,
-                (ceil_div(routes, 4), 1, 1),
+                (gx, 1, 1),
                 (128, 1, 1),
                 (4 * 32 * 80 * 2) as u32,
                 stream,
@@ -3095,6 +3178,50 @@ impl Inkling2Kernels {
                 (ceil_div(n_out, 8), ceil_div(m_rows, 8), 1),
                 (256, 1, 1),
                 0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lamq_rtr_gemv_lut2_f16(
+        &self,
+        stream: &Stream,
+        x: u64,
+        codes: u64,
+        scales: u64,
+        lut1_f16: u64,
+        lut2_f16: u64,
+        y: u64,
+        order_ptr: u64,
+        out_f32: u64,
+        softcap: f32,
+        m: usize,
+        n: usize,
+        wpr: usize,
+        period_len: usize,
+        bits_per_period: usize,
+    ) -> EResult<()> {
+        let gx = ceil_div(m, 128).clamp(1, 48);
+        KernelArgs::new()
+            .p(x)
+            .p(codes)
+            .p(scales)
+            .p(lut1_f16)
+            .p(lut2_f16)
+            .p(y)
+            .p(order_ptr)
+            .p(out_f32)
+            .f(softcap)
+            .i(m as i32)
+            .i(n as i32)
+            .i(wpr as i32)
+            .i(period_len as i32)
+            .i(bits_per_period as i32)
+            .launch(
+                &self.lamq_rtr_gemv_lut2_f16,
+                (gx, 1, 1),
+                (1024, 1, 1),
+                INKLING_LUT2_SMEM as u32,
                 stream,
             )
     }

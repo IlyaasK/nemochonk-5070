@@ -194,9 +194,14 @@ pub struct BarkSm120Kernels {
     rel_fa4_f16_b128_bf16: Function,
     rel_fa4_f16_b128_mxfp8: Function,
     rel_fa4_f16_b128_f16: Function,
+    rel_fa4_f16_b128_nvfp4: Function,
+    rel_fa4_f16_b128_rht16_nvfp4: Function,
     rel_fa4_f16_tail_bf16: Function,
     rel_fa4_f16_tail_mxfp8: Function,
     rel_fa4_f16_tail_f16: Function,
+    rel_fa4_f16_tail_nvfp4: Function,
+    rel_fa4_f16_tail_rht16_nvfp4: Function,
+    tdt_greedy_decode_i8_batch_imma_v2: Function,
     glu_fast_128x64_mxfp8: Function,
     glu_fast_128x64_f16: Function,
     glu_fast_128x64_pregated_mxfp8: Function,
@@ -209,26 +214,34 @@ pub struct BarkSm120Kernels {
     f16_tma_128_3s_nosk: Function,
     f16_tma_128_3s_sk: Function,
     sub_conv3_conv5_dw_f16: Function,
-    // Lock #33: Opt-in NVFP4 OMMA.SF (557.0 TF peak)
+    // Lock #33: Opt-in NVFP4 OMMA.SF (557.0 TF peak) + Wall #2 RHT-16 / N64-nosk
     quant_bf16_to_nvfp4_row: Function,
     fwht64_bf16_rows: Function,
+    rht16_bf16_rows: Function,
     quant_bf16_to_nvfp4_d1024: Function,
     ln_nvfp4_d1024: Function,
     ln_out_ff1_nvfp4_d1024: Function,
     glu_fast_128x64_nvfp4: Function,
     glu_fast_128x64_pregated_nvfp4: Function,
+    glu_fast_128x64_rht16_nvfp4: Function,
+    glu_fast_128x64_pregated_rht16_nvfp4: Function,
     nvfp4_tma128_128x128_5s_bf16_nosk: Function,
     nvfp4_tma128_128x128_5s_bf16_sk: Function,
     nvfp4_tma128_128x128_5s_resid_sk: Function,
+    nvfp4_tma128_128x64_5s_resid_nosk: Function,
     nvfp4_tma128_128x128_5s_f16_sk: Function,
+    nvfp4_tma128_128x64_5s_f16_nosk: Function,
     nvfp4_tma128_128x128_5s_qkv_sk: Function,
     nvfp4_tma128_128x128_5s_qkv_f16_sk: Function,
     nvfp4_tma128_128x128_5s_silu_q_sk: Function,
     nvfp4_tma128_128x128_5s_silu_q_nosk: Function,
     nvfp4_tma128_128x128_5s_silu_h64_q_sk: Function,
     nvfp4_tma128_128x128_5s_silu_h64_q_nosk: Function,
+    nvfp4_tma128_128x128_5s_silu_rht16_q_sk: Function,
+    nvfp4_tma128_128x128_5s_silu_rht16_q_nosk: Function,
     nvfp4_tma128_128x256_3s_bf16_nosk: Function,
     nvfp4_tma128_128x256_3s_silu_q_nosk: Function,
+    nvfp4_tma128_128x256_3s_silu_rht16_q_nosk: Function,
     nvfp4_tma128_128x256_3s_qkv_sk: Function,
     nvfp4_tma128_128x256_3s_qkv_f16_sk: Function,
     nvfp4_tma128_128x64_5s_glu_nosk: Function,
@@ -555,9 +568,14 @@ impl BarkSm120Kernels {
             rel_fa4_f16_b128_bf16: load_tma("bark_rel_fa4_f16_b128_bf16_kernel", FA4_F16_B128_SMEM)?,
             rel_fa4_f16_b128_mxfp8: load_tma("bark_rel_fa4_f16_b128_mxfp8_kernel", FA4_F16_B128_SMEM)?,
             rel_fa4_f16_b128_f16: load_tma("bark_rel_fa4_f16_b128_f16_kernel", FA4_F16_B128_SMEM)?,
+            rel_fa4_f16_b128_nvfp4: load_tma("bark_rel_fa4_f16_b128_nvfp4_kernel", FA4_F16_B128_SMEM)?,
+            rel_fa4_f16_b128_rht16_nvfp4: load_tma("bark_rel_fa4_f16_b128_rht16_nvfp4_kernel", FA4_F16_B128_SMEM)?,
             rel_fa4_f16_tail_bf16: module.function("bark_rel_fa4_f16_tail_bf16_kernel")?,
             rel_fa4_f16_tail_mxfp8: module.function("bark_rel_fa4_f16_tail_mxfp8_kernel")?,
             rel_fa4_f16_tail_f16: module.function("bark_rel_fa4_f16_tail_f16_kernel")?,
+            rel_fa4_f16_tail_nvfp4: module.function("bark_rel_fa4_f16_tail_nvfp4_kernel")?,
+            rel_fa4_f16_tail_rht16_nvfp4: module.function("bark_rel_fa4_f16_tail_rht16_nvfp4_kernel")?,
+            tdt_greedy_decode_i8_batch_imma_v2: module.function("bark_tdt_greedy_decode_i8_batch_imma_v2_kernel")?,
             glu_fast_128x64_mxfp8: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_mxfp8_kernel")?,
             glu_fast_128x64_f16: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_f16_kernel")?,
             glu_fast_128x64_pregated_mxfp8: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_pregated_mxfp8_kernel")?,
@@ -572,23 +590,31 @@ impl BarkSm120Kernels {
             sub_conv3_conv5_dw_f16: load_tma("bark_subsampling_conv3_conv5_dw_f16_kernel", SUB_C35_F16_SMEM)?,
             quant_bf16_to_nvfp4_row: module.function("bark_quant_bf16_to_nvfp4_row_kernel")?,
             fwht64_bf16_rows: module.function("bark_fwht64_bf16_rows_kernel")?,
+            rht16_bf16_rows: module.function("bark_rht16_bf16_rows_kernel")?,
             quant_bf16_to_nvfp4_d1024: module.function("bark_quant_bf16_to_nvfp4_d1024_kernel")?,
             ln_nvfp4_d1024: module.function("bark_layernorm_nvfp4_d1024_kernel")?,
             ln_out_ff1_nvfp4_d1024: module.function("bark_layernorm_out_ff1_nvfp4_d1024_kernel")?,
             glu_fast_128x64_nvfp4: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_nvfp4_kernel")?,
             glu_fast_128x64_pregated_nvfp4: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_pregated_nvfp4_kernel")?,
+            glu_fast_128x64_rht16_nvfp4: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_rht16_nvfp4_kernel")?,
+            glu_fast_128x64_pregated_rht16_nvfp4: module.function("bark_glu_conv_dw_bn_silu_fast_128x64_pregated_rht16_nvfp4_kernel")?,
             nvfp4_tma128_128x128_5s_bf16_nosk: load_tma("bark_nvfp4_tma128_128x128_5s_bf16_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_bf16_sk: load_tma("bark_nvfp4_tma128_128x128_5s_bf16_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_resid_sk: load_tma("bark_nvfp4_tma128_128x128_5s_resid_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
+            nvfp4_tma128_128x64_5s_resid_nosk: load_tma("bark_nvfp4_tma128_128x64_5s_resid_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_f16_sk: load_tma("bark_nvfp4_tma128_128x128_5s_f16_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
+            nvfp4_tma128_128x64_5s_f16_nosk: load_tma("bark_nvfp4_tma128_128x64_5s_f16_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_qkv_sk: load_tma("bark_nvfp4_tma128_128x128_5s_qkv_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_qkv_f16_sk: load_tma("bark_nvfp4_tma128_128x128_5s_qkv_f16_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_silu_q_sk: load_tma("bark_nvfp4_tma128_128x128_5s_silu_q_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_silu_q_nosk: load_tma("bark_nvfp4_tma128_128x128_5s_silu_q_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_silu_h64_q_sk: load_tma("bark_nvfp4_tma128_128x128_5s_silu_h64_q_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x128_5s_silu_h64_q_nosk: load_tma("bark_nvfp4_tma128_128x128_5s_silu_h64_q_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
+            nvfp4_tma128_128x128_5s_silu_rht16_q_sk: load_tma("bark_nvfp4_tma128_128x128_5s_silu_rht16_q_sk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
+            nvfp4_tma128_128x128_5s_silu_rht16_q_nosk: load_tma("bark_nvfp4_tma128_128x128_5s_silu_rht16_q_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
             nvfp4_tma128_128x256_3s_bf16_nosk: load_tma("bark_nvfp4_tma128_128x256_3s_bf16_nosk_kernel", NVFP4_TMA128_128X256_3S_SMEM)?,
             nvfp4_tma128_128x256_3s_silu_q_nosk: load_tma("bark_nvfp4_tma128_128x256_3s_silu_q_nosk_kernel", NVFP4_TMA128_128X256_3S_SMEM)?,
+            nvfp4_tma128_128x256_3s_silu_rht16_q_nosk: load_tma("bark_nvfp4_tma128_128x256_3s_silu_rht16_q_nosk_kernel", NVFP4_TMA128_128X256_3S_SMEM)?,
             nvfp4_tma128_128x256_3s_qkv_sk: load_tma("bark_nvfp4_tma128_128x256_3s_qkv_sk_kernel", NVFP4_TMA128_128X256_3S_SMEM)?,
             nvfp4_tma128_128x256_3s_qkv_f16_sk: load_tma("bark_nvfp4_tma128_128x256_3s_qkv_f16_sk_kernel", NVFP4_TMA128_128X256_3S_SMEM)?,
             nvfp4_tma128_128x64_5s_glu_nosk: load_tma("bark_nvfp4_tma128_128x64_5s_glu_nosk_kernel", NVFP4_TMA128_128X128_5S_SMEM)?,
@@ -3079,6 +3105,12 @@ impl BarkSm120Kernels {
         for (i, &d) in durations.iter().take(8).enumerate() {
             dur_packed |= (d as u64 & 0xFF) << (i * 8);
         }
+        let use_v2 = std::env::var("BARK_DEC_V2").as_deref() != Ok("0");
+        let func = if use_v2 {
+            &self.tdt_greedy_decode_i8_batch_imma_v2
+        } else {
+            &self.tdt_greedy_decode_i8_batch_imma
+        };
         KernelArgs::new()
             .p(enc_proj_all).i(t_stride as i32).i(t_enc as i32).i(h_dim as i32)
             .i(vocab_size as i32).i(blank_id as i32).i(durations.len() as i32)
@@ -3087,7 +3119,7 @@ impl BarkSm120Kernels {
             .p(out_tokens_all).p(out_frames_all).p(out_durs_all).p(out_count_all)
             .i(batch as i32)
             .launch(
-                &self.tdt_greedy_decode_i8_batch_imma,
+                func,
                 (self.max_tdt_ctas.min(48), 1, 1),
                 (256, 1, 1),
                 0,
@@ -4039,6 +4071,98 @@ impl BarkSm120Kernels {
     // -----------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
+    pub fn rel_fa4_f16_nvfp4(
+        &self,
+        stream: &Stream,
+        use_rht16: bool,
+        q: u64,
+        k_ptr: u64,
+        v_ptr: u64,
+        r_ptr: u64,
+        bu_f16: u64,
+        bv_f16: u64,
+        k_map: &CUtensorMap,
+        v_map: &CUtensorMap,
+        r_map: &CUtensorMap,
+        o_q: u64,
+        o_s_k128: u64,
+        m_pad_s: usize,
+        t: usize,
+        valid_t: usize,
+        h_heads: usize,
+        scale_log2e: f32,
+        o_dx: f32,
+        batch: usize,
+    ) -> EResult<()> {
+        let has_tail = valid_t > 128 && (valid_t % 128) == 1;
+        let grid_q = if has_tail { (valid_t / 128) as u32 } else { ceil_div(valid_t, 128) };
+        let mut p_q = q;
+        let mut p_bu = bu_f16;
+        let mut p_bv = bv_f16;
+        let mut km = *k_map;
+        let mut vm = *v_map;
+        let mut rm = *r_map;
+        let mut p_oq = o_q;
+        let mut p_os = o_s_k128;
+        let mut a_mp = m_pad_s as i32;
+        let mut a_t = t as i32;
+        let mut a_vt = valid_t as i32;
+        let mut a_h = h_heads as i32;
+        let mut a_sc = scale_log2e;
+        let mut a_odx = o_dx;
+        let mut params: [*mut std::ffi::c_void; 14] = [
+            (&mut p_q as *mut u64).cast(), (&mut p_bu as *mut u64).cast(), (&mut p_bv as *mut u64).cast(),
+            (&mut km as *mut CUtensorMap).cast(), (&mut vm as *mut CUtensorMap).cast(), (&mut rm as *mut CUtensorMap).cast(),
+            (&mut p_oq as *mut u64).cast(), (&mut p_os as *mut u64).cast(), (&mut a_mp as *mut i32).cast(),
+            (&mut a_t as *mut i32).cast(), (&mut a_vt as *mut i32).cast(),
+            (&mut a_h as *mut i32).cast(), (&mut a_sc as *mut f32).cast(), (&mut a_odx as *mut f32).cast(),
+        ];
+        let func = if use_rht16 { &self.rel_fa4_f16_b128_rht16_nvfp4 } else { &self.rel_fa4_f16_b128_nvfp4 };
+        func.launch((grid_q, h_heads as u32, batch as u32), (256, 1, 1), FA4_F16_B128_SMEM, Some(stream), &mut params)?;
+        if has_tail {
+            let mut q_row = (valid_t - 1) as i32;
+            let mut p_k = k_ptr; let mut p_v = v_ptr; let mut p_r = r_ptr;
+            let mut tp: [*mut std::ffi::c_void; 15] = [
+                (&mut p_q as *mut u64).cast(), (&mut p_k as *mut u64).cast(), (&mut p_v as *mut u64).cast(), (&mut p_r as *mut u64).cast(),
+                (&mut p_bu as *mut u64).cast(), (&mut p_bv as *mut u64).cast(),
+                (&mut p_oq as *mut u64).cast(), (&mut p_os as *mut u64).cast(), (&mut a_mp as *mut i32).cast(),
+                (&mut a_t as *mut i32).cast(), (&mut a_vt as *mut i32).cast(), (&mut q_row as *mut i32).cast(),
+                (&mut a_h as *mut i32).cast(), (&mut a_sc as *mut f32).cast(), (&mut a_odx as *mut f32).cast(),
+            ];
+            let ft = if use_rht16 { &self.rel_fa4_f16_tail_rht16_nvfp4 } else { &self.rel_fa4_f16_tail_nvfp4 };
+            ft.launch((h_heads as u32, batch as u32, 1), (128, 1, 1), 0, Some(stream), &mut tp)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rht16_bf16_rows(&self, stream: &Stream, x: u64, rows: usize, k: usize) -> EResult<()> {
+        let total_chunks = rows * (k / 16);
+        KernelArgs::new()
+            .p(x).i(rows as i32).i(k as i32)
+            .launch(&self.rht16_bf16_rows, (ceil_div(total_chunks, 16), 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_bf16_to_nvfp4_row_mode(
+        &self,
+        stream: &Stream,
+        x: u64,
+        out_q: u64,
+        out_s_k128: u64,
+        out_row_scale: u64,
+        rows: usize,
+        m_pad: usize,
+        k: usize,
+        mse_mode: i32,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(x).p(out_q).p(out_s_k128).p(out_row_scale)
+            .i(rows as i32).i(m_pad as i32).i(k as i32).i(mse_mode)
+            .launch(&self.quant_bf16_to_nvfp4_row, (m_pad as u32, 1, 1), (256, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn fwht64_bf16_rows(&self, stream: &Stream, x: u64, rows: usize, k: usize) -> EResult<()> {
         let total_chunks = rows * (k / 64);
         KernelArgs::new()
@@ -4095,11 +4219,11 @@ impl BarkSm120Kernels {
         rows: usize,
         m_pad: usize,
         eps: f32,
-        use_h64: bool,
+        rot_mode: i32,
     ) -> EResult<()> {
         KernelArgs::new()
             .p(x).p(gamma).p(beta).p(out_q).p(out_s_k128).p(out_row_scale)
-            .i(rows as i32).i(m_pad as i32).f(eps).i(if use_h64 { 1 } else { 0 })
+            .i(rows as i32).i(m_pad as i32).f(eps).i(rot_mode)
             .launch(&self.ln_nvfp4_d1024, (m_pad as u32, 1, 1), (128, 1, 1), 0, stream)
     }
 
@@ -4118,12 +4242,47 @@ impl BarkSm120Kernels {
         rows: usize,
         m_pad: usize,
         eps: f32,
-        use_h64: bool,
+        rot_mode: i32,
     ) -> EResult<()> {
         KernelArgs::new()
             .p(x).p(g_out).p(b_out).p(g_ff1).p(b_ff1).p(out_q).p(out_s_k128).p(out_row_scale)
-            .i(rows as i32).i(m_pad as i32).f(eps).i(if use_h64 { 1 } else { 0 })
+            .i(rows as i32).i(m_pad as i32).f(eps).i(rot_mode)
             .launch(&self.ln_out_ff1_nvfp4_d1024, (m_pad as u32, 1, 1), (128, 1, 1), 0, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn glu_fast_128x64_nvfp4_ex(
+        &self,
+        stream: &Stream,
+        pre_gated: bool,
+        use_rht16: bool,
+        u: u64,
+        dw_w: u64,
+        bn_scale: u64,
+        bn_bias: u64,
+        out_q: u64,
+        out_s_k128: u64,
+        t: usize,
+        valid_t: usize,
+        c: usize,
+        batch: usize,
+        m_pad_s: usize,
+        conv_dx: f32,
+    ) -> EResult<()> {
+        let mut gx = ceil_div(t, 64);
+        if gx > 1 && (t % 64) == 1 {
+            gx -= 1;
+        }
+        let func = match (pre_gated, use_rht16) {
+            (true, true) => &self.glu_fast_128x64_pregated_rht16_nvfp4,
+            (false, true) => &self.glu_fast_128x64_rht16_nvfp4,
+            (true, false) => &self.glu_fast_128x64_pregated_nvfp4,
+            (false, false) => &self.glu_fast_128x64_nvfp4,
+        };
+        KernelArgs::new()
+            .p(u).p(dw_w).p(bn_scale).p(bn_bias).p(out_q).p(out_s_k128)
+            .i(t as i32).i(valid_t as i32).i(c as i32).i(m_pad_s as i32).f(conv_dx)
+            .launch(func, (gx, ceil_div(c, 128), batch as u32), (256, 1, 1), 0, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4144,15 +4303,91 @@ impl BarkSm120Kernels {
         m_pad_s: usize,
         conv_dx: f32,
     ) -> EResult<()> {
-        let mut gx = ceil_div(t, 64);
-        if gx > 1 && (t % 64) == 1 {
-            gx -= 1;
-        }
-        let func = if pre_gated { &self.glu_fast_128x64_pregated_nvfp4 } else { &self.glu_fast_128x64_nvfp4 };
-        KernelArgs::new()
-            .p(u).p(dw_w).p(bn_scale).p(bn_bias).p(out_q).p(out_s_k128)
-            .i(t as i32).i(valid_t as i32).i(c as i32).i(m_pad_s as i32).f(conv_dx)
-            .launch(func, (gx, ceil_div(c, 128), batch as u32), (256, 1, 1), 0, stream)
+        self.glu_fast_128x64_nvfp4_ex(
+            stream, pre_gated, false, u, dw_w, bn_scale, bn_bias, out_q, out_s_k128, t, valid_t, c, batch, m_pad_s, conv_dx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_tma128_128x64_f16_nosk(
+        &self,
+        stream: &Stream,
+        a_map: &CUtensorMap,
+        b_map64: &CUtensorMap,
+        a_sp: u64,
+        b_sp: u64,
+        a_rs: u64,
+        b_rs: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_scalar: f32,
+    ) -> EResult<()> {
+        let mut am = *a_map;
+        let mut bm = *b_map64;
+        let mut p_asp = a_sp;
+        let mut p_bsp = b_sp;
+        let mut p_ars = a_rs;
+        let mut p_brs = b_rs;
+        let mut p_c = c;
+        let mut a_m = m as i32;
+        let mut a_n = n as i32;
+        let mut a_k = k as i32;
+        let mut a_sc = a_scalar;
+        let mut params: [*mut std::ffi::c_void; 11] = [
+            (&mut am as *mut CUtensorMap).cast(), (&mut bm as *mut CUtensorMap).cast(),
+            (&mut p_asp as *mut u64).cast(), (&mut p_bsp as *mut u64).cast(),
+            (&mut p_ars as *mut u64).cast(), (&mut p_brs as *mut u64).cast(),
+            (&mut p_c as *mut u64).cast(),
+            (&mut a_m as *mut i32).cast(), (&mut a_n as *mut i32).cast(), (&mut a_k as *mut i32).cast(),
+            (&mut a_sc as *mut f32).cast(),
+        ];
+        let total = (m.div_ceil(128) * n.div_ceil(64)).max(1) as u32;
+        let grid = total.min(self.max_tdt_ctas.min(48));
+        Ok(self.nvfp4_tma128_128x64_5s_f16_nosk.launch((grid, 1, 1), (384, 1, 1), NVFP4_TMA128_128X128_5S_SMEM, Some(stream), &mut params)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_tma128_128x64_resid_nosk(
+        &self,
+        stream: &Stream,
+        a_map: &CUtensorMap,
+        b_map64: &CUtensorMap,
+        a_sp: u64,
+        b_sp: u64,
+        a_rs: u64,
+        b_rs: u64,
+        c: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_scalar: f32,
+        resid_scale: f32,
+    ) -> EResult<()> {
+        let mut am = *a_map;
+        let mut bm = *b_map64;
+        let mut p_asp = a_sp;
+        let mut p_bsp = b_sp;
+        let mut p_ars = a_rs;
+        let mut p_brs = b_rs;
+        let mut p_c = c;
+        let mut a_m = m as i32;
+        let mut a_n = n as i32;
+        let mut a_k = k as i32;
+        let mut a_sc = a_scalar;
+        let mut a_rs_f = resid_scale;
+        let mut params: [*mut std::ffi::c_void; 12] = [
+            (&mut am as *mut CUtensorMap).cast(), (&mut bm as *mut CUtensorMap).cast(),
+            (&mut p_asp as *mut u64).cast(), (&mut p_bsp as *mut u64).cast(),
+            (&mut p_ars as *mut u64).cast(), (&mut p_brs as *mut u64).cast(),
+            (&mut p_c as *mut u64).cast(),
+            (&mut a_m as *mut i32).cast(), (&mut a_n as *mut i32).cast(), (&mut a_k as *mut i32).cast(),
+            (&mut a_sc as *mut f32).cast(), (&mut a_rs_f as *mut f32).cast(),
+        ];
+        let total = (m.div_ceil(128) * n.div_ceil(64)).max(1) as u32;
+        let grid = total.min(self.max_tdt_ctas.min(48));
+        Ok(self.nvfp4_tma128_128x64_5s_resid_nosk.launch((grid, 1, 1), (384, 1, 1), NVFP4_TMA128_128X128_5S_SMEM, Some(stream), &mut params)?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4392,7 +4627,7 @@ impl BarkSm120Kernels {
     pub fn nvfp4_tma128_silu_q_mode(
         &self,
         stream: &Stream,
-        mode: i32, // 0=128x128_5s_sk, 1=128x256_3s_nosk, 2=128x128_5s_nosk, 3=128x128_5s_h64_sk, 4=128x128_5s_h64_nosk
+        mode: i32, // 0=128x128_5s_sk, 1=128x256_3s_nosk, 2=128x128_5s_nosk, 3=h64_sk, 4=h64_nosk, 5=rht16_256_nosk, 6=rht16_128_nosk, 7=rht16_128_sk
         a_map: &CUtensorMap,
         b_map: &CUtensorMap,
         a_sp: u64,
@@ -4424,7 +4659,7 @@ impl BarkSm120Kernels {
         let mut a_k = k as i32;
         let mut a_sc = a_scalar;
         let mut a_dx = ff_dx;
-        if mode == 1 || mode == 2 || mode == 4 {
+        if matches!(mode, 1 | 2 | 4 | 5 | 6) {
             let mut params: [*mut std::ffi::c_void; 13] = [
                 (&mut am as *mut CUtensorMap).cast(),
                 (&mut bm as *mut CUtensorMap).cast(),
@@ -4440,11 +4675,13 @@ impl BarkSm120Kernels {
                 (&mut a_sc as *mut f32).cast(),
                 (&mut a_dx as *mut f32).cast(),
             ];
-            let bn = if mode == 1 { 256 } else { 128 };
-            let smem = if mode == 1 { NVFP4_TMA128_128X256_3S_SMEM } else { NVFP4_TMA128_128X128_5S_SMEM };
+            let bn = if mode == 1 || mode == 5 { 256 } else { 128 };
+            let smem = if mode == 1 || mode == 5 { NVFP4_TMA128_128X256_3S_SMEM } else { NVFP4_TMA128_128X128_5S_SMEM };
             let func = match mode {
                 1 => &self.nvfp4_tma128_128x256_3s_silu_q_nosk,
                 4 => &self.nvfp4_tma128_128x128_5s_silu_h64_q_nosk,
+                5 => &self.nvfp4_tma128_128x256_3s_silu_rht16_q_nosk,
+                6 => &self.nvfp4_tma128_128x128_5s_silu_rht16_q_nosk,
                 _ => &self.nvfp4_tma128_128x128_5s_silu_q_nosk,
             };
             let total_tiles = (m.div_ceil(128) * n.div_ceil(bn)).max(1) as u32;
@@ -4468,7 +4705,11 @@ impl BarkSm120Kernels {
                 (&mut a_sc as *mut f32).cast(),
                 (&mut a_dx as *mut f32).cast(),
             ];
-            let func = if mode == 3 { &self.nvfp4_tma128_128x128_5s_silu_h64_q_sk } else { &self.nvfp4_tma128_128x128_5s_silu_q_sk };
+            let func = match mode {
+                3 => &self.nvfp4_tma128_128x128_5s_silu_h64_q_sk,
+                7 => &self.nvfp4_tma128_128x128_5s_silu_rht16_q_sk,
+                _ => &self.nvfp4_tma128_128x128_5s_silu_q_sk,
+            };
             let total_iters = (m.div_ceil(128) * n.div_ceil(128) * (k / 128)).max(1) as u32;
             let grid = self.max_tdt_ctas.min(48).min(total_iters);
             Ok(func.launch((grid, 1, 1), (384, 1, 1), NVFP4_TMA128_128X128_5S_SMEM, Some(stream), &mut params)?)

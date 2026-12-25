@@ -383,6 +383,19 @@ fn main() {
         eng.profile_breakdown(&pcmf).unwrap();
         return;
     }
+    if mode == "sensitivity_nvfp4" {
+        let ref_ep = read_f32_bin(&pro_bin);
+        let ref_ids: Vec<u32> = ref_json["pro"]["tdt"]["token_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let mut eng = BarkAsrEngine::load_with_precision(pro_dir, BarkPrecision::Nvfp4).unwrap();
+        eng.sweep_nvfp4_sensitivity(pro_dir, &pcm10, &ref_ep, &ref_ids)
+            .unwrap();
+        return;
+    }
     if mode == "profile" || mode == "roofline" || mode == "--roofline" {
         for (name, dir, prec) in [
             ("Pro BF16", pro_dir, BarkPrecision::Native),

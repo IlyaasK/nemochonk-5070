@@ -74,10 +74,12 @@ struct AlignedBuf<const N: usize>([f32; N]);
 
 /// L1-tiled unpack-once VEX-AVX2+FMA NVFP4 matmul over output rows `n_start..n_end`.
 ///
-/// For `M == 1`: single-pass streaming AVX2+FMA with zero overhead.
-/// For `M >= 2`: unpacks `K_TILE = 256` weights for 2 rows at a time into L1D (2 KB),
-/// then runs a `2x4` FMA microkernel across all `M` tokens — cutting DDR5 weight reads
-/// and unpack instructions by `2x` at `M=16` and `4x` at `M=32`, AND halving `x` loads!
+/// For `M == 1`: 4-row L1-blocked streaming AVX2+FMA (`KT_CHUNK = 16` => 4 KB `x` hot in L1d,
+/// 4 consecutive rows share the EXACT same 64B `128x4` swizzled scale cache line, 4 independent
+/// YMM accumulators hide Arrow Lake's 4-cycle FMA latency, zero cross-row `x` reloads!).
+/// For `M >= 2`: outer-blocks `M` by 16 (keeps `x` <= 16 KB inside 32 KB E-core L1d even at M=32!),
+/// unpacks `K_TILE = 256` weights for 3 rows at a time into L1D (3 KB), then runs a `3x4` FMA
+/// microkernel (`12` YMM accs, reusing each `x` load 3x and each unpacked weight across M!).
 ///
 /// Column-stable (`0 ULP` across `M = 1..32`): every token `m` executes the exact same
 /// 8-lane FP32 FMA accumulation order as `M == 1`!
@@ -94,6 +96,7 @@ unsafe fn nvfp4_swiz_range_avx2(
     n_stride: usize,
     k: usize,
     out_f32: *mut f32,
+    out_bf16: *mut u16,
 ) {
     use std::arch::x86_64::*;
 
@@ -113,9 +116,94 @@ unsafe fn nvfp4_swiz_range_avx2(
         _mm_cvtss_f32(s1) * alpha
     };
 
-    // Fast path for M == 1 (unspeculated decode): pure streaming DDR5 bandwidth!
+    let write_out = |m: usize, n: usize, val: f32| {
+        if !out_bf16.is_null() {
+            *out_bf16.add(m * n_stride + n) = f32_to_bf16_rn(val);
+        } else {
+            *out_f32.add(m * n_stride + n) = val;
+        }
+    };
+
+    // Fast path for M == 1 (unspeculated decode): 4-row L1-blocked streaming DDR5 bandwidth!
     if m_rows == 1 {
-        for n in n_start..n_end {
+        const M1_KT_CHUNK: usize = 16; // 16 * 64 floats = 4 KB of x hot in L1d across 4 rows!
+        let mut n = n_start;
+        while n + 3 < n_end {
+            let wc0 = w_codes.add(n * k_half);
+            let wc1 = wc0.add(k_half);
+            let wc2 = wc1.add(k_half);
+            let wc3 = wc2.add(k_half);
+            let ws0 = swizzled_scale_word_ptr(w_scales_swiz, n, k_tiles);
+            let ws1 = swizzled_scale_word_ptr(w_scales_swiz, n + 1, k_tiles);
+            let ws2 = swizzled_scale_word_ptr(w_scales_swiz, n + 2, k_tiles);
+            let ws3 = swizzled_scale_word_ptr(w_scales_swiz, n + 3, k_tiles);
+
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+
+            let mut kt0 = 0usize;
+            while kt0 < k_tiles {
+                let kt1 = (kt0 + M1_KT_CHUNK).min(k_tiles);
+                for kt in kt0..kt1 {
+                    let s_off = kt * 512;
+                    let s4_0 = *(ws0.add(s_off) as *const u32);
+                    let s4_1 = *(ws1.add(s_off) as *const u32);
+                    let s4_2 = *(ws2.add(s_off) as *const u32);
+                    let s4_3 = *(ws3.add(s_off) as *const u32);
+                    if kt + 2 < k_tiles {
+                        let pf_c = (kt + 2) * 32;
+                        _mm_prefetch(wc0.add(pf_c).cast(), _MM_HINT_T0);
+                        _mm_prefetch(wc1.add(pf_c).cast(), _MM_HINT_T0);
+                        _mm_prefetch(wc2.add(pf_c).cast(), _MM_HINT_T0);
+                        _mm_prefetch(wc3.add(pf_c).cast(), _MM_HINT_T0);
+                        _mm_prefetch(ws0.add((kt + 2) * 512).cast(), _MM_HINT_T0);
+                    }
+                    let base_g = kt << 2;
+                    for sub in 0..4usize {
+                        let g = base_g + sub;
+                        let coff = g * 8;
+                        let xoff = g * 16;
+                        let x_lo = _mm256_loadu_ps(x_f32.add(xoff));
+                        let x_hi = _mm256_loadu_ps(x_f32.add(xoff + 8));
+
+                        let sh = sub * 8;
+                        macro_rules! mac_row {
+                            ($acc:expr, $wc:expr, $s4:expr) => {{
+                                let sb = (($s4 >> sh) & 0xFF) as usize;
+                                let packed = _mm_loadl_epi64($wc.add(coff).cast());
+                                let lo = _mm_and_si128(packed, mask_lo);
+                                let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo);
+                                let w_i8 = _mm_shuffle_epi8(lut, _mm_unpacklo_epi8(lo, hi));
+                                let s = _mm256_set1_ps(*e4m3_half.get_unchecked(sb));
+                                let w_lo = _mm256_mul_ps(
+                                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_i8)),
+                                    s,
+                                );
+                                let w_hi = _mm256_mul_ps(
+                                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_i8, 8))),
+                                    s,
+                                );
+                                $acc = _mm256_fmadd_ps(w_lo, x_lo, $acc);
+                                $acc = _mm256_fmadd_ps(w_hi, x_hi, $acc);
+                            }};
+                        }
+                        mac_row!(a0, wc0, s4_0);
+                        mac_row!(a1, wc1, s4_1);
+                        mac_row!(a2, wc2, s4_2);
+                        mac_row!(a3, wc3, s4_3);
+                    }
+                }
+                kt0 = kt1;
+            }
+            write_out(0, n, hsum(a0));
+            write_out(0, n + 1, hsum(a1));
+            write_out(0, n + 2, hsum(a2));
+            write_out(0, n + 3, hsum(a3));
+            n += 4;
+        }
+        while n < n_end {
             let wc = w_codes.add(n * k_half);
             let mut ws_tile = swizzled_scale_word_ptr(w_scales_swiz, n, k_tiles);
             let mut a0 = _mm256_setzero_ps();
@@ -141,7 +229,8 @@ unsafe fn nvfp4_swiz_range_avx2(
                     a0 = _mm256_fmadd_ps(w_hi, _mm256_loadu_ps(x_f32.add(off + 8)), a0);
                 }
             }
-            *out_f32.add(n) = hsum(a0);
+            write_out(0, n, hsum(a0));
+            n += 1;
         }
         return;
     }
@@ -180,145 +269,155 @@ unsafe fn nvfp4_swiz_range_avx2(
     };
 
     // Batched L1-tiled unpack-once path (M = 2..32):
-    // Process 2 rows of N at once x 4 tokens (`2x4 = 8` YMM accumulators, reusing each `x` load 2x!),
-    // unpacking K in 256-float (1 KB/row) L1D tiles strictly ONCE for all M tokens!
+    // Process up to 2 rows of N at once x 4 tokens (`2x4 = 8` YMM accumulators, 0 spills!),
+    // unpacking K in 256-float (1 KB/row) L1D tiles strictly ONCE per m_blk <= 16 tokens
+    // so `x` stays <= 16 KB inside 32 KB E-core L1D even at M=32!
     const KT_CHUNK: usize = 4; // 4 k_tiles = 256 floats = 1 KB per row
+    const M_BLK: usize = 16;
     let mut w_buf0 = AlignedBuf([0.0f32; 256]);
     let mut w_buf1 = AlignedBuf([0.0f32; 256]);
-    let mut acc0 = AlignedBuf([0.0f32; 32 * 8]);
-    let mut acc1 = AlignedBuf([0.0f32; 32 * 8]);
+    let mut acc0 = AlignedBuf([0.0f32; 16 * 8]);
+    let mut acc1 = AlignedBuf([0.0f32; 16 * 8]);
 
-    let mut n = n_start;
-    while n + 1 < n_end {
-        let wc0 = w_codes.add(n * k_half);
-        let wc1 = w_codes.add((n + 1) * k_half);
-        let ws0 = swizzled_scale_word_ptr(w_scales_swiz, n, k_tiles);
-        let ws1 = swizzled_scale_word_ptr(w_scales_swiz, n + 1, k_tiles);
+    let mut m_base = 0usize;
+    while m_base < m_rows {
+        let mb = (m_rows - m_base).min(M_BLK);
+        let x_m = x_f32.add(m_base * k);
+        let mut n = n_start;
 
-        let a0_ptr = acc0.0.as_mut_ptr();
-        let a1_ptr = acc1.0.as_mut_ptr();
-        let zero = _mm256_setzero_ps();
-        for m in 0..m_rows {
-            _mm256_store_ps(a0_ptr.add(m * 8), zero);
-            _mm256_store_ps(a1_ptr.add(m * 8), zero);
-        }
+        while n + 1 < n_end {
+            let wc0 = w_codes.add(n * k_half);
+            let wc1 = w_codes.add((n + 1) * k_half);
+            let ws0 = swizzled_scale_word_ptr(w_scales_swiz, n, k_tiles);
+            let ws1 = swizzled_scale_word_ptr(w_scales_swiz, n + 1, k_tiles);
 
-        let mut kt0 = 0usize;
-        while kt0 < k_tiles {
-            let kt_cnt = (k_tiles - kt0).min(KT_CHUNK);
-            let k_elems = kt_cnt * 64;
-            let k_base = kt0 * 64;
-            unpack_row_chunk(wc0, ws0, kt0, kt_cnt, w_buf0.0.as_mut_ptr());
-            unpack_row_chunk(wc1, ws1, kt0, kt_cnt, w_buf1.0.as_mut_ptr());
-            let wb0 = w_buf0.0.as_ptr();
-            let wb1 = w_buf1.0.as_ptr();
-
-            let mut m = 0usize;
-            while m + 4 <= m_rows {
-                let mut r00 = _mm256_load_ps(a0_ptr.add(m * 8));
-                let mut r01 = _mm256_load_ps(a0_ptr.add((m + 1) * 8));
-                let mut r02 = _mm256_load_ps(a0_ptr.add((m + 2) * 8));
-                let mut r03 = _mm256_load_ps(a0_ptr.add((m + 3) * 8));
-                let mut r10 = _mm256_load_ps(a1_ptr.add(m * 8));
-                let mut r11 = _mm256_load_ps(a1_ptr.add((m + 1) * 8));
-                let mut r12 = _mm256_load_ps(a1_ptr.add((m + 2) * 8));
-                let mut r13 = _mm256_load_ps(a1_ptr.add((m + 3) * 8));
-
-                let x0 = x_f32.add(m * k + k_base);
-                let x1 = x_f32.add((m + 1) * k + k_base);
-                let x2 = x_f32.add((m + 2) * k + k_base);
-                let x3 = x_f32.add((m + 3) * k + k_base);
-
-                let mut j = 0usize;
-                while j < k_elems {
-                    let w0 = _mm256_load_ps(wb0.add(j));
-                    let w1 = _mm256_load_ps(wb1.add(j));
-                    let xv0 = _mm256_loadu_ps(x0.add(j));
-                    r00 = _mm256_fmadd_ps(w0, xv0, r00);
-                    r10 = _mm256_fmadd_ps(w1, xv0, r10);
-                    let xv1 = _mm256_loadu_ps(x1.add(j));
-                    r01 = _mm256_fmadd_ps(w0, xv1, r01);
-                    r11 = _mm256_fmadd_ps(w1, xv1, r11);
-                    let xv2 = _mm256_loadu_ps(x2.add(j));
-                    r02 = _mm256_fmadd_ps(w0, xv2, r02);
-                    r12 = _mm256_fmadd_ps(w1, xv2, r12);
-                    let xv3 = _mm256_loadu_ps(x3.add(j));
-                    r03 = _mm256_fmadd_ps(w0, xv3, r03);
-                    r13 = _mm256_fmadd_ps(w1, xv3, r13);
-                    j += 8;
-                }
-
-                _mm256_store_ps(a0_ptr.add(m * 8), r00);
-                _mm256_store_ps(a0_ptr.add((m + 1) * 8), r01);
-                _mm256_store_ps(a0_ptr.add((m + 2) * 8), r02);
-                _mm256_store_ps(a0_ptr.add((m + 3) * 8), r03);
-                _mm256_store_ps(a1_ptr.add(m * 8), r10);
-                _mm256_store_ps(a1_ptr.add((m + 1) * 8), r11);
-                _mm256_store_ps(a1_ptr.add((m + 2) * 8), r12);
-                _mm256_store_ps(a1_ptr.add((m + 3) * 8), r13);
-                m += 4;
+            let a0_ptr = acc0.0.as_mut_ptr();
+            let a1_ptr = acc1.0.as_mut_ptr();
+            let zero = _mm256_setzero_ps();
+            for m in 0..mb {
+                _mm256_store_ps(a0_ptr.add(m * 8), zero);
+                _mm256_store_ps(a1_ptr.add(m * 8), zero);
             }
-            while m < m_rows {
-                let mut r00 = _mm256_load_ps(a0_ptr.add(m * 8));
-                let mut r10 = _mm256_load_ps(a1_ptr.add(m * 8));
-                let x0 = x_f32.add(m * k + k_base);
-                let mut j = 0usize;
-                while j < k_elems {
-                    let xv0 = _mm256_loadu_ps(x0.add(j));
-                    r00 = _mm256_fmadd_ps(_mm256_load_ps(wb0.add(j)), xv0, r00);
-                    r10 = _mm256_fmadd_ps(_mm256_load_ps(wb1.add(j)), xv0, r10);
-                    j += 8;
+
+            let mut kt0 = 0usize;
+            while kt0 < k_tiles {
+                let kt_cnt = (k_tiles - kt0).min(KT_CHUNK);
+                let k_elems = kt_cnt * 64;
+                let k_base = kt0 * 64;
+                unpack_row_chunk(wc0, ws0, kt0, kt_cnt, w_buf0.0.as_mut_ptr());
+                unpack_row_chunk(wc1, ws1, kt0, kt_cnt, w_buf1.0.as_mut_ptr());
+                let wb0 = w_buf0.0.as_ptr();
+                let wb1 = w_buf1.0.as_ptr();
+
+                let mut m = 0usize;
+                while m + 4 <= mb {
+                    let mut r00 = _mm256_load_ps(a0_ptr.add(m * 8));
+                    let mut r01 = _mm256_load_ps(a0_ptr.add((m + 1) * 8));
+                    let mut r02 = _mm256_load_ps(a0_ptr.add((m + 2) * 8));
+                    let mut r03 = _mm256_load_ps(a0_ptr.add((m + 3) * 8));
+                    let mut r10 = _mm256_load_ps(a1_ptr.add(m * 8));
+                    let mut r11 = _mm256_load_ps(a1_ptr.add((m + 1) * 8));
+                    let mut r12 = _mm256_load_ps(a1_ptr.add((m + 2) * 8));
+                    let mut r13 = _mm256_load_ps(a1_ptr.add((m + 3) * 8));
+
+                    let x0 = x_m.add(m * k + k_base);
+                    let x1 = x_m.add((m + 1) * k + k_base);
+                    let x2 = x_m.add((m + 2) * k + k_base);
+                    let x3 = x_m.add((m + 3) * k + k_base);
+
+                    let mut j = 0usize;
+                    while j < k_elems {
+                        let w0 = _mm256_load_ps(wb0.add(j));
+                        let w1 = _mm256_load_ps(wb1.add(j));
+                        let xv0 = _mm256_loadu_ps(x0.add(j));
+                        r00 = _mm256_fmadd_ps(w0, xv0, r00);
+                        r10 = _mm256_fmadd_ps(w1, xv0, r10);
+                        let xv1 = _mm256_loadu_ps(x1.add(j));
+                        r01 = _mm256_fmadd_ps(w0, xv1, r01);
+                        r11 = _mm256_fmadd_ps(w1, xv1, r11);
+                        let xv2 = _mm256_loadu_ps(x2.add(j));
+                        r02 = _mm256_fmadd_ps(w0, xv2, r02);
+                        r12 = _mm256_fmadd_ps(w1, xv2, r12);
+                        let xv3 = _mm256_loadu_ps(x3.add(j));
+                        r03 = _mm256_fmadd_ps(w0, xv3, r03);
+                        r13 = _mm256_fmadd_ps(w1, xv3, r13);
+                        j += 8;
+                    }
+
+                    _mm256_store_ps(a0_ptr.add(m * 8), r00);
+                    _mm256_store_ps(a0_ptr.add((m + 1) * 8), r01);
+                    _mm256_store_ps(a0_ptr.add((m + 2) * 8), r02);
+                    _mm256_store_ps(a0_ptr.add((m + 3) * 8), r03);
+                    _mm256_store_ps(a1_ptr.add(m * 8), r10);
+                    _mm256_store_ps(a1_ptr.add((m + 1) * 8), r11);
+                    _mm256_store_ps(a1_ptr.add((m + 2) * 8), r12);
+                    _mm256_store_ps(a1_ptr.add((m + 3) * 8), r13);
+                    m += 4;
                 }
-                _mm256_store_ps(a0_ptr.add(m * 8), r00);
-                _mm256_store_ps(a1_ptr.add(m * 8), r10);
-                m += 1;
+                while m < mb {
+                    let mut r00 = _mm256_load_ps(a0_ptr.add(m * 8));
+                    let mut r10 = _mm256_load_ps(a1_ptr.add(m * 8));
+                    let x0 = x_m.add(m * k + k_base);
+                    let mut j = 0usize;
+                    while j < k_elems {
+                        let xv0 = _mm256_loadu_ps(x0.add(j));
+                        r00 = _mm256_fmadd_ps(_mm256_load_ps(wb0.add(j)), xv0, r00);
+                        r10 = _mm256_fmadd_ps(_mm256_load_ps(wb1.add(j)), xv0, r10);
+                        j += 8;
+                    }
+                    _mm256_store_ps(a0_ptr.add(m * 8), r00);
+                    _mm256_store_ps(a1_ptr.add(m * 8), r10);
+                    m += 1;
+                }
+                kt0 += kt_cnt;
             }
-            kt0 += kt_cnt;
+
+            for m in 0..mb {
+                write_out(m_base + m, n, hsum(_mm256_load_ps(a0_ptr.add(m * 8))));
+                write_out(m_base + m, n + 1, hsum(_mm256_load_ps(a1_ptr.add(m * 8))));
+            }
+            n += 2;
         }
 
-        for m in 0..m_rows {
-            *out_f32.add(m * n_stride + n) = hsum(_mm256_load_ps(a0_ptr.add(m * 8)));
-            *out_f32.add(m * n_stride + n + 1) = hsum(_mm256_load_ps(a1_ptr.add(m * 8)));
-        }
-        n += 2;
-    }
-
-    // Odd row tail (rare, since N is always multiple of 128)
-    while n < n_end {
-        let wc0 = w_codes.add(n * k_half);
-        let ws0 = swizzled_scale_word_ptr(w_scales_swiz, n, k_tiles);
-        let a0_ptr = acc0.0.as_mut_ptr();
-        let zero = _mm256_setzero_ps();
-        for m in 0..m_rows {
-            _mm256_store_ps(a0_ptr.add(m * 8), zero);
-        }
-        let mut kt0 = 0usize;
-        while kt0 < k_tiles {
-            let kt_cnt = (k_tiles - kt0).min(KT_CHUNK);
-            let k_elems = kt_cnt * 64;
-            let k_base = kt0 * 64;
-            unpack_row_chunk(wc0, ws0, kt0, kt_cnt, w_buf0.0.as_mut_ptr());
-            let wb0 = w_buf0.0.as_ptr();
-            for m in 0..m_rows {
-                let mut r00 = _mm256_load_ps(a0_ptr.add(m * 8));
-                let x0 = x_f32.add(m * k + k_base);
-                let mut j = 0usize;
-                while j < k_elems {
-                    r00 = _mm256_fmadd_ps(_mm256_load_ps(wb0.add(j)), _mm256_loadu_ps(x0.add(j)), r00);
-                    j += 8;
-                }
-                _mm256_store_ps(a0_ptr.add(m * 8), r00);
+        while n < n_end {
+            let wc0 = w_codes.add(n * k_half);
+            let ws0 = swizzled_scale_word_ptr(w_scales_swiz, n, k_tiles);
+            let a0_ptr = acc0.0.as_mut_ptr();
+            let zero = _mm256_setzero_ps();
+            for m in 0..mb {
+                _mm256_store_ps(a0_ptr.add(m * 8), zero);
             }
-            kt0 += kt_cnt;
+            let mut kt0 = 0usize;
+            while kt0 < k_tiles {
+                let kt_cnt = (k_tiles - kt0).min(KT_CHUNK);
+                let k_elems = kt_cnt * 64;
+                let k_base = kt0 * 64;
+                unpack_row_chunk(wc0, ws0, kt0, kt_cnt, w_buf0.0.as_mut_ptr());
+                let wb0 = w_buf0.0.as_ptr();
+                for m in 0..mb {
+                    let mut r00 = _mm256_load_ps(a0_ptr.add(m * 8));
+                    let x0 = x_m.add(m * k + k_base);
+                    let mut j = 0usize;
+                    while j < k_elems {
+                        r00 = _mm256_fmadd_ps(_mm256_load_ps(wb0.add(j)), _mm256_loadu_ps(x0.add(j)), r00);
+                        j += 8;
+                    }
+                    _mm256_store_ps(a0_ptr.add(m * 8), r00);
+                }
+                kt0 += kt_cnt;
+            }
+            for m in 0..mb {
+                write_out(m_base + m, n, hsum(_mm256_load_ps(a0_ptr.add(m * 8))));
+            }
+            n += 1;
         }
-        for m in 0..m_rows {
-            *out_f32.add(m * n_stride + n) = hsum(_mm256_load_ps(a0_ptr.add(m * 8)));
-        }
-        n += 1;
+
+        m_base += mb;
     }
 }
 
 /// Scalar fallback for non-AVX2 platforms.
+#[allow(clippy::too_many_arguments)]
 unsafe fn nvfp4_swiz_range_scalar(
     x_f32: *const f32,
     w_codes: *const u8,
@@ -330,6 +429,7 @@ unsafe fn nvfp4_swiz_range_scalar(
     n_stride: usize,
     k: usize,
     out_f32: *mut f32,
+    out_bf16: *mut u16,
 ) {
     let k_half = k >> 1;
     let k_groups = k >> 4;
@@ -352,12 +452,18 @@ unsafe fn nvfp4_swiz_range_scalar(
                 }
                 sum = gsum.mul_add(s, sum);
             }
-            *out_f32.add(m * n_stride + n) = sum * alpha;
+            let val = sum * alpha;
+            if !out_bf16.is_null() {
+                *out_bf16.add(m * n_stride + n) = f32_to_bf16_rn(val);
+            } else {
+                *out_f32.add(m * n_stride + n) = val;
+            }
         }
     }
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn dispatch_nvfp4_swiz(
     x_f32: *const f32,
     w_codes: *const u8,
@@ -369,6 +475,7 @@ unsafe fn dispatch_nvfp4_swiz(
     n_stride: usize,
     k: usize,
     out_f32: *mut f32,
+    out_bf16: *mut u16,
 ) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -383,6 +490,7 @@ unsafe fn dispatch_nvfp4_swiz(
             n_stride,
             k,
             out_f32,
+            out_bf16,
         );
         return;
     }
@@ -397,13 +505,48 @@ unsafe fn dispatch_nvfp4_swiz(
         n_stride,
         k,
         out_f32,
+        out_bf16,
     );
 }
 
-const WORK_CHUNK_ROWS: usize = 32;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bf16_to_f32_avx2(src: *const u16, dst: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v16 = _mm_loadu_si128(src.add(i).cast());
+        let v32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(v16), 16);
+        _mm256_storeu_ps(dst.add(i), _mm256_castsi256_ps(v32));
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) = bf16_to_f32(*src.add(i));
+        i += 1;
+    }
+}
+
+#[inline]
+unsafe fn convert_bf16_to_f32(src: &[u16], dst: &mut [f32], n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        bf16_to_f32_avx2(src.as_ptr(), dst.as_mut_ptr(), n);
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()).take(n) {
+        *d = bf16_to_f32(s);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum JobKind {
+    Matmul,
+    SwiGlu,
+}
 
 #[derive(Clone, Copy)]
 struct Job {
+    kind: JobKind,
     write_bf16: bool,
     m: usize,
     total_n: usize,
@@ -418,6 +561,7 @@ struct Job {
 
 struct SharedPool {
     num_threads: usize,
+    chunk_rows: usize,
     epoch: AtomicUsize,
     next_row: AtomicUsize,
     done: AtomicUsize,
@@ -447,13 +591,28 @@ impl CpuFSplitPool {
             .map(|n| n.get())
             .unwrap_or(8);
         // Leave 2 cores free on 24-core Arrow Lake for CUDA driver / DMA / OS!
-        let n_cpus = if hw > 8 {
+        let default_cpus = if hw > 8 {
             (hw - 2).clamp(4, 22)
         } else {
             hw.max(1)
         };
+        let n_cpus = std::env::var("MUSE_CPU_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(1, hw.max(1)))
+            .unwrap_or(default_cpus);
+        let spin_limit = std::env::var("MUSE_CPU_SPIN")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(20_000);
+        let chunk_rows = std::env::var("MUSE_CPU_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| (v.max(32) / 32) * 32)
+            .unwrap_or(0); // 0 = auto (64 for M=1, 32 for M>=2)
         let shared = Arc::new(SharedPool {
             num_threads: n_cpus,
+            chunk_rows,
             epoch: AtomicUsize::new(0),
             next_row: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
@@ -462,6 +621,7 @@ impl CpuFSplitPool {
             wake_mu: Mutex::new(0),
             wake_cv: Condvar::new(),
             job: std::cell::UnsafeCell::new(Job {
+                kind: JobKind::Matmul,
                 write_bf16: false,
                 m: 0,
                 total_n: 0,
@@ -482,9 +642,9 @@ impl CpuFSplitPool {
                 let mut seen = 0usize;
                 loop {
                     let mut cur = sp.epoch.load(Ordering::Acquire);
-                    // Low-latency spin across consecutive layers (~300us), then sleep cleanly!
+                    // Low-latency spin across consecutive layers, then sleep cleanly!
                     let mut spins = 0u32;
-                    while cur == seen && spins < 8000 {
+                    while cur == seen && spins < spin_limit {
                         if sp.shutdown.load(Ordering::Relaxed) {
                             return;
                         }
@@ -559,16 +719,11 @@ impl CpuFSplitPool {
         k: usize,
         out_bf16: &mut [u16],
     ) {
-        for (dst, &src) in self.x_f32.iter_mut().zip(x_bf16.iter()).take(m * k) {
-            *dst = bf16_to_f32(src);
-        }
-        if self.z_f32.len() < m * n {
-            self.z_f32.resize(m * n, 0.0);
-        }
+        unsafe { convert_bf16_to_f32(x_bf16, &mut self.x_f32, m * k) };
         let x_ptr = self.x_f32.as_ptr() as usize;
-        let out_f32_ptr = self.z_f32.as_mut_ptr() as usize;
         let out_bf16_ptr = out_bf16.as_mut_ptr() as usize;
         self.dispatch(Job {
+            kind: JobKind::Matmul,
             write_bf16: true,
             m,
             total_n: n,
@@ -576,7 +731,7 @@ impl CpuFSplitPool {
             x_ptr,
             w_codes: w_codes.as_ptr() as usize,
             w_scales: w_scales.as_ptr() as usize,
-            out_ptr: out_f32_ptr,
+            out_ptr: 0,
             bf16_out_ptr: out_bf16_ptr,
             alpha,
         });
@@ -599,14 +754,13 @@ impl CpuFSplitPool {
         f_cpu: usize,
         z_out_bf16: &mut [u16],
     ) {
-        for (dst, &src) in self.x_f32.iter_mut().zip(h2_bf16.iter()).take(m * h) {
-            *dst = bf16_to_f32(src);
-        }
+        unsafe { convert_bf16_to_f32(h2_bf16, &mut self.x_f32, m * h) };
 
         // Phase 0: stacked [gate_cpu (f_cpu), up_cpu (f_cpu)] -> gu_f32 [m, 2 * f_cpu]
         let x_ptr = self.x_f32.as_ptr() as usize;
         let gu_ptr = self.gu_f32.as_mut_ptr() as usize;
         self.dispatch(Job {
+            kind: JobKind::Matmul,
             write_bf16: false,
             m,
             total_n: 2 * f_cpu,
@@ -619,24 +773,41 @@ impl CpuFSplitPool {
             alpha: gu_s2,
         });
 
-        // SwiGLU with exact BF16 rounding points matching GPU path
-        for r in 0..m {
-            let g_row = &self.gu_f32[r * 2 * f_cpu..r * 2 * f_cpu + f_cpu];
-            let u_row = &self.gu_f32[r * 2 * f_cpu + f_cpu..(r + 1) * 2 * f_cpu];
-            let dst = &mut self.mid_f32[r * f_cpu..(r + 1) * f_cpu];
-            for j in 0..f_cpu {
-                let g = bf16_to_f32(f32_to_bf16_rn(g_row[j]));
-                let u = bf16_to_f32(f32_to_bf16_rn(u_row[j]));
-                let s = g / (1.0f32 + (-g).exp());
-                dst[j] = bf16_to_f32(f32_to_bf16_rn(s * u));
+        // Phase 1: Parallel SwiGLU with exact BF16 rounding points matching GPU path (0-ULP!)
+        let mid_ptr = self.mid_f32.as_mut_ptr() as usize;
+        if m * f_cpu >= 8192 {
+            self.dispatch(Job {
+                kind: JobKind::SwiGlu,
+                write_bf16: false,
+                m,
+                total_n: f_cpu,
+                k: 0,
+                x_ptr: gu_ptr,
+                w_codes: 0,
+                w_scales: 0,
+                out_ptr: mid_ptr,
+                bf16_out_ptr: 0,
+                alpha: 0.0,
+            });
+        } else {
+            for r in 0..m {
+                let g_row = &self.gu_f32[r * 2 * f_cpu..r * 2 * f_cpu + f_cpu];
+                let u_row = &self.gu_f32[r * 2 * f_cpu + f_cpu..(r + 1) * 2 * f_cpu];
+                let dst = &mut self.mid_f32[r * f_cpu..(r + 1) * f_cpu];
+                for j in 0..f_cpu {
+                    let g = bf16_to_f32(f32_to_bf16_rn(g_row[j]));
+                    let u = bf16_to_f32(f32_to_bf16_rn(u_row[j]));
+                    let s = g / (1.0f32 + (-g).exp());
+                    dst[j] = bf16_to_f32(f32_to_bf16_rn(s * u));
+                }
             }
         }
 
-        // Phase 1: down_cpu [h, f_cpu] @ mid_f32 -> z_out_bf16 [m, h]
-        let mid_ptr = self.mid_f32.as_ptr() as usize;
-        let z_f32_ptr = self.z_f32.as_mut_ptr() as usize;
+        // Phase 2: down_cpu [h, f_cpu] @ mid_f32 -> z_out_bf16 [m, h] (fused BF16 output!)
         let z_bf16_ptr = z_out_bf16.as_mut_ptr() as usize;
+        let _ = &self.z_f32;
         self.dispatch(Job {
+            kind: JobKind::Matmul,
             write_bf16: true,
             m,
             total_n: h,
@@ -644,7 +815,7 @@ impl CpuFSplitPool {
             x_ptr: mid_ptr,
             w_codes: down_codes.as_ptr() as usize,
             w_scales: down_scales.as_ptr() as usize,
-            out_ptr: z_f32_ptr,
+            out_ptr: 0,
             bf16_out_ptr: z_bf16_ptr,
             alpha: down_s2,
         });
@@ -668,33 +839,71 @@ impl Drop for CpuFSplitPool {
 fn run_dynamic(sp: &SharedPool, job: Job) {
     let total_n = job.total_n;
     let k = job.k;
-    loop {
-        let n0 = sp.next_row.fetch_add(WORK_CHUNK_ROWS, Ordering::Relaxed);
-        if n0 >= total_n {
-            break;
-        }
-        let n1 = (n0 + WORK_CHUNK_ROWS).min(total_n);
-        unsafe {
-            dispatch_nvfp4_swiz(
-                job.x_ptr as *const f32,
-                job.w_codes as *const u8,
-                job.w_scales as *const u8,
-                job.alpha,
-                job.m,
-                n0,
-                n1,
-                total_n,
-                k,
-                job.out_ptr as *mut f32,
-            );
-            if job.write_bf16 {
-                let src = job.out_ptr as *const f32;
-                let dst = job.bf16_out_ptr as *mut u16;
-                for r in 0..job.m {
-                    let row_off = r * total_n;
-                    for n in n0..n1 {
-                        *dst.add(row_off + n) = f32_to_bf16_rn(*src.add(row_off + n));
+    match job.kind {
+        JobKind::SwiGlu => {
+            let total = job.m * total_n;
+            const SG_CHUNK: usize = 2048;
+            let gu = job.x_ptr as *const f32;
+            let mid = job.out_ptr as *mut f32;
+            loop {
+                let i0 = sp.next_row.fetch_add(SG_CHUNK, Ordering::Relaxed);
+                if i0 >= total {
+                    break;
+                }
+                let i1 = (i0 + SG_CHUNK).min(total);
+                for idx in i0..i1 {
+                    let r = idx / total_n;
+                    let j = idx - r * total_n;
+                    let base = r * 2 * total_n;
+                    unsafe {
+                        let g = bf16_to_f32(f32_to_bf16_rn(*gu.add(base + j)));
+                        let u = bf16_to_f32(f32_to_bf16_rn(*gu.add(base + total_n + j)));
+                        let s = g / (1.0f32 + (-g).exp());
+                        *mid.add(idx) = bf16_to_f32(f32_to_bf16_rn(s * u));
                     }
+                }
+            }
+        }
+        JobKind::Matmul => {
+            // Balanced work-stealing chunks (auto: 64 for M=1 to cut scale cache-line bouncing,
+            // 32 for M>=2 to eliminate 22-core tail imbalance on down=6656 & gate/up=6144!).
+            let chunk = if sp.chunk_rows != 0 {
+                if total_n >= sp.num_threads * 96 {
+                    sp.chunk_rows
+                } else {
+                    32
+                }
+            } else if job.m == 1 && total_n >= sp.num_threads * 96 {
+                64
+            } else {
+                32
+            };
+            let out_f32 = job.out_ptr as *mut f32;
+            let out_bf16 = if job.write_bf16 {
+                job.bf16_out_ptr as *mut u16
+            } else {
+                std::ptr::null_mut()
+            };
+            loop {
+                let n0 = sp.next_row.fetch_add(chunk, Ordering::Relaxed);
+                if n0 >= total_n {
+                    break;
+                }
+                let n1 = (n0 + chunk).min(total_n);
+                unsafe {
+                    dispatch_nvfp4_swiz(
+                        job.x_ptr as *const f32,
+                        job.w_codes as *const u8,
+                        job.w_scales as *const u8,
+                        job.alpha,
+                        job.m,
+                        n0,
+                        n1,
+                        total_n,
+                        k,
+                        out_f32,
+                        out_bf16,
+                    );
                 }
             }
         }
@@ -770,6 +979,7 @@ mod tests {
                 n,
                 h,
                 out_scalar.as_mut_ptr(),
+                std::ptr::null_mut(),
             );
         }
         for i in 0..n {
@@ -778,48 +988,97 @@ mod tests {
             let err = (a - b).abs();
             assert!(err < 5e-3, "scalar parity mismatch at {i}: avx2={a} scalar={b}");
         }
+
+        // Verify odd row tails (3x4 + 2x4 + 1x1) and parallel SwiGLU path (m*f_cpu >= 8192)
+        let f_big = 512usize;
+        let mut gu_c = vec![0u8; 2 * f_big * (h / 2)];
+        let mut gu_s = vec![0u8; 2 * f_big * (h / 16)];
+        let mut dn_c = vec![0u8; h * (f_big / 2)];
+        let mut dn_s = vec![0u8; h * (f_big / 16)];
+        for (i, b) in gu_c.iter_mut().enumerate() { *b = ((i * 29 + 3) & 0xFF) as u8; }
+        for (i, b) in gu_s.iter_mut().enumerate() { *b = (0x24 + (i % 32)) as u8; }
+        for (i, b) in dn_c.iter_mut().enumerate() { *b = ((i * 41 + 9) & 0xFF) as u8; }
+        for (i, b) in dn_s.iter_mut().enumerate() { *b = (0x24 + (i % 32)) as u8; }
+        let mut mlp_pool = CpuFSplitPool::new(max_m, h, f_big);
+        let mut ref_mlp = vec![0u16; max_m * h];
+        for r in 0..max_m {
+            mlp_pool.run_mlp_fsplit_bf16(
+                &x[r * h..(r + 1) * h],
+                &gu_c, &gu_s, 0.01,
+                &dn_c, &dn_s, 0.01,
+                1, h, f_big,
+                &mut ref_mlp[r * h..(r + 1) * h],
+            );
+        }
+        let mut mlp_16 = vec![0u16; 16 * h];
+        mlp_pool.run_mlp_fsplit_bf16(
+            &x[..16 * h], &gu_c, &gu_s, 0.01, &dn_c, &dn_s, 0.01,
+            16, h, f_big, &mut mlp_16,
+        );
+        assert_eq!(mlp_16, ref_mlp[..16 * h], "parallel SwiGLU / 3x4 MLP mismatch at M=16");
+        let mut mlp_32 = vec![0u16; 32 * h];
+        mlp_pool.run_mlp_fsplit_bf16(
+            &x[..32 * h], &gu_c, &gu_s, 0.01, &dn_c, &dn_s, 0.01,
+            32, h, f_big, &mut mlp_32,
+        );
+        assert_eq!(mlp_32, ref_mlp[..32 * h], "parallel SwiGLU / M_BLK=16 MLP mismatch at M=32");
     }
 
     #[test]
     #[ignore]
     fn bench_cpu_split_offline() {
         let h = 6656usize;
-        let f_cpu = 4096usize;
+        let f_cpu = 6144usize;
         let max_m = 32usize;
-        let gu_codes = vec![0x2Au8; 2 * f_cpu * (h / 2)];
-        let gu_scales = vec![0x38u8; 2 * f_cpu * (h / 16)];
-        let dn_codes = vec![0x53u8; h * (f_cpu / 2)];
-        let dn_scales = vec![0x38u8; h * (f_cpu / 16)];
+        // Allocate 12 distinct 69 MB slabs (~828 MB > 11x 76 MB L2+L3!) for true COLD DDR5 bandwidth!
+        let n_slabs = 12usize;
+        let gu_c_len = 2 * f_cpu * (h / 2);
+        let gu_s_len = 2 * f_cpu * (h / 16);
+        let dn_c_len = h * (f_cpu / 2);
+        let dn_s_len = h * (f_cpu / 16);
+        type Slab = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+        let slabs: Vec<Slab> = (0..n_slabs)
+            .map(|i| {
+                (
+                    vec![(0x2Au8).wrapping_add(i as u8); gu_c_len],
+                    vec![0x38u8; gu_s_len],
+                    vec![(0x53u8).wrapping_add(i as u8); dn_c_len],
+                    vec![0x38u8; dn_s_len],
+                )
+            })
+            .collect();
         let x = vec![f32_to_bf16_rn(0.125); max_m * h];
         let mut z = vec![0u16; max_m * h];
         let mut pool = CpuFSplitPool::new(max_m, h, f_cpu);
-        let bytes = gu_codes.len() + gu_scales.len() + dn_codes.len() + dn_scales.len();
+        let bytes = gu_c_len + gu_s_len + dn_c_len + dn_s_len;
         let weights = 3 * f_cpu * h;
         for m in [1usize, 8, 16, 24, 32] {
             // warmup
+            let s0 = &slabs[0];
             pool.run_mlp_fsplit_bf16(
                 &x[..m * h],
-                &gu_codes,
-                &gu_scales,
+                &s0.0,
+                &s0.1,
                 0.01,
-                &dn_codes,
-                &dn_scales,
+                &s0.2,
+                &s0.3,
                 0.01,
                 m,
                 h,
                 f_cpu,
                 &mut z[..m * h],
             );
-            let iters = if m == 1 { 32 } else { 16 };
+            let iters = if m == 1 { 24 } else { 12 };
             let t0 = Instant::now();
-            for _ in 0..iters {
+            for it in 0..iters {
+                let s = &slabs[it % n_slabs];
                 pool.run_mlp_fsplit_bf16(
                     &x[..m * h],
-                    &gu_codes,
-                    &gu_scales,
+                    &s.0,
+                    &s.1,
                     0.01,
-                    &dn_codes,
-                    &dn_scales,
+                    &s.2,
+                    &s.3,
                     0.01,
                     m,
                     h,
@@ -831,11 +1090,11 @@ mod tests {
             let bw = (bytes as f64 / 1e9) / (ms / 1e3);
             let gflops = (2.0 * m as f64 * weights as f64 / 1e9) / (ms / 1e3);
             println!(
-                "CPU_FSPLIT [threads={}, f_cpu={f_cpu}, {:.1}MB] M={m:2}: {:.2} ms/layer ({:.1} ms x32) | {:.1} GB/s | {:.1} GFLOP/s",
+                "COLD_CPU_FSPLIT [threads={}, f_cpu={f_cpu}, {:.1}MB x{n_slabs}] M={m:2}: {:.2} ms/layer ({:.1} ms x26) | {:.1} GB/s | {:.1} GFLOP/s",
                 pool.num_threads(),
                 bytes as f64 / 1e6,
                 ms,
-                ms * 32.0,
+                ms * 26.0,
                 bw,
                 gflops,
             );

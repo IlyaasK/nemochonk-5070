@@ -561,6 +561,9 @@ struct Scratch {
     pups_wave_ptrs: Option<[DeviceBuf; 2]>,     // [256] u64 per bank for 2-phase L2-hot unpack
     pups_wave_ptrs_pin: Option<[PinnedBuf; 2]>, // [256] u64 pinned host staging
     pups_promo_pin: Option<PinnedBuf>,          // 40 * rec_bytes pinned staging for batched post-prefill swap
+    exl3_sk2_partial: Option<DeviceBuf>,        // [32 * 4 * 2 * 256] f32 = 256 KiB for sk2 split-K
+    exl3_sk2_barriers: Option<DeviceBuf>,       // [32 * 4] u32 = 512 B (zero-init once; self-resets!)
+    exl3_promo_pin: Option<PinnedBuf>,          // 16 * rec_bytes pinned staging for EXL3 post-prefill swap
     alias_pups: bool,
     elastic: Option<Elastic4kView>,
 }
@@ -843,6 +846,24 @@ impl Scratch {
             },
             pups_promo_pin: if is_pups {
                 Some(PinnedBuf::alloc((40 * rec_bytes).next_multiple_of(4096))?)
+            } else {
+                None
+            },
+            exl3_sk2_partial: if is_exl3 {
+                Some(DeviceBuf::alloc(max_decode_slots * 4 * 8 * 256 * 4)?) // 1 MiB supports sk2/sk4/sk8!
+            } else {
+                None
+            },
+            exl3_sk2_barriers: if is_exl3 {
+                let bytes = max_decode_slots * 4 * 4;
+                let buf = DeviceBuf::alloc(bytes)?;
+                buf.copy_from_host(&vec![0u8; bytes])?;
+                Some(buf)
+            } else {
+                None
+            },
+            exl3_promo_pin: if is_exl3 {
+                Some(PinnedBuf::alloc((16 * rec_bytes).next_multiple_of(4096))?)
             } else {
                 None
             },
@@ -1143,6 +1164,7 @@ pub struct Qwen4Runner {
     unpack_stream: nemochonk_cuda::Stream,
     unpack_done: [nemochonk_cuda::Event; 2],
     unpack_use_done: [nemochonk_cuda::Event; 2],
+    cold_ring_done: [nemochonk_cuda::Event; 8],
     gpu: GpuContext,
     model_id: String,
     prefill_chunk: usize,
@@ -1186,6 +1208,20 @@ pub struct Qwen4Runner {
     pups_sh_fused_gu: bool,
     pups_stream_off: std::cell::Cell<u64>,
     pups_promote_per_layer: usize,
+    // Wall #4 EXL3 2-bpw MoE decode + cold-ring + hybrid CPU/GPU Pack-of-Pups knobs:
+    exl3_moe_dec_v2: bool,
+    exl3_moe_dec_sk: usize, // 0=off, 2=sk2, 4=sk4, 8=sk8
+    exl3_dec_stack: bool,
+    exl3_decode_promo: u8, // 0=off, 1=stride8 (default), 2=all (legacy unthrottled)
+    exl3_promote_per_layer: usize,
+    exl3_cold_ring: bool,
+    pups_cold_ring: bool,
+    pups_vram_meta_first: bool,
+    pups_hybrid_cpu_experts: usize,
+    pups_hybrid_cpu_min_cold: usize,
+    pups_cpu_pool: Option<crate::pups_cpu::PupsCpuPool>,
+    cold_ring_in_flight: [bool; 8],
+    cold_ring_cursor: usize,
     pub total_drafts: u64,
     pub total_accepted: u64,
     pub total_lru_promotions: u64,
@@ -1410,6 +1446,74 @@ impl Qwen4Runner {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(4);
+        let exl3_moe_dec_v2 = std::env::var("EXL3_MOE_DEC_V2").as_deref() != Ok("0");
+        let exl3_moe_dec_sk: usize = match std::env::var("EXL3_MOE_DEC_SK2").as_deref() {
+            Ok("0") | Ok("off") => 0,
+            Ok("2") => 2,
+            Ok("4") => 4,
+            Ok("8") => 8,
+            Ok("auto") | Ok("9") => 9, // n<=3 -> sk8, n>=4 -> sk4
+            Ok("1") => 2,
+            _ => 9, // default auto (n<=3 -> sk8, n>=4 -> sk4: 100.58 raw, 105.05 mtp, 103.90 tg128!)
+        };
+        let exl3_dec_stack = std::env::var("EXL3_DEC_STACK").as_deref() != Ok("0");
+        let exl3_decode_promo: u8 = match std::env::var("EXL3_DECODE_PROMO").as_deref() {
+            Ok("0") | Ok("off") => 0,
+            Ok("2") | Ok("all") => 2,
+            _ => 1, // default stride8 matching Pack-of-Pups (fixes 40x/tok sync stall!)
+        };
+        let exl3_promote_per_layer: usize = std::env::var("EXL3_PROMOTE_PER_LAYER")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let exl3_cold_ring = std::env::var("EXL3_COLD_RING").as_deref() == Ok("1");
+        let pups_cold_ring = std::env::var("PUPS_COLD_RING").as_deref() == Ok("1");
+        let pups_vram_meta_first = std::env::var("PUPS_VRAM_META_FIRST").as_deref() == Ok("1");
+        let pups_hybrid_cpu_experts: usize = std::env::var("PUPS_HYBRID_CPU_EXPERTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(|v: usize| v.min(MAX_VERIFY_ROWS))
+            .unwrap_or(0);
+        let pups_hybrid_cpu_min_cold: usize = std::env::var("PUPS_HYBRID_CPU_MIN_COLD")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        let pups_cpu_pool = if pups_hybrid_cpu_experts > 0 {
+            if let Qwen4WeightsKind::PackOfPups(pw) = &weights.kind {
+                if pw.ram_cold_count > 0 {
+                    let step_lut = pw.meta.build_step_lut();
+                    let s2048 = pw.meta.signs.get("2048").cloned().unwrap_or_default();
+                    let s512 = pw.meta.signs.get("512").cloned().unwrap_or_default();
+                    if s2048.len() == cfg.hidden_size && s512.len() == cfg.moe_intermediate_size {
+                        Some(crate::pups_cpu::PupsCpuPool::new(
+                            1,
+                            MAX_VERIFY_ROWS,
+                            step_lut,
+                            s2048,
+                            s512,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cold_ring_done = [
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+            nemochonk_cuda::Event::new()?,
+        ];
 
         let exl3_sass = match &weights.kind {
             Qwen4WeightsKind::Exl3(ew) => Exl3SassState::maybe_init(
@@ -1489,6 +1593,20 @@ impl Qwen4Runner {
             pups_sh_fused_gu,
             pups_stream_off: std::cell::Cell::new(0),
             pups_promote_per_layer,
+            exl3_moe_dec_v2,
+            exl3_moe_dec_sk,
+            exl3_dec_stack,
+            exl3_decode_promo,
+            exl3_promote_per_layer,
+            exl3_cold_ring,
+            pups_cold_ring,
+            pups_vram_meta_first,
+            pups_hybrid_cpu_experts,
+            pups_hybrid_cpu_min_cold,
+            pups_cpu_pool,
+            cold_ring_done,
+            cold_ring_in_flight: [false; 8],
+            cold_ring_cursor: 0,
             total_drafts: 0,
             total_accepted: 0,
             total_lru_promotions: 0,
@@ -2811,12 +2929,16 @@ impl Qwen4Runner {
         }
         self.scratch.router_done.record(&self.gpu.compute)?;
 
-        self.gpu.d2d(
-            self.scratch.routed_f32.ptr(),
-            self.scratch.zero_routed_dev.ptr(),
-            m * h * 4,
-            &self.gpu.compute,
-        )?;
+        let use_grouped_tc = m >= MOE_GROUPED_MIN_TOKENS;
+        let use_det_slots_exl3 = self.exl3_moe_dec_v2 && !use_grouped_tc && m <= MAX_VERIFY_ROWS && total_slots <= 32;
+        if !use_det_slots_exl3 {
+            self.gpu.d2d(
+                self.scratch.routed_f32.ptr(),
+                self.scratch.zero_routed_dev.ptr(),
+                m * h * 4,
+                &self.gpu.compute,
+            )?;
+        }
 
         // EXL3 5-bpw Shared Expert (overlapped with router D2H!)
         self.bf16.linear(
@@ -2899,6 +3021,274 @@ impl Qwen4Runner {
 
         self.scratch.router_done.synchronize()?;
 
+        // Zero-alloc stack fast-path for EXL3 decode / tiny verify (`m <= 4`, `total_slots <= 32`)!
+        // Queues `vram_batch` metadata + kernels BEFORE cold expert PCIe DMA, supports v2/sk2/det_slots
+        // and optional 4-bank cold ring inside `STAGE_EXPERT_SLOTS = 32`!
+        if self.exl3_dec_stack && !use_grouped_tc && m <= MAX_VERIFY_ROWS && total_slots <= 32 {
+            let mut v_flat = [(0usize, 0i32, 0.0f32, 0u64); 32];
+            let mut v_len = 0usize;
+            let mut c_flat = [(0usize, 0u32, 0usize, 0i32, 0.0f32); 32];
+            let mut c_len = 0usize;
+            let mut promo_candidate: Option<(usize, u32, u64)> = None;
+            let use_v2 = self.exl3_moe_dec_v2 && h <= 2048 && i <= 512;
+            let sk_mode = self.exl3_moe_dec_sk;
+            let lb = self.lowbit.as_ref().expect("lowbit kernels loaded for EXL3");
+
+            {
+                let Qwen4WeightsKind::Exl3(ew) = &self.weights.kind else {
+                    unreachable!();
+                };
+                let pin = self.scratch.router_pin.as_slice();
+                let h_ids = unsafe { std::slice::from_raw_parts(pin.as_ptr() as *const i32, total_slots) };
+                let h_wts = unsafe {
+                    std::slice::from_raw_parts(pin[ids_bytes..].as_ptr() as *const f32, total_slots)
+                };
+                for tok in 0..m {
+                    for r in 0..k_top {
+                        let idx = tok * k_top + r;
+                        let eid = h_ids[idx] as usize;
+                        let wt = h_wts[idx];
+                        let g = layer * num_e + eid;
+                        self.expert_hits[g] = self.expert_hits[g].saturating_add(1);
+                        let oid = if use_det_slots_exl3 { idx as i32 } else { tok as i32 };
+                        match ew.expert_locs[g] {
+                            ExpertLoc::Vram(vslot) => {
+                                v_flat[v_len] = (tok, oid, wt, ew.vram_expert_ptr(vslot));
+                                v_len += 1;
+                            }
+                            ExpertLoc::Ram(rslot) => {
+                                c_flat[c_len] = (eid, rslot, tok, oid, wt);
+                                c_len += 1;
+                            }
+                            ExpertLoc::Disk(_) => unreachable!("EXL3 never overflows to disk"),
+                        }
+                    }
+                }
+            }
+
+            let launch_exl3_stack = |bank: usize,
+                                     n: usize,
+                                     ptrs: &[u64],
+                                     tids: &[i32],
+                                     oids: &[i32],
+                                     wts: &[f32],
+                                     scratch: &mut Scratch,
+                                     gpu: &GpuContext|
+             -> EResult<()> {
+                let off_wts = n * 8;
+                let off_tids = off_wts + n * 4;
+                let off_oids = off_tids + n * 4;
+                let meta_bytes = off_oids + n * 4;
+                {
+                    let pin = scratch.slot_meta_pin[bank].as_mut_slice();
+                    for idx in 0..n {
+                        pin[idx * 8..(idx + 1) * 8].copy_from_slice(&ptrs[idx].to_le_bytes());
+                        pin[off_wts + idx * 4..off_wts + (idx + 1) * 4]
+                            .copy_from_slice(&wts[idx].to_le_bytes());
+                        pin[off_tids + idx * 4..off_tids + (idx + 1) * 4]
+                            .copy_from_slice(&tids[idx].to_le_bytes());
+                        pin[off_oids + idx * 4..off_oids + (idx + 1) * 4]
+                            .copy_from_slice(&oids[idx].to_le_bytes());
+                    }
+                }
+                let base_ptr = scratch.slot_rec_ptrs[bank].ptr();
+                let pin_ro = scratch.slot_meta_pin[bank].as_slice();
+                gpu.h2d(base_ptr, &pin_ro[..meta_bytes], &gpu.compute)?;
+                let wts_dev = base_ptr + off_wts as u64;
+                let tids_dev = base_ptr + off_tids as u64;
+                let oids_dev = base_ptr + off_oids as u64;
+                let sk = if use_v2 && sk_mode > 0 && i.is_multiple_of(128) {
+                    let cand = if sk_mode == 9 {
+                        if n <= 3 { 8 } else { 4 }
+                    } else {
+                        sk_mode
+                    };
+                    if h.is_multiple_of(128 * cand) { cand } else { 0 }
+                } else {
+                    0
+                };
+                if sk > 0 {
+                    let p_gu = scratch.exl3_sk2_partial.as_ref().expect("exl3_sk2_partial").ptr();
+                    let bar = scratch.exl3_sk2_barriers.as_ref().expect("exl3_sk2_barriers").ptr();
+                    lb.exl3_moe_2bpw_gate_up_swiglu_sk(
+                        &gpu.compute, scratch.sub_in.ptr(), base_ptr, tids_dev,
+                        scratch.moe_mid.ptr(), p_gu, bar, n, h, i, sk,
+                    )?;
+                } else if use_v2 {
+                    lb.exl3_moe_2bpw_gate_up_swiglu_v2(
+                        &gpu.compute, scratch.sub_in.ptr(), base_ptr, tids_dev,
+                        scratch.moe_mid.ptr(), n, h, i,
+                    )?;
+                } else {
+                    lb.exl3_moe_2bpw_gate_up_swiglu(
+                        &gpu.compute, scratch.sub_in.ptr(), base_ptr, tids_dev,
+                        scratch.moe_mid.ptr(), n, h, i,
+                    )?;
+                }
+                if use_v2 {
+                    let id_ptr = if use_det_slots_exl3 { oids_dev } else { tids_dev };
+                    lb.exl3_moe_2bpw_down_accum_v2(
+                        &gpu.compute, scratch.moe_mid.ptr(), base_ptr, wts_dev, id_ptr,
+                        scratch.routed_f32.ptr(), n, h, i, use_det_slots_exl3,
+                    )?;
+                } else {
+                    lb.exl3_moe_2bpw_down_accum(
+                        &gpu.compute, scratch.moe_mid.ptr(), base_ptr, wts_dev, tids_dev,
+                        scratch.routed_f32.ptr(), n, h, i,
+                    )?;
+                }
+                Ok(())
+            };
+
+            // 1. Launch VRAM batch FIRST so its tiny metadata H2D never waits behind cold expert DMA!
+            if v_len > 0 {
+                let (mut vp, mut vt, mut vo, mut vw) = ([0u64; 32], [0i32; 32], [0i32; 32], [0.0f32; 32]);
+                for j in 0..v_len {
+                    vp[j] = v_flat[j].3;
+                    vt[j] = v_flat[j].0 as i32;
+                    vo[j] = v_flat[j].1;
+                    vw[j] = v_flat[j].2;
+                }
+                launch_exl3_stack(0, v_len, &vp[..v_len], &vt[..v_len], &vo[..v_len], &vw[..v_len],
+                                  &mut self.scratch, &self.gpu)?;
+                self.gpu.compute_done[0].record(&self.gpu.compute)?;
+            }
+
+            // 2. Stage & launch cold experts (split into <=16 waves; 4-bank ring for M=1!)
+            if c_len > 0 {
+                let Qwen4WeightsKind::Exl3(ew) = &self.weights.kind else {
+                    unreachable!();
+                };
+                let rec_bytes = ew.expert_layout.total_bytes;
+                let mut uniq_e = [(0usize, 0u32); 32];
+                let mut u_len = 0usize;
+                for &(eid, rslot, _, _, _) in &c_flat[..c_len] {
+                    if !uniq_e[..u_len].iter().any(|&(pe, _)| pe == eid) {
+                        uniq_e[u_len] = (eid, rslot);
+                        u_len += 1;
+                    }
+                }
+                let use_ring = self.exl3_cold_ring && u_len <= 8;
+                if use_ring {
+                    let ring_idx = self.cold_ring_cursor & 3; // 4 banks * 8 experts = 32 = STAGE_EXPERT_SLOTS
+                    self.cold_ring_cursor = (self.cold_ring_cursor + 1) & 3;
+                    if self.cold_ring_in_flight[ring_idx] {
+                        self.gpu.dma.wait_event(&self.cold_ring_done[ring_idx])?;
+                    }
+                    let bank_base = self.scratch.stage_experts.ptr() + (ring_idx * 8 * rec_bytes) as u64;
+                    let mut u_ptrs = [(0usize, 0u64); 8];
+                    for (j, &(eid, rslot)) in uniq_e[..u_len].iter().enumerate() {
+                        let dst = bank_base + (j * rec_bytes) as u64;
+                        self.gpu.h2d(dst, ew.ram_expert_slice(rslot), &self.gpu.dma)?;
+                        let gh = self.expert_hits[layer * num_e + eid];
+                        if promo_candidate.is_none_or(|(pe, _, _)| gh > self.expert_hits[layer * num_e + pe]) {
+                            promo_candidate = Some((eid, rslot, dst));
+                        }
+                        u_ptrs[j] = (eid, dst);
+                    }
+                    self.gpu.stage_done[1].record(&self.gpu.dma)?;
+                    let (mut cp, mut ct, mut co, mut cw) = ([0u64; 32], [0i32; 32], [0i32; 32], [0.0f32; 32]);
+                    for j in 0..c_len {
+                        let eid = c_flat[j].0;
+                        cp[j] = u_ptrs[..u_len].iter().find(|&&(pe, _)| pe == eid).unwrap().1;
+                        ct[j] = c_flat[j].2 as i32;
+                        co[j] = c_flat[j].3;
+                        cw[j] = c_flat[j].4;
+                    }
+                    self.gpu.compute.wait_event(&self.gpu.stage_done[1])?;
+                    launch_exl3_stack(1, c_len, &cp[..c_len], &ct[..c_len], &co[..c_len], &cw[..c_len],
+                                      &mut self.scratch, &self.gpu)?;
+                    self.cold_ring_done[ring_idx].record(&self.gpu.compute)?;
+                    self.cold_ring_in_flight[ring_idx] = true;
+                } else {
+                    // Drain any live ring banks that overlap STAGE_EXPERT_SLOTS before full half_stage wave.
+                    for r in 0..4 {
+                        if self.cold_ring_in_flight[r] {
+                            self.gpu.dma.wait_event(&self.cold_ring_done[r])?;
+                            self.cold_ring_in_flight[r] = false;
+                        }
+                    }
+                    let half_stage = STAGE_EXPERT_SLOTS / 2;
+                    let n_waves = u_len.div_ceil(half_stage);
+                    let mut bank_in_flight = [v_len > 0, false];
+                    for (wave_idx, u_chunk) in uniq_e[..u_len].chunks(half_stage).enumerate() {
+                        let bank = (wave_idx + 1) & 1;
+                        if bank_in_flight[bank] {
+                            self.gpu.dma.wait_event(&self.gpu.compute_done[bank])?;
+                        }
+                        let bank_base =
+                            self.scratch.stage_experts.ptr() + (bank * half_stage * rec_bytes) as u64;
+                        let mut w_ptrs = [(0usize, 0u64); 16];
+                        for (j, &(eid, rslot)) in u_chunk.iter().enumerate() {
+                            let dst = bank_base + (j * rec_bytes) as u64;
+                            self.gpu.h2d(dst, ew.ram_expert_slice(rslot), &self.gpu.dma)?;
+                            if wave_idx + 1 == n_waves {
+                                let gh = self.expert_hits[layer * num_e + eid];
+                                if promo_candidate.is_none_or(|(pe, _, _)| gh > self.expert_hits[layer * num_e + pe]) {
+                                    promo_candidate = Some((eid, rslot, dst));
+                                }
+                            }
+                            w_ptrs[j] = (eid, dst);
+                        }
+                        self.gpu.stage_done[bank].record(&self.gpu.dma)?;
+                        let (mut cp, mut ct, mut co, mut cw) = ([0u64; 32], [0i32; 32], [0i32; 32], [0.0f32; 32]);
+                        let mut wn = 0usize;
+                        for &(eid, _, tok, oid, wt) in &c_flat[..c_len] {
+                            if let Some(&(_, ptr)) = w_ptrs[..u_chunk.len()].iter().find(|&&(pe, _)| pe == eid) {
+                                cp[wn] = ptr;
+                                ct[wn] = tok as i32;
+                                co[wn] = oid;
+                                cw[wn] = wt;
+                                wn += 1;
+                            }
+                        }
+                        self.gpu.compute.wait_event(&self.gpu.stage_done[bank])?;
+                        launch_exl3_stack(bank, wn, &cp[..wn], &ct[..wn], &co[..wn], &cw[..wn],
+                                          &mut self.scratch, &self.gpu)?;
+                        self.gpu.compute_done[bank].record(&self.gpu.compute)?;
+                        bank_in_flight[bank] = true;
+                    }
+                }
+            }
+
+            self.qwen4_k.moe_combine_shared(
+                &self.gpu.compute,
+                self.scratch.routed_f32.ptr(),
+                0,
+                self.scratch.shared_out.ptr(),
+                self.scratch.shared_gate_raw.ptr(),
+                self.scratch.sub_out.ptr(),
+                m,
+                h,
+                use_det_slots_exl3,
+            )?;
+
+            if let Some((cand_eid, cand_rslot, cand_stage_ptr)) = promo_candidate {
+                let should_promote = match self.exl3_decode_promo {
+                    0 => false,
+                    2 => true,
+                    _ => (layer & 7) == (self.pos & 7),
+                };
+                if should_promote {
+                    if let Qwen4WeightsKind::Exl3(ew) = &mut self.weights.kind {
+                        if Self::maybe_promote_hot_expert_exl3(
+                            &self.gpu,
+                            ew,
+                            &self.expert_hits,
+                            layer,
+                            num_e,
+                            cand_eid,
+                            cand_rslot,
+                            cand_stage_ptr,
+                        )? {
+                            self.total_lru_promotions += 1;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
 
         // Partition slots into VRAM-resident (grouped by eid!) and RAM-cold (grouped by eid!)
         let mut vram_by_e: Vec<GroupedExpertRec> = Vec::new();
@@ -2948,7 +3338,7 @@ impl Qwen4Runner {
         }
 
         let lb = self.lowbit.as_ref().expect("lowbit kernels loaded for EXL3");
-        let use_grouped_tc = m >= MOE_GROUPED_MIN_TOKENS;
+        let use_v2_grp = self.exl3_moe_dec_v2 && h <= 2048 && i <= 512;
         let mut bank_in_flight = [false, false];
         let launch_exl3_grouped = |bank: usize,
                                    bank_in_flight: &mut [bool; 2],
@@ -3061,27 +3451,52 @@ impl Qwen4Runner {
                     &pin_ro[off_tids..off_tids + n * 4],
                     &gpu.compute,
                 )?;
-                lb.exl3_moe_2bpw_gate_up_swiglu(
-                    &gpu.compute,
-                    scratch.sub_in.ptr(),
-                    scratch.slot_rec_ptrs[bank].ptr(),
-                    scratch.slot_tok_ids[bank].ptr(),
-                    scratch.moe_mid.ptr(),
-                    n,
-                    h,
-                    i,
-                )?;
-                lb.exl3_moe_2bpw_down_accum(
-                    &gpu.compute,
-                    scratch.moe_mid.ptr(),
-                    scratch.slot_rec_ptrs[bank].ptr(),
-                    scratch.slot_weights[bank].ptr(),
-                    scratch.slot_tok_ids[bank].ptr(),
-                    scratch.routed_f32.ptr(),
-                    n,
-                    h,
-                    i,
-                )?;
+                if use_v2_grp {
+                    lb.exl3_moe_2bpw_gate_up_swiglu_v2(
+                        &gpu.compute,
+                        scratch.sub_in.ptr(),
+                        scratch.slot_rec_ptrs[bank].ptr(),
+                        scratch.slot_tok_ids[bank].ptr(),
+                        scratch.moe_mid.ptr(),
+                        n,
+                        h,
+                        i,
+                    )?;
+                    lb.exl3_moe_2bpw_down_accum_v2(
+                        &gpu.compute,
+                        scratch.moe_mid.ptr(),
+                        scratch.slot_rec_ptrs[bank].ptr(),
+                        scratch.slot_weights[bank].ptr(),
+                        scratch.slot_tok_ids[bank].ptr(),
+                        scratch.routed_f32.ptr(),
+                        n,
+                        h,
+                        i,
+                        false,
+                    )?;
+                } else {
+                    lb.exl3_moe_2bpw_gate_up_swiglu(
+                        &gpu.compute,
+                        scratch.sub_in.ptr(),
+                        scratch.slot_rec_ptrs[bank].ptr(),
+                        scratch.slot_tok_ids[bank].ptr(),
+                        scratch.moe_mid.ptr(),
+                        n,
+                        h,
+                        i,
+                    )?;
+                    lb.exl3_moe_2bpw_down_accum(
+                        &gpu.compute,
+                        scratch.moe_mid.ptr(),
+                        scratch.slot_rec_ptrs[bank].ptr(),
+                        scratch.slot_weights[bank].ptr(),
+                        scratch.slot_tok_ids[bank].ptr(),
+                        scratch.routed_f32.ptr(),
+                        n,
+                        h,
+                        i,
+                    )?;
+                }
             }
             gpu.compute_done[bank].record(&gpu.compute)?;
             bank_in_flight[bank] = true;
@@ -3145,18 +3560,25 @@ impl Qwen4Runner {
         )?;
 
         if let Some((cand_eid, cand_rslot, cand_stage_ptr)) = promo_candidate {
-            if let Qwen4WeightsKind::Exl3(ew) = &mut self.weights.kind {
-                if Self::maybe_promote_hot_expert_exl3(
-                    &self.gpu,
-                    ew,
-                    &self.expert_hits,
-                    layer,
-                    num_e,
-                    cand_eid,
-                    cand_rslot,
-                    cand_stage_ptr,
-                )? {
-                    self.total_lru_promotions += 1;
+            let should_promote = match self.exl3_decode_promo {
+                0 => false,
+                2 => true,
+                _ => (layer & 7) == (self.pos & 7),
+            };
+            if should_promote {
+                if let Qwen4WeightsKind::Exl3(ew) = &mut self.weights.kind {
+                    if Self::maybe_promote_hot_expert_exl3(
+                        &self.gpu,
+                        ew,
+                        &self.expert_hits,
+                        layer,
+                        num_e,
+                        cand_eid,
+                        cand_rslot,
+                        cand_stage_ptr,
+                    )? {
+                        self.total_lru_promotions += 1;
+                    }
                 }
             }
         }
@@ -3843,13 +4265,20 @@ impl Qwen4Runner {
         if !use_indirect {
             let top_ids_ptr = self.scratch.p_top_ids();
             let top_wts_ptr = self.scratch.p_top_weights();
-            let pin = self.scratch.router_pin.as_mut_slice();
-            self.gpu.d2h(&mut pin[0..ids_bytes], top_ids_ptr, &self.gpu.compute)?;
-            self.gpu.d2h(
-                &mut pin[ids_bytes..ids_bytes + wts_bytes],
-                top_wts_ptr,
-                &self.gpu.compute,
-            )?;
+            {
+                let pin = self.scratch.router_pin.as_mut_slice();
+                self.gpu.d2h(&mut pin[0..ids_bytes], top_ids_ptr, &self.gpu.compute)?;
+                self.gpu.d2h(
+                    &mut pin[ids_bytes..ids_bytes + wts_bytes],
+                    top_wts_ptr,
+                    &self.gpu.compute,
+                )?;
+            }
+            if self.pups_cpu_pool.is_some() && m == 1 && !use_grouped {
+                let sub_in_ptr = self.scratch.p_sub_in();
+                let x_pin = self.scratch.cpu_sub_in_pin.as_mut_slice();
+                self.gpu.d2h(&mut x_pin[..m * h * 2], sub_in_ptr, &self.gpu.compute)?;
+            }
             self.scratch.router_done.record(&self.gpu.compute)?;
         }
         if !use_det_slots {
@@ -4183,39 +4612,9 @@ impl Qwen4Runner {
                         }
                     }
                 }
-                // Kick off cold PCIe DMA immediately behind `vram_batch` (0 heap allocs!).
+                // Launch VRAM batch FIRST when enabled so tiny 160B metadata doesn't wait behind cold DMA,
+                // optionally overlap cold experts on VEX-AVX2 CPU, and support 8-bank cold ring for M=1!
                 if c_len > 0 {
-                    let rec_bytes = pw.expert_layout.total_bytes;
-                    let half_stage = 32usize;
-                    self.gpu.dma.wait_event(&self.gpu.compute_done[1])?;
-                    let bank_base =
-                        self.scratch.stage_experts.ptr() + (half_stage * rec_bytes) as u64;
-                    // Deduplicate cold expert DMA transfers in O(c_len^2) on stack (c_len <= 32).
-                    let mut uniq_e = [(0usize, 0u64); 32];
-                    let mut u_len = 0usize;
-                    for &(eid, rslot, _, _, _) in &c_flat[..c_len] {
-                        if uniq_e[..u_len].iter().any(|&(pe, _)| pe == eid) {
-                            continue;
-                        }
-                        let dst = bank_base + (u_len * rec_bytes) as u64;
-                        self.gpu.h2d(dst, pw.ram_expert_slice(rslot), &self.gpu.dma)?;
-                        let gh = self.expert_hits[layer * num_e + eid];
-                        if promo_candidate
-                            .is_none_or(|(pe, _, _)| gh > self.expert_hits[layer * num_e + pe])
-                        {
-                            promo_candidate = Some((eid, rslot, dst));
-                        }
-                        uniq_e[u_len] = (eid, dst);
-                        u_len += 1;
-                    }
-                    self.gpu.stage_done[1].record(&self.gpu.dma)?;
-                    // Replace rslot field with stage bank index encoded inside a stack ptr list:
-                    let mut c_ptrs = [0u64; 32];
-                    for (ci, &(eid, _, _, _, _)) in c_flat[..c_len].iter().enumerate() {
-                        let ptr = uniq_e[..u_len].iter().find(|&&(pe, _)| pe == eid).unwrap().1;
-                        c_ptrs[ci] = ptr;
-                    }
-                    // Launch VRAM batch (bank 0) then cold batch (bank 1) using stack metadata!
                     let dec_v4 = self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1;
                     let dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 && !dec_v4;
                     let dec_v2 = self.pups_r2 && !self.pups_moe_dec_r1 && !dec_v3 && !dec_v4;
@@ -4300,7 +4699,21 @@ impl Qwen4Runner {
                         gpu.compute_done[bank].record(&gpu.compute)?;
                         Ok(())
                     };
-                    if v_len > 0 {
+
+                    // Optional hybrid CPU cold-expert split (`m == 1`, `use_det_slots`, `c_len >= min_cold`).
+                    // On `m == 1`, all top-8 eids are distinct, so tail `k_cpu` slots are disjoint from GPU!
+                    let k_cpu = if self.pups_cpu_pool.is_some()
+                        && m == 1
+                        && use_det_slots
+                        && c_len >= self.pups_hybrid_cpu_min_cold.max(2)
+                    {
+                        self.pups_hybrid_cpu_experts.min(c_len - 1).min(MAX_VERIFY_ROWS)
+                    } else {
+                        0
+                    };
+                    let c_gpu_len = c_len - k_cpu;
+
+                    if self.pups_vram_meta_first && v_len > 0 {
                         let (mut vp, mut vt, mut vo, mut vw) = ([0u64; 32], [0i32; 32], [0i32; 32], [0.0f32; 32]);
                         for j in 0..v_len {
                             vp[j] = v_flat[j].3;
@@ -4311,15 +4724,128 @@ impl Qwen4Runner {
                         launch_stack(0, v_len, &vp[..v_len], &vt[..v_len], &vo[..v_len], &vw[..v_len],
                                      &mut self.scratch, &self.gpu, &self.qwen4_k)?;
                     }
+
+                    // Deduplicate GPU cold expert DMA transfers in O(c_gpu_len^2) on stack.
+                    let rec_bytes = pw.expert_layout.total_bytes;
+                    let mut uniq_e = [(0usize, 0u64); 32];
+                    let mut u_len = 0usize;
+                    let use_ring = self.pups_cold_ring && c_gpu_len <= 8;
+                    let ring_idx = if use_ring {
+                        let idx = self.cold_ring_cursor & 7;
+                        self.cold_ring_cursor = (self.cold_ring_cursor + 1) & 7;
+                        if self.cold_ring_in_flight[idx] {
+                            self.gpu.dma.wait_event(&self.cold_ring_done[idx])?;
+                        }
+                        idx
+                    } else {
+                        for r in 4..8 {
+                            if self.cold_ring_in_flight[r] {
+                                self.gpu.dma.wait_event(&self.cold_ring_done[r])?;
+                                self.cold_ring_in_flight[r] = false;
+                            }
+                        }
+                        self.gpu.dma.wait_event(&self.gpu.compute_done[1])?;
+                        0
+                    };
+                    let bank_base = if use_ring {
+                        self.scratch.stage_experts.ptr() + (ring_idx * 8 * rec_bytes) as u64
+                    } else {
+                        self.scratch.stage_experts.ptr() + (32 * rec_bytes) as u64
+                    };
+                    for &(eid, rslot, _, _, _) in &c_flat[..c_gpu_len] {
+                        if uniq_e[..u_len].iter().any(|&(pe, _)| pe == eid) {
+                            continue;
+                        }
+                        let dst = bank_base + (u_len * rec_bytes) as u64;
+                        self.gpu.h2d(dst, pw.ram_expert_slice(rslot), &self.gpu.dma)?;
+                        let gh = self.expert_hits[layer * num_e + eid];
+                        if promo_candidate
+                            .is_none_or(|(pe, _, _)| gh > self.expert_hits[layer * num_e + pe])
+                        {
+                            promo_candidate = Some((eid, rslot, dst));
+                        }
+                        uniq_e[u_len] = (eid, dst);
+                        u_len += 1;
+                    }
+                    self.gpu.stage_done[1].record(&self.gpu.dma)?;
+
+                    if !self.pups_vram_meta_first && v_len > 0 {
+                        let (mut vp, mut vt, mut vo, mut vw) = ([0u64; 32], [0i32; 32], [0i32; 32], [0.0f32; 32]);
+                        for j in 0..v_len {
+                            vp[j] = v_flat[j].3;
+                            vt[j] = v_flat[j].0 as i32;
+                            vo[j] = v_flat[j].1;
+                            vw[j] = v_flat[j].2;
+                        }
+                        launch_stack(0, v_len, &vp[..v_len], &vt[..v_len], &vo[..v_len], &vw[..v_len],
+                                     &mut self.scratch, &self.gpu, &self.qwen4_k)?;
+                    }
+
+                    // Run CPU subset CONCURRENTLY while GPU finishes `vram_batch` + PCIe DMA finishes `c_gpu_len`!
+                    if k_cpu > 0 {
+                        let pool = self.pups_cpu_pool.as_mut().expect("pups_cpu_pool");
+                        let x_pin_bytes = self.scratch.cpu_sub_in_pin.as_slice();
+                        let x_bf16 = unsafe {
+                            std::slice::from_raw_parts(x_pin_bytes.as_ptr() as *const u16, m * h)
+                        };
+                        let mut cpu_slots = [crate::pups_cpu::PupsCpuSlotDesc {
+                            rec_ptr: 0,
+                            tok_idx: 0,
+                            out_row_idx: 0,
+                            weight: 0.0,
+                        }; MAX_VERIFY_ROWS];
+                        for (j, slot) in cpu_slots.iter_mut().enumerate().take(k_cpu) {
+                            let (_eid, rslot, tok, _oid, wt) = c_flat[c_gpu_len + j];
+                            slot.rec_ptr = pw.ram_expert_slice(rslot).as_ptr() as usize;
+                            slot.tok_idx = tok;
+                            slot.out_row_idx = j;
+                            slot.weight = wt;
+                        }
+                        let out_pin_bytes = self.scratch.cpu_routed_pin.as_mut_slice();
+                        let out_f32 = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                out_pin_bytes.as_mut_ptr() as *mut f32,
+                                k_cpu * h,
+                            )
+                        };
+                        pool.eval_cold_experts_f32(
+                            x_bf16,
+                            m,
+                            pw.expert_layout,
+                            &cpu_slots[..k_cpu],
+                            out_f32,
+                        );
+                    }
+
+                    let mut c_ptrs = [0u64; 32];
                     let (mut ct, mut co, mut cw) = ([0i32; 32], [0i32; 32], [0.0f32; 32]);
-                    for j in 0..c_len {
+                    for j in 0..c_gpu_len {
+                        let eid = c_flat[j].0;
+                        c_ptrs[j] = uniq_e[..u_len].iter().find(|&&(pe, _)| pe == eid).unwrap().1;
                         ct[j] = c_flat[j].2 as i32;
                         co[j] = c_flat[j].3;
                         cw[j] = c_flat[j].4;
                     }
                     self.gpu.compute.wait_event(&self.gpu.stage_done[1])?;
-                    launch_stack(1, c_len, &c_ptrs[..c_len], &ct[..c_len], &co[..c_len], &cw[..c_len],
+                    launch_stack(1, c_gpu_len, &c_ptrs[..c_gpu_len], &ct[..c_gpu_len], &co[..c_gpu_len], &cw[..c_gpu_len],
                                  &mut self.scratch, &self.gpu, &self.qwen4_k)?;
+                    if use_ring {
+                        self.cold_ring_done[ring_idx].record(&self.gpu.compute)?;
+                        self.cold_ring_in_flight[ring_idx] = true;
+                    }
+                    if k_cpu > 0 {
+                        let out_pin_ro = self.scratch.cpu_routed_pin.as_slice();
+                        let routed_base = self.scratch.p_routed_f32(m);
+                        for j in 0..k_cpu {
+                            let oid = c_flat[c_gpu_len + j].3 as usize;
+                            let dst = routed_base + (oid * h * 4) as u64;
+                            self.gpu.h2d(
+                                dst,
+                                &out_pin_ro[j * h * 4..(j + 1) * h * 4],
+                                &self.gpu.compute,
+                            )?;
+                        }
+                    }
                 } else if v_len > 0 {
                     let dec_v4 = self.pups_r2 && self.pups_dec_moe_v4 && !self.pups_moe_dec_r1;
                     let dec_v3 = self.pups_r2 && self.pups_moe_dec_v3 && !self.pups_moe_dec_r1 && !dec_v4;
@@ -5409,6 +5935,82 @@ impl Qwen4Runner {
                 ram_pool[roff..roff + rb].copy_from_slice(&vpin[idx * rb..(idx + 1) * rb]);
                 pw.expert_locs[l * num_e + veid] = ExpertLoc::Ram(rslot);
                 pw.expert_locs[l * num_e + reid] = ExpertLoc::Vram(vslot);
+                self.total_lru_promotions += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Frequency-ranked post-prefill Zipfian VRAM promotion for EXL3 (ZERO stalls during `tg64`!).
+    fn promote_hot_experts_after_prefill_exl3(&mut self, max_per_layer: usize) -> EResult<()> {
+        let has_cold = matches!(
+            &self.weights.kind,
+            Qwen4WeightsKind::Exl3(ew) if ew.ram_cold_count > 0 && ew.vram_hot_count > 0
+        );
+        if !has_cold || max_per_layer == 0 {
+            return Ok(());
+        }
+        self.gpu.compute.synchronize()?;
+        let num_layers = self.cfg.num_layers;
+        let num_e = self.cfg.num_experts;
+        let Qwen4WeightsKind::Exl3(ew) = &mut self.weights.kind else {
+            return Ok(());
+        };
+        let rb = ew.expert_layout.total_bytes;
+        let pool_ptr = ew.vram_expert_pool.as_ref().unwrap().ptr();
+        let mut swaps: Vec<(usize, usize, u32, usize, u32)> = Vec::with_capacity(num_layers * max_per_layer);
+        let mut hot_ram: Vec<(usize, u32, u32)> = Vec::with_capacity(num_e);
+        let mut cold_vram: Vec<(usize, u32, u32)> = Vec::with_capacity(num_e);
+        for l in 0..num_layers {
+            hot_ram.clear();
+            cold_vram.clear();
+            for e in 0..num_e {
+                let g = l * num_e + e;
+                let hits = self.expert_hits[g];
+                match ew.expert_locs[g] {
+                    ExpertLoc::Ram(rs) if hits >= 4 => hot_ram.push((e, rs, hits)),
+                    ExpertLoc::Vram(vs) => cold_vram.push((e, vs, hits)),
+                    _ => {}
+                }
+            }
+            hot_ram.sort_unstable_by_key(|b| std::cmp::Reverse(b.2));
+            cold_vram.sort_unstable_by_key(|a| a.2);
+            let n_sw = max_per_layer.min(hot_ram.len()).min(cold_vram.len());
+            for k in 0..n_sw {
+                let (reid, rslot, rhits) = hot_ram[k];
+                let (veid, vslot, vhits) = cold_vram[k];
+                if rhits < vhits.saturating_add(4) {
+                    break;
+                }
+                swaps.push((l, veid, vslot, reid, rslot));
+            }
+        }
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let Some(pin_buf) = self.scratch.exl3_promo_pin.as_mut() else {
+            return Ok(());
+        };
+        let ram_pool = ew.ram_expert_pool.as_mut().unwrap().as_mut_slice();
+        let vpin = pin_buf.as_mut_slice();
+        let cap = (vpin.len() / rb).max(1);
+        for chunk in swaps.chunks(cap) {
+            for (idx, &(_l, _veid, vslot, _reid, _rslot)) in chunk.iter().enumerate() {
+                let vram_ptr = pool_ptr + (vslot as usize * rb) as u64;
+                self.gpu.d2h(&mut vpin[idx * rb..(idx + 1) * rb], vram_ptr, &self.gpu.dma)?;
+            }
+            self.gpu.dma.synchronize()?;
+            for &(_l, _veid, vslot, _reid, rslot) in chunk {
+                let vram_ptr = pool_ptr + (vslot as usize * rb) as u64;
+                let roff = rslot as usize * rb;
+                self.gpu.h2d(vram_ptr, &ram_pool[roff..roff + rb], &self.gpu.dma)?;
+            }
+            self.gpu.dma.synchronize()?;
+            for (idx, &(l, veid, vslot, reid, rslot)) in chunk.iter().enumerate() {
+                let roff = rslot as usize * rb;
+                ram_pool[roff..roff + rb].copy_from_slice(&vpin[idx * rb..(idx + 1) * rb]);
+                ew.expert_locs[l * num_e + veid] = ExpertLoc::Ram(rslot);
+                ew.expert_locs[l * num_e + reid] = ExpertLoc::Vram(vslot);
                 self.total_lru_promotions += 1;
             }
         }
@@ -7685,6 +8287,9 @@ impl ModelRunner for Qwen4Runner {
         self.gpu.compute.synchronize()?;
         if self.pups_r2 && prompt_ids.len() >= 64 && self.pups_promote_per_layer > 0 {
             self.promote_hot_experts_after_prefill_pups(self.pups_promote_per_layer)?;
+        }
+        if prompt_ids.len() >= 64 && self.exl3_promote_per_layer > 0 {
+            self.promote_hot_experts_after_prefill_exl3(self.exl3_promote_per_layer)?;
         }
         self.pos = pos;
         Ok(pos)

@@ -384,6 +384,7 @@ fn quant_bf16_buf_to_nvfp4(
     m: usize,
     k: usize,
     use_h64: bool,
+    use_rht16: bool,
     mse_opt: bool,
     kernels: &BarkSm120Kernels,
     stream: &Stream,
@@ -391,7 +392,9 @@ fn quant_bf16_buf_to_nvfp4(
     if !k.is_multiple_of(128) || !m.is_multiple_of(64) {
         return Err(format!("NVFP4 weight shape [{m}, {k}] must satisfy m%64==0, k%128==0"));
     }
-    if use_h64 {
+    if use_rht16 {
+        kernels.rht16_bf16_rows(stream, bf16_buf.ptr(), m, k).map_err(|e| e.to_string())?;
+    } else if use_h64 {
         kernels.fwht64_bf16_rows(stream, bf16_buf.ptr(), m, k).map_err(|e| e.to_string())?;
     }
     let m_pad = m.next_multiple_of(128);
@@ -750,26 +753,38 @@ impl BarkWeights {
         };
 
         let nvfp4_mode = BarkNvfp4Mode::from_env();
+        let nvfp4_rht16 = BarkPrecision::nvfp4_rht16();
         let nvfp4_h64 = BarkPrecision::nvfp4_h64();
         let nvfp4_mse = BarkPrecision::nvfp4_mse_opt();
         let nvfp4_skip_ends = BarkPrecision::nvfp4_skip_ends();
+        let nvfp4_skip_layers = BarkPrecision::nvfp4_skip_layers();
+        let nvfp4_mx_projs = BarkPrecision::nvfp4_mxfp8_projs();
         let n_layers = cfg.encoder_config.num_hidden_layers;
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             let p = format!("encoder.layers.{l}");
-            let is_end_skip = l < nvfp4_skip_ends || l + nvfp4_skip_ends >= n_layers;
-            let load_lin_kind = |suffix: &str, m: usize, k: usize, is_ffn: bool| -> Result<BarkLinear, String> {
+            let is_end_skip = l < nvfp4_skip_ends || l + nvfp4_skip_ends >= n_layers || nvfp4_skip_layers.contains(&l);
+            let load_lin_named = |suffix: &str, proj_key: &str, m: usize, k: usize, is_ffn: bool| -> Result<BarkLinear, String> {
                 let name = format!("{p}.{suffix}");
                 let v = ckpt.tensor(&name).map_err(|e| e.to_string())?;
                 if v.dtype != Dtype::Bf16 {
                     return Err(format!("{name}: expected BF16, got {:?}", v.dtype));
                 }
                 let buf = upload_bytes(v.data)?;
-                let use_nvfp4 = precision == BarkPrecision::Nvfp4
-                    && !is_end_skip
-                    && (is_ffn || nvfp4_mode == BarkNvfp4Mode::Full);
+                let proj_skip = nvfp4_mx_projs.contains(proj_key)
+                    || (is_ffn && (nvfp4_mx_projs.contains("ffn") || (proj_key.starts_with("ff1") && nvfp4_mx_projs.contains("ff1")) || (proj_key.starts_with("ff2") && nvfp4_mx_projs.contains("ff2"))))
+                    || (proj_key == "qkv" && nvfp4_mx_projs.contains("attn"))
+                    || (proj_key == "o_proj" && (nvfp4_mx_projs.contains("o") || nvfp4_mx_projs.contains("attn")))
+                    || (proj_key == "rel_k" && (nvfp4_mx_projs.contains("relk") || nvfp4_mx_projs.contains("attn")))
+                    || (proj_key == "conv_pw1" && (nvfp4_mx_projs.contains("pw1") || nvfp4_mx_projs.contains("conv")))
+                    || (proj_key == "conv_pw2" && (nvfp4_mx_projs.contains("pw2") || nvfp4_mx_projs.contains("conv")));
+                let mode_allows = match nvfp4_mode {
+                    BarkNvfp4Mode::Full | BarkNvfp4Mode::Smart => !proj_skip,
+                    BarkNvfp4Mode::FfnOnly => is_ffn && !proj_skip,
+                };
+                let use_nvfp4 = precision == BarkPrecision::Nvfp4 && !is_end_skip && mode_allows;
                 if use_nvfp4 {
-                    let nw = quant_bf16_buf_to_nvfp4(buf, m, k, is_ffn && nvfp4_h64, nvfp4_mse, kernels, stream)?;
+                    let nw = quant_bf16_buf_to_nvfp4(buf, m, k, is_ffn && nvfp4_h64, nvfp4_rht16, nvfp4_mse, kernels, stream)?;
                     total.set(total.get() + nw.vram_bytes());
                     return Ok(BarkLinear::Nvfp4(nw));
                 }
@@ -787,7 +802,6 @@ impl BarkWeights {
                     }
                 }
             };
-            let load_lin = |suffix: &str, m: usize, k: usize| load_lin_kind(suffix, m, k, false);
             let h = cfg.encoder_config.hidden_size;
             let inter = cfg.encoder_config.intermediate_size;
             let bn_g = get_f32_vec(&format!("{p}.conv.norm.weight"))?;
@@ -798,9 +812,9 @@ impl BarkWeights {
             total.set(total.get() + (s_vec.len() + b_vec.len()) * 4);
 
             let (q_proj, k_proj, v_proj, qkv_mxfp8, qkv_nvfp4, qkv_l2) = fuse_qkv_mxfp8(
-                load_lin("self_attn.q_proj.weight", h, h)?,
-                load_lin("self_attn.k_proj.weight", h, h)?,
-                load_lin("self_attn.v_proj.weight", h, h)?,
+                load_lin_named("self_attn.q_proj.weight", "qkv", h, h, false)?,
+                load_lin_named("self_attn.k_proj.weight", "qkv", h, h, false)?,
+                load_lin_named("self_attn.v_proj.weight", "qkv", h, h, false)?,
                 h,
                 kernels,
                 stream,
@@ -816,8 +830,8 @@ impl BarkWeights {
             layers.push(EncoderLayerWeights {
                 norm_ff1_w: get_bf16_buf(&format!("{p}.norm_feed_forward1.weight"))?,
                 norm_ff1_b: get_bf16_buf(&format!("{p}.norm_feed_forward1.bias"))?,
-                ff1_w1: load_lin_kind("feed_forward1.linear1.weight", inter, h, true)?,
-                ff1_w2: load_lin_kind("feed_forward1.linear2.weight", h, inter, true)?,
+                ff1_w1: load_lin_named("feed_forward1.linear1.weight", "ff1_w1", inter, h, true)?,
+                ff1_w2: load_lin_named("feed_forward1.linear2.weight", "ff1_w2", h, inter, true)?,
                 norm_att_w: get_bf16_buf(&format!("{p}.norm_self_att.weight"))?,
                 norm_att_b: get_bf16_buf(&format!("{p}.norm_self_att.bias"))?,
                 q_proj,
@@ -826,23 +840,23 @@ impl BarkWeights {
                 qkv_mxfp8,
                 qkv_nvfp4,
                 qkv_l2,
-                o_proj: load_lin("self_attn.o_proj.weight", h, h)?,
-                rel_k_proj: load_lin("self_attn.relative_k_proj.weight", h, h)?,
+                o_proj: load_lin_named("self_attn.o_proj.weight", "o_proj", h, h, false)?,
+                rel_k_proj: load_lin_named("self_attn.relative_k_proj.weight", "rel_k", h, h, false)?,
                 bias_u,
                 bias_v,
                 bias_u_f16,
                 bias_v_f16,
                 norm_conv_w: get_bf16_buf(&format!("{p}.norm_conv.weight"))?,
                 norm_conv_b: get_bf16_buf(&format!("{p}.norm_conv.bias"))?,
-                conv_pw1: load_lin("conv.pointwise_conv1.weight", 2 * h, h)?,
+                conv_pw1: load_lin_named("conv.pointwise_conv1.weight", "conv_pw1", 2 * h, h, false)?,
                 conv_dw: get_bf16_buf(&format!("{p}.conv.depthwise_conv.weight"))?,
                 bn_scale: upload_f32(&s_vec)?,
                 bn_bias: upload_f32(&b_vec)?,
-                conv_pw2: load_lin("conv.pointwise_conv2.weight", h, h)?,
+                conv_pw2: load_lin_named("conv.pointwise_conv2.weight", "conv_pw2", h, h, false)?,
                 norm_ff2_w: get_bf16_buf(&format!("{p}.norm_feed_forward2.weight"))?,
                 norm_ff2_b: get_bf16_buf(&format!("{p}.norm_feed_forward2.bias"))?,
-                ff2_w1: load_lin_kind("feed_forward2.linear1.weight", inter, h, true)?,
-                ff2_w2: load_lin_kind("feed_forward2.linear2.weight", h, inter, true)?,
+                ff2_w1: load_lin_named("feed_forward2.linear1.weight", "ff2_w1", inter, h, true)?,
+                ff2_w2: load_lin_named("feed_forward2.linear2.weight", "ff2_w2", h, inter, true)?,
                 norm_out_w: get_bf16_buf(&format!("{p}.norm_out.weight"))?,
                 norm_out_b: get_bf16_buf(&format!("{p}.norm_out.bias"))?,
             });

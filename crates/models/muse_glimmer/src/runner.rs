@@ -80,6 +80,9 @@ pub struct MuseRunnerConfig {
     pub adaptive_chain: bool,
     /// Zero-cost 4-gram/3-gram PLD suffix extension of DFlash2 drafts up to `M = 31`.
     pub use_pld_suffix: bool,
+    /// Maximum `M` (inclusive) that uses simultaneous CPU+PCIe split instead of streaming the CPU slab to GPU.
+    /// Override via `MUSE_CPU_SPLIT_MAX_M` (default `18`).
+    pub max_cpu_split_cols: usize,
 }
 
 impl MuseRunnerConfig {
@@ -123,6 +126,11 @@ impl MuseRunnerConfig {
                 cpu_f_split = parts[2];
             }
         }
+        let max_cpu_split_cols = std::env::var("MUSE_CPU_SPLIT_MAX_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(0, MAX_VERIFY_COLS))
+            .unwrap_or(MAX_CPU_SPLIT_COLS);
         MuseRunnerConfig {
             model_dir,
             draft_dir: auto_draft,
@@ -141,6 +149,7 @@ impl MuseRunnerConfig {
             cpu_f_split,
             adaptive_chain: true,
             use_pld_suffix: true,
+            max_cpu_split_cols,
         }
     }
 }
@@ -1564,8 +1573,8 @@ impl MuseRunner {
         let vram_n = self.w().vram_layers;
         let ram_n = self.w().ram_layer_bufs.len();
         let is_prefill = m > MAX_VERIFY_COLS;
-        // Hybrid CPU/GPU split: M <= 18 overlaps VEX-AVX2 CPU with PCIe; M > 18 streams CPU split to GPU Tensor Cores!
-        let stream_cpu_to_gpu = is_prefill || m > MAX_CPU_SPLIT_COLS;
+        // Hybrid CPU/GPU split: M <= max_cpu_split_cols overlaps VEX-AVX2 CPU with PCIe; higher M streams CPU slab to GPU Tensor Cores!
+        let stream_cpu_to_gpu = is_prefill || m > self.runner_cfg.max_cpu_split_cols;
 
         // Prime first RAM layer DMA immediately!
         if ram_n > 0 {

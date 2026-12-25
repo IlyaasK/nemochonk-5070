@@ -10806,6 +10806,8 @@ struct BonsaiLayerDesc {
     const float* attn_k_norm;
     __nv_bfloat16* k_cache;
     __nv_bfloat16* v_cache;
+    uint8_t* k_exp;
+    uint8_t* v_exp;
     // Shared FFN
     const unsigned* ffn_gate;
     const unsigned* ffn_up;
@@ -10856,6 +10858,9 @@ struct BonsaiMegaWork {
     int pad0;
     float rms_eps;
     float rope_theta;
+    uint32_t kv_codec; // 0 = BF16, 1 = e4m7
+    uint32_t topo_on;  // 0 = raw blockIdx.x, 1 = rank_of_bx[blockIdx.x]
+    uint8_t rank_of_bx[48];
 };
 
 namespace bonsai_mega {
@@ -10884,6 +10889,7 @@ struct Smem {
             float sm_m[8];
             uint32_t sm_id[8];
         } argm;
+        uint16_t kv_stage[256];
     } u;
 };
 static_assert(sizeof(Smem) <= 32768, "Mega Smem must stay <= 32 KiB!");
@@ -11334,7 +11340,119 @@ DEV void fwht_stage(
     }
 }
 
-DEV void attn_qk_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
+static constexpr uint32_t BONSAI_E4M7_PM = 0x87ff87ffu;
+
+__device__ __forceinline__ uint32_t bonsai_rotr32(uint32_t v, int s) {
+    return (v >> s) | (v << (32 - s));
+}
+
+__device__ __forceinline__ void bonsai_pack12_e4m7(
+    const uint32_t* a, uint32_t& p0, uint32_t& p1, uint32_t& p2) {
+    uint32_t s = a[0] + (a[1] >> 4) + (a[2] >> 8);
+    const uint32_t D = bonsai_rotr32(a[3], 28);
+    const uint32_t e0 = ((D >> 3) - (s >> 3)) & 0xfffu;
+    s += e0 << 3;
+    const uint32_t e1 = ((D >> 19) - (s >> 19)) & 0xfffu;
+    const uint32_t E = (e0 << 3) | (e1 << 19);
+    p0 = (a[0] & BONSAI_E4M7_PM) | (E & 0x78007800u);
+    p1 = (a[1] & BONSAI_E4M7_PM) | ((E & 0x07800780u) << 4);
+    p2 = (a[2] & BONSAI_E4M7_PM) | ((E & 0x00780078u) << 8);
+}
+
+__device__ __forceinline__ void bonsai_unpack12_e4m7(
+    uint32_t p0, uint32_t p1, uint32_t p2, uint32_t* a) {
+    const uint32_t s = p0 + (p1 >> 4) + (p2 >> 8);
+    a[0] = p0 & BONSAI_E4M7_PM;
+    a[1] = p1 & BONSAI_E4M7_PM;
+    a[2] = p2 & BONSAI_E4M7_PM;
+    a[3] = bonsai_rotr32(s, 4) & BONSAI_E4M7_PM;
+}
+
+static constexpr float BONSAI_E4M7_DOWN112 = 1.9259299443872359e-34f; // 2^-112 (0x07800000)
+
+// 4-token-coalesced uint4-aligned layout: [max_ctx/4, 4 kv_heads, 3 planes, 32 lanes, 4 sub-tokens].
+// Reading 4 tokens issues 3 LDG.E.128 per vector (vs 8 LDG.E.128 for BF16 = 2.67x fewer LDGs!).
+__device__ __forceinline__ size_t bonsai_e4m7_u32_idx(int pos, int hkv, int plane, int lane) {
+    return (((size_t)(pos >> 2) * 4u + (size_t)hkv) * 384u)
+         + (size_t)plane * 128u + (size_t)lane * 4u + (size_t)(pos & 3);
+}
+
+__device__ __forceinline__ size_t bonsai_e4m7_u4_base(int blk, int hkv) {
+    return ((size_t)blk * 4u + (size_t)hkv) * 96u;
+}
+
+// Lossless 12-bit e4m7 pack for one (pos, hkv) 256-dim vector held in contiguous
+// lane*8..lane*8+7 layout. Uses overflow-free two-step scaling for ANY finite BF16
+// (exact +-0.0, 15 full normal binades + 7-bit subnormals, ZERO wraparound).
+__device__ __forceinline__ void bonsai_e4m7_pack_warp_row(
+    const float (&vals)[8],
+    uint32_t* __restrict__ e4m7_base,
+    uint8_t*  __restrict__ exp_base,
+    int pos, int hkv, int lane) {
+    uint32_t max_exp = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint32_t b = __float_as_uint(vals[j]);
+        uint32_t e = (b >> 23) & 0xffu;
+        if (e == 0xffu) e = 254u;
+        if (e > max_exp) max_exp = e;
+    }
+    max_exp = __reduce_max_sync(0xffffffffu, max_exp);
+    uint32_t ebyte = max(15u, min(254u, max_exp));
+    // Two-step exact power-of-two scale (zero uint32 underflow for ebyte in 15..254!):
+    // sc_norm = 2^(127 - ebyte) in [2^-127, 2^+112]; then * 2^-112 lands max_exp at BF16 exp=15.
+    float sc_norm = (ebyte == 254u)
+        ? (0.5f * __uint_as_float(1u << 23))
+        : __uint_as_float((254u - ebyte) << 23);
+    uint32_t a[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float lo = (vals[2 * j]     * sc_norm) * BONSAI_E4M7_DOWN112;
+        float hi = (vals[2 * j + 1] * sc_norm) * BONSAI_E4M7_DOWN112;
+        __nv_bfloat162 b2 = __floats2bfloat162_rn(lo, hi);
+        a[j] = *reinterpret_cast<const uint32_t*>(&b2) & BONSAI_E4M7_PM;
+    }
+    uint32_t p0, p1, p2;
+    bonsai_pack12_e4m7(a, p0, p1, p2);
+    size_t b0 = bonsai_e4m7_u32_idx(pos, hkv, 0, lane);
+    e4m7_base[b0]        = p0;
+    e4m7_base[b0 + 128u] = p1;
+    e4m7_base[b0 + 256u] = p2;
+    if (lane == 0) exp_base[((size_t)(pos >> 2) * 4u + (size_t)hkv) * 4u + (size_t)(pos & 3)] = (uint8_t)ebyte;
+}
+
+__device__ __forceinline__ float bonsai_e4m7_load_raw_row(
+    const uint32_t* __restrict__ e4m7_base,
+    const uint8_t*  __restrict__ exp_base,
+    int pos, int hkv, int lane,
+    uint32_t (&a)[4]) {
+    size_t b0 = bonsai_e4m7_u32_idx(pos, hkv, 0, lane);
+    uint32_t p0 = __ldg(e4m7_base + b0);
+    uint32_t p1 = __ldg(e4m7_base + b0 + 128u);
+    uint32_t p2 = __ldg(e4m7_base + b0 + 256u);
+    bonsai_unpack12_e4m7(p0, p1, p2, a);
+    uint32_t ebyte = (uint32_t)__ldg(exp_base + ((size_t)(pos >> 2) * 4u + (size_t)hkv) * 4u + (size_t)(pos & 3));
+    return __uint_as_float(ebyte << 23);
+}
+
+__device__ __forceinline__ void bonsai_e4m7_load_raw_4(
+    const uint32_t* __restrict__ e4m7_base,
+    const uint8_t*  __restrict__ exp_base,
+    int blk, int hkv, int lane,
+    uint4& p0, uint4& p1, uint4& p2, uint32_t& exp4) {
+    const uint4* u4p = reinterpret_cast<const uint4*>(e4m7_base) + bonsai_e4m7_u4_base(blk, hkv) + lane;
+    // Plain L1+L2 coalesced v4 loads (all 6 warps in CTA share the 1 DRAM fetch!).
+    p0 = *u4p;
+    p1 = *(u4p + 32);
+    p2 = *(u4p + 64);
+    exp4 = __ldg(reinterpret_cast<const uint32_t*>(exp_base) + (size_t)blk * 4u + (size_t)hkv);
+}
+
+// 2^112 cancels the ebyte-15 shift when paired with sc = 2^(ebyte-127), avoiding overflow
+// for the entire finite IEEE-754 BF16 range [-3.4e38, +3.4e38]!
+static constexpr float BONSAI_E4M7_UP112 = 5192296858534827628530496329220096.0f; // 0x77800000
+
+DEV void attn_qk_stage(Smem* sm, const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
     const BonsaiMegaWork& w = *wp;
     const BonsaiLayerDesc& L = *Lp;
     int h = blockIdx.x;
@@ -11361,22 +11479,53 @@ DEV void attn_qk_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
         float s, c; __sincosf(a_red, &s, &c);
         float r0 = v[0] * c - v[1] * s, r1 = v[0] * s + v[1] * c;
         v[0] = r0; v[1] = r1;
-        __nv_bfloat16* dst = is_q
-            ? (w.attn_q + ((size_t)row * 24u + (size_t)h) * 256u)
-            : (L.k_cache + ((size_t)pos * 4u + (size_t)(h - 24)) * 256u);
+        if (is_q) {
+            __nv_bfloat16* dst = w.attn_q + ((size_t)row * 24u + (size_t)h) * 256u;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) dst[j * 32 + lane] = f32_to_bf16(v[j]);
-        if (!is_q) {
+            for (int j = 0; j < 8; ++j) dst[j * 32 + lane] = f32_to_bf16(v[j]);
+        } else {
             int hkv = h - 24;
             const __nv_bfloat16* vs = w.attn_v + (size_t)row * 1024u + (size_t)hkv * 256u;
-            __nv_bfloat16* vd = L.v_cache + ((size_t)pos * 4u + (size_t)hkv) * 256u;
+            if (w.kv_codec == 0u) {
+                __nv_bfloat16* kdst = L.k_cache + ((size_t)pos * 4u + (size_t)hkv) * 256u;
+                __nv_bfloat16* vdst = L.v_cache + ((size_t)pos * 4u + (size_t)hkv) * 256u;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) vd[j * 32 + lane] = vs[j * 32 + lane];
+                for (int j = 0; j < 8; ++j) {
+                    kdst[j * 32 + lane] = f32_to_bf16(v[j]);
+                    vdst[j * 32 + lane] = vs[j * 32 + lane];
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    __nv_bfloat16 bh = f32_to_bf16(v[j]);
+                    sm->u.kv_stage[j * 32 + lane] = *reinterpret_cast<const uint16_t*>(&bh);
+                }
+                __syncwarp();
+                float kv[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint16_t bits = sm->u.kv_stage[lane * 8 + j];
+                    kv[j] = bf16_to_f32(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+                }
+                bonsai_e4m7_pack_warp_row(
+                    kv, reinterpret_cast<uint32_t*>(L.k_cache), L.k_exp, pos, hkv, lane);
+                uint4 vpk = *reinterpret_cast<const uint4*>(vs + lane * 8);
+                const __nv_bfloat162* vb2 = reinterpret_cast<const __nv_bfloat162*>(&vpk);
+                float vv[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 vf = __bfloat1622float2(vb2[j]);
+                    vv[2 * j] = vf.x;
+                    vv[2 * j + 1] = vf.y;
+                }
+                bonsai_e4m7_pack_warp_row(
+                    vv, reinterpret_cast<uint32_t*>(L.v_cache), L.v_exp, pos, hkv, lane);
+            }
         }
     }
 }
 
-DEV void attn_split_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
+DEV void attn_split_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp, int rbx) {
     const BonsaiMegaWork& w = *wp;
     const BonsaiLayerDesc& L = *Lp;
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -11384,7 +11533,7 @@ DEV void attn_split_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
     int start_pos = w.d_pos ? w.d_pos[0] : 0;
     int total = w.M * 4 * w.num_splits;
     const float scale_log2 = 0.0625f * 1.4426950408889634f;
-    for (int idx = blockIdx.x; idx < total; idx += 48) {
+    for (int idx = rbx; idx < total; idx += 48) {
         int sp = idx % w.num_splits;
         int tmp = idx / w.num_splits;
         int hkv = tmp & 3;
@@ -11407,21 +11556,51 @@ DEV void attn_split_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) { float2 f = __bfloat1622float2(qb[j]); qv[2 * j] = f.x * scale_log2; qv[2 * j + 1] = f.y * scale_log2; }
         float acc[8] = {}, m_max = -INFINITY, l_sum = 0.0f;
-        for (int kp = ks; kp < ke; ++kp) {
-            uint4 kpk = ld_u4_stream(L.k_cache + ((size_t)kp * 4u + (size_t)hkv) * 256u + lane * 8);
-            uint4 vpk = ld_u4_stream(L.v_cache + ((size_t)kp * 4u + (size_t)hkv) * 256u + lane * 8);
-            const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kpk);
-            float dot = 0.0f;
+        if (w.kv_codec == 0u) {
+            for (int kp = ks; kp < ke; ++kp) {
+                uint4 kpk = ld_u4_stream(L.k_cache + ((size_t)kp * 4u + (size_t)hkv) * 256u + lane * 8);
+                uint4 vpk = ld_u4_stream(L.v_cache + ((size_t)kp * 4u + (size_t)hkv) * 256u + lane * 8);
+                const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kpk);
+                float dot = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { float2 kf = __bfloat1622float2(kb[j]); dot = fmaf(qv[2 * j], kf.x, fmaf(qv[2 * j + 1], kf.y, dot)); }
-            dot = warp_sum_f32(dot);
-            float nm = fmaxf(m_max, dot);
-            float al = (m_max == -INFINITY) ? 0.0f : ex2_fast_ftz(m_max - nm);
-            float p = ex2_fast_ftz(dot - nm);
-            l_sum = fmaf(l_sum, al, p); m_max = nm;
-            const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vpk);
+                for (int j = 0; j < 4; ++j) { float2 kf = __bfloat1622float2(kb[j]); dot = fmaf(qv[2 * j], kf.x, fmaf(qv[2 * j + 1], kf.y, dot)); }
+                dot = warp_sum_f32(dot);
+                float nm = fmaxf(m_max, dot);
+                float al = (m_max == -INFINITY) ? 0.0f : ex2_fast_ftz(m_max - nm);
+                float p = ex2_fast_ftz(dot - nm);
+                l_sum = fmaf(l_sum, al, p); m_max = nm;
+                const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vpk);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { float2 vf = __bfloat1622float2(vb[j]); acc[2 * j] = fmaf(acc[2 * j], al, p * vf.x); acc[2 * j + 1] = fmaf(acc[2 * j + 1], al, p * vf.y); }
+                for (int j = 0; j < 4; ++j) { float2 vf = __bfloat1622float2(vb[j]); acc[2 * j] = fmaf(acc[2 * j], al, p * vf.x); acc[2 * j + 1] = fmaf(acc[2 * j + 1], al, p * vf.y); }
+            }
+        } else {
+            const uint32_t* k_e4 = reinterpret_cast<const uint32_t*>(L.k_cache);
+            const uint32_t* v_e4 = reinterpret_cast<const uint32_t*>(L.v_cache);
+            float qvs[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qvs[j] = qv[j] * BONSAI_E4M7_UP112;
+            for (int kp = ks; kp < ke; ++kp) {
+                uint32_t ka[4], va[4];
+                float sk = bonsai_e4m7_load_raw_row(k_e4, L.k_exp, kp, hkv, lane, ka);
+                float sv = bonsai_e4m7_load_raw_row(v_e4, L.v_exp, kp, hkv, lane, va);
+                const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(ka);
+                float dot = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { float2 kf = __bfloat1622float2(kb[j]); dot = fmaf(qvs[2 * j], kf.x, fmaf(qvs[2 * j + 1], kf.y, dot)); }
+                dot = warp_sum_f32(dot) * sk;
+                float nm = fmaxf(m_max, dot);
+                float al = (m_max == -INFINITY) ? 0.0f : ex2_fast_ftz(m_max - nm);
+                float p = ex2_fast_ftz(dot - nm);
+                l_sum = fmaf(l_sum, al, p); m_max = nm;
+                float pv = p * sv;
+                const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(va);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 vf = __bfloat1622float2(vb[j]);
+                    acc[2 * j]     = fmaf(acc[2 * j],     al, pv * (vf.x * BONSAI_E4M7_UP112));
+                    acc[2 * j + 1] = fmaf(acc[2 * j + 1], al, pv * (vf.y * BONSAI_E4M7_UP112));
+                }
+            }
         }
         if (lane == 0) { w.part_m[ml] = m_max; w.part_l[ml] = l_sum; }
 #pragma unroll
@@ -11429,12 +11608,12 @@ DEV void attn_split_stage(const BonsaiMegaWork* wp, const BonsaiLayerDesc* Lp) {
     }
 }
 
-DEV void attn_merge_stage(const BonsaiMegaWork* wp) {
+DEV void attn_merge_stage(const BonsaiMegaWork* wp, int rbx) {
     const BonsaiMegaWork& w = *wp;
     if (threadIdx.x >= 32) return;
     int lane = threadIdx.x;
     int total = w.M * 24;
-    for (int idx = blockIdx.x; idx < total; idx += 48) {
+    for (int idx = rbx; idx < total; idx += 48) {
         int hq = idx % 24, row = idx / 24;
         size_t base_ml = ((size_t)row * 24u + (size_t)hq) * (size_t)w.num_splits;
         float mg = -INFINITY;
@@ -11497,6 +11676,7 @@ KERNEL __launch_bounds__(256, 1) void bonsai_decode_megakernel(const BonsaiMegaW
     using namespace bonsai_mega;
     __shared__ __align__(128) Smem sm;
     const int bx = (int)blockIdx.x;
+    const int rbx = w->topo_on ? (int)w->rank_of_bx[bx] : bx;
     const int grp = threadIdx.x >> 7; // 0 or 1
     uint32_t t0 = w->bar_base[0], t1 = w->bar_base[1], t2 = w->bar_base[2], t3 = w->bar_base[3];
     uint32_t step = 0u;
@@ -11614,7 +11794,7 @@ KERNEL __launch_bounds__(256, 1) void bonsai_decode_megakernel(const BonsaiMegaW
         } else if (op_kind == 2) {
             int ta = na >> 4, tb = nb >> 4, tc = nc >> 4;
             int tot = ta + tb + tc;
-            for (int tile = bx * 2 + grp; tile < tot; tile += 96) {
+            for (int tile = rbx * 2 + grp; tile < tot; tile += 96) {
                 const U* wt; void* yt; int nt, n_row;
                 if (tile < ta)           { wt = wa; yt = ya; nt = na; n_row = tile * 16; }
                 else if (tile < ta + tb) { wt = wb; yt = yb; nt = nb; n_row = (tile - ta) * 16; }
@@ -11626,11 +11806,11 @@ KERNEL __launch_bounds__(256, 1) void bonsai_decode_megakernel(const BonsaiMegaW
         } else if (op_kind == 4) {
             gdn_mega_stage(&sm, w, L);
         } else if (op_kind == 5) {
-            attn_qk_stage(w, L);
+            attn_qk_stage(&sm, w, L);
         } else if (op_kind == 6) {
-            attn_split_stage(w, L);
+            attn_split_stage(w, L, rbx);
         } else if (op_kind == 7) {
-            attn_merge_stage(w);
+            attn_merge_stage(w, rbx);
         } else {
             argmax_stage(&sm, w);
             break;
@@ -11770,5 +11950,675 @@ KERNEL void bonsai_argmax_prob_merge_kernel(
         }
         out_id[0] = b0;
         out_prob[0] = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+    }
+}
+
+// ============================================================================
+// 11. Lossless 12-bit e4m7 Fused KV Cache & KvcTile Transpose (for Exp-Golomb)
+// ============================================================================
+
+KERNEL void bonsai_qk_prep_kv_store_e4m7_d256_kernel(
+    const __nv_bfloat16* __restrict__ qg,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const float*         __restrict__ q_norm_w,
+    const float*         __restrict__ k_norm_w,
+    __nv_bfloat16*       __restrict__ q_out,
+    uint32_t*            __restrict__ k_e4m7,
+    uint32_t*            __restrict__ v_e4m7,
+    uint8_t*             __restrict__ k_exp,
+    uint8_t*             __restrict__ v_exp,
+    const int*           __restrict__ pos_ptr,
+    int pos_offset,
+    float eps,
+    float rope_theta
+) {
+    __shared__ uint16_t sm_k[256];
+    int h = blockIdx.x;
+    int row = blockIdx.y;
+    int lane = threadIdx.x;
+    bool is_q = (h < 24);
+    int start_pos = (pos_ptr ? pos_ptr[0] : 0) + pos_offset;
+    int pos = start_pos + row;
+
+    const __nv_bfloat16* src = is_q
+        ? (qg + (size_t)row * 12288u + (size_t)h * 512u)
+        : (k_in + (size_t)row * 1024u + (size_t)(h - 24) * 256u);
+    const float* nw = is_q ? q_norm_w : k_norm_w;
+
+    float v[8], sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = bf16_to_f32(src[j * 32 + lane]);
+        sq = fmaf(v[j], v[j], sq);
+    }
+    float inv = rsqrtf(warp_sum_f32(sq) * (1.0f / 256.0f) + eps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] *= inv * nw[j * 32 + lane];
+
+    double inv_freq = exp(-log((double)rope_theta) * ((double)(2 * lane) / 64.0));
+    double angle = (double)pos * inv_freq;
+    float s, c;
+    sincosf((float)angle, &s, &c);
+    float r0 = v[0] * c - v[1] * s;
+    float r1 = v[0] * s + v[1] * c;
+    v[0] = r0;
+    v[1] = r1;
+
+    if (is_q) {
+        __nv_bfloat16* dst = q_out + ((size_t)row * 24u + (size_t)h) * 256u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j * 32 + lane] = f32_to_bf16(v[j]);
+        return;
+    }
+
+    int hkv = h - 24;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        __nv_bfloat16 bh = f32_to_bf16(v[j]);
+        sm_k[j * 32 + lane] = *reinterpret_cast<const uint16_t*>(&bh);
+    }
+    __syncwarp();
+    float kv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint16_t bits = sm_k[lane * 8 + j];
+        kv[j] = bf16_to_f32(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+    }
+    bonsai_mega::bonsai_e4m7_pack_warp_row(kv, k_e4m7, k_exp, pos, hkv, lane);
+
+    const __nv_bfloat16* vsrc = v_in + (size_t)row * 1024u + (size_t)hkv * 256u + lane * 8;
+    uint4 vpk = *reinterpret_cast<const uint4*>(vsrc);
+    const __nv_bfloat162* vb2 = reinterpret_cast<const __nv_bfloat162*>(&vpk);
+    float vv[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 vf = __bfloat1622float2(vb2[j]);
+        vv[2 * j] = vf.x;
+        vv[2 * j + 1] = vf.y;
+    }
+    bonsai_mega::bonsai_e4m7_pack_warp_row(vv, v_e4m7, v_exp, pos, hkv, lane);
+}
+
+KERNEL void bonsai_gqa_decode_split_e4m7_d256_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const uint32_t*      __restrict__ k_e4m7,
+    const uint32_t*      __restrict__ v_e4m7,
+    const uint8_t*       __restrict__ k_exp,
+    const uint8_t*       __restrict__ v_exp,
+    float*               __restrict__ part_out,
+    float*               __restrict__ part_m,
+    float*               __restrict__ part_l,
+    const int*           __restrict__ pos_ptr,
+    int pos_offset,
+    int num_splits
+) {
+    int sp = blockIdx.x;
+    int hkv = blockIdx.y;
+    int row = blockIdx.z;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int hq = hkv * 6 + wid;
+
+    int start_pos = (pos_ptr ? pos_ptr[0] : 0) + pos_offset;
+    int q_pos = start_pos + row;
+    int kv_len = q_pos + 1;
+    int chunk = (kv_len + num_splits - 1) / num_splits;
+    int k_start = sp * chunk;
+    int k_end = min(k_start + chunk, kv_len);
+
+    size_t ml_idx = ((size_t)row * 24u + (size_t)hq) * (size_t)num_splits + (size_t)sp;
+    float* pout = part_out + ml_idx * 256u + lane * 8;
+
+    if (k_start >= k_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -INFINITY;
+            part_l[ml_idx] = 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) pout[j] = 0.0f;
+        return;
+    }
+
+    const float scale_log2_up = 0.0625f * 1.4426950408889634f * bonsai_mega::BONSAI_E4M7_UP112;
+    const __nv_bfloat16* qp = q + ((size_t)row * 24u + (size_t)hq) * 256u + lane * 8;
+    float qvs[8];
+    {
+        uint4 pack = *reinterpret_cast<const uint4*>(qp);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&pack);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            qvs[2 * j] = f.x * scale_log2_up;
+            qvs[2 * j + 1] = f.y * scale_log2_up;
+        }
+    }
+
+    float acc[8] = {};
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    const int blk_start = (k_start + 3) >> 2;
+    const int blk_end = k_end >> 2;
+
+    auto step_raw = [&](uint32_t (&ka)[4], uint32_t (&va)[4], float sk, float sv) {
+        const __nv_bfloat162* kb2 = reinterpret_cast<const __nv_bfloat162*>(ka);
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 kf = __bfloat1622float2(kb2[j]);
+            dot = fmaf(qvs[2 * j], kf.x, fmaf(qvs[2 * j + 1], kf.y, dot));
+        }
+        dot = warp_sum_f32(dot) * sk;
+        float new_m = fmaxf(m_max, dot);
+        float alpha = (m_max == -INFINITY) ? 0.0f : ex2_fast_ftz(m_max - new_m);
+        float p = ex2_fast_ftz(dot - new_m);
+        l_sum = fmaf(l_sum, alpha, p);
+        m_max = new_m;
+        float pv = p * sv;
+        const __nv_bfloat162* vb2 = reinterpret_cast<const __nv_bfloat162*>(va);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 vf = __bfloat1622float2(vb2[j]);
+            acc[2 * j]     = fmaf(acc[2 * j],     alpha, pv * (vf.x * bonsai_mega::BONSAI_E4M7_UP112));
+            acc[2 * j + 1] = fmaf(acc[2 * j + 1], alpha, pv * (vf.y * bonsai_mega::BONSAI_E4M7_UP112));
+        }
+    };
+
+    int kp = k_start;
+    int head_end = min(k_end, blk_start << 2);
+    for (; kp < head_end; ++kp) {
+        uint32_t ka[4], va[4];
+        float sk = bonsai_mega::bonsai_e4m7_load_raw_row(k_e4m7, k_exp, kp, hkv, lane, ka);
+        float sv = bonsai_mega::bonsai_e4m7_load_raw_row(v_e4m7, v_exp, kp, hkv, lane, va);
+        step_raw(ka, va, sk, sv);
+    }
+    for (int blk = blk_start; blk < blk_end; ++blk) {
+        uint4 pk0, pk1, pk2, pv0, pv1, pv2;
+        uint32_t ke4, ve4;
+        bonsai_mega::bonsai_e4m7_load_raw_4(k_e4m7, k_exp, blk, hkv, lane, pk0, pk1, pk2, ke4);
+        bonsai_mega::bonsai_e4m7_load_raw_4(v_e4m7, v_exp, blk, hkv, lane, pv0, pv1, pv2, ve4);
+        uint32_t k0[4] = {pk0.x, pk0.y, pk0.z, pk0.w};
+        uint32_t k1[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
+        uint32_t k2[4] = {pk2.x, pk2.y, pk2.z, pk2.w};
+        uint32_t v0[4] = {pv0.x, pv0.y, pv0.z, pv0.w};
+        uint32_t v1[4] = {pv1.x, pv1.y, pv1.z, pv1.w};
+        uint32_t v2[4] = {pv2.x, pv2.y, pv2.z, pv2.w};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint32_t ka[4], va[4];
+            bonsai_mega::bonsai_unpack12_e4m7(k0[t], k1[t], k2[t], ka);
+            bonsai_mega::bonsai_unpack12_e4m7(v0[t], v1[t], v2[t], va);
+            float sk = __uint_as_float(((ke4 >> (t * 8)) & 0xffu) << 23);
+            float sv = __uint_as_float(((ve4 >> (t * 8)) & 0xffu) << 23);
+            step_raw(ka, va, sk, sv);
+        }
+    }
+    for (kp = max(head_end, blk_end << 2); kp < k_end; ++kp) {
+        uint32_t ka[4], va[4];
+        float sk = bonsai_mega::bonsai_e4m7_load_raw_row(k_e4m7, k_exp, kp, hkv, lane, ka);
+        float sv = bonsai_mega::bonsai_e4m7_load_raw_row(v_e4m7, v_exp, kp, hkv, lane, va);
+        step_raw(ka, va, sk, sv);
+    }
+
+    if (lane == 0) {
+        part_m[ml_idx] = m_max;
+        part_l[ml_idx] = l_sum;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pout[j] = acc[j];
+}
+
+KERNEL void bonsai_gqa_decode_single_e4m7_d256_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const uint32_t*      __restrict__ k_e4m7,
+    const uint32_t*      __restrict__ v_e4m7,
+    const uint8_t*       __restrict__ k_exp,
+    const uint8_t*       __restrict__ v_exp,
+    const __nv_bfloat16* __restrict__ qg,
+    float*               __restrict__ part_out,
+    float*               __restrict__ part_m,
+    float*               __restrict__ part_l,
+    uint32_t*            __restrict__ done_cnt,
+    __nv_bfloat16*       __restrict__ out_bf16,
+    const int*           __restrict__ pos_ptr,
+    int pos_offset,
+    int num_splits
+) {
+    __shared__ uint32_t sm_last;
+    int sp = blockIdx.x;
+    int hkv = blockIdx.y;
+    int row = blockIdx.z;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int hq = hkv * 6 + wid;
+
+    int start_pos = (pos_ptr ? pos_ptr[0] : 0) + pos_offset;
+    int q_pos = start_pos + row;
+    int kv_len = q_pos + 1;
+    int chunk = (kv_len + num_splits - 1) / num_splits;
+    int k_start = sp * chunk;
+    int k_end = min(k_start + chunk, kv_len);
+
+    size_t ml_idx = ((size_t)row * 24u + (size_t)hq) * (size_t)num_splits + (size_t)sp;
+    float* pout = part_out + ml_idx * 256u + lane * 8;
+
+    if (k_start >= k_end) {
+        if (lane == 0) {
+            part_m[ml_idx] = -INFINITY;
+            part_l[ml_idx] = 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) pout[j] = 0.0f;
+    } else {
+        const float scale_log2_up = 0.0625f * 1.4426950408889634f * bonsai_mega::BONSAI_E4M7_UP112;
+        const __nv_bfloat16* qp = q + ((size_t)row * 24u + (size_t)hq) * 256u + lane * 8;
+        float qvs[8];
+        {
+            uint4 pack = *reinterpret_cast<const uint4*>(qp);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&pack);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(b2[j]);
+                qvs[2 * j] = f.x * scale_log2_up;
+                qvs[2 * j + 1] = f.y * scale_log2_up;
+            }
+        }
+        float acc[8] = {};
+        float m_max = -INFINITY;
+        float l_sum = 0.0f;
+        const int blk_start = (k_start + 3) >> 2;
+        const int blk_end = k_end >> 2;
+        auto step_raw = [&](uint32_t (&ka)[4], uint32_t (&va)[4], float sk, float sv) {
+            const __nv_bfloat162* kb2 = reinterpret_cast<const __nv_bfloat162*>(ka);
+            float dot = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 kf = __bfloat1622float2(kb2[j]);
+                dot = fmaf(qvs[2 * j], kf.x, fmaf(qvs[2 * j + 1], kf.y, dot));
+            }
+            dot = warp_sum_f32(dot) * sk;
+            float new_m = fmaxf(m_max, dot);
+            float alpha = (m_max == -INFINITY) ? 0.0f : ex2_fast_ftz(m_max - new_m);
+            float p = ex2_fast_ftz(dot - new_m);
+            l_sum = fmaf(l_sum, alpha, p);
+            m_max = new_m;
+            float pv = p * sv;
+            const __nv_bfloat162* vb2 = reinterpret_cast<const __nv_bfloat162*>(va);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 vf = __bfloat1622float2(vb2[j]);
+                acc[2 * j]     = fmaf(acc[2 * j],     alpha, pv * (vf.x * bonsai_mega::BONSAI_E4M7_UP112));
+                acc[2 * j + 1] = fmaf(acc[2 * j + 1], alpha, pv * (vf.y * bonsai_mega::BONSAI_E4M7_UP112));
+            }
+        };
+        int kp = k_start;
+        int head_end = min(k_end, blk_start << 2);
+        for (; kp < head_end; ++kp) {
+            uint32_t ka[4], va[4];
+            float sk = bonsai_mega::bonsai_e4m7_load_raw_row(k_e4m7, k_exp, kp, hkv, lane, ka);
+            float sv = bonsai_mega::bonsai_e4m7_load_raw_row(v_e4m7, v_exp, kp, hkv, lane, va);
+            step_raw(ka, va, sk, sv);
+        }
+        for (int blk = blk_start; blk < blk_end; ++blk) {
+            uint4 pk0, pk1, pk2, pv0, pv1, pv2;
+            uint32_t ke4, ve4;
+            bonsai_mega::bonsai_e4m7_load_raw_4(k_e4m7, k_exp, blk, hkv, lane, pk0, pk1, pk2, ke4);
+            bonsai_mega::bonsai_e4m7_load_raw_4(v_e4m7, v_exp, blk, hkv, lane, pv0, pv1, pv2, ve4);
+            uint32_t k0[4] = {pk0.x, pk0.y, pk0.z, pk0.w};
+            uint32_t k1[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
+            uint32_t k2[4] = {pk2.x, pk2.y, pk2.z, pk2.w};
+            uint32_t v0[4] = {pv0.x, pv0.y, pv0.z, pv0.w};
+            uint32_t v1[4] = {pv1.x, pv1.y, pv1.z, pv1.w};
+            uint32_t v2[4] = {pv2.x, pv2.y, pv2.z, pv2.w};
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                uint32_t ka[4], va[4];
+                bonsai_mega::bonsai_unpack12_e4m7(k0[t], k1[t], k2[t], ka);
+                bonsai_mega::bonsai_unpack12_e4m7(v0[t], v1[t], v2[t], va);
+                float sk = __uint_as_float(((ke4 >> (t * 8)) & 0xffu) << 23);
+                float sv = __uint_as_float(((ve4 >> (t * 8)) & 0xffu) << 23);
+                step_raw(ka, va, sk, sv);
+            }
+        }
+        for (kp = max(head_end, blk_end << 2); kp < k_end; ++kp) {
+            uint32_t ka[4], va[4];
+            float sk = bonsai_mega::bonsai_e4m7_load_raw_row(k_e4m7, k_exp, kp, hkv, lane, ka);
+            float sv = bonsai_mega::bonsai_e4m7_load_raw_row(v_e4m7, v_exp, kp, hkv, lane, va);
+            step_raw(ka, va, sk, sv);
+        }
+        if (lane == 0) {
+            part_m[ml_idx] = m_max;
+            part_l[ml_idx] = l_sum;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) pout[j] = acc[j];
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        uint32_t old;
+        uint32_t* cp = done_cnt + row * 4 + hkv;
+        asm volatile("atom.global.acq_rel.gpu.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(cp) : "memory");
+        if (old == (uint32_t)(num_splits - 1)) {
+            asm volatile("st.global.relaxed.gpu.u32 [%0], 0;" :: "l"(cp) : "memory");
+            sm_last = 1u;
+        } else {
+            sm_last = 0u;
+        }
+    }
+    __syncthreads();
+    if (!sm_last) return;
+
+    size_t base_ml = ((size_t)row * 24u + (size_t)hq) * (size_t)num_splits;
+    float m_global = -INFINITY;
+    for (int s = 0; s < num_splits; ++s) {
+        m_global = fmaxf(m_global, part_m[base_ml + s]);
+    }
+    float l_global = 0.0f;
+    float acc[8] = {};
+    for (int s = 0; s < num_splits; ++s) {
+        float lp = part_l[base_ml + s];
+        if (lp <= 0.0f) continue;
+        float w = ex2_fast_ftz(part_m[base_ml + s] - m_global);
+        l_global = fmaf(lp, w, l_global);
+        const float* po = part_out + (base_ml + s) * 256u + lane * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = fmaf(po[j], w, acc[j]);
+    }
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    const __nv_bfloat16* gp = qg + (size_t)row * 12288u + (size_t)hq * 512u + 256u + lane * 8;
+    __nv_bfloat16* op = out_bf16 + ((size_t)row * 24u + (size_t)hq) * 256u + lane * 8;
+    uint4 gpack = *reinterpret_cast<const uint4*>(gp);
+    const __nv_bfloat162* gb2 = reinterpret_cast<const __nv_bfloat162*>(&gpack);
+    uint4 opack;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&opack);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 gf = __bfloat1622float2(gb2[j]);
+        ob2[j] = __floats2bfloat162_rn(
+            acc[2 * j]     * inv_l * sigmoid_fast(gf.x),
+            acc[2 * j + 1] * inv_l * sigmoid_fast(gf.y));
+    }
+    *reinterpret_cast<uint4*>(op) = opack;
+}
+
+// Direct e4m7 -> FA4 FP8 E4M3 pack (zero BF16 KV materialization during prefill!).
+KERNEL void bonsai_gqa_pack_fa4_fp8_e4m7_d256_kernel(
+    const uint32_t* __restrict__ k_e4m7,
+    const uint32_t* __restrict__ v_e4m7,
+    const uint8_t*  __restrict__ k_exp,
+    const uint8_t*  __restrict__ v_exp,
+    void*           __restrict__ kv_ws,
+    int len,
+    int max_kv
+) {
+    using namespace bonsai_fa4_w16;
+    const int tile = blockIdx.x;
+    const int hk = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int dh = lane >> 4;
+    const int col16 = lane & 15;
+
+    uint8_t* base = reinterpret_cast<uint8_t*>(kv_ws);
+    size_t plane_bytes = (size_t)8u * (size_t)max_kv * 128u;
+    uint8_t* k_fp8 = base;
+    uint8_t* v_fp8 = base + plane_bytes;
+    float* k_scale = reinterpret_cast<float*>(base + 2u * plane_bytes);
+    float* v_scale = k_scale + (size_t)4u * (size_t)max_kv;
+
+    for (int ri = 0; ri < 8; ++ri) {
+        int r = wid * 8 + ri;
+        int p = tile * 64 + r;
+        if (p >= max_kv) continue;
+        size_t off_k = ((size_t)(hk * 2 + dh) * (size_t)max_kv + (size_t)p) * 128u + col16 * 8u;
+        size_t off_v = ((size_t)(hk * 2 + dh) * (size_t)max_kv + (size_t)(tile * 64 + perm_k64(r))) * 128u + col16 * 8u;
+        if (p >= len) {
+            *reinterpret_cast<uint2*>(k_fp8 + off_k) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(v_fp8 + off_v) = make_uint2(0u, 0u);
+            if (lane == 0) {
+                k_scale[(size_t)hk * (size_t)max_kv + (size_t)p] = 0.0f;
+                v_scale[(size_t)hk * (size_t)max_kv + (size_t)p] = 0.0f;
+            }
+            continue;
+        }
+        uint32_t ka[4], va[4];
+        float sk_e = bonsai_mega::bonsai_e4m7_load_raw_row(k_e4m7, k_exp, p, hk, lane, ka);
+        float sv_e = bonsai_mega::bonsai_e4m7_load_raw_row(v_e4m7, v_exp, p, hk, lane, va);
+        const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(ka);
+        const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(va);
+        // Scale in normalized [-2, 2] domain first so max/rcp never hits float32 overflow!
+        float2 k0 = __bfloat1622float2(kb[0]), k1 = __bfloat1622float2(kb[1]);
+        float2 k2 = __bfloat1622float2(kb[2]), k3 = __bfloat1622float2(kb[3]);
+        float2 v0 = __bfloat1622float2(vb[0]), v1 = __bfloat1622float2(vb[1]);
+        float2 v2 = __bfloat1622float2(vb[2]), v3 = __bfloat1622float2(vb[3]);
+        const float up = bonsai_mega::BONSAI_E4M7_UP112;
+        k0.x *= up; k0.y *= up; k1.x *= up; k1.y *= up;
+        k2.x *= up; k2.y *= up; k3.x *= up; k3.y *= up;
+        v0.x *= up; v0.y *= up; v1.x *= up; v1.y *= up;
+        v2.x *= up; v2.y *= up; v3.x *= up; v3.y *= up;
+        float km = fmaxf(fmaxf(fmaxf(fabsf(k0.x), fabsf(k0.y)), fmaxf(fabsf(k1.x), fabsf(k1.y))),
+                         fmaxf(fmaxf(fabsf(k2.x), fabsf(k2.y)), fmaxf(fabsf(k3.x), fabsf(k3.y))));
+        float vm = fmaxf(fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v1.x), fabsf(v1.y))),
+                         fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v3.x), fabsf(v3.y))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            km = fmaxf(km, __shfl_xor_sync(0xffffffffu, km, off));
+            vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, off));
+        }
+        float skn = fmaxf(km, 1e-12f) * (1.0f / 448.0f);
+        float svn = fmaxf(vm, 1e-12f) * (1.0f / 448.0f);
+        float ik = rcp_fast(skn), iv = rcp_fast(svn);
+        *reinterpret_cast<uint2*>(k_fp8 + off_k) = make_uint2(
+            pack4_f32_to_e4m3(k0.x * ik, k0.y * ik, k1.x * ik, k1.y * ik),
+            pack4_f32_to_e4m3(k2.x * ik, k2.y * ik, k3.x * ik, k3.y * ik));
+        *reinterpret_cast<uint2*>(v_fp8 + off_v) = make_uint2(
+            pack4_f32_to_e4m3(v0.x * iv, v0.y * iv, v1.x * iv, v1.y * iv),
+            pack4_f32_to_e4m3(v2.x * iv, v2.y * iv, v3.x * iv, v3.y * iv));
+        if (lane == 0) {
+            k_scale[(size_t)hk * (size_t)max_kv + (size_t)p] = (km > 0.0f) ? (skn * sk_e) : 0.0f;
+            v_scale[(size_t)hk * (size_t)max_kv + (size_t)p] = (vm > 0.0f) ? (svn * sv_e) : 0.0f;
+        }
+    }
+}
+
+// Zero-extra-VRAM fused e4m7 GQA prefill for arbitrary context lengths (incl. >16,384!).
+// Grid: (rows, 4, 1), Block: (192, 1, 1) (6 warps = all 6 Q-heads per KV head, shared L1 fetch!).
+KERNEL void bonsai_gqa_prefill_e4m7_d256_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const uint32_t*      __restrict__ k_e4m7,
+    const uint32_t*      __restrict__ v_e4m7,
+    const uint8_t*       __restrict__ k_exp,
+    const uint8_t*       __restrict__ v_exp,
+    const __nv_bfloat16* __restrict__ qg,
+    __nv_bfloat16*       __restrict__ out_bf16,
+    int rows,
+    int start_pos
+) {
+    int row = blockIdx.x;
+    int hkv = blockIdx.y;
+    if (row >= rows) return;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int hq = hkv * 6 + wid;
+    int kv_len = start_pos + row + 1;
+
+    const float scale_log2_up = 0.0625f * 1.4426950408889634f * bonsai_mega::BONSAI_E4M7_UP112;
+    const __nv_bfloat16* qp = q + ((size_t)row * 24u + (size_t)hq) * 256u + lane * 8;
+    float qvs[8];
+    {
+        uint4 pack = *reinterpret_cast<const uint4*>(qp);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&pack);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            qvs[2 * j] = f.x * scale_log2_up;
+            qvs[2 * j + 1] = f.y * scale_log2_up;
+        }
+    }
+
+    float acc[8] = {};
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    auto step_raw = [&](uint32_t (&ka)[4], uint32_t (&va)[4], float sk, float sv) {
+        const __nv_bfloat162* kb2 = reinterpret_cast<const __nv_bfloat162*>(ka);
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 kf = __bfloat1622float2(kb2[j]);
+            dot = fmaf(qvs[2 * j], kf.x, fmaf(qvs[2 * j + 1], kf.y, dot));
+        }
+        dot = warp_sum_f32(dot) * sk;
+        float new_m = fmaxf(m_max, dot);
+        float alpha = (m_max == -INFINITY) ? 0.0f : ex2_fast_ftz(m_max - new_m);
+        float p = ex2_fast_ftz(dot - new_m);
+        l_sum = fmaf(l_sum, alpha, p);
+        m_max = new_m;
+        float pv = p * sv;
+        const __nv_bfloat162* vb2 = reinterpret_cast<const __nv_bfloat162*>(va);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 vf = __bfloat1622float2(vb2[j]);
+            acc[2 * j]     = fmaf(acc[2 * j],     alpha, pv * (vf.x * bonsai_mega::BONSAI_E4M7_UP112));
+            acc[2 * j + 1] = fmaf(acc[2 * j + 1], alpha, pv * (vf.y * bonsai_mega::BONSAI_E4M7_UP112));
+        }
+    };
+
+    int blk_end = kv_len >> 2;
+    for (int blk = 0; blk < blk_end; ++blk) {
+        uint4 pk0, pk1, pk2, pv0, pv1, pv2;
+        uint32_t ke4, ve4;
+        bonsai_mega::bonsai_e4m7_load_raw_4(k_e4m7, k_exp, blk, hkv, lane, pk0, pk1, pk2, ke4);
+        bonsai_mega::bonsai_e4m7_load_raw_4(v_e4m7, v_exp, blk, hkv, lane, pv0, pv1, pv2, ve4);
+        uint32_t k0[4] = {pk0.x, pk0.y, pk0.z, pk0.w};
+        uint32_t k1[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
+        uint32_t k2[4] = {pk2.x, pk2.y, pk2.z, pk2.w};
+        uint32_t v0[4] = {pv0.x, pv0.y, pv0.z, pv0.w};
+        uint32_t v1[4] = {pv1.x, pv1.y, pv1.z, pv1.w};
+        uint32_t v2[4] = {pv2.x, pv2.y, pv2.z, pv2.w};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint32_t ka[4], va[4];
+            bonsai_mega::bonsai_unpack12_e4m7(k0[t], k1[t], k2[t], ka);
+            bonsai_mega::bonsai_unpack12_e4m7(v0[t], v1[t], v2[t], va);
+            float sk = __uint_as_float(((ke4 >> (t * 8)) & 0xffu) << 23);
+            float sv = __uint_as_float(((ve4 >> (t * 8)) & 0xffu) << 23);
+            step_raw(ka, va, sk, sv);
+        }
+    }
+    for (int kp = blk_end << 2; kp < kv_len; ++kp) {
+        uint32_t ka[4], va[4];
+        float sk = bonsai_mega::bonsai_e4m7_load_raw_row(k_e4m7, k_exp, kp, hkv, lane, ka);
+        float sv = bonsai_mega::bonsai_e4m7_load_raw_row(v_e4m7, v_exp, kp, hkv, lane, va);
+        step_raw(ka, va, sk, sv);
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const __nv_bfloat16* gp = qg + (size_t)row * 12288u + (size_t)hq * 512u + 256u + lane * 8;
+    __nv_bfloat16* op = out_bf16 + ((size_t)row * 24u + (size_t)hq) * 256u + lane * 8;
+    uint4 gpack = *reinterpret_cast<const uint4*>(gp);
+    const __nv_bfloat162* gb2 = reinterpret_cast<const __nv_bfloat162*>(&gpack);
+    uint4 opack;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&opack);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 gf = __bfloat1622float2(gb2[j]);
+        ob2[j] = __floats2bfloat162_rn(
+            acc[2 * j]     * inv_l * sigmoid_fast(gf.x),
+            acc[2 * j + 1] * inv_l * sigmoid_fast(gf.y));
+    }
+    *reinterpret_cast<uint4*>(op) = opack;
+}
+
+// Unpack [len, 4, 3, 32] e4m7 -> [len, 4, 256] BF16 into temporary scratch (rare non-FA4 fallback).
+KERNEL void bonsai_e4m7_to_bf16_d256_kernel(
+    const uint32_t* __restrict__ src_e4m7,
+    const uint8_t*  __restrict__ src_exp,
+    __nv_bfloat16*  __restrict__ dst_bf16,
+    int len
+) {
+    int p = blockIdx.x;
+    int hk = blockIdx.y;
+    int lane = threadIdx.x;
+    if (p >= len) return;
+    uint32_t a[4];
+    float sc = bonsai_mega::bonsai_e4m7_load_raw_row(src_e4m7, src_exp, p, hk, lane, a);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(a);
+    uint4 out;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&out);
+    const float up = bonsai_mega::BONSAI_E4M7_UP112;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(b2[j]);
+        ob2[j] = __floats2bfloat162_rn((f.x * up) * sc, (f.y * up) * sc);
+    }
+    *reinterpret_cast<uint4*>(dst_bf16 + ((size_t)p * 4u + (size_t)hk) * 256u + lane * 8u) = out;
+}
+
+// Transpose a range of 32-token blocks from Bonsai e4m7 [tok, 4, 3, 32] layout
+// into attn_sm120 KvcTile [tile, 1536] layout (16 tiles per 32-token block: 4 hk x 4 dslice).
+KERNEL void bonsai_e4m7_to_kvc_tiles_kernel(
+    const uint32_t* __restrict__ k_e4m7,
+    const uint32_t* __restrict__ v_e4m7,
+    uint32_t*       __restrict__ out_tiles,
+    int block_start,
+    int n_blocks
+) {
+    int tile_rel = blockIdx.x;
+    int l = threadIdx.x; // 0..31 token inside 32-token block
+    if (tile_rel >= n_blocks * 16) return;
+    int blk_rel = tile_rel >> 4;
+    int rem = tile_rel & 15;
+    int hkv = rem >> 2;
+    int dslice = rem & 3;
+    int tok = (block_start + blk_rel) * 32 + l;
+    uint32_t* dst = out_tiles + (size_t)tile_rel * 1536u;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t* src = h ? v_e4m7 : k_e4m7;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            int ls = dslice * 8 + q;
+            size_t b0 = bonsai_mega::bonsai_e4m7_u32_idx(tok, hkv, 0, ls);
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                int k = h * 24 + 3 * q + i;
+                dst[(k >> 2) * 128 + l * 4 + (k & 3)] = src[b0 + (size_t)i * 128u];
+            }
+        }
+    }
+}
+
+KERNEL void bonsai_kvc_tiles_to_e4m7_kernel(
+    const uint32_t* __restrict__ in_tiles,
+    uint32_t*       __restrict__ k_e4m7,
+    uint32_t*       __restrict__ v_e4m7,
+    int block_start,
+    int n_blocks
+) {
+    int tile_rel = blockIdx.x;
+    int l = threadIdx.x;
+    if (tile_rel >= n_blocks * 16) return;
+    int blk_rel = tile_rel >> 4;
+    int rem = tile_rel & 15;
+    int hkv = rem >> 2;
+    int dslice = rem & 3;
+    int tok = (block_start + blk_rel) * 32 + l;
+    const uint32_t* src = in_tiles + (size_t)tile_rel * 1536u;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        uint32_t* dst = h ? v_e4m7 : k_e4m7;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            int ls = dslice * 8 + q;
+            size_t b0 = bonsai_mega::bonsai_e4m7_u32_idx(tok, hkv, 0, ls);
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                int k = h * 24 + 3 * q + i;
+                dst[b0 + (size_t)i * 128u] = src[(k >> 2) * 128 + l * 4 + (k & 3)];
+            }
+        }
     }
 }

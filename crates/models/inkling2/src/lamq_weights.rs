@@ -750,6 +750,8 @@ pub struct LamqInkling2Weights {
     pub final_norm: DeviceBuf,
     pub head: LamqHead,
     pub luts_f16: HashMap<LamqFormat, DeviceBuf>,
+    pub luts2_f16: HashMap<LamqFormat, DeviceBuf>,
+    pub lut2_f16_table_gpu: DeviceBuf, // [14] u64 pair LUT ptrs (rtr1/1p5/2/2p25)
     pub luts_f32: HashMap<LamqFormat, DeviceBuf>,
     pub lut_f32_table_gpu: DeviceBuf, // [14] u64 device ptrs indexed by fmt_id
     pub luts_e4m3: HashMap<LamqFormat, DeviceBuf>,
@@ -917,6 +919,8 @@ impl LamqInkling2Weights {
         };
         let luts_ckpt = Checkpoint::open_file(dir.join("luts.safetensors"))?;
         let mut luts_f16 = HashMap::new();
+        let mut luts2_f16 = HashMap::new();
+        let mut lut2_f16_ptrs = [0u64; 14];
         let mut luts_f32 = HashMap::new();
         let mut f32_ptrs = [0u64; 14];
         let mut luts_e4m3 = HashMap::new();
@@ -928,15 +932,36 @@ impl LamqInkling2Weights {
             if let Ok(t) = luts_ckpt.tensor(name) {
                 let fmt = LamqFormat::from_name(name)?;
                 luts_f16.insert(fmt, upload_slice(t.data)?);
-                let lut_f: Vec<f32> = read_u16_vec(t.data)
-                    .into_iter()
-                    .map(f16_bits_to_f32)
-                    .collect();
+                let lut_u16 = read_u16_vec(t.data);
+                let lut_f: Vec<f32> = lut_u16.iter().copied().map(f16_bits_to_f32).collect();
                 let d_f32 = upload_slice(unsafe {
                     std::slice::from_raw_parts(lut_f.as_ptr() as *const u8, lut_f.len() * 4)
                 })?;
                 let lut_u8: Vec<u8> = lut_f.iter().copied().map(f32_to_e4m3fn).collect();
                 let d_e4 = upload_slice(&lut_u8)?;
+                let f16_pair_shift: Option<(usize, usize)> = match fmt {
+                    LamqFormat::Rtr1 => Some((13, 1)),
+                    LamqFormat::Rtr1p5 | LamqFormat::Rtr2 | LamqFormat::Rtr2p25 => Some((14, 2)),
+                    _ => None,
+                };
+                if let Some((bits, sh)) = f16_pair_shift {
+                    let n_pair = 1usize << bits;
+                    let mut p_u32 = vec![0u32; n_pair];
+                    for (i, slot) in p_u32.iter_mut().enumerate() {
+                        let lo = lut_u16[i & 0xfff] as u32;
+                        let hi = lut_u16[(i >> sh) & 0xfff] as u32;
+                        *slot = lo | (hi << 16);
+                    }
+                    let d_p = upload_slice(unsafe {
+                        std::slice::from_raw_parts(p_u32.as_ptr() as *const u8, p_u32.len() * 4)
+                    })?;
+                    if let Some(&fid) = manifest.fmt_ids.get(name) {
+                        if (0..14).contains(&fid) {
+                            lut2_f16_ptrs[fid as usize] = d_p.ptr();
+                        }
+                    }
+                    luts2_f16.insert(fmt, d_p);
+                }
                 if let Some(&fid) = manifest.fmt_ids.get(name) {
                     if (0..14).contains(&fid) {
                         f32_ptrs[fid as usize] = d_f32.ptr();
@@ -947,6 +972,12 @@ impl LamqInkling2Weights {
                 luts_e4m3.insert(fmt, d_e4);
             }
         }
+        let lut2_f16_table_gpu = upload_slice(unsafe {
+            std::slice::from_raw_parts(
+                lut2_f16_ptrs.as_ptr() as *const u8,
+                std::mem::size_of_val(&lut2_f16_ptrs),
+            )
+        })?;
         let lut_f32_table_gpu = upload_slice(unsafe {
             std::slice::from_raw_parts(
                 f32_ptrs.as_ptr() as *const u8,
@@ -1284,6 +1315,8 @@ impl LamqInkling2Weights {
             final_norm,
             head,
             luts_f16,
+            luts2_f16,
+            lut2_f16_table_gpu,
             luts_f32,
             lut_f32_table_gpu,
             luts_e4m3,
@@ -1326,6 +1359,11 @@ impl LamqInkling2Weights {
             .get(&fmt)
             .map(DeviceBuf::ptr)
             .ok_or_else(|| ModelError::Invalid(format!("missing GPU LUT for {fmt:?}")))
+    }
+
+    #[inline]
+    pub fn lut2_f16_ptr(&self, fmt: LamqFormat) -> Option<u64> {
+        self.luts2_f16.get(&fmt).map(DeviceBuf::ptr)
     }
 
     #[inline]

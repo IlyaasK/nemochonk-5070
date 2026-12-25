@@ -15,6 +15,31 @@ use nemochonk_cuda::{Context, Device, Event, Module, Stream};
 use nemochonk_model::codebooks::{ABSVQ4D_U8_K256, ABSVQ8D_U8_K16, ABSVQ8D_U8_K256};
 use nemochonk_model::config::ExpertFormat;
 use std::ffi::c_void;
+use std::sync::OnceLock;
+
+fn env_flag_once(name: &str, cell: &'static OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| {
+        matches!(
+            std::env::var(name).as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "on")
+        )
+    })
+}
+
+fn dsa_take128_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    env_flag_once("NEMOCHONK_DSA_TAKE128", &V)
+}
+
+fn dsa_qmma_opt_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    env_flag_once("NEMOCHONK_DSA_QMMA_OPT", &V)
+}
+
+fn direct_launch_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    env_flag_once("NEMOCHONK_DIRECT_LAUNCH", &V)
+}
 
 pub type EResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -368,8 +393,10 @@ kernels! {
         dsa_indexer_topk2048_medium_kernel,
         dsa_mqa_top2048_split_kernel,
         dsa_mqa_top2048_qmma_kernel,
+        dsa_mqa_top2048_qmma_opt_kernel,
         dsa_mqa_merge12_kernel,
         dsa_mqa_merge4_kernel,
+        dsa_mqa_merge_take128_kernel,
         dsa_mqa_attn_nvfp4_batched_split_kernel,
         dsa_mqa_attn_nvfp4_tree_split_kernel,
         dsa_mqa_attn_nvfp4_batched_merge_kernel,
@@ -2152,23 +2179,84 @@ impl Gpu {
     /// Complete causal top-k rows from the engine selector, never padded.
     /// Fast prefill uses 4-split FP8 QMMA (up to 240-row waves); exact mode
     /// keeps the original 12-way BF16 HMMA softmax tree.
+    /// Opt-in: `NEMOCHONK_DSA_TAKE128=1` switches merge to lock-free `ATOMS.EXCH.128`,
+    /// `NEMOCHONK_DSA_QMMA_OPT=1` switches fast QMMA to optimistic 1-pass softmax
+    /// (paired with `take128` base-2 merge), and `NEMOCHONK_DIRECT_LAUNCH=1` uses
+    /// `CU_LAUNCH_PARAM_BUFFER_POINTER` packed-arg launch.
     pub fn dsa_mqa_top2048(
         &self, q: u64, k_q: u64, k_s: u64, v_q: u64, v_s: u64, topk: u64,
         queries: usize, out: u64, partials: u64, fast: bool,
     ) -> EResult<()> {
-        let (split_k, merge_k, splits) = if fast && queries >= DSA_BATCH {
-            (self.k.dsa_mqa_top2048_qmma_kernel, self.k.dsa_mqa_merge4_kernel, 4u32)
+        let use_qmma = fast && queries >= DSA_BATCH;
+        let use_qmma_opt = use_qmma && dsa_qmma_opt_enabled();
+        let use_take128 = dsa_take128_enabled() || use_qmma_opt;
+        let (split_k, splits, use_log2) = if use_qmma_opt {
+            (self.k.dsa_mqa_top2048_qmma_opt_kernel, 4u32, 1i32)
+        } else if use_qmma {
+            (self.k.dsa_mqa_top2048_qmma_kernel, 4u32, 1i32)
         } else {
-            (self.k.dsa_mqa_top2048_split_kernel, self.k.dsa_mqa_merge12_kernel, 12u32)
+            (self.k.dsa_mqa_top2048_split_kernel, 12u32, 0i32)
         };
-        self.go(
-            split_k, (splits, queries as u32, 1), (128, 1, 1),
-            &self.compute, Args::new().p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(topk).p(partials),
-        )?;
-        self.go(
-            merge_k, (16, queries as u32, 1), (128, 1, 1),
-            &self.compute, Args::new().p(partials).p(out),
-        )
+        if direct_launch_enabled() {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct SplitArgs {
+                q: u64,
+                k_q: u64,
+                k_s: u64,
+                v_q: u64,
+                v_s: u64,
+                topk: u64,
+                partials: u64,
+            }
+            let mut sargs = SplitArgs { q, k_q, k_s, v_q, v_s, topk, partials };
+            split_k.launch_packed_buf(
+                (splits, queries as u32, 1),
+                (128, 1, 1),
+                0,
+                Some(&self.compute),
+                &mut sargs,
+            )?;
+        } else {
+            self.go(
+                split_k, (splits, queries as u32, 1), (128, 1, 1),
+                &self.compute, Args::new().p(q).p(k_q).p(k_s).p(v_q).p(v_s).p(topk).p(partials),
+            )?;
+        }
+        if use_take128 {
+            self.go(
+                self.k.dsa_mqa_merge_take128_kernel, (16, queries as u32, 1), (128, 1, 1),
+                &self.compute, Args::new().p(partials).i(splits as i32).i(use_log2).p(out),
+            )
+        } else {
+            let merge_k = if use_qmma {
+                self.k.dsa_mqa_merge4_kernel
+            } else {
+                self.k.dsa_mqa_merge12_kernel
+            };
+            if direct_launch_enabled() {
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct MergeArgs {
+                    partials: u64,
+                    out: u64,
+                }
+                let mut margs = MergeArgs { partials, out };
+                merge_k.launch_packed_buf(
+                    (16, queries as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    Some(&self.compute),
+                    &mut margs,
+                )?;
+                Ok(())
+            } else {
+                self.go(
+                    merge_k, (16, queries as u32, 1), (128, 1, 1),
+                    &self.compute, Args::new().p(partials).p(out),
+                )
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2222,15 +2310,25 @@ impl Gpu {
             &self.compute,
             &mut a,
         )?;
-        let mut m = Args::new();
-        m.p(partials).i(splits as i32).p(out);
-        self.go(
-            self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
-            (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut m,
-        )
+        if dsa_take128_enabled() {
+            self.go(
+                self.k.dsa_mqa_merge_take128_kernel,
+                (16, queries as u32, 1),
+                (128, 1, 1),
+                &self.compute,
+                Args::new().p(partials).i(splits as i32).i(0).p(out),
+            )
+        } else {
+            let mut m = Args::new();
+            m.p(partials).i(splits as i32).p(out);
+            self.go(
+                self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
+                (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut m,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2287,15 +2385,25 @@ impl Gpu {
             &self.compute,
             &mut a,
         )?;
-        let mut m = Args::new();
-        m.p(partials).i(splits as i32).p(out);
-        self.go(
-            self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
-            (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
-            (256, 1, 1),
-            &self.compute,
-            &mut m,
-        )
+        if dsa_take128_enabled() {
+            self.go(
+                self.k.dsa_mqa_merge_take128_kernel,
+                (16, queries as u32, 1),
+                (128, 1, 1),
+                &self.compute,
+                Args::new().p(partials).i(splits as i32).i(0).p(out),
+            )
+        } else {
+            let mut m = Args::new();
+            m.p(partials).i(splits as i32).p(out);
+            self.go(
+                self.k.dsa_mqa_attn_nvfp4_batched_merge_kernel,
+                (if splits > 16 { 128 } else { 16 }, queries as u32, 1),
+                (256, 1, 1),
+                &self.compute,
+                &mut m,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2329,15 +2437,25 @@ impl Gpu {
                 &self.compute,
                 &mut a,
             )?;
-            let mut m = Args::new();
-            m.p(partials).i(splits as i32).p(out);
-            self.go(
-                self.k.dsa_mqa_merge_kernel,
-                (128, 1, 1),
-                (256, 1, 1),
-                &self.compute,
-                &mut m,
-            )
+            if dsa_take128_enabled() {
+                self.go(
+                    self.k.dsa_mqa_merge_take128_kernel,
+                    (16, 1, 1),
+                    (128, 1, 1),
+                    &self.compute,
+                    Args::new().p(partials).i(splits as i32).i(0).p(out),
+                )
+            } else {
+                let mut m = Args::new();
+                m.p(partials).i(splits as i32).p(out);
+                self.go(
+                    self.k.dsa_mqa_merge_kernel,
+                    (128, 1, 1),
+                    (256, 1, 1),
+                    &self.compute,
+                    &mut m,
+                )
+            }
         } else {
             let mut a = Args::new();
             a.p(q)

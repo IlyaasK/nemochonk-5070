@@ -21,7 +21,8 @@ use crate::tokenizer::BonsaiTokenizer;
 use crate::weights::{BonsaiWeights, FullAttnLayerWeights, GdnLayerWeights, TrunkLayerWeights};
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{CaptureMode, DeviceBuf};
-use nemochonk_kernels::GpuContext;
+use nemochonk_kernels::attn::{KvCodecState, KvcTab, KVC_DEFAULT_STRIDE};
+use nemochonk_kernels::{AttnSm120Kernels, GpuContext};
 use nemochonk_runtime::{
     gumbel::{sample_shared_gumbel, SampleConfig},
     DecodeGraphs, EResult, GenFinish, GenOptions, GeneratedToken, GenerationSummary,
@@ -36,7 +37,7 @@ const PREFILL_CHUNK: usize = 1024;
 const MAX_VERIFY_M: usize = 6; // 1 anchor + up to 5 MTP drafts (all fit in 1 N=8 OMMA.SF tile!)
 const MAX_MTP_DRAFTS: usize = MAX_VERIFY_M - 1;
 const GQA_DECODE_SPLITS: usize = 32;
-const GQA_IMMA_MAX_TILES: usize = 256; // 256 * 64 = 16,384 tokens -> 32.75 MiB workspace!
+const GQA_IMMA_MAX_TILES: usize = 512; // 512 * 64 = 32,768 tokens -> 65.50 MiB workspace (keeps FA4 2D-TMA active up to 32K!)
 
 // DecodeGraphs segment IDs
 const GRAPH_TRUNK: u8 = 1;
@@ -66,6 +67,18 @@ fn env_u8(name: &str, default: u8) -> u8 {
         .ok()
         .and_then(|v| v.parse::<u8>().ok())
         .unwrap_or(default)
+}
+
+fn env_kv_codec() -> u8 {
+    match std::env::var("NEMOCHONK_KV_CODEC")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" | "bf16" | "0" => 0,
+        "eg" | "exp-golomb" | "expgolomb" | "2" => 2,
+        _ => 1, // Default: lossless 12-bit e4m7 (-24.8% KV VRAM, +33% ctx, +7.5..+9.8% @ 15K!)
+    }
 }
 
 /// Runtime A/B toggles for Ternary-Bonsai R2 kernels (env-configurable, defaults = R2 best).
@@ -104,6 +117,11 @@ pub struct BonsaiR2Flags {
     pub persisting_l2: bool,
     pub rep_4x: bool,
     pub megakernel: bool,
+    /// `0` = BF16 KV (default), `1` = lossless 12-bit `e4m7` (-24.8% KV VRAM/BW),
+    /// `2` = `e4m7` + bidirectional Exp-Golomb (`NEMOCHONK_KV_CODEC=off|e4m7|eg`).
+    pub kv_codec: u8,
+    /// `0` = raw `blockIdx.x`, `1` = GPC0-harvested-first + latency, `2` = pure `fast_sm_order()`.
+    pub topo_mode: u8,
 }
 
 impl BonsaiR2Flags {
@@ -146,6 +164,8 @@ impl BonsaiR2Flags {
             persisting_l2: env_flag("BONSAI_R2_L2_PIN", false),
             rep_4x: env_flag("BONSAI_R2_REP4X", false),
             megakernel: env_flag("BONSAI_R2_MEGAKERNEL", false),
+            kv_codec: env_kv_codec(),
+            topo_mode: env_u8("BONSAI_R2_TOPO", 2).min(2), // Default: GpuTopology::fast_sm_order() (+0.95% on megakernel)
         }
     }
 
@@ -178,6 +198,8 @@ impl BonsaiR2Flags {
             persisting_l2: false,
             rep_4x: false,
             megakernel: false,
+            kv_codec: 0,
+            topo_mode: 0,
         }
     }
 }
@@ -291,44 +313,177 @@ impl GdnStates {
 }
 
 /// Full-Attention KV cache for the 16 trunk full-attn layers + optional 1 MTP layer.
+/// Supports BF16 (`kv_codec=0`), lossless 12-bit `e4m7` (`kv_codec=1`, -24.8% KV VRAM),
+/// and `e4m7` + bidirectional Exp-Golomb tiles (`kv_codec=2`, with `KvCodecState::on_rewind`).
 struct FullAttnKvCache {
+    kv_codec: u8,
     k: Vec<DeviceBuf>,
     v: Vec<DeviceBuf>,
+    k_exp: Vec<DeviceBuf>,
+    v_exp: Vec<DeviceBuf>,
+    eg_coded: Vec<DeviceBuf>,
+    eg_state: Vec<KvCodecState>,
     slot_idx: Vec<usize>,
     mtp_k: Option<DeviceBuf>,
     mtp_v: Option<DeviceBuf>,
+    mtp_k_exp: Option<DeviceBuf>,
+    mtp_v_exp: Option<DeviceBuf>,
+    mtp_eg_coded: Option<DeviceBuf>,
+    mtp_eg_state: Option<KvCodecState>,
+    eg_raw_tiles: Option<DeviceBuf>,
+    kvc_tab: Option<DeviceBuf>,
 }
 
 impl FullAttnKvCache {
-    fn alloc(cfg: &BonsaiConfig, max_ctx: usize, has_mtp: bool) -> EResult<Self> {
-        let layer_bytes = max_ctx * cfg.num_kv_heads * cfg.head_dim * 2;
+    fn bytes_per_tok(cfg: &BonsaiConfig, kv_codec: u8) -> usize {
+        if kv_codec == 0 {
+            2 * cfg.num_kv_heads * cfg.head_dim * 2
+        } else {
+            let e4m7 = 2 * cfg.num_kv_heads * 96 * 4 + 2 * cfg.num_kv_heads;
+            if kv_codec == 2 {
+                // e4m7 fallback + coded Exp-Golomb tiles (16 tiles x 5568 B per 32 tokens)
+                e4m7 + (16 * KVC_DEFAULT_STRIDE as usize) / 32
+            } else {
+                e4m7
+            }
+        }
+    }
+
+    fn alloc(
+        cfg: &BonsaiConfig,
+        max_ctx: usize,
+        has_mtp: bool,
+        kv_codec: u8,
+        stream: &cuda::Stream,
+    ) -> EResult<Self> {
+        let ctx_alloc = if kv_codec == 0 {
+            max_ctx
+        } else {
+            max_ctx.next_multiple_of(4)
+        };
+        let half_bytes = if kv_codec == 0 {
+            ctx_alloc * cfg.num_kv_heads * cfg.head_dim * 2
+        } else {
+            ctx_alloc * cfg.num_kv_heads * 96 * 4
+        };
+        let exp_bytes = if kv_codec == 0 {
+            0
+        } else {
+            ctx_alloc * cfg.num_kv_heads
+        };
+        let eg_blocks = if kv_codec == 2 {
+            max_ctx.div_ceil(32)
+        } else {
+            0
+        };
+        let eg_layer_bytes = eg_blocks * 16 * (KVC_DEFAULT_STRIDE as usize);
         let mut k = Vec::new();
         let mut v = Vec::new();
+        let mut k_exp = Vec::new();
+        let mut v_exp = Vec::new();
+        let mut eg_coded = Vec::new();
+        let mut eg_state = Vec::new();
         let mut slot_idx = Vec::with_capacity(cfg.num_trunk_layers);
         for il in 0..cfg.num_trunk_layers {
             if cfg.is_full_attention_layer(il) {
                 slot_idx.push(k.len());
-                k.push(DeviceBuf::alloc(layer_bytes)?);
-                v.push(DeviceBuf::alloc(layer_bytes)?);
+                k.push(DeviceBuf::alloc(half_bytes)?);
+                v.push(DeviceBuf::alloc(half_bytes)?);
+                if kv_codec != 0 {
+                    k_exp.push(DeviceBuf::alloc(exp_bytes)?);
+                    v_exp.push(DeviceBuf::alloc(exp_bytes)?);
+                }
+                if kv_codec == 2 {
+                    eg_coded.push(DeviceBuf::alloc(eg_layer_bytes)?);
+                    eg_state.push(KvCodecState::default());
+                }
             } else {
                 slot_idx.push(usize::MAX);
             }
         }
-        let (mtp_k, mtp_v) = if has_mtp {
+        let (mtp_k, mtp_v, mtp_k_exp, mtp_v_exp, mtp_eg_coded, mtp_eg_state) = if has_mtp {
             (
-                Some(DeviceBuf::alloc(layer_bytes)?),
-                Some(DeviceBuf::alloc(layer_bytes)?),
+                Some(DeviceBuf::alloc(half_bytes)?),
+                Some(DeviceBuf::alloc(half_bytes)?),
+                (kv_codec != 0).then(|| DeviceBuf::alloc(exp_bytes)).transpose()?,
+                (kv_codec != 0).then(|| DeviceBuf::alloc(exp_bytes)).transpose()?,
+                (kv_codec == 2)
+                    .then(|| DeviceBuf::alloc(eg_layer_bytes))
+                    .transpose()?,
+                (kv_codec == 2).then(KvCodecState::default),
             )
+        } else {
+            (None, None, None, None, None, None)
+        };
+        let (eg_raw_tiles, kvc_tab) = if kv_codec == 2 {
+            // Reusable staging for up to 1024 tokens (32 blocks x 16 tiles x 6144 B = 3 MiB).
+            let raw = DeviceBuf::alloc(32 * 16 * 1536 * 4)?;
+            let tab = KvcTab::default_normal(KVC_DEFAULT_STRIDE);
+            let tab_buf = DeviceBuf::alloc(std::mem::size_of::<KvcTab>())?;
+            let tab_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&tab as *const KvcTab).cast::<u8>(),
+                    std::mem::size_of::<KvcTab>(),
+                )
+            };
+            cuda::memcpy_h2d_async(tab_buf.ptr(), tab_bytes.as_ptr(), tab_bytes.len(), Some(stream))?;
+            stream.synchronize()?;
+            (Some(raw), Some(tab_buf))
         } else {
             (None, None)
         };
         Ok(FullAttnKvCache {
+            kv_codec,
             k,
             v,
+            k_exp,
+            v_exp,
+            eg_coded,
+            eg_state,
             slot_idx,
             mtp_k,
             mtp_v,
+            mtp_k_exp,
+            mtp_v_exp,
+            mtp_eg_coded,
+            mtp_eg_state,
+            eg_raw_tiles,
+            kvc_tab,
         })
+    }
+
+    fn rewind_all(&mut self, pos: usize) {
+        for st in &mut self.eg_state {
+            st.on_rewind(pos);
+        }
+        if let Some(st) = &mut self.mtp_eg_state {
+            st.on_rewind(pos);
+        }
+    }
+
+    #[inline]
+    fn k_exp_ptr(&self, kslot: usize) -> u64 {
+        self.k_exp.get(kslot).map_or(0, DeviceBuf::ptr)
+    }
+
+    #[inline]
+    fn v_exp_ptr(&self, kslot: usize) -> u64 {
+        self.v_exp.get(kslot).map_or(0, DeviceBuf::ptr)
+    }
+
+    #[inline]
+    fn mtp_k_exp_ptr(&self) -> u64 {
+        self.mtp_k_exp.as_ref().map_or(0, DeviceBuf::ptr)
+    }
+
+    #[inline]
+    fn mtp_v_exp_ptr(&self) -> u64 {
+        self.mtp_v_exp.as_ref().map_or(0, DeviceBuf::ptr)
+    }
+
+    #[inline]
+    fn mtp_eg_coded_ptr(&self) -> u64 {
+        self.mtp_eg_coded.as_ref().map_or(0, DeviceBuf::ptr)
     }
 }
 
@@ -481,6 +636,7 @@ pub struct TernaryBonsaiRunner {
     gdn: GdnStates,
     weights: BonsaiWeights,
     kern: TernarySm120Kernels,
+    attn_kvc: Option<AttnSm120Kernels>,
     gpu: GpuContext,
     tokenizer: Arc<dyn Tokenizer>,
     pos: usize,
@@ -489,6 +645,8 @@ pub struct TernaryBonsaiRunner {
     l2_persisting_active: bool,
     mega_bar_base: [u32; 4],
     mega_bar_inc: [u32; 4],
+    topo_rank_of_bx: [u8; 48],
+    topo_active: bool,
     pub total_mtp_rounds: u64,
     pub total_mtp_drafts: u64,
     pub total_mtp_accepted: u64,
@@ -523,6 +681,34 @@ impl TernaryBonsaiRunner {
             false
         };
         let kern = TernarySm120Kernels::load()?;
+        let attn_kvc = if runner_cfg.r2.kv_codec == 2 {
+            Some(AttnSm120Kernels::load()?)
+        } else {
+            None
+        };
+        let mut topo_rank_of_bx = [0u8; 48];
+        let mut topo_active = false;
+        if runner_cfg.r2.topo_mode > 0 && sm_count == 48 {
+            if let Ok(topo) = gpu.gpu_topology(0) {
+                if topo.num_blocks == 48 {
+                    let mut order: Vec<usize> = (0..48).collect();
+                    if runner_cfg.r2.topo_mode == 1 {
+                        let full_gpc = topo.gpc_sm_counts.iter().copied().max().unwrap_or(10);
+                        order.sort_by_key(|&b| {
+                            let gsz = topo.gpc_sm_counts[topo.gpc_of_block[b] as usize];
+                            let harvested_rank = u8::from(gsz >= full_gpc);
+                            (harvested_rank, topo.latency_clk_of_block[b], b)
+                        });
+                    } else {
+                        order = topo.fast_sm_order();
+                    }
+                    for (rank, &bx) in order.iter().enumerate() {
+                        topo_rank_of_bx[bx] = rank as u8;
+                    }
+                    topo_active = true;
+                }
+            }
+        }
         let weights = BonsaiWeights::load_from_gguf(&gguf, &cfg, runner_cfg.use_mtp)?;
         let has_mtp = weights.mtp.is_some();
         let gdn = GdnStates::alloc(&cfg, has_mtp)?;
@@ -530,7 +716,7 @@ impl TernaryBonsaiRunner {
         let mut runner_cfg = runner_cfg;
         let (vfree, _) = cuda::mem_get_info().unwrap_or((0, 0));
         let kv_layers = cfg.num_full_attn_trunk_layers() + usize::from(has_mtp);
-        let bytes_per_tok = kv_layers * 2 * cfg.num_kv_heads * cfg.head_dim * 2;
+        let bytes_per_tok = kv_layers * FullAttnKvCache::bytes_per_tok(&cfg, runner_cfg.r2.kv_codec);
         let safety_margin = 1_300_000_000usize;
         if vfree > safety_margin && bytes_per_tok > 0 {
             let max_fit = (vfree - safety_margin) / bytes_per_tok;
@@ -538,7 +724,13 @@ impl TernaryBonsaiRunner {
                 runner_cfg.ctx = max_fit.max(1024);
             }
         }
-        let kv = FullAttnKvCache::alloc(&cfg, runner_cfg.ctx, has_mtp)?;
+        let kv = FullAttnKvCache::alloc(
+            &cfg,
+            runner_cfg.ctx,
+            has_mtp,
+            runner_cfg.r2.kv_codec,
+            &gpu.compute,
+        )?;
 
         // Zero-init self-resetting atomic counters ONCE at load (0 memsets inside decode!).
         let z_done = [0u8; MAX_VERIFY_M * 4 * 4];
@@ -590,6 +782,8 @@ impl TernaryBonsaiRunner {
                     d.attn_k_norm = lw.attn_k_norm.ptr();
                     d.k_cache = kv.k[kslot].ptr();
                     d.v_cache = kv.v[kslot].ptr();
+                    d.k_exp = kv.k_exp_ptr(kslot);
+                    d.v_exp = kv.v_exp_ptr(kslot);
                     d.ffn_gate = lw.ffn_gate.ptr();
                     d.ffn_up = lw.ffn_up.ptr();
                     d.ffn_down = lw.ffn_down.ptr();
@@ -629,6 +823,7 @@ impl TernaryBonsaiRunner {
             gdn,
             weights,
             kern,
+            attn_kvc,
             gpu,
             tokenizer,
             pos: 0,
@@ -637,6 +832,8 @@ impl TernaryBonsaiRunner {
             l2_persisting_active,
             mega_bar_base: [0; 4],
             mega_bar_inc,
+            topo_rank_of_bx,
+            topo_active,
             total_mtp_rounds: 0,
             total_mtp_drafts: 0,
             total_mtp_accepted: 0,
@@ -1135,71 +1332,148 @@ impl TernaryBonsaiRunner {
                 }
             })?;
             let t_attn_core = time_fn(&mut || {
-                self.kern.qk_prep_kv_store_d256(
-                    s,
-                    self.scratch.attn_qg.ptr(),
-                    self.scratch.attn_k.ptr(),
-                    self.scratch.attn_v.ptr(),
-                    attn3.attn_q_norm.ptr(),
-                    attn3.attn_k_norm.ptr(),
-                    self.scratch.attn_q.ptr(),
-                    self.kv.k[0].ptr(),
-                    self.kv.v[0].ptr(),
-                    m,
-                    0,
-                    ctx_pos,
-                    self.cfg.rms_norm_eps,
-                    self.cfg.rope_freq_base,
-                )?;
-                if m <= MAX_VERIFY_M {
-                    if self.runner_cfg.r2.gqa_single {
-                        self.kern.gqa_decode_single_d256(
-                            s,
-                            self.scratch.attn_q.ptr(),
-                            self.kv.k[0].ptr(),
-                            self.kv.v[0].ptr(),
-                            self.scratch.attn_qg.ptr(),
-                            self.scratch.part_out.ptr(),
-                            self.scratch.part_m.ptr(),
-                            self.scratch.part_l.ptr(),
-                            self.scratch.gqa_done_cnt.ptr(),
-                            self.scratch.attn_out.ptr(),
-                            m,
-                            0,
-                            ctx_pos,
-                            GQA_DECODE_SPLITS,
-                        )
-                    } else {
-                        self.kern.gqa_decode_split_merge_d256(
-                            s,
-                            self.scratch.attn_q.ptr(),
-                            self.kv.k[0].ptr(),
-                            self.kv.v[0].ptr(),
-                            self.scratch.attn_qg.ptr(),
-                            self.scratch.part_out.ptr(),
-                            self.scratch.part_m.ptr(),
-                            self.scratch.part_l.ptr(),
-                            self.scratch.attn_out.ptr(),
-                            m,
-                            0,
-                            ctx_pos,
-                            GQA_DECODE_SPLITS,
-                        )
-                    }
-                } else {
-                    self.kern.gqa_prefill_d256(
+                if self.kv.kv_codec != 0 {
+                    self.kern.qk_prep_kv_store_e4m7_d256(
                         s,
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.attn_k.ptr(),
+                        self.scratch.attn_v.ptr(),
+                        attn3.attn_q_norm.ptr(),
+                        attn3.attn_k_norm.ptr(),
                         self.scratch.attn_q.ptr(),
                         self.kv.k[0].ptr(),
                         self.kv.v[0].ptr(),
-                        self.scratch.attn_qg.ptr(),
-                        self.scratch.gqa_kv_ws.ptr(),
-                        self.scratch.attn_out.ptr(),
+                        self.kv.k_exp_ptr(0),
+                        self.kv.v_exp_ptr(0),
                         m,
+                        0,
                         ctx_pos,
-                        GQA_IMMA_MAX_TILES,
-                        self.runner_cfg.r2.fp8_fa2,
-                    )
+                        self.cfg.rms_norm_eps,
+                        self.cfg.rope_freq_base,
+                    )?;
+                    if m <= MAX_VERIFY_M {
+                        if self.runner_cfg.r2.gqa_single {
+                            self.kern.gqa_decode_single_e4m7_d256(
+                                s,
+                                self.scratch.attn_q.ptr(),
+                                self.kv.k[0].ptr(),
+                                self.kv.v[0].ptr(),
+                                self.kv.k_exp_ptr(0),
+                                self.kv.v_exp_ptr(0),
+                                self.scratch.attn_qg.ptr(),
+                                self.scratch.part_out.ptr(),
+                                self.scratch.part_m.ptr(),
+                                self.scratch.part_l.ptr(),
+                                self.scratch.gqa_done_cnt.ptr(),
+                                self.scratch.attn_out.ptr(),
+                                m,
+                                0,
+                                ctx_pos,
+                                GQA_DECODE_SPLITS,
+                            )
+                        } else {
+                            self.kern.gqa_decode_split_merge_e4m7_d256(
+                                s,
+                                self.scratch.attn_q.ptr(),
+                                self.kv.k[0].ptr(),
+                                self.kv.v[0].ptr(),
+                                self.kv.k_exp_ptr(0),
+                                self.kv.v_exp_ptr(0),
+                                self.scratch.attn_qg.ptr(),
+                                self.scratch.part_out.ptr(),
+                                self.scratch.part_m.ptr(),
+                                self.scratch.part_l.ptr(),
+                                self.scratch.attn_out.ptr(),
+                                m,
+                                0,
+                                ctx_pos,
+                                GQA_DECODE_SPLITS,
+                            )
+                        }
+                    } else {
+                        self.kern.gqa_prefill_e4m7_d256(
+                            s,
+                            self.scratch.attn_q.ptr(),
+                            self.kv.k[0].ptr(),
+                            self.kv.v[0].ptr(),
+                            self.kv.k_exp_ptr(0),
+                            self.kv.v_exp_ptr(0),
+                            self.scratch.attn_qg.ptr(),
+                            self.scratch.gqa_kv_ws.ptr(),
+                            self.scratch.attn_out.ptr(),
+                            m,
+                            ctx_pos,
+                            GQA_IMMA_MAX_TILES,
+                            self.runner_cfg.r2.fp8_fa2,
+                        )
+                    }
+                } else {
+                    self.kern.qk_prep_kv_store_d256(
+                        s,
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.attn_k.ptr(),
+                        self.scratch.attn_v.ptr(),
+                        attn3.attn_q_norm.ptr(),
+                        attn3.attn_k_norm.ptr(),
+                        self.scratch.attn_q.ptr(),
+                        self.kv.k[0].ptr(),
+                        self.kv.v[0].ptr(),
+                        m,
+                        0,
+                        ctx_pos,
+                        self.cfg.rms_norm_eps,
+                        self.cfg.rope_freq_base,
+                    )?;
+                    if m <= MAX_VERIFY_M {
+                        if self.runner_cfg.r2.gqa_single {
+                            self.kern.gqa_decode_single_d256(
+                                s,
+                                self.scratch.attn_q.ptr(),
+                                self.kv.k[0].ptr(),
+                                self.kv.v[0].ptr(),
+                                self.scratch.attn_qg.ptr(),
+                                self.scratch.part_out.ptr(),
+                                self.scratch.part_m.ptr(),
+                                self.scratch.part_l.ptr(),
+                                self.scratch.gqa_done_cnt.ptr(),
+                                self.scratch.attn_out.ptr(),
+                                m,
+                                0,
+                                ctx_pos,
+                                GQA_DECODE_SPLITS,
+                            )
+                        } else {
+                            self.kern.gqa_decode_split_merge_d256(
+                                s,
+                                self.scratch.attn_q.ptr(),
+                                self.kv.k[0].ptr(),
+                                self.kv.v[0].ptr(),
+                                self.scratch.attn_qg.ptr(),
+                                self.scratch.part_out.ptr(),
+                                self.scratch.part_m.ptr(),
+                                self.scratch.part_l.ptr(),
+                                self.scratch.attn_out.ptr(),
+                                m,
+                                0,
+                                ctx_pos,
+                                GQA_DECODE_SPLITS,
+                            )
+                        }
+                    } else {
+                        self.kern.gqa_prefill_d256(
+                            s,
+                            self.scratch.attn_q.ptr(),
+                            self.kv.k[0].ptr(),
+                            self.kv.v[0].ptr(),
+                            self.scratch.attn_qg.ptr(),
+                            self.scratch.gqa_kv_ws.ptr(),
+                            self.scratch.attn_out.ptr(),
+                            m,
+                            ctx_pos,
+                            GQA_IMMA_MAX_TILES,
+                            self.runner_cfg.r2.fp8_fa2,
+                        )
+                    }
                 }
             })?;
             let t_lm = if m <= MAX_VERIFY_M {
@@ -1400,12 +1674,111 @@ impl TernaryBonsaiRunner {
 
     pub fn reset_state(&mut self) -> EResult<()> {
         self.gdn.clear_slot0(&self.gpu.compute)?;
+        self.kv.rewind_all(0);
         self.pos = 0;
         self.gdn_slot = 0;
         let zero_i32 = 0i32;
         self.gpu
             .h2d(self.scratch.d_gdn_slot.ptr(), &zero_i32.to_le_bytes(), &self.gpu.compute)?;
         Ok(())
+    }
+
+    /// Encode completed 32-token blocks for one layer into bidirectional Exp-Golomb
+    /// tiles when `NEMOCHONK_KV_CODEC=eg` and sequence length crosses `eg_crossover_tokens`.
+    fn maybe_sync_eg_encode(
+        &self,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        eg_coded: u64,
+        state: KvCodecState,
+        new_len: usize,
+    ) -> EResult<usize> {
+        let Some(attn) = &self.attn_kvc else {
+            return Ok(state.coded);
+        };
+        let Some(raw) = &self.kv.eg_raw_tiles else {
+            return Ok(state.coded);
+        };
+        let Some(tab) = &self.kv.kvc_tab else {
+            return Ok(state.coded);
+        };
+        if !state.should_use_eg(new_len) {
+            return Ok(state.coded);
+        }
+        let s = &self.gpu.compute;
+        let start_blk = state.coded >> 1;
+        let end_blk = new_len >> 5;
+        let mut cur = start_blk;
+        while cur < end_blk {
+            let nb = (end_blk - cur).min(32);
+            self.kern
+                .e4m7_to_kvc_tiles(s, k_e4m7, v_e4m7, raw.ptr(), cur, nb)?;
+            let coded_off = (cur * 16 * KVC_DEFAULT_STRIDE as usize) as u64;
+            attn.kvc_encode_eg(s, raw.ptr(), eg_coded + coded_off, tab.ptr(), nb * 16)?;
+            cur += nb;
+        }
+        Ok((end_blk << 1).max(state.coded))
+    }
+
+    /// Run a verified `kvc_encode_eg -> kvc_decode_eg` round-trip check on completed
+    /// 32-token blocks of layer 0 (used by `NEMOCHONK_KV_CODEC=eg` diagnostics).
+    pub fn eg_roundtrip_check_layer0(&mut self, max_pos: usize) -> EResult<(usize, usize)> {
+        if self.kv.kv_codec != 2 {
+            return Ok((0, 0));
+        }
+        let k_ptr = self.kv.k[0].ptr();
+        let v_ptr = self.kv.v[0].ptr();
+        let eg_ptr = self.kv.eg_coded[0].ptr();
+        let mut prev = self.kv.eg_state[0];
+        let next_coded = self.maybe_sync_eg_encode(k_ptr, v_ptr, eg_ptr, prev, max_pos)?;
+        prev.coded = next_coded;
+        self.kv.eg_state[0] = prev;
+        if let (Some(mk), Some(mv), Some(ms)) = (
+            self.kv.mtp_k.as_ref(),
+            self.kv.mtp_v.as_ref(),
+            self.kv.mtp_eg_state,
+        ) {
+            let mp = self.kv.mtp_eg_coded_ptr();
+            if mp != 0 {
+                let mc = self.maybe_sync_eg_encode(mk.ptr(), mv.ptr(), mp, ms, max_pos)?;
+                if let Some(st) = &mut self.kv.mtp_eg_state {
+                    st.coded = mc;
+                }
+            }
+        }
+        let n_blks = next_coded >> 1;
+        if n_blks == 0 {
+            return Ok((0, 0));
+        }
+        let attn = self.attn_kvc.as_ref().unwrap();
+        let raw = self.kv.eg_raw_tiles.as_ref().unwrap();
+        let tab = self.kv.kvc_tab.as_ref().unwrap();
+        let s = &self.gpu.compute;
+        let mut cur = 0usize;
+        let mut fallback_tiles = 0usize;
+        let stride = KVC_DEFAULT_STRIDE as usize;
+        let mut hdr = vec![0u8; 32 * 16];
+        while cur < n_blks {
+            let nb = (n_blks - cur).min(32);
+            let coded_off = (cur * 16 * stride) as u64;
+            for (t, slot) in hdr.iter_mut().enumerate().take(nb * 16) {
+                let mut f = [0u8; 1];
+                self.gpu.d2h(&mut f, eg_ptr + coded_off + (t * stride + 4096) as u64, s)?;
+                *slot = f[0];
+            }
+            s.synchronize()?;
+            for &f in &hdr[..nb * 16] {
+                if f == 255 {
+                    fallback_tiles += 1;
+                }
+            }
+            self.kern.e4m7_to_kvc_tiles(s, k_ptr, v_ptr, raw.ptr(), cur, nb)?;
+            attn.kvc_decode_eg(s, eg_ptr + coded_off, raw.ptr(), tab.ptr(), raw.ptr(), nb * 16)?;
+            self.kern.kvc_tiles_to_e4m7(s, raw.ptr(), k_ptr, v_ptr, cur, nb)?;
+            cur += nb;
+        }
+        s.synchronize()?;
+        Ok((n_blks * 16, fallback_tiles))
     }
 
     #[inline]
@@ -2139,72 +2512,150 @@ impl TernaryBonsaiRunner {
             )?;
         }
 
-        self.kern.qk_prep_kv_store_d256(
-            s,
-            self.scratch.attn_qg.ptr(),
-            self.scratch.attn_k.ptr(),
-            self.scratch.attn_v.ptr(),
-            lw.attn_q_norm.ptr(),
-            lw.attn_k_norm.ptr(),
-            self.scratch.attn_q.ptr(),
-            self.kv.k[kslot].ptr(),
-            self.kv.v[kslot].ptr(),
-            m,
-            pos_ptr,
-            pos_offset,
-            self.cfg.rms_norm_eps,
-            self.cfg.rope_freq_base,
-        )?;
-
-        if m <= MAX_VERIFY_M {
-            if self.runner_cfg.r2.gqa_single {
-                self.kern.gqa_decode_single_d256(
-                    s,
-                    self.scratch.attn_q.ptr(),
-                    self.kv.k[kslot].ptr(),
-                    self.kv.v[kslot].ptr(),
-                    self.scratch.attn_qg.ptr(),
-                    self.scratch.part_out.ptr(),
-                    self.scratch.part_m.ptr(),
-                    self.scratch.part_l.ptr(),
-                    self.scratch.gqa_done_cnt.ptr(),
-                    self.scratch.attn_out.ptr(),
-                    m,
-                    pos_ptr,
-                    pos_offset,
-                    GQA_DECODE_SPLITS,
-                )?;
-            } else {
-                self.kern.gqa_decode_split_merge_d256(
-                    s,
-                    self.scratch.attn_q.ptr(),
-                    self.kv.k[kslot].ptr(),
-                    self.kv.v[kslot].ptr(),
-                    self.scratch.attn_qg.ptr(),
-                    self.scratch.part_out.ptr(),
-                    self.scratch.part_m.ptr(),
-                    self.scratch.part_l.ptr(),
-                    self.scratch.attn_out.ptr(),
-                    m,
-                    pos_ptr,
-                    pos_offset,
-                    GQA_DECODE_SPLITS,
-                )?;
-            }
-        } else {
-            self.kern.gqa_prefill_d256(
+        if self.kv.kv_codec != 0 {
+            self.kern.qk_prep_kv_store_e4m7_d256(
                 s,
+                self.scratch.attn_qg.ptr(),
+                self.scratch.attn_k.ptr(),
+                self.scratch.attn_v.ptr(),
+                lw.attn_q_norm.ptr(),
+                lw.attn_k_norm.ptr(),
                 self.scratch.attn_q.ptr(),
                 self.kv.k[kslot].ptr(),
                 self.kv.v[kslot].ptr(),
-                self.scratch.attn_qg.ptr(),
-                self.scratch.gqa_kv_ws.ptr(),
-                self.scratch.attn_out.ptr(),
+                self.kv.k_exp_ptr(kslot),
+                self.kv.v_exp_ptr(kslot),
                 m,
+                pos_ptr,
                 pos_offset,
-                GQA_IMMA_MAX_TILES,
-                self.runner_cfg.r2.fp8_fa2,
+                self.cfg.rms_norm_eps,
+                self.cfg.rope_freq_base,
             )?;
+
+            if m <= MAX_VERIFY_M {
+                if self.runner_cfg.r2.gqa_single {
+                    self.kern.gqa_decode_single_e4m7_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        self.kv.k[kslot].ptr(),
+                        self.kv.v[kslot].ptr(),
+                        self.kv.k_exp_ptr(kslot),
+                        self.kv.v_exp_ptr(kslot),
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.gqa_done_cnt.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                } else {
+                    self.kern.gqa_decode_split_merge_e4m7_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        self.kv.k[kslot].ptr(),
+                        self.kv.v[kslot].ptr(),
+                        self.kv.k_exp_ptr(kslot),
+                        self.kv.v_exp_ptr(kslot),
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                }
+            } else {
+                self.kern.gqa_prefill_e4m7_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    self.kv.k[kslot].ptr(),
+                    self.kv.v[kslot].ptr(),
+                    self.kv.k_exp_ptr(kslot),
+                    self.kv.v_exp_ptr(kslot),
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.gqa_kv_ws.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_offset,
+                    GQA_IMMA_MAX_TILES,
+                    self.runner_cfg.r2.fp8_fa2,
+                )?;
+            }
+        } else {
+            self.kern.qk_prep_kv_store_d256(
+                s,
+                self.scratch.attn_qg.ptr(),
+                self.scratch.attn_k.ptr(),
+                self.scratch.attn_v.ptr(),
+                lw.attn_q_norm.ptr(),
+                lw.attn_k_norm.ptr(),
+                self.scratch.attn_q.ptr(),
+                self.kv.k[kslot].ptr(),
+                self.kv.v[kslot].ptr(),
+                m,
+                pos_ptr,
+                pos_offset,
+                self.cfg.rms_norm_eps,
+                self.cfg.rope_freq_base,
+            )?;
+
+            if m <= MAX_VERIFY_M {
+                if self.runner_cfg.r2.gqa_single {
+                    self.kern.gqa_decode_single_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        self.kv.k[kslot].ptr(),
+                        self.kv.v[kslot].ptr(),
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.gqa_done_cnt.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                } else {
+                    self.kern.gqa_decode_split_merge_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        self.kv.k[kslot].ptr(),
+                        self.kv.v[kslot].ptr(),
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                }
+            } else {
+                self.kern.gqa_prefill_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    self.kv.k[kslot].ptr(),
+                    self.kv.v[kslot].ptr(),
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.gqa_kv_ws.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_offset,
+                    GQA_IMMA_MAX_TILES,
+                    self.runner_cfg.r2.fp8_fa2,
+                )?;
+            }
         }
 
         self.prep_rotated_input(self.scratch.attn_out.ptr(), m, q_dim, false, m >= 64)?;
@@ -2684,71 +3135,150 @@ impl TernaryBonsaiRunner {
             true,
         )?;
 
-        self.kern.qk_prep_kv_store_d256(
-            s,
-            self.scratch.attn_qg.ptr(),
-            self.scratch.attn_k.ptr(),
-            self.scratch.attn_v.ptr(),
-            mw.attn_q_norm.ptr(),
-            mw.attn_k_norm.ptr(),
-            self.scratch.attn_q.ptr(),
-            mtp_k,
-            mtp_v,
-            m,
-            pos_ptr,
-            pos_offset,
-            self.cfg.rms_norm_eps,
-            self.cfg.rope_freq_base,
-        )?;
-        if m <= MAX_VERIFY_M {
-            if self.runner_cfg.r2.gqa_single {
-                self.kern.gqa_decode_single_d256(
-                    s,
-                    self.scratch.attn_q.ptr(),
-                    mtp_k,
-                    mtp_v,
-                    self.scratch.attn_qg.ptr(),
-                    self.scratch.part_out.ptr(),
-                    self.scratch.part_m.ptr(),
-                    self.scratch.part_l.ptr(),
-                    self.scratch.gqa_done_cnt.ptr(),
-                    self.scratch.attn_out.ptr(),
-                    m,
-                    pos_ptr,
-                    pos_offset,
-                    GQA_DECODE_SPLITS,
-                )?;
-            } else {
-                self.kern.gqa_decode_split_merge_d256(
-                    s,
-                    self.scratch.attn_q.ptr(),
-                    mtp_k,
-                    mtp_v,
-                    self.scratch.attn_qg.ptr(),
-                    self.scratch.part_out.ptr(),
-                    self.scratch.part_m.ptr(),
-                    self.scratch.part_l.ptr(),
-                    self.scratch.attn_out.ptr(),
-                    m,
-                    pos_ptr,
-                    pos_offset,
-                    GQA_DECODE_SPLITS,
-                )?;
-            }
-        } else {
-            self.kern.gqa_prefill_d256(
+        if self.kv.kv_codec != 0 {
+            let mtp_ke = self.kv.mtp_k_exp_ptr();
+            let mtp_ve = self.kv.mtp_v_exp_ptr();
+            self.kern.qk_prep_kv_store_e4m7_d256(
                 s,
+                self.scratch.attn_qg.ptr(),
+                self.scratch.attn_k.ptr(),
+                self.scratch.attn_v.ptr(),
+                mw.attn_q_norm.ptr(),
+                mw.attn_k_norm.ptr(),
                 self.scratch.attn_q.ptr(),
                 mtp_k,
                 mtp_v,
-                self.scratch.attn_qg.ptr(),
-                self.scratch.gqa_kv_ws.ptr(),
-                self.scratch.attn_out.ptr(),
+                mtp_ke,
+                mtp_ve,
                 m,
+                pos_ptr,
                 pos_offset,
-                GQA_IMMA_MAX_TILES,
-                self.runner_cfg.r2.fp8_fa2,
+                self.cfg.rms_norm_eps,
+                self.cfg.rope_freq_base,
             )?;
+            if m <= MAX_VERIFY_M {
+                if self.runner_cfg.r2.gqa_single {
+                    self.kern.gqa_decode_single_e4m7_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        mtp_k,
+                        mtp_v,
+                        mtp_ke,
+                        mtp_ve,
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.gqa_done_cnt.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                } else {
+                    self.kern.gqa_decode_split_merge_e4m7_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        mtp_k,
+                        mtp_v,
+                        mtp_ke,
+                        mtp_ve,
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                }
+            } else {
+                self.kern.gqa_prefill_e4m7_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    mtp_k,
+                    mtp_v,
+                    mtp_ke,
+                    mtp_ve,
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.gqa_kv_ws.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_offset,
+                    GQA_IMMA_MAX_TILES,
+                    self.runner_cfg.r2.fp8_fa2,
+                )?;
+            }
+        } else {
+            self.kern.qk_prep_kv_store_d256(
+                s,
+                self.scratch.attn_qg.ptr(),
+                self.scratch.attn_k.ptr(),
+                self.scratch.attn_v.ptr(),
+                mw.attn_q_norm.ptr(),
+                mw.attn_k_norm.ptr(),
+                self.scratch.attn_q.ptr(),
+                mtp_k,
+                mtp_v,
+                m,
+                pos_ptr,
+                pos_offset,
+                self.cfg.rms_norm_eps,
+                self.cfg.rope_freq_base,
+            )?;
+            if m <= MAX_VERIFY_M {
+                if self.runner_cfg.r2.gqa_single {
+                    self.kern.gqa_decode_single_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        mtp_k,
+                        mtp_v,
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.gqa_done_cnt.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                } else {
+                    self.kern.gqa_decode_split_merge_d256(
+                        s,
+                        self.scratch.attn_q.ptr(),
+                        mtp_k,
+                        mtp_v,
+                        self.scratch.attn_qg.ptr(),
+                        self.scratch.part_out.ptr(),
+                        self.scratch.part_m.ptr(),
+                        self.scratch.part_l.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        m,
+                        pos_ptr,
+                        pos_offset,
+                        GQA_DECODE_SPLITS,
+                    )?;
+                }
+            } else {
+                self.kern.gqa_prefill_d256(
+                    s,
+                    self.scratch.attn_q.ptr(),
+                    mtp_k,
+                    mtp_v,
+                    self.scratch.attn_qg.ptr(),
+                    self.scratch.gqa_kv_ws.ptr(),
+                    self.scratch.attn_out.ptr(),
+                    m,
+                    pos_offset,
+                    GQA_IMMA_MAX_TILES,
+                    self.runner_cfg.r2.fp8_fa2,
+                )?;
+            }
         }
         self.q4_0_linear(
             mw.attn_output.ptr(),
@@ -2952,6 +3482,9 @@ impl TernaryBonsaiRunner {
             pad0: 0,
             rms_eps: self.cfg.rms_norm_eps,
             rope_theta: self.cfg.rope_freq_base,
+            kv_codec: u32::from(self.kv.kv_codec != 0),
+            topo_on: u32::from(self.topo_active),
+            rank_of_bx: self.topo_rank_of_bx,
         };
         for i in 0..4 {
             self.mega_bar_base[i] = self.mega_bar_base[i].wrapping_add(self.mega_bar_inc[i]);
@@ -3375,6 +3908,32 @@ impl ModelRunner for TernaryBonsaiRunner {
                 }
             }
             off += chunk;
+        }
+        if self.kv.kv_codec == 2 {
+            for kslot in 0..self.kv.k.len() {
+                let prev_st = self.kv.eg_state[kslot];
+                let next_coded = self.maybe_sync_eg_encode(
+                    self.kv.k[kslot].ptr(),
+                    self.kv.v[kslot].ptr(),
+                    self.kv.eg_coded[kslot].ptr(),
+                    prev_st,
+                    n,
+                )?;
+                self.kv.eg_state[kslot].coded = next_coded;
+            }
+            if let (Some(mk), Some(mv), Some(ms)) = (
+                self.kv.mtp_k.as_ref(),
+                self.kv.mtp_v.as_ref(),
+                self.kv.mtp_eg_state,
+            ) {
+                let mp = self.kv.mtp_eg_coded_ptr();
+                if mp != 0 {
+                    let mc = self.maybe_sync_eg_encode(mk.ptr(), mv.ptr(), mp, ms, n.saturating_sub(1))?;
+                    if let Some(st) = &mut self.kv.mtp_eg_state {
+                        st.coded = mc;
+                    }
+                }
+            }
         }
         self.gpu.compute.synchronize()?;
         self.pos = n;

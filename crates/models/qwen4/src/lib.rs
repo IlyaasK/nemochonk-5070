@@ -14,6 +14,7 @@ pub mod config;
 pub mod exl3_weights;
 pub mod kernels;
 pub mod ple;
+pub mod pups_cpu;
 pub mod pups_weights;
 pub mod runner;
 pub mod weights;

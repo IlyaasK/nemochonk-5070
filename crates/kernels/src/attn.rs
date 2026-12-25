@@ -3,6 +3,17 @@
 use crate::context::KernelArgs;
 use crate::{ceil_div, EResult};
 use nemochonk_cuda::{Function, Module, Stream};
+use std::sync::OnceLock;
+
+fn attn_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("NEMOCHONK_ATTN_OPT").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "on")
+        )
+    })
+}
 
 pub const ATTN_SM120_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn_sm120.cubin"));
 
@@ -260,7 +271,11 @@ impl AttnSm120Kernels {
     ) -> EResult<()> {
         let col_groups = ceil_div(t_rows, 4);
         let func = if n_kv > 0 && n_q == n_kv * 16 {
-            &self.gqa_prefill_mma16
+            if attn_opt_enabled() {
+                &self.gqa_prefill_mma16_opt
+            } else {
+                &self.gqa_prefill_mma16
+            }
         } else {
             &self.gqa_prefill
         };
@@ -791,5 +806,61 @@ impl KvCodecState {
     #[inline]
     pub fn on_rewind(&mut self, pos: usize) {
         self.coded = self.coded.min(pos >> 4);
+    }
+}
+
+/// Default coded stride per 32-token × 64-dim K+V `e4m7` tile (`6,144 B -> 5,568 B = -9.4%`).
+pub const KVC_DEFAULT_STRIDE: u32 = 5568;
+
+/// Host/device ABI mirror of `KvcTab` in `csrc/attn_sm120.cu` (`2,568 B`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvcTab {
+    pub pair: [[u32; 256]; 2],
+    pub code: [[u8; 256]; 2],
+    pub stride: u32,
+    pub pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<KvcTab>() == 2568);
+
+impl KvcTab {
+    /// Build a symmetric exponent-pair ranking table ordered by distance from the
+    /// mid-binade exponent (optimal for normalized Gaussian/Laplace BF16 KV tensors
+    /// packed into `0..15` via per-head `max_exp - 15` scaling).
+    pub fn default_normal(stride: u32) -> Self {
+        let mut weights = [0.0f64; 16];
+        for (e, w) in weights.iter_mut().enumerate() {
+            let d = (e as f64) - 12.0;
+            *w = (-0.35 * d * d).exp();
+        }
+        Self::from_hist(&weights, &weights, stride)
+    }
+
+    /// Build a `KvcTab` from 16-bin single-exponent histograms for K (`h=0`) and V (`h=1`).
+    pub fn from_hist(hist_k: &[f64; 16], hist_v: &[f64; 16], stride: u32) -> Self {
+        let mut tab = KvcTab {
+            pair: [[0u32; 256]; 2],
+            code: [[0u8; 256]; 2],
+            stride,
+            pad: 0,
+        };
+        for (h, hist) in [hist_k, hist_v].into_iter().enumerate() {
+            let mut order: Vec<(f64, u32)> = (0..256u32)
+                .map(|p| {
+                    let e0 = (p & 15) as usize;
+                    let e1 = (p >> 4) as usize;
+                    (hist[e0] * hist[e1], p)
+                })
+                .collect();
+            order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (rank, &(_, p)) in order.iter().enumerate() {
+                let e0 = p & 15;
+                let e1 = p >> 4;
+                tab.pair[h][rank] = (e0 << 7) | (e1 << 23);
+                tab.code[h][p as usize] = rank as u8;
+            }
+        }
+        tab
     }
 }

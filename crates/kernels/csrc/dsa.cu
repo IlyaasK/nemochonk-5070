@@ -2637,8 +2637,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsa_block_sum_ones_bf16_ker
 }
 
 // Lock-free SMEM exch.b128 (take128) split-KV FP16 merge (separate m & v regs, -1 NaN sentinel).
+// Supports splits in [1, 64] and both base-e (use_log2=0, split_attention) and base-2 (use_log2=1, qmma/qmma_opt).
 extern "C" __global__ __launch_bounds__(128, 4) void dsa_mqa_merge_take128_kernel(
-    const float* __restrict__ partials, int splits, uint16_t* __restrict__ out) {
+    const float* __restrict__ partials, int splits, int use_log2, uint16_t* __restrict__ out) {
     __shared__ __align__(16) uint4 s_acc[32];
     int head = blockIdx.y * 16 + blockIdx.x;
     int tid = threadIdx.x;
@@ -2649,13 +2650,16 @@ extern "C" __global__ __launch_bounds__(128, 4) void dsa_mqa_merge_take128_kerne
 
     const float* src = partials + (size_t)head * splits * PartialStride;
     auto stats = reinterpret_cast<const float2*>(src + splits * 256);
-    float2 ml = lane < splits ? stats[lane] : make_float2(-INFINITY, 0.f);
-    float m_max = warp_max_all(ml.x);
-    float weight = (ml.x > -INFINITY) ? sm120_ex2_approx_ftz((ml.x - m_max) * 1.44269504f) : 0.f;
-    float sum = warp_sum_all(ml.y * weight);
+    float2 mla = lane < splits ? stats[lane] : make_float2(-INFINITY, 0.f);
+    float2 mlb = (lane + 32) < splits ? stats[lane + 32] : make_float2(-INFINITY, 0.f);
+    float m_max = warp_max_all(fmaxf(mla.x, mlb.x));
+    float scale_log = use_log2 ? 1.0f : 1.44269504f;
+    float wa = (mla.x > -INFINITY) ? sm120_ex2_approx_ftz((mla.x - m_max) * scale_log) : 0.f;
+    float wb = (mlb.x > -INFINITY) ? sm120_ex2_approx_ftz((mlb.x - m_max) * scale_log) : 0.f;
+    float sum = warp_sum_all(mla.y * wa + mlb.y * wb);
 
     for (int s = wid; s < splits; s += 4) {
-        float w = __shfl_sync(0xffffffffu, weight, s);
+        float w = __shfl_sync(0xffffffffu, s < 32 ? wa : wb, s & 31);
         int chunk = (lane + wid) & 31;
         const float* sp = src + (size_t)s * 256 + chunk * 8;
         uint32_t pk[4];

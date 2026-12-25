@@ -6,7 +6,7 @@
 //! `AttnKernels`, `RecurrentKernels`) — zero unused codebooks or oversized
 //! NemoChonk scratch buffers.
 
-use crate::{ceil_div, EResult, ARGMAX_BLOCKS, DENSE_CUBIN, SAMPLE_CUBIN, SAMPLE_SCRATCH_BYTES};
+use crate::{ceil_div, EResult, ARGMAX_BLOCKS, DENSE_CUBIN, OPS_CUBIN, SAMPLE_CUBIN, SAMPLE_SCRATCH_BYTES};
 use nemochonk_cuda as cuda;
 use nemochonk_cuda::{Context, Device, Event, Function, Module, Stream};
 use std::ffi::c_void;
@@ -153,6 +153,26 @@ impl GpuContext {
     pub fn d2d(&self, dst: u64, src: u64, len: usize, stream: &Stream) -> EResult<()> {
         cuda::memcpy_d2d_async(dst, src, len, Some(stream))?;
         Ok(())
+    }
+
+    /// Probe and cache `%smid` GPC boundaries + light-load L2 read latency once per device.
+    /// Loads `engine_ops.cubin` on a cold cache only; subsequent calls return the cached topology.
+    pub fn gpu_topology(&self, smax_bytes: i32) -> EResult<cuda::GpuTopology> {
+        let num_sms = Device::get(0)?.attribute(cuda::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
+        if let Some(topo) = cuda::GpuTopology::cached(0) {
+            if topo.num_blocks == num_sms {
+                return Ok(topo);
+            }
+        }
+        let module = Module::load_data(OPS_CUBIN)?;
+        let probe_fn = module.function("sm120_gpu_topology_probe_kernel")?;
+        Ok(cuda::GpuTopology::probe_or_cached(
+            0,
+            num_sms,
+            smax_bytes,
+            &probe_fn,
+            &self.compute,
+        )?)
     }
 }
 

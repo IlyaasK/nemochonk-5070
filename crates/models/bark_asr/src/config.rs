@@ -29,12 +29,15 @@ pub enum BarkNvfp4Mode {
     Full,
     /// Hybrid: FF1/FF2 use NVFP4 `OMMA.SF`; Attn/Conv stay on MXFP8 `QMMA.SF`.
     FfnOnly,
+    /// Selective mixed precision controlled by `BARK_NVFP4_SKIP_LAYERS` & `BARK_NVFP4_MXFP8_PROJS`.
+    Smart,
 }
 
 impl BarkNvfp4Mode {
     pub fn from_env() -> Self {
         match std::env::var("BARK_NVFP4_MODE").as_deref() {
             Ok("ffn_only") | Ok("hybrid") => Self::FfnOnly,
+            Ok("smart") | Ok("exact") => Self::Smart,
             _ => Self::Full,
         }
     }
@@ -43,6 +46,7 @@ impl BarkNvfp4Mode {
         match self {
             Self::Full => "full",
             Self::FfnOnly => "ffn_only",
+            Self::Smart => "smart",
         }
     }
 }
@@ -64,8 +68,24 @@ impl BarkPrecision {
             .unwrap_or(4.0)
     }
 
+    pub fn nvfp4_o_dx() -> f32 {
+        std::env::var("BARK_NVFP4_O_DX")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    pub fn nvfp4_o_direct() -> bool {
+        std::env::var("BARK_NVFP4_O_DIRECT").as_deref() != Ok("0")
+    }
+
+    pub fn nvfp4_rht16() -> bool {
+        std::env::var("BARK_NVFP4_RHT16").as_deref() == Ok("1")
+    }
+
     pub fn nvfp4_h64() -> bool {
-        std::env::var("BARK_NVFP4_H64").as_deref() == Ok("1")
+        !Self::nvfp4_rht16() && std::env::var("BARK_NVFP4_H64").as_deref() == Ok("1")
     }
 
     pub fn nvfp4_mse_opt() -> bool {
@@ -77,6 +97,39 @@ impl BarkPrecision {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0)
+    }
+
+    pub fn nvfp4_skip_layers() -> HashSet<usize> {
+        let mut set = HashSet::new();
+        if let Ok(s) = std::env::var("BARK_NVFP4_SKIP_LAYERS") {
+            for tok in s.split(',') {
+                if let Ok(idx) = tok.trim().parse::<usize>() {
+                    set.insert(idx);
+                }
+            }
+        }
+        set
+    }
+
+    pub fn nvfp4_mxfp8_projs() -> HashSet<String> {
+        let mut set = HashSet::new();
+        if let Ok(s) = std::env::var("BARK_NVFP4_MXFP8_PROJS") {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    set.insert(t);
+                }
+            }
+        }
+        set
+    }
+
+    pub fn nvfp4_sub_enabled() -> bool {
+        std::env::var("BARK_SUB_NVFP4").as_deref() == Ok("1")
+    }
+
+    pub fn nvfp4_resid_n64() -> bool {
+        std::env::var("BARK_NVFP4_RESID_N64").as_deref() == Ok("1")
     }
 
     pub fn peak_tflops(self) -> f64 {

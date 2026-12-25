@@ -67,6 +67,8 @@ pub struct BonsaiLayerDesc {
     pub attn_k_norm: u64,
     pub k_cache: u64,
     pub v_cache: u64,
+    pub k_exp: u64,
+    pub v_exp: u64,
     pub ffn_gate: u64,
     pub ffn_up: u64,
     pub ffn_down: u64,
@@ -74,7 +76,7 @@ pub struct BonsaiLayerDesc {
 
 /// Exact `#[repr(C)]` ABI mirror of `BonsaiMegaWork` in `csrc/ternary_sm120.cu` (`320 B`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct BonsaiMegaWork {
     pub layers: u64,
     pub tok_ids: u64,
@@ -120,6 +122,66 @@ pub struct BonsaiMegaWork {
     pub pad0: i32,
     pub rms_eps: f32,
     pub rope_theta: f32,
+    pub kv_codec: u32,
+    pub topo_on: u32,
+    pub rank_of_bx: [u8; 48],
+}
+
+const _: () = assert!(std::mem::size_of::<BonsaiLayerDesc>() == 216);
+const _: () = assert!(std::mem::size_of::<BonsaiMegaWork>() == 376);
+
+impl Default for BonsaiMegaWork {
+    fn default() -> Self {
+        Self {
+            layers: 0,
+            tok_ids: 0,
+            d_pos: 0,
+            d_gdn_slot: 0,
+            out_ids: 0,
+            token_embd: 0,
+            output_w: 0,
+            output_norm: 0,
+            signs_5120: 0,
+            signs_6144: 0,
+            signs_17408: 0,
+            h: 0,
+            x_norm: 0,
+            sub_out: 0,
+            x_fp4_codes: 0,
+            x_fp4_scales: 0,
+            gdn_qkv: 0,
+            gdn_z: 0,
+            gdn_o_gated: 0,
+            attn_qg: 0,
+            attn_k: 0,
+            attn_v: 0,
+            attn_q: 0,
+            attn_out: 0,
+            ffn_gate: 0,
+            ffn_up: 0,
+            part_out: 0,
+            part_m: 0,
+            part_l: 0,
+            logits_f32: 0,
+            bar_cnt: 0,
+            bar_base: [0; 4],
+            zero_arg: 0,
+            pad_align: 0,
+            conv_stride_elems: 0,
+            ssm_stride_elems: 0,
+            m: 0,
+            vocab: 0,
+            ring_slots: 0,
+            num_splits: 0,
+            num_layers: 0,
+            pad0: 0,
+            rms_eps: 0.0,
+            rope_theta: 0.0,
+            kv_codec: 0,
+            topo_on: 0,
+            rank_of_bx: [0; 48],
+        }
+    }
 }
 
 #[inline]
@@ -230,15 +292,23 @@ pub struct TernarySm120Kernels {
     gdn_wy_prefill: Function,
     gdn_silu_norm: Function,
     qk_prep_kv_store_d256: Function,
+    qk_prep_kv_store_e4m7_d256: Function,
     gqa_decode_split_d256: Function,
+    gqa_decode_split_e4m7_d256: Function,
     gqa_decode_merge_gate_d256: Function,
     gqa_decode_single_d256: Function,
+    gqa_decode_single_e4m7_d256: Function,
     gqa_prefill_d256: Function,
     gqa_pack_int8: Function,
     gqa_prefill_imma_d256: Function,
     gqa_pack_fp8: Function,
     gqa_prefill_qmma_fp8_d256: Function,
     gqa_pack_fa4_fp8: Function,
+    gqa_pack_fa4_fp8_e4m7: Function,
+    gqa_prefill_e4m7_d256: Function,
+    e4m7_to_bf16_d256: Function,
+    e4m7_to_kvc_tiles: Function,
+    kvc_tiles_to_e4m7: Function,
     gqa_prefill_fa4_w16_tma_d256: Function,
     decode_megakernel: Function,
     argmax_prob_part: Function,
@@ -450,16 +520,28 @@ impl TernarySm120Kernels {
             gdn_wy_prefill: module.function("bonsai_gdn_wy_prefill_kernel")?,
             gdn_silu_norm: module.function("bonsai_gdn_silu_norm_kernel")?,
             qk_prep_kv_store_d256: module.function("bonsai_qk_prep_kv_store_d256_kernel")?,
+            qk_prep_kv_store_e4m7_d256: module
+                .function("bonsai_qk_prep_kv_store_e4m7_d256_kernel")?,
             gqa_decode_split_d256: module.function("bonsai_gqa_decode_split_d256_kernel")?,
+            gqa_decode_split_e4m7_d256: module
+                .function("bonsai_gqa_decode_split_e4m7_d256_kernel")?,
             gqa_decode_merge_gate_d256: module
                 .function("bonsai_gqa_decode_merge_gate_d256_kernel")?,
             gqa_decode_single_d256: module.function("bonsai_gqa_decode_single_d256_kernel")?,
+            gqa_decode_single_e4m7_d256: module
+                .function("bonsai_gqa_decode_single_e4m7_d256_kernel")?,
             gqa_prefill_d256: module.function("bonsai_gqa_prefill_d256_kernel")?,
             gqa_pack_int8: module.function("bonsai_gqa_pack_int8_kernel")?,
             gqa_prefill_imma_d256,
             gqa_pack_fp8: module.function("bonsai_gqa_pack_fp8_d256_kernel")?,
             gqa_prefill_qmma_fp8_d256,
             gqa_pack_fa4_fp8: module.function("bonsai_gqa_pack_fa4_fp8_d256_kernel")?,
+            gqa_pack_fa4_fp8_e4m7: module
+                .function("bonsai_gqa_pack_fa4_fp8_e4m7_d256_kernel")?,
+            gqa_prefill_e4m7_d256: module.function("bonsai_gqa_prefill_e4m7_d256_kernel")?,
+            e4m7_to_bf16_d256: module.function("bonsai_e4m7_to_bf16_d256_kernel")?,
+            e4m7_to_kvc_tiles: module.function("bonsai_e4m7_to_kvc_tiles_kernel")?,
+            kvc_tiles_to_e4m7: module.function("bonsai_kvc_tiles_to_e4m7_kernel")?,
             gqa_prefill_fa4_w16_tma_d256,
             decode_megakernel: module.function("bonsai_decode_megakernel")?,
             argmax_prob_part: module.function("bonsai_argmax_prob_part_kernel")?,
@@ -2780,9 +2862,355 @@ impl TernarySm120Kernels {
 
     /// Persistent single-launch decode megakernel (`Grid=(48,1,1), Block=(256,1,1)`).
     pub fn decode_megakernel(&self, stream: &Stream, work_ptr: u64) -> EResult<()> {
+        static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_direct = *DIRECT.get_or_init(|| {
+            matches!(
+                std::env::var("NEMOCHONK_DIRECT_LAUNCH").as_deref(),
+                Ok("1" | "true" | "TRUE" | "yes" | "on")
+            )
+        });
+        if use_direct {
+            let mut ptr = work_ptr;
+            self.decode_megakernel
+                .launch_packed_buf((48, 1, 1), (256, 1, 1), 0, Some(stream), &mut ptr)?;
+            Ok(())
+        } else {
+            KernelArgs::new()
+                .p(work_ptr)
+                .launch(&self.decode_megakernel, (48, 1, 1), (256, 1, 1), 0, stream)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_prep_kv_store_e4m7_d256(
+        &self,
+        stream: &Stream,
+        qg: u64,
+        k_in: u64,
+        v_in: u64,
+        q_norm_w: u64,
+        k_norm_w: u64,
+        q_out: u64,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        k_exp: u64,
+        v_exp: u64,
+        rows: usize,
+        pos_ptr: u64,
+        start_pos: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) -> EResult<()> {
         KernelArgs::new()
-            .p(work_ptr)
-            .launch(&self.decode_megakernel, (48, 1, 1), (256, 1, 1), 0, stream)
+            .p(qg)
+            .p(k_in)
+            .p(v_in)
+            .p(q_norm_w)
+            .p(k_norm_w)
+            .p(q_out)
+            .p(k_e4m7)
+            .p(v_e4m7)
+            .p(k_exp)
+            .p(v_exp)
+            .p(pos_ptr)
+            .i(start_pos as i32)
+            .f(eps)
+            .f(rope_theta)
+            .launch(
+                &self.qk_prep_kv_store_e4m7_d256,
+                (28, rows as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_split_merge_e4m7_d256(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        k_exp: u64,
+        v_exp: u64,
+        qg: u64,
+        part_out: u64,
+        part_m: u64,
+        part_l: u64,
+        out_bf16: u64,
+        rows: usize,
+        pos_ptr: u64,
+        start_pos: usize,
+        num_splits: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k_e4m7)
+            .p(v_e4m7)
+            .p(k_exp)
+            .p(v_exp)
+            .p(part_out)
+            .p(part_m)
+            .p(part_l)
+            .p(pos_ptr)
+            .i(start_pos as i32)
+            .i(num_splits as i32)
+            .launch(
+                &self.gqa_decode_split_e4m7_d256,
+                (num_splits as u32, 4, rows as u32),
+                (192, 1, 1),
+                0,
+                stream,
+            )?;
+        KernelArgs::new()
+            .p(part_out)
+            .p(part_m)
+            .p(part_l)
+            .p(qg)
+            .p(out_bf16)
+            .i(num_splits as i32)
+            .launch(
+                &self.gqa_decode_merge_gate_d256,
+                (24, rows as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_single_e4m7_d256(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        k_exp: u64,
+        v_exp: u64,
+        qg: u64,
+        part_out: u64,
+        part_m: u64,
+        part_l: u64,
+        done_cnt: u64,
+        out_bf16: u64,
+        rows: usize,
+        pos_ptr: u64,
+        start_pos: usize,
+        num_splits: usize,
+    ) -> EResult<()> {
+        KernelArgs::new()
+            .p(q)
+            .p(k_e4m7)
+            .p(v_e4m7)
+            .p(k_exp)
+            .p(v_exp)
+            .p(qg)
+            .p(part_out)
+            .p(part_m)
+            .p(part_l)
+            .p(done_cnt)
+            .p(out_bf16)
+            .p(pos_ptr)
+            .i(start_pos as i32)
+            .i(num_splits as i32)
+            .launch(
+                &self.gqa_decode_single_e4m7_d256,
+                (num_splits as u32, 4, rows as u32),
+                (192, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_prefill_e4m7_d256(
+        &self,
+        stream: &Stream,
+        q: u64,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        k_exp: u64,
+        v_exp: u64,
+        qg: u64,
+        kv_ws: u64,
+        out_bf16: u64,
+        rows: usize,
+        start_pos: usize,
+        max_tiles_per_head: usize,
+        attn_mode: u8,
+    ) -> EResult<()> {
+        let total_kv = start_pos + rows;
+        let max_kv = max_tiles_per_head * 64;
+        if attn_mode == 2
+            && rows >= 32
+            && kv_ws != 0
+            && total_kv <= max_kv
+            && kv_ws.is_multiple_of(16)
+        {
+            KernelArgs::new()
+                .p(k_e4m7)
+                .p(v_e4m7)
+                .p(k_exp)
+                .p(v_exp)
+                .p(kv_ws)
+                .i(total_kv as i32)
+                .i(max_kv as i32)
+                .launch(
+                    &self.gqa_pack_fa4_fp8_e4m7,
+                    (ceil_div(total_kv, 64), 4, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                )?;
+            let plane_bytes = (8 * max_kv * 128) as u64;
+            let k_fp8 = kv_ws;
+            let v_fp8 = kv_ws + plane_bytes;
+            let k_scale = kv_ws + 2 * plane_bytes;
+            let v_scale = k_scale + (4 * max_kv * 4) as u64;
+            let mut k_map = encode_tensor_map_2d_u8(
+                k_fp8,
+                8 * max_kv,
+                128,
+                64,
+                128,
+                CU_TENSOR_MAP_SWIZZLE_128B,
+            )?;
+            let mut v_map = encode_tensor_map_2d_u8(
+                v_fp8,
+                8 * max_kv,
+                128,
+                64,
+                128,
+                CU_TENSOR_MAP_SWIZZLE_128B,
+            )?;
+            let mut q_p = q;
+            let mut ks_p = k_scale;
+            let mut vs_p = v_scale;
+            let mut g_p = qg;
+            let mut o_p = out_bf16;
+            let mut m_i = rows as i32;
+            let mut pos_i = start_pos as i32;
+            let mut mkv_i = max_kv as i32;
+            let mut params: [*mut c_void; 10] = [
+                (&mut q_p as *mut u64).cast(),
+                (&mut k_map as *mut CUtensorMap).cast(),
+                (&mut v_map as *mut CUtensorMap).cast(),
+                (&mut ks_p as *mut u64).cast(),
+                (&mut vs_p as *mut u64).cast(),
+                (&mut g_p as *mut u64).cast(),
+                (&mut o_p as *mut u64).cast(),
+                (&mut m_i as *mut i32).cast(),
+                (&mut pos_i as *mut i32).cast(),
+                (&mut mkv_i as *mut i32).cast(),
+            ];
+            let grid_x = ceil_div(rows, 128) * 24;
+            self.gqa_prefill_fa4_w16_tma_d256.launch(
+                (grid_x, 1, 1),
+                (384, 1, 1),
+                GQA_FA4_SMEM_BYTES,
+                Some(stream),
+                &mut params,
+            )?;
+            return Ok(());
+        }
+        // Zero-extra-VRAM fused e4m7 prefill fallback for any context length (incl. >16,384).
+        KernelArgs::new()
+            .p(q)
+            .p(k_e4m7)
+            .p(v_e4m7)
+            .p(k_exp)
+            .p(v_exp)
+            .p(qg)
+            .p(out_bf16)
+            .i(rows as i32)
+            .i(start_pos as i32)
+            .launch(
+                &self.gqa_prefill_e4m7_d256,
+                (rows as u32, 4, 1),
+                (192, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn e4m7_to_bf16_d256(
+        &self,
+        stream: &Stream,
+        src_e4m7: u64,
+        src_exp: u64,
+        dst_bf16: u64,
+        len: usize,
+    ) -> EResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(src_e4m7)
+            .p(src_exp)
+            .p(dst_bf16)
+            .i(len as i32)
+            .launch(
+                &self.e4m7_to_bf16_d256,
+                (len as u32, 4, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn e4m7_to_kvc_tiles(
+        &self,
+        stream: &Stream,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        out_tiles: u64,
+        block_start: usize,
+        n_blocks: usize,
+    ) -> EResult<()> {
+        if n_blocks == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(k_e4m7)
+            .p(v_e4m7)
+            .p(out_tiles)
+            .i(block_start as i32)
+            .i(n_blocks as i32)
+            .launch(
+                &self.e4m7_to_kvc_tiles,
+                ((n_blocks * 16) as u32, 1, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    pub fn kvc_tiles_to_e4m7(
+        &self,
+        stream: &Stream,
+        in_tiles: u64,
+        k_e4m7: u64,
+        v_e4m7: u64,
+        block_start: usize,
+        n_blocks: usize,
+    ) -> EResult<()> {
+        if n_blocks == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(in_tiles)
+            .p(k_e4m7)
+            .p(v_e4m7)
+            .i(block_start as i32)
+            .i(n_blocks as i32)
+            .launch(
+                &self.kvc_tiles_to_e4m7,
+                ((n_blocks * 16) as u32, 1, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
     }
 
     /// INT8 `IMMA`, legacy FP8 `QMMA`, or `FA4 W16 2D-TMA QMMA.SF` FlashAttention-2 Prefill (`D = 256`, `24 Q / 4 KV`).
