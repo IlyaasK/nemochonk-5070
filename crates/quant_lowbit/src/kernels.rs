@@ -81,6 +81,8 @@ pub struct LowbitSm120Kernels {
     lamq_nvfp4_passthrough: Function,
     lamq_nvfp4_passthrough_gemm_tc: Function,
     exl3_had128: Function,
+    exl3_had128_bf16_to_f16_multi3: Function,
+    exl3_had128_f16_to_bf16_multi3: Function,
     exl3_reconstruct_f16: Function,
     exl3_reconstruct_i8: Function,
     exl3_gemv: Function,
@@ -184,6 +186,10 @@ impl LowbitSm120Kernels {
             lamq_nvfp4_passthrough_gemm_tc: module
                 .function("lamq_nvfp4_passthrough_gemm_tc_kernel")?,
             exl3_had128: module.function("exl3_had128_bf16_kernel")?,
+            exl3_had128_bf16_to_f16_multi3: module
+                .function("exl3_had128_bf16_to_f16_multi3_kernel")?,
+            exl3_had128_f16_to_bf16_multi3: module
+                .function("exl3_had128_f16_to_bf16_multi3_kernel")?,
             exl3_reconstruct_f16: module.function("exl3_reconstruct_tiles_f16_kernel")?,
             exl3_reconstruct_i8: module.function("exl3_reconstruct_int8_tiles_kernel")?,
             exl3_gemv: module.function("exl3_gemv_bf16_kernel")?,
@@ -545,6 +551,84 @@ impl LowbitSm120Kernels {
             .launch(
                 &self.exl3_had128,
                 ((dim / 128) as u32, rows as u32, 1),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Fused EXL3 pre-H_128 (`BF16 -> * suh -> H_128 -> FP16`) for 1..=3 shards sharing `x`.
+    /// When `interleave_m16` is true, writes interleaved `half2` `(g, g+8)` layout for `m16` SASS cubins.
+    pub fn exl3_had128_bf16_to_f16_multi3(
+        &self,
+        stream: &Stream,
+        x: u64,
+        dim: usize,
+        rows: usize,
+        interleave_m16: bool,
+        shards: &[(u64, u64); 3],
+        n_shards: usize,
+    ) -> EResult<()> {
+        debug_assert!(dim.is_multiple_of(128) && (1..=3).contains(&n_shards));
+        if rows == 0 {
+            return Ok(());
+        }
+        KernelArgs::new()
+            .p(x)
+            .p(shards[0].0)
+            .p(shards[0].1)
+            .p(shards[1].0)
+            .p(shards[1].1)
+            .p(shards[2].0)
+            .p(shards[2].1)
+            .i(rows as i32)
+            .i(dim as i32)
+            .i(i32::from(interleave_m16))
+            .launch(
+                &self.exl3_had128_bf16_to_f16_multi3,
+                ((dim / 128) as u32, 8, n_shards as u32),
+                (32, 1, 1),
+                0,
+                stream,
+            )
+    }
+
+    /// Fused EXL3 post-H_128 (`FP16 -> H_128 -> * svh -> BF16`) for 1..=3 shards.
+    /// Each shard tuple is `(yh_f16, svh_f16, out_bf16, n_dim)`.
+    pub fn exl3_had128_f16_to_bf16_multi3(
+        &self,
+        stream: &Stream,
+        rows: usize,
+        shards: &[(u64, u64, u64, usize); 3],
+        n_shards: usize,
+    ) -> EResult<()> {
+        debug_assert!((1..=3).contains(&n_shards));
+        if rows == 0 {
+            return Ok(());
+        }
+        let max_n = shards[..n_shards]
+            .iter()
+            .map(|s| s.3)
+            .max()
+            .unwrap_or(0);
+        debug_assert!(max_n > 0 && max_n.is_multiple_of(128));
+        KernelArgs::new()
+            .p(shards[0].0)
+            .p(shards[0].1)
+            .p(shards[0].2)
+            .i(shards[0].3 as i32)
+            .p(shards[1].0)
+            .p(shards[1].1)
+            .p(shards[1].2)
+            .i(shards[1].3 as i32)
+            .p(shards[2].0)
+            .p(shards[2].1)
+            .p(shards[2].2)
+            .i(shards[2].3 as i32)
+            .i(rows as i32)
+            .launch(
+                &self.exl3_had128_f16_to_bf16_multi3,
+                ((max_n / 128) as u32, rows as u32, n_shards as u32),
                 (32, 1, 1),
                 0,
                 stream,

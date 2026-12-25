@@ -48,9 +48,13 @@ fn bench_variant(
     pcm_10s: &[f32],
     pcm_full: &[f32],
 ) {
-    println!("\n=== {label} ({precision:?}) ===");
     let t0 = std::time::Instant::now();
     let mut engine = BarkAsrEngine::load_with_precision(model_dir, precision).expect("load engine");
+    if precision == BarkPrecision::Nvfp4 {
+        println!("\n=== {label} ({precision:?}, mode={}) ===", engine.nvfp4_mode().as_str());
+    } else {
+        println!("\n=== {label} ({precision:?}) ===");
+    }
     println!(
         "loaded in {:.3}s | vram_weights={:.2} MB",
         t0.elapsed().as_secs_f64(),
@@ -147,7 +151,7 @@ fn bench_variant(
         let t_enc = (t_enc - 1) / 2 + 1;
         let enc_gflops = 1.2582912 * t_enc as f64 + 0.000196608 * (t_enc * t_enc) as f64 + 0.0217 * t_enc as f64;
         let enc_tflops = enc_gflops / enc_ms[2];
-        let peak_tf = if precision == BarkPrecision::Mxfp8 { 281.2 } else { 144.0 };
+        let peak_tf = precision.peak_tflops();
         let mfu_pct = if !use_graph { 100.0 * enc_tflops / peak_tf } else { 0.0 };
         let mbu_pct = if !use_graph {
             let wt_gb = (engine.vram_weights_bytes() as f64 - 35e6) / 1e9;
@@ -170,7 +174,7 @@ fn bench_variant(
     engine.use_cuda_graph = true;
 
     // 4) Batched 10s encoder + sequential L2-pinned decoder (B=1, 8, 32)
-    let peak_tf = if precision == BarkPrecision::Mxfp8 { 281.2 } else { 144.0 };
+    let peak_tf = precision.peak_tflops();
     for batch in [1usize, 8, 32] {
         let (enc_ms, dec_ms, tot_ms, text0, ids0) =
             engine.bench_batch(pcm_10s, batch).expect("bench_batch");
@@ -185,6 +189,9 @@ fn bench_variant(
         println!(
             "  [batch B={batch:2}x10s] enc={enc_ms:.3}ms ({enc_tf:.1} TF = {mfu_pct:.1}% of {peak_tf:.1} TF, {enc_rtf:.0}x enc-RT) dec={dec_ms:.3}ms tot={tot_ms:.3}ms => {rtf:.0}x RT | item0_exact={ok}"
         );
+        if !ok && batch >= 8 {
+            println!("    B={batch} GOT: {text0}");
+        }
     }
 }
 
@@ -219,6 +226,19 @@ fn main() {
         }
         return;
     }
+    if mode == "gemm_nvfp4" {
+        let mut eng = BarkAsrEngine::load_with_precision(pro_dir, BarkPrecision::Nvfp4).unwrap();
+        eng.bench_gemm_shapes().unwrap();
+        return;
+    }
+    if mode == "profile_nvfp4" {
+        let mut eng = BarkAsrEngine::load_with_precision(pro_dir, BarkPrecision::Nvfp4).unwrap();
+        println!("--- Pro NVFP4 ({}) (10s) ---", eng.nvfp4_mode().as_str());
+        eng.profile_breakdown(&pcm10).unwrap();
+        println!("--- Pro NVFP4 ({}) (55.15s) ---", eng.nvfp4_mode().as_str());
+        eng.profile_breakdown(&pcmf).unwrap();
+        return;
+    }
     if mode == "profile" || mode == "roofline" || mode == "--roofline" {
         for (name, dir, prec) in [
             ("Pro BF16", pro_dir, BarkPrecision::Native),
@@ -251,6 +271,18 @@ fn main() {
             "Underdog-Bark-3.0-Pro",
             pro_dir,
             BarkPrecision::Mxfp8,
+            &pro_bin,
+            "pro",
+            &ref_json,
+            &pcm10,
+            &pcmf,
+        );
+    }
+    if mode == "pro_nvfp4" {
+        bench_variant(
+            "Underdog-Bark-3.0-Pro",
+            pro_dir,
+            BarkPrecision::Nvfp4,
             &pro_bin,
             "pro",
             &ref_json,

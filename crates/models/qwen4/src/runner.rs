@@ -30,7 +30,10 @@ use nemochonk_cuda::{DeviceBuf, PinnedBuf};
 use nemochonk_kernels::{
     AttnSm120Kernels, Bf16GemmKernels, GpuContext, RecurrentSm120Kernels, SampleKernels,
 };
-use nemochonk_quant_lowbit::{Exl3MoeTile, LowbitSm120Kernels};
+use nemochonk_quant_lowbit::{
+    build_dense_cta_descs, DenseCtaDesc, Exl3MoeTile, Exl3SassKernels, Exl3SassShard,
+    LowbitSm120Kernels,
+};
 use nemochonk_runtime::{
     gumbel::{sample_shared_gumbel, SampleConfig},
     EResult, GenFinish, GenOptions, GeneratedToken, GenerationSummary, InferenceAffinity,
@@ -849,6 +852,277 @@ impl Scratch {
     }
 }
 
+struct Exl3SassPlan {
+    desc_m8: DeviceBuf,
+    desc_m16: Option<DeviceBuf>,
+    xh_ptrs_m8: [u64; 3],
+    yh_ptrs_m8: [u64; 3],
+    xh_ptrs_m16: [u64; 3],
+    yh_ptrs_m16: [u64; 3],
+    num_groups: usize,
+    bits_x2: usize,
+    k_dim: usize,
+    n_dims: [usize; 3],
+    n_shards: usize,
+    /// Empirically measured RTX 5070 crossover `M` vs `lowbit_sm120.cubin` `exl3_gemm_f16_tc`.
+    default_max_m: usize,
+}
+
+impl Exl3SassPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        lins: &[&Exl3Linear],
+        xh_base: u64,
+        xh_cap: usize,
+        yh_base: u64,
+        yh_cap: usize,
+        allow_m16: bool,
+        default_max_m: usize,
+    ) -> EResult<Option<Self>> {
+        let n_shards = lins.len();
+        if n_shards == 0 || n_shards > 3 {
+            return Ok(None);
+        }
+        let k_dim = lins[0].k_dim;
+        let bits_x2 = lins[0].bits_x2;
+        let cb = lins[0].codebook;
+        if !k_dim.is_multiple_of(128) {
+            return Ok(None);
+        }
+        let mut n_dims = [0usize; 3];
+        for (idx, lin) in lins.iter().enumerate() {
+            if lin.k_dim != k_dim
+                || lin.bits_x2 != bits_x2
+                || lin.codebook != cb
+                || !lin.n_dim.is_multiple_of(128)
+                || !Exl3SassKernels::supports(bits_x2, cb, k_dim, lin.n_dim)
+            {
+                return Ok(None);
+            }
+            n_dims[idx] = lin.n_dim;
+        }
+        struct SassTileBuilt {
+            desc: DeviceBuf,
+            xh_ptrs: [u64; 3],
+            yh_ptrs: [u64; 3],
+            num_groups: usize,
+        }
+        let build_tile = |m_tile: usize| -> EResult<Option<SassTileBuilt>> {
+            let mut xh_ptrs = [0u64; 3];
+            let mut yh_ptrs = [0u64; 3];
+            let mut x_off = 0usize;
+            let mut y_off = 0usize;
+            let mut shards = Vec::with_capacity(n_shards);
+            for (idx, lin) in lins.iter().enumerate() {
+                let x_bytes = m_tile * k_dim * 2;
+                let y_bytes = m_tile * lin.n_dim * 2;
+                if x_off + x_bytes > xh_cap || y_off + y_bytes > yh_cap {
+                    return Ok(None);
+                }
+                let xp = xh_base + x_off as u64;
+                let yp = yh_base + y_off as u64;
+                xh_ptrs[idx] = xp;
+                yh_ptrs[idx] = yp;
+                shards.push(Exl3SassShard {
+                    trellis: lin.trellis.ptr(),
+                    a_ptr: xp,
+                    c_ptr: yp,
+                    n_dim: lin.n_dim,
+                });
+                x_off += x_bytes;
+                y_off += y_bytes;
+            }
+            let mut descs = Vec::new();
+            build_dense_cta_descs(bits_x2, m_tile, &shards, &mut descs)?;
+            let n_bytes = descs.len() * std::mem::size_of::<DenseCtaDesc>();
+            let dev = DeviceBuf::alloc(n_bytes)?;
+            let raw = unsafe { std::slice::from_raw_parts(descs.as_ptr() as *const u8, n_bytes) };
+            dev.copy_from_host(raw)?;
+            Ok(Some(SassTileBuilt {
+                desc: dev,
+                xh_ptrs,
+                yh_ptrs,
+                num_groups: descs.len(),
+            }))
+        };
+        let Some(t8) = build_tile(8)? else {
+            return Ok(None);
+        };
+        let (desc_m16, xh_ptrs_m16, yh_ptrs_m16) =
+            if allow_m16 && Exl3SassKernels::has_m16(bits_x2, k_dim) {
+                match build_tile(16)? {
+                    Some(t16) => {
+                        debug_assert_eq!(t16.num_groups, t8.num_groups);
+                        (Some(t16.desc), t16.xh_ptrs, t16.yh_ptrs)
+                    }
+                    None => (None, [0; 3], [0; 3]),
+                }
+            } else {
+                (None, [0; 3], [0; 3])
+            };
+        Ok(Some(Exl3SassPlan {
+            desc_m8: t8.desc,
+            desc_m16,
+            xh_ptrs_m8: t8.xh_ptrs,
+            yh_ptrs_m8: t8.yh_ptrs,
+            xh_ptrs_m16,
+            yh_ptrs_m16,
+            num_groups: t8.num_groups,
+            bits_x2,
+            k_dim,
+            n_dims,
+            n_shards,
+            default_max_m,
+        }))
+    }
+}
+
+struct Exl3SassLayerPlans {
+    gdn_qkv_z: Option<Exl3SassPlan>,
+    gdn_qkv: Option<Exl3SassPlan>,
+    gdn_z: Option<Exl3SassPlan>,
+    gdn_out: Option<Exl3SassPlan>,
+    qsa_qkv: Option<Exl3SassPlan>,
+    qsa_q: Option<Exl3SassPlan>,
+    qsa_k: Option<Exl3SassPlan>,
+    qsa_v: Option<Exl3SassPlan>,
+    qsa_idx_qk: Option<Exl3SassPlan>,
+    qsa_o: Option<Exl3SassPlan>,
+    shared_gu: Option<Exl3SassPlan>,
+    shared_gate: Option<Exl3SassPlan>,
+    shared_up: Option<Exl3SassPlan>,
+    shared_down: Option<Exl3SassPlan>,
+}
+
+struct Exl3SassState {
+    kernels: Exl3SassKernels,
+    _xh_buf: DeviceBuf,
+    _yh_buf: DeviceBuf,
+    layers: Vec<Exl3SassLayerPlans>,
+    lm_head: Option<Exl3SassPlan>,
+    /// Optional uniform override from `NEMOCHONK_EXL3_SASS_MAX_M`; `None` uses measured per-shape crossovers.
+    max_m_override: Option<usize>,
+    fused: bool,
+    use_lm_head: bool,
+}
+
+impl Exl3SassState {
+    fn maybe_init(
+        ew: &Qwen4Exl3Weights,
+        lm_head_yh_ptr: u64,
+        lm_head_yh_bytes: usize,
+    ) -> EResult<Option<Self>> {
+        if std::env::var("NEMOCHONK_EXL3_SASS").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let max_m_override = std::env::var("NEMOCHONK_EXL3_SASS_MAX_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.min(2048));
+        if max_m_override == Some(0) {
+            return Ok(None);
+        }
+        let fused = std::env::var("NEMOCHONK_EXL3_SASS_FUSED").as_deref() != Ok("0");
+        let use_lm_head = std::env::var("NEMOCHONK_EXL3_SASS_LM_HEAD").as_deref() != Ok("0");
+
+        let kernels = Exl3SassKernels::load()?;
+        // Fits up to 3 * [16, 2048] f16 (192 KiB) or [8, 4096] f16 (64 KiB)
+        let xh_cap = 16 * 3 * 2048 * 2;
+        // Fits up to [16, 8192 + 4096] f16 (384 KiB) for fused in_proj_qkv + in_proj_z
+        let yh_cap = 16 * 12_288 * 2;
+        let xh_buf = DeviceBuf::alloc(xh_cap)?;
+        let yh_buf = DeviceBuf::alloc(yh_cap)?;
+        let xb = xh_buf.ptr();
+        let yb = yh_buf.ptr();
+
+        // Measured RTX 5070 L2-flushed end-to-end crossovers vs `exl3_gemm_f16_tc`:
+        // - fused gdn_qkv_z (2048x[8192,4096]): 1.34x @ M=512, 1.13x @ M=2048 -> 2048
+        // - fused qsa_qkv (2048x[8192,512,512]): 1.31x @ M=512, 1.04x @ M=2048 -> 2048
+        // - single qkv/q (2048x8192): 1.18x @ M=256, 0.98x @ M=512 -> 256
+        // - shared_gu (2048x[512,512]): 1.88x @ M=128, 0.97x @ M=256 -> 128
+        // - gdn_out/qsa_o (4096x2048): 1.23x @ M=128, 0.57x @ M=256 -> 128
+        // - qsa_idx_qk (K=6, 2048x640): 2.55x @ M=128, 0.78x @ M=256 -> 128
+        // - shared_down (512x2048): 1.69x @ M=32, 0.84x @ M=64 -> 32
+        // - lm_head (K=6, 2048x248320): 1.01x @ M=1, 3.85x @ M=4 -> 8 (exact logits_f32 cap)
+        let mut layers = Vec::with_capacity(ew.layers.len());
+        for lw in &ew.layers {
+            let (gdn_qkv_z, gdn_qkv, gdn_z, gdn_out, qsa_qkv, qsa_q, qsa_k, qsa_v, qsa_idx_qk, qsa_o) =
+                match &lw.attn {
+                    Qwen4Exl3AttnWeights::Gdn(g) => (
+                        Exl3SassPlan::build(&[&g.in_proj_qkv, &g.in_proj_z], xb, xh_cap, yb, yh_cap, true, 2048)?,
+                        Exl3SassPlan::build(&[&g.in_proj_qkv], xb, xh_cap, yb, yh_cap, true, 256)?,
+                        Exl3SassPlan::build(&[&g.in_proj_z], xb, xh_cap, yb, yh_cap, true, 128)?,
+                        Exl3SassPlan::build(&[&g.out_proj], xb, xh_cap, yb, yh_cap, true, 128)?,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    Qwen4Exl3AttnWeights::Qsa(q) => (
+                        None,
+                        None,
+                        None,
+                        None,
+                        Exl3SassPlan::build(&[&q.q_proj, &q.k_proj, &q.v_proj], xb, xh_cap, yb, yh_cap, true, 2048)?,
+                        Exl3SassPlan::build(&[&q.q_proj], xb, xh_cap, yb, yh_cap, true, 256)?,
+                        Exl3SassPlan::build(&[&q.k_proj], xb, xh_cap, yb, yh_cap, true, 128)?,
+                        Exl3SassPlan::build(&[&q.v_proj], xb, xh_cap, yb, yh_cap, true, 128)?,
+                        Exl3SassPlan::build(&[&q.index_qk_proj], xb, xh_cap, yb, yh_cap, true, 128)?,
+                        Exl3SassPlan::build(&[&q.o_proj], xb, xh_cap, yb, yh_cap, true, 128)?,
+                    ),
+                };
+            let shared_gu = Exl3SassPlan::build(
+                &[&lw.moe.shared_gate_proj, &lw.moe.shared_up_proj],
+                xb,
+                xh_cap,
+                yb,
+                yh_cap,
+                true,
+                128,
+            )?;
+            let shared_gate = Exl3SassPlan::build(&[&lw.moe.shared_gate_proj], xb, xh_cap, yb, yh_cap, true, 128)?;
+            let shared_up = Exl3SassPlan::build(&[&lw.moe.shared_up_proj], xb, xh_cap, yb, yh_cap, true, 128)?;
+            let shared_down = Exl3SassPlan::build(&[&lw.moe.shared_down_proj], xb, xh_cap, yb, yh_cap, true, 32)?;
+            layers.push(Exl3SassLayerPlans {
+                gdn_qkv_z,
+                gdn_qkv,
+                gdn_z,
+                gdn_out,
+                qsa_qkv,
+                qsa_q,
+                qsa_k,
+                qsa_v,
+                qsa_idx_qk,
+                qsa_o,
+                shared_gu,
+                shared_gate,
+                shared_up,
+                shared_down,
+            });
+        }
+
+        // Reuse `scratch.logits_f32` (`4 * 248320 * 4 == 8 * 248320 * 2`) as `[8, vocab]` FP16 staging!
+        let lm_head = if use_lm_head {
+            Exl3SassPlan::build(&[&ew.lm_head], xb, xh_cap, lm_head_yh_ptr, lm_head_yh_bytes, false, 8)?
+        } else {
+            None
+        };
+
+        Ok(Some(Exl3SassState {
+            kernels,
+            _xh_buf: xh_buf,
+            _yh_buf: yh_buf,
+            layers,
+            lm_head,
+            max_m_override,
+            fused,
+            use_lm_head,
+        }))
+    }
+}
+
 pub struct Qwen4Runner {
     pub cfg: Qwen4Config,
     pub runner_cfg: Qwen4RunnerConfig,
@@ -864,6 +1138,7 @@ pub struct Qwen4Runner {
     attn: AttnSm120Kernels,
     bf16: Bf16GemmKernels,
     lowbit: Option<LowbitSm120Kernels>,
+    exl3_sass: Option<Exl3SassState>,
     _sample: SampleKernels,
     unpack_stream: nemochonk_cuda::Stream,
     unpack_done: [nemochonk_cuda::Event; 2],
@@ -1136,6 +1411,15 @@ impl Qwen4Runner {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4);
 
+        let exl3_sass = match &weights.kind {
+            Qwen4WeightsKind::Exl3(ew) => Exl3SassState::maybe_init(
+                ew,
+                scratch.logits_f32.ptr(),
+                scratch.logits_f32.len(),
+            )?,
+            _ => None,
+        };
+
         let model_id = runner_cfg
             .model_dir
             .file_name()
@@ -1157,6 +1441,7 @@ impl Qwen4Runner {
             attn,
             bf16,
             lowbit,
+            exl3_sass,
             _sample: sample,
             gpu,
             model_id,
@@ -1309,6 +1594,100 @@ impl Qwen4Runner {
         }
         self.pos = 0;
         Ok(())
+    }
+
+    /// Execute a prebuilt pure-SASS `exl3_dense_k56` plan for 1..=3 shards sharing `x`.
+    /// Returns `Ok(false)` (leaving outputs untouched) if `m` exceeds `max_m` or no plan applies.
+    fn run_exl3_sass_plan(
+        &self,
+        sass: &Exl3SassState,
+        plan: &Exl3SassPlan,
+        x: u64,
+        suhs: [u64; 3],
+        svhs: [u64; 3],
+        outs: [u64; 3],
+        m: usize,
+        allow_multi_tile: bool,
+    ) -> EResult<bool> {
+        let max_m = sass.max_m_override.unwrap_or(plan.default_max_m);
+        if m == 0 || m > max_m {
+            return Ok(false);
+        }
+        if !allow_multi_tile && m > 8 && plan.desc_m16.is_none() {
+            return Ok(false);
+        }
+        let lb = self.lowbit.as_ref().expect("lowbit kernels loaded for EXL3");
+        let k_dim = plan.k_dim;
+        let mut off = 0usize;
+        while off < m {
+            let rem = m - off;
+            let (m_tile, d_desc, xh_ptrs, yh_ptrs) = match plan.desc_m16.as_ref() {
+                Some(d16) if rem > 8 => (16usize, d16.ptr(), plan.xh_ptrs_m16, plan.yh_ptrs_m16),
+                _ => (8usize, plan.desc_m8.ptr(), plan.xh_ptrs_m8, plan.yh_ptrs_m8),
+            };
+            let rows = rem.min(m_tile);
+            lb.exl3_had128_bf16_to_f16_multi3(
+                &self.gpu.compute,
+                x + (off * k_dim * 2) as u64,
+                k_dim,
+                rows,
+                m_tile == 16,
+                &[
+                    (suhs[0], xh_ptrs[0]),
+                    (suhs[1], xh_ptrs[1]),
+                    (suhs[2], xh_ptrs[2]),
+                ],
+                plan.n_shards,
+            )?;
+            sass.kernels.launch_dense_k56(
+                &self.gpu.compute,
+                plan.bits_x2,
+                m_tile,
+                k_dim,
+                d_desc,
+                plan.num_groups,
+            )?;
+            lb.exl3_had128_f16_to_bf16_multi3(
+                &self.gpu.compute,
+                rows,
+                &[
+                    (yh_ptrs[0], svhs[0], outs[0] + (off * plan.n_dims[0] * 2) as u64, plan.n_dims[0]),
+                    (yh_ptrs[1], svhs[1], outs[1] + (off * plan.n_dims[1] * 2) as u64, plan.n_dims[1]),
+                    (yh_ptrs[2], svhs[2], outs[2] + (off * plan.n_dims[2] * 2) as u64, plan.n_dims[2]),
+                ],
+                plan.n_shards,
+            )?;
+            off += rows;
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    fn try_exl3_sass_single(
+        &self,
+        pick: impl FnOnce(&Exl3SassState) -> Option<&Exl3SassPlan>,
+        lin: &Exl3Linear,
+        x: u64,
+        out: u64,
+        m: usize,
+        allow_multi_tile: bool,
+    ) -> EResult<bool> {
+        let Some(sass) = self.exl3_sass.as_ref() else {
+            return Ok(false);
+        };
+        let Some(plan) = pick(sass) else {
+            return Ok(false);
+        };
+        self.run_exl3_sass_plan(
+            sass,
+            plan,
+            x,
+            [lin.suh.ptr(), 0, 0],
+            [lin.svh.ptr(), 0, 0],
+            [out, 0, 0],
+            m,
+            allow_multi_tile,
+        )
     }
 
     /// Execute one EXL3 linear projection: `y = H_128(H_128(x * suh) @ W_hat) * svh`.
@@ -2456,34 +2835,66 @@ impl Qwen4Runner {
             };
             let smoe = &ew.layers[layer].moe;
             let yh_tmp = self.scratch.work_8192_a.ptr();
-            self.exl3_linear(
-                &smoe.shared_gate_proj,
-                self.scratch.sub_in.ptr(),
-                yh_tmp,
-                self.scratch.shared_gu.ptr(),
-                m,
-            )?;
-            self.exl3_linear(
-                &smoe.shared_up_proj,
-                self.scratch.sub_in.ptr(),
-                yh_tmp,
-                self.scratch.sub_out.ptr(),
-                m,
-            )?;
+            let sub_in = self.scratch.sub_in.ptr();
+            let sh_gu = self.scratch.shared_gu.ptr();
+            let sub_out = self.scratch.sub_out.ptr();
+            let did_fused_gu = match self.exl3_sass.as_ref() {
+                Some(sass) if sass.fused => match sass.layers[layer].shared_gu.as_ref() {
+                    Some(plan) => self.run_exl3_sass_plan(
+                        sass,
+                        plan,
+                        sub_in,
+                        [smoe.shared_gate_proj.suh.ptr(), smoe.shared_up_proj.suh.ptr(), 0],
+                        [smoe.shared_gate_proj.svh.ptr(), smoe.shared_up_proj.svh.ptr(), 0],
+                        [sh_gu, sub_out, 0],
+                        m,
+                        true,
+                    )?,
+                    None => false,
+                },
+                _ => false,
+            };
+            if !did_fused_gu {
+                if !self.try_exl3_sass_single(
+                    |s| s.layers[layer].shared_gate.as_ref(),
+                    &smoe.shared_gate_proj,
+                    sub_in,
+                    sh_gu,
+                    m,
+                    true,
+                )? {
+                    self.exl3_linear(&smoe.shared_gate_proj, sub_in, yh_tmp, sh_gu, m)?;
+                }
+                if !self.try_exl3_sass_single(
+                    |s| s.layers[layer].shared_up.as_ref(),
+                    &smoe.shared_up_proj,
+                    sub_in,
+                    sub_out,
+                    m,
+                    true,
+                )? {
+                    self.exl3_linear(&smoe.shared_up_proj, sub_in, yh_tmp, sub_out, m)?;
+                }
+            }
             self.qwen4_k.swiglu_split_bf16(
                 &self.gpu.compute,
-                self.scratch.shared_gu.ptr(),
-                self.scratch.sub_out.ptr(),
+                sh_gu,
+                sub_out,
                 self.scratch.shared_mid.ptr(),
                 m * sf,
             )?;
-            self.exl3_linear(
+            let sh_mid = self.scratch.shared_mid.ptr();
+            let sh_out = self.scratch.shared_out.ptr();
+            if !self.try_exl3_sass_single(
+                |s| s.layers[layer].shared_down.as_ref(),
                 &smoe.shared_down_proj,
-                self.scratch.shared_mid.ptr(),
-                yh_tmp,
-                self.scratch.shared_out.ptr(),
+                sh_mid,
+                sh_out,
                 m,
-            )?;
+                true,
+            )? {
+                self.exl3_linear(&smoe.shared_down_proj, sh_mid, yh_tmp, sh_out, m)?;
+            }
         }
 
         self.scratch.router_done.synchronize()?;
@@ -6239,20 +6650,48 @@ impl Qwen4Runner {
                 Qwen4WeightsKind::Exl3(ew) => match &ew.layers[l].attn {
                     Qwen4Exl3AttnWeights::Gdn(gdn_w) => {
                         let gst = &self.state.gdn[s_idx];
-                        self.exl3_linear(
-                            &gdn_w.in_proj_qkv,
-                            self.scratch.sub_in.ptr(),
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.work_8192_a.ptr(),
-                            m,
-                        )?;
-                        self.exl3_linear(
-                            &gdn_w.in_proj_z,
-                            self.scratch.sub_in.ptr(),
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.work_4096_a.ptr(),
-                            m,
-                        )?;
+                        let sub_in = self.scratch.sub_in.ptr();
+                        let w8a = self.scratch.work_8192_a.ptr();
+                        let w8b = self.scratch.work_8192_b.ptr();
+                        let w4a = self.scratch.work_4096_a.ptr();
+                        let did_fused = match self.exl3_sass.as_ref() {
+                            Some(sass) if sass.fused => match sass.layers[l].gdn_qkv_z.as_ref() {
+                                Some(plan) => self.run_exl3_sass_plan(
+                                    sass,
+                                    plan,
+                                    sub_in,
+                                    [gdn_w.in_proj_qkv.suh.ptr(), gdn_w.in_proj_z.suh.ptr(), 0],
+                                    [gdn_w.in_proj_qkv.svh.ptr(), gdn_w.in_proj_z.svh.ptr(), 0],
+                                    [w8a, w4a, 0],
+                                    m,
+                                    true,
+                                )?,
+                                None => false,
+                            },
+                            _ => false,
+                        };
+                        if !did_fused {
+                            if !self.try_exl3_sass_single(
+                                |s| s.layers[l].gdn_qkv.as_ref(),
+                                &gdn_w.in_proj_qkv,
+                                sub_in,
+                                w8a,
+                                m,
+                                true,
+                            )? {
+                                self.exl3_linear(&gdn_w.in_proj_qkv, sub_in, w8b, w8a, m)?;
+                            }
+                            if !self.try_exl3_sass_single(
+                                |s| s.layers[l].gdn_z.as_ref(),
+                                &gdn_w.in_proj_z,
+                                sub_in,
+                                w4a,
+                                m,
+                                true,
+                            )? {
+                                self.exl3_linear(&gdn_w.in_proj_z, sub_in, w8b, w4a, m)?;
+                            }
+                        }
                         self.bf16.linear(
                             &self.gpu.compute,
                             gdn_w.in_proj_a.ptr(),
@@ -6319,42 +6758,85 @@ impl Qwen4Runner {
                                 self.cfg.rms_norm_eps,
                             )?;
                         }
-                        self.exl3_linear(
+                        let w4b = self.scratch.work_4096_b.ptr();
+                        let sub_out = self.scratch.sub_out.ptr();
+                        if !self.try_exl3_sass_single(
+                            |s| s.layers[l].gdn_out.as_ref(),
                             &gdn_w.out_proj,
-                            self.scratch.work_4096_b.ptr(),
-                            self.scratch.work_8192_a.ptr(),
-                            self.scratch.sub_out.ptr(),
+                            w4b,
+                            sub_out,
                             m,
-                        )?;
+                            true,
+                        )? {
+                            self.exl3_linear(
+                                &gdn_w.out_proj,
+                                w4b,
+                                self.scratch.work_8192_a.ptr(),
+                                sub_out,
+                                m,
+                            )?;
+                        }
                     }
                     Qwen4Exl3AttnWeights::Qsa(qsa_w) => {
                         let kv = &self.state.qsa[s_idx];
-                        self.exl3_linear(
-                            &qsa_w.q_proj,
-                            self.scratch.sub_in.ptr(),
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.work_8192_a.ptr(),
-                            m,
-                        )?;
-                        self.exl3_linear(
-                            &qsa_w.k_proj,
-                            self.scratch.sub_in.ptr(),
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.qsa_k_raw.ptr(),
-                            m,
-                        )?;
-                        self.exl3_linear(
-                            &qsa_w.v_proj,
-                            self.scratch.sub_in.ptr(),
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.qsa_v_raw.ptr(),
-                            m,
-                        )?;
+                        let sub_in = self.scratch.sub_in.ptr();
+                        let w8a = self.scratch.work_8192_a.ptr();
+                        let w8b = self.scratch.work_8192_b.ptr();
+                        let k_raw = self.scratch.qsa_k_raw.ptr();
+                        let v_raw = self.scratch.qsa_v_raw.ptr();
+                        let did_fused = match self.exl3_sass.as_ref() {
+                            Some(sass) if sass.fused => match sass.layers[l].qsa_qkv.as_ref() {
+                                Some(plan) => self.run_exl3_sass_plan(
+                                    sass,
+                                    plan,
+                                    sub_in,
+                                    [qsa_w.q_proj.suh.ptr(), qsa_w.k_proj.suh.ptr(), qsa_w.v_proj.suh.ptr()],
+                                    [qsa_w.q_proj.svh.ptr(), qsa_w.k_proj.svh.ptr(), qsa_w.v_proj.svh.ptr()],
+                                    [w8a, k_raw, v_raw],
+                                    m,
+                                    true,
+                                )?,
+                                None => false,
+                            },
+                            _ => false,
+                        };
+                        if !did_fused {
+                            if !self.try_exl3_sass_single(
+                                |s| s.layers[l].qsa_q.as_ref(),
+                                &qsa_w.q_proj,
+                                sub_in,
+                                w8a,
+                                m,
+                                true,
+                            )? {
+                                self.exl3_linear(&qsa_w.q_proj, sub_in, w8b, w8a, m)?;
+                            }
+                            if !self.try_exl3_sass_single(
+                                |s| s.layers[l].qsa_k.as_ref(),
+                                &qsa_w.k_proj,
+                                sub_in,
+                                k_raw,
+                                m,
+                                true,
+                            )? {
+                                self.exl3_linear(&qsa_w.k_proj, sub_in, w8b, k_raw, m)?;
+                            }
+                            if !self.try_exl3_sass_single(
+                                |s| s.layers[l].qsa_v.as_ref(),
+                                &qsa_w.v_proj,
+                                sub_in,
+                                v_raw,
+                                m,
+                                true,
+                            )? {
+                                self.exl3_linear(&qsa_w.v_proj, sub_in, w8b, v_raw, m)?;
+                            }
+                        }
                         self.qwen4_k.qsa_qkv_prep_fp4_store(
                             &self.gpu.compute,
-                            self.scratch.work_8192_a.ptr(),
-                            self.scratch.qsa_k_raw.ptr(),
-                            self.scratch.qsa_v_raw.ptr(),
+                            w8a,
+                            k_raw,
+                            v_raw,
                             qsa_w.q_norm.ptr(),
                             qsa_w.k_norm.ptr(),
                             self.scratch.work_4096_a.ptr(),
@@ -6368,13 +6850,17 @@ impl Qwen4Runner {
                             self.cfg.rms_norm_eps,
                             self.cfg.rope_theta,
                         )?;
-                        self.exl3_linear(
+                        let idx_qk = self.scratch.qsa_idx_qk.ptr();
+                        if !self.try_exl3_sass_single(
+                            |s| s.layers[l].qsa_idx_qk.as_ref(),
                             &qsa_w.index_qk_proj,
-                            self.scratch.sub_in.ptr(),
-                            self.scratch.work_8192_b.ptr(),
-                            self.scratch.qsa_idx_qk.ptr(),
+                            sub_in,
+                            idx_qk,
                             m,
-                        )?;
+                            true,
+                        )? {
+                            self.exl3_linear(&qsa_w.index_qk_proj, sub_in, w8b, idx_qk, m)?;
+                        }
                         self.run_qsa_core(
                             qsa_w.idx_q_ln.ptr(),
                             qsa_w.idx_k_ln.ptr(),
@@ -6383,20 +6869,31 @@ impl Qwen4Runner {
                             start_pos,
                             false,
                         )?;
-                        // Copy qsa_attn_out (`work_4096_c`) -> `work_4096_a` before `exl3_linear` overwrites `work_4096_c`!
-                        self.gpu.d2d(
-                            self.scratch.work_4096_a.ptr(),
-                            self.scratch.work_4096_c.ptr(),
-                            m * 4096 * 2,
-                            &self.gpu.compute,
-                        )?;
-                        self.exl3_linear(
+                        // SASS reads `work_4096_c` via dedicated `xh_buf`, avoiding the fallback D2D copy!
+                        let w4c = self.scratch.work_4096_c.ptr();
+                        let sub_out = self.scratch.sub_out.ptr();
+                        if !self.try_exl3_sass_single(
+                            |s| s.layers[l].qsa_o.as_ref(),
                             &qsa_w.o_proj,
-                            self.scratch.work_4096_a.ptr(),
-                            self.scratch.work_8192_a.ptr(),
-                            self.scratch.sub_out.ptr(),
+                            w4c,
+                            sub_out,
                             m,
-                        )?;
+                            true,
+                        )? {
+                            self.gpu.d2d(
+                                self.scratch.work_4096_a.ptr(),
+                                w4c,
+                                m * 4096 * 2,
+                                &self.gpu.compute,
+                            )?;
+                            self.exl3_linear(
+                                &qsa_w.o_proj,
+                                self.scratch.work_4096_a.ptr(),
+                                w8a,
+                                sub_out,
+                                m,
+                            )?;
+                        }
                     }
                 },
             }
@@ -6484,15 +6981,33 @@ impl Qwen4Runner {
                 )?;
             }
             Qwen4WeightsKind::Exl3(ew) => {
-                // EXL3 6-bpw lm_head -> `logits_f32` (used as BF16 yh_tmp, output into `exl3_lm_bf16`)
+                // EXL3 6-bpw lm_head -> `logits_f32` (used as `[8, vocab]` FP16 / BF16 yh_tmp, output into `exl3_lm_bf16`)
                 let out_bf16 = self.scratch.exl3_lm_bf16.as_ref().unwrap().ptr();
-                self.exl3_linear(
-                    &ew.lm_head,
-                    x_ptr,
-                    self.scratch.logits_f32.ptr(),
-                    out_bf16,
-                    rows,
-                )?;
+                let did_sass = match self.exl3_sass.as_ref() {
+                    Some(sass) if sass.use_lm_head => match sass.lm_head.as_ref() {
+                        Some(plan) => self.run_exl3_sass_plan(
+                            sass,
+                            plan,
+                            x_ptr,
+                            [ew.lm_head.suh.ptr(), 0, 0],
+                            [ew.lm_head.svh.ptr(), 0, 0],
+                            [out_bf16, 0, 0],
+                            rows,
+                            false,
+                        )?,
+                        None => false,
+                    },
+                    _ => false,
+                };
+                if !did_sass {
+                    self.exl3_linear(
+                        &ew.lm_head,
+                        x_ptr,
+                        self.scratch.logits_f32.ptr(),
+                        out_bf16,
+                        rows,
+                    )?;
+                }
             }
             Qwen4WeightsKind::PackOfPups(_) => unreachable!("handled in forward_target_pups"),
         }

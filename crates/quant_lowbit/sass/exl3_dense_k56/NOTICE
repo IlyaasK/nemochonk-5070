@@ -1,0 +1,23 @@
+EXL3 K=5/K=6 Pure-SASS SM120 Dense Kernels (exl3_dense_k56)
+================================================================
+
+This directory contains `gen_exl3_dense_k56.py` and six pre-assembled SM120
+(`sm_120a`) pure-SASS `.cubin` kernels:
+  - exl3_dense_k5_m8_k512.cubin
+  - exl3_dense_k5_m8_k2048.cubin
+  - exl3_dense_k5_m16_k2048.cubin
+  - exl3_dense_k5_m8_k4096.cubin
+  - exl3_dense_k6_m8_k2048.cubin
+  - exl3_dense_k6_m16_k2048.cubin
+
+Attribution:
+  Adapted from `kacper-daftcode/vLLM-Moet` (`gen_exl3_dense_k7.py`),
+  licensed under the Apache License, Version 2.0 (see ./LICENSE).
+
+Modifications for nemochonk-5070:
+  - Adapted K=7 bit-extraction canon to exact EXL3 MUL1 K=5 (3-funnel,
+    20/32 lanes = 320 B) and K=6 (4-funnel, 24/32 lanes = 384 B) canons.
+  - Configured for Qwen4-35B-A3B-EXL3-v3-12GB dense shapes
+    (M in {8, 16}, K in {512, 2048, 4096}, REG:64, STACK:0, LOCAL:0).
+  - Embedded into `nemochonk-quant-lowbit` via `include_bytes!` and loaded
+    with `cuModuleLoadData`.

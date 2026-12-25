@@ -18,7 +18,7 @@ pub use bark_format::{
     bf16_to_f32, f16_to_f32, f32_to_bf16, BarkArchive, BarkEntry, BarkHeader, DecodedLevels2,
     DecodedTensor,
 };
-pub use config::{BarkAsrConfig, BarkEncoderConfig, BarkFormat, BarkPrecision, BarkVocab};
+pub use config::{BarkAsrConfig, BarkEncoderConfig, BarkFormat, BarkNvfp4Mode, BarkPrecision, BarkVocab};
 pub use kernels::BarkSm120Kernels;
 pub use runner::{BarkAsrEngine, TranscriptResult, TranscriptToken};
 pub use weights::{BarkLinear, BarkWeights};

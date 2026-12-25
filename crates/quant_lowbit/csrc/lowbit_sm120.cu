@@ -1873,6 +1873,134 @@ static __device__ __forceinline__ void warp_had128_4f(float r[4], int lane) {
     for (int i = 0; i < 4; ++i) r[i] *= inv_sqrt128;
 }
 
+// 8b. Fused EXL3 pre-H_128: BF16 input -> (* suh[shard]) -> H_128 -> FP16 output
+//     for 1..=3 shards sharing the same `x` (used with pure-SASS `exl3_dense_k56` cubins!).
+//     - `interleave_m16 == 0`: writes row-major `[8, dim]` FP16 (rows `rows..8` zeroed)
+//     - `interleave_m16 == 1`: writes `[8, dim/2, 2]` interleaved `half2` `(row=g, row=g+8)`
+//       matching `LDGSTS.E.64` / `HMMA.16816` A-frag layout (rows `rows..16` zeroed)
+// Grid: (dim / 128, 8, n_shards), Block: (32, 1, 1)
+extern "C" __global__ void exl3_had128_bf16_to_f16_multi3_kernel(
+    const bf16* __restrict__ x,
+    const uint16_t* __restrict__ suh0,
+    __half* __restrict__ xh0,
+    const uint16_t* __restrict__ suh1,
+    __half* __restrict__ xh1,
+    const uint16_t* __restrict__ suh2,
+    __half* __restrict__ xh2,
+    int rows,
+    int dim,
+    int interleave_m16
+) {
+    int blk = blockIdx.x;
+    int g = blockIdx.y; // 0..7
+    int shard = blockIdx.z;
+    int lane = threadIdx.x;
+    int base = blk * 128 + lane * 4;
+
+    const uint16_t* suh = (shard == 0) ? suh0 : ((shard == 1) ? suh1 : suh2);
+    __half* xh = (shard == 0) ? xh0 : ((shard == 1) ? xh1 : xh2);
+    if (xh == nullptr) return;
+
+    if (!interleave_m16) {
+        if (g < rows) {
+            const bf16* xp = x + (size_t)g * dim + base;
+            float2 fa = __bfloat1622float2(*reinterpret_cast<const bf162*>(xp));
+            float2 fb = __bfloat1622float2(*reinterpret_cast<const bf162*>(xp + 2));
+            float r[4] = {fa.x, fa.y, fb.x, fb.y};
+            if (suh != nullptr) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) r[i] *= f16_to_f32(suh[base + i]);
+            }
+            warp_had128_4f(r, lane);
+            __half* op = xh + (size_t)g * dim + base;
+            *reinterpret_cast<__half2*>(op) = __floats2half2_rn(r[0], r[1]);
+            *reinterpret_cast<__half2*>(op + 2) = __floats2half2_rn(r[2], r[3]);
+        } else {
+            *reinterpret_cast<uint2*>(xh + (size_t)g * dim + base) = make_uint2(0u, 0u);
+        }
+        return;
+    }
+
+    float s0 = 1.0f, s1 = 1.0f, s2 = 1.0f, s3 = 1.0f;
+    if (suh != nullptr) {
+        s0 = f16_to_f32(suh[base + 0]);
+        s1 = f16_to_f32(suh[base + 1]);
+        s2 = f16_to_f32(suh[base + 2]);
+        s3 = f16_to_f32(suh[base + 3]);
+    }
+    uint32_t h_lo0 = 0u, h_lo1 = 0u, h_hi0 = 0u, h_hi1 = 0u;
+    if (g < rows) {
+        const bf16* xp = x + (size_t)g * dim + base;
+        float2 fa = __bfloat1622float2(*reinterpret_cast<const bf162*>(xp));
+        float2 fb = __bfloat1622float2(*reinterpret_cast<const bf162*>(xp + 2));
+        float r[4] = {fa.x * s0, fa.y * s1, fb.x * s2, fb.y * s3};
+        warp_had128_4f(r, lane);
+        __half2 p0 = __floats2half2_rn(r[0], r[1]);
+        __half2 p1 = __floats2half2_rn(r[2], r[3]);
+        h_lo0 = *reinterpret_cast<uint32_t*>(&p0);
+        h_lo1 = *reinterpret_cast<uint32_t*>(&p1);
+    }
+    int r_hi = g + 8;
+    if (r_hi < rows) {
+        const bf16* xp = x + (size_t)r_hi * dim + base;
+        float2 fa = __bfloat1622float2(*reinterpret_cast<const bf162*>(xp));
+        float2 fb = __bfloat1622float2(*reinterpret_cast<const bf162*>(xp + 2));
+        float r[4] = {fa.x * s0, fa.y * s1, fb.x * s2, fb.y * s3};
+        warp_had128_4f(r, lane);
+        __half2 p0 = __floats2half2_rn(r[0], r[1]);
+        __half2 p1 = __floats2half2_rn(r[2], r[3]);
+        h_hi0 = *reinterpret_cast<uint32_t*>(&p0);
+        h_hi1 = *reinterpret_cast<uint32_t*>(&p1);
+    }
+    uint32_t* op32 = reinterpret_cast<uint32_t*>(xh) + (size_t)g * dim + base;
+    *reinterpret_cast<uint4*>(op32) = make_uint4(h_lo0, h_hi0, h_lo1, h_hi1);
+}
+
+// 8c. Fused EXL3 post-H_128: FP16 output -> H_128 -> (* svh[shard]) -> BF16 destination
+//     for 1..=3 shards (pairs with `exl3_dense_k56` cubins!).
+// Grid: (max_n / 128, rows, n_shards), Block: (32, 1, 1)
+extern "C" __global__ void exl3_had128_f16_to_bf16_multi3_kernel(
+    const __half* __restrict__ yh0,
+    const uint16_t* __restrict__ svh0,
+    bf16* __restrict__ out0,
+    int n0,
+    const __half* __restrict__ yh1,
+    const uint16_t* __restrict__ svh1,
+    bf16* __restrict__ out1,
+    int n1,
+    const __half* __restrict__ yh2,
+    const uint16_t* __restrict__ svh2,
+    bf16* __restrict__ out2,
+    int n2,
+    int rows
+) {
+    int blk = blockIdx.x;
+    int row = blockIdx.y;
+    int shard = blockIdx.z;
+    if (row >= rows) return;
+
+    const __half* yh = (shard == 0) ? yh0 : ((shard == 1) ? yh1 : yh2);
+    const uint16_t* svh = (shard == 0) ? svh0 : ((shard == 1) ? svh1 : svh2);
+    bf16* out = (shard == 0) ? out0 : ((shard == 1) ? out1 : out2);
+    int n_dim = (shard == 0) ? n0 : ((shard == 1) ? n1 : n2);
+    if (yh == nullptr || out == nullptr || blk * 128 >= n_dim) return;
+
+    int lane = threadIdx.x;
+    int base = blk * 128 + lane * 4;
+    const __half* yp = yh + (size_t)row * n_dim + base;
+    float2 fa = __half22float2(*reinterpret_cast<const __half2*>(yp));
+    float2 fb = __half22float2(*reinterpret_cast<const __half2*>(yp + 2));
+    float r[4] = {fa.x, fa.y, fb.x, fb.y};
+    warp_had128_4f(r, lane);
+    if (svh != nullptr) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r[i] *= f16_to_f32(svh[base + i]);
+    }
+    bf16* op = out + (size_t)row * n_dim + base;
+    *reinterpret_cast<bf162*>(op) = __floats2bfloat162_rn(r[0], r[1]);
+    *reinterpret_cast<bf162*>(op + 2) = __floats2bfloat162_rn(r[2], r[3]);
+}
+
 // Fast 16-bit trellis state extraction from SMEM-staged tile_u32 (specialized for 2 bpw -> words=16!).
 static __device__ __forceinline__ uint32_t exl3_extract_state16_fast(
     const uint32_t* tile_u32,

@@ -19,6 +19,73 @@ pub enum BarkPrecision {
     Native,
     /// Dynamic MXFP8 (`E4M3` + `UE8M0` block-32) double-rate `QMMA.SF` (`m16n8k32`) encoder linears.
     Mxfp8,
+    /// Opt-in 2-level NVFP4 (`E2M1` + `UE4M3` block-16 + per-row `f32` scale) `OMMA.SF` (`m16n8k64`, `557.0 TF` peak).
+    Nvfp4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarkNvfp4Mode {
+    /// All 24-layer encoder linears (FF1/FF2 + QKV/O/RelK + Conv PW1/PW2) use NVFP4 `OMMA.SF`.
+    Full,
+    /// Hybrid: FF1/FF2 use NVFP4 `OMMA.SF`; Attn/Conv stay on MXFP8 `QMMA.SF`.
+    FfnOnly,
+}
+
+impl BarkNvfp4Mode {
+    pub fn from_env() -> Self {
+        match std::env::var("BARK_NVFP4_MODE").as_deref() {
+            Ok("ffn_only") | Ok("hybrid") => Self::FfnOnly,
+            _ => Self::Full,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::FfnOnly => "ffn_only",
+        }
+    }
+}
+
+impl BarkPrecision {
+    pub fn nvfp4_ff_dx() -> f32 {
+        std::env::var("BARK_NVFP4_FF_DX")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(4.0)
+    }
+
+    pub fn nvfp4_conv_dx() -> f32 {
+        std::env::var("BARK_NVFP4_CONV_DX")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(4.0)
+    }
+
+    pub fn nvfp4_h64() -> bool {
+        std::env::var("BARK_NVFP4_H64").as_deref() == Ok("1")
+    }
+
+    pub fn nvfp4_mse_opt() -> bool {
+        std::env::var("BARK_NVFP4_MSE").as_deref() != Ok("0")
+    }
+
+    pub fn nvfp4_skip_ends() -> usize {
+        std::env::var("BARK_NVFP4_SKIP_ENDS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn peak_tflops(self) -> f64 {
+        match self {
+            Self::Native => 144.0,
+            Self::Mxfp8 => 281.2,
+            Self::Nvfp4 => 557.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

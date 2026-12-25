@@ -4,6 +4,7 @@
 //! - `kernels` — Blackwell `sm_120a` CUDA cubin loader & typed launchers (`STACK:0`, NO `--use_fast_math`)
 
 pub mod exl3;
+pub mod exl3_sass;
 pub mod kernels;
 pub mod lamq;
 
@@ -13,6 +14,7 @@ pub use exl3::{
     extract_ring_state16, had128_f32, tile_coord, tile_u32_words, Exl3Codebook, Exl3QuantConfig,
     EXL3_NGRAM_ROW_DIM,
 };
+pub use exl3_sass::{build_dense_cta_descs, DenseCtaDesc, Exl3SassKernels, Exl3SassShard};
 pub use kernels::{
     Exl3MoeTile, LamqFusedRtrMoeTile, LamqTmaMoeTile, LamqWaveUnpackItem, LowbitSm120Kernels,
 };
