@@ -105,8 +105,9 @@ const PULI_TMA_SMEM_5: u32 = 5 * (8192 + 8192 + 1024 + 1024);
 /// 3 stages x (8192 AG + 8192 AU + 4096 WG + 4096 WU + 4*1024 S) = 86,016 bytes (1024 B-aligned!).
 const PULI_R2_SW_SMEM_3: u32 = 3 * (8192 + 8192 + 4096 + 4096 + 4 * 1024);
 
-/// Default fallback path for the compatible Z-Lab DFlash2 assistant checkpoint (NVFP4).
-pub const DEFAULT_PULI_DFLASH2_DIR: &str = "/home/ilyaas/models/Muse-Glimmer-30B-DFlash2-NVFP4";
+/// Default sibling directory name for the compatible Z-Lab DFlash2 assistant checkpoint (NVFP4).
+/// Override path via `NEMOCHONK_PULI_DFLASH2_DIR`.
+pub const DEFAULT_PULI_DFLASH2_NAME: &str = "Muse-Glimmer-30B-DFlash2-NVFP4";
 
 /// L2-hot N-chunk sizes for R2 two-phase OMMA.SF prefill (exact divisors, ZERO tiny tail waves!).
 /// - `q/g` (`4096`): 1 exact chunk of `4096` (`13.76 MB` W)

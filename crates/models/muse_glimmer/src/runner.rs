@@ -13,7 +13,7 @@ use crate::config::{DFlash2Config, MuseConfig};
 use crate::cpu_fsplit::CpuFSplitPool;
 use crate::mfu_kernels::MuseMfuKernels;
 use crate::pld::PldIndex;
-use crate::puli::{embed_rows_puli_cpu_bf16, is_loyal_puli_dir, PuliState, PuliWeights, DEFAULT_PULI_DFLASH2_DIR};
+use crate::puli::{embed_rows_puli_cpu_bf16, is_loyal_puli_dir, PuliState, PuliWeights, DEFAULT_PULI_DFLASH2_NAME};
 use crate::puli_runner::PULI_PREFILL_CHUNK;
 use crate::weights::{CpuFSplitLayout, DFlash2Weights, LayerSlabLayout, MuseWeights};
 use nemochonk_cuda as cuda;
@@ -94,10 +94,16 @@ impl MuseRunnerConfig {
             let p = PathBuf::from(s);
             if p.join("config.json").exists() {
                 Some(p)
-            } else if is_loyal_puli_dir(&model_dir)
-                && Path::new(DEFAULT_PULI_DFLASH2_DIR).join("config.json").exists()
-            {
-                Some(PathBuf::from(DEFAULT_PULI_DFLASH2_DIR))
+            } else if is_loyal_puli_dir(&model_dir) {
+                std::env::var_os("NEMOCHONK_PULI_DFLASH2_DIR")
+                    .map(PathBuf::from)
+                    .filter(|cand| cand.join("config.json").exists())
+                    .or_else(|| {
+                        model_dir
+                            .parent()
+                            .map(|parent| parent.join(DEFAULT_PULI_DFLASH2_NAME))
+                            .filter(|cand| cand.join("config.json").exists())
+                    })
             } else {
                 None
             }
